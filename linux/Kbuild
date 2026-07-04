@@ -4,3 +4,13 @@ pool-objs := pool_main.o pool_crypto.o pool_net.o pool_net_raw.o pool_session.o 
 
 # T6: Security hardening flags
 ccflags-y += -Wformat -Wformat-security
+
+# T6: Stack canaries for pool.ko (RT-S05, RT-C01).
+# Gated on the kernel's own stack-protector config so the module never
+# references __stack_chk_* symbols that the running kernel does not
+# provide (which would make the module fail to load).
+ifdef CONFIG_STACKPROTECTOR_STRONG
+ccflags-y += -fstack-protector-strong
+else
+ccflags-$(CONFIG_STACKPROTECTOR) += -fstack-protector
+endif

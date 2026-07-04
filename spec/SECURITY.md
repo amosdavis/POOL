@@ -414,7 +414,7 @@ protocol version in the INIT packet header (4-bit version field, §2 of
    terminates one version on each side and re-encrypts between them.
 3. There is no "downgrade" or "upgrade" at the endpoint level.
 
-### 8.3 Emergency Response to a Primitive Break
+### 8.3 Emergency Cipher Rotation (Response to a Primitive Break)
 
 If a critical break is discovered in a v1 primitive (e.g., ChaCha20-Poly1305):
 

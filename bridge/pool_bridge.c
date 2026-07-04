@@ -35,6 +35,7 @@
 #include <poll.h>
 
 #include "../linux/pool.h"
+#include "../common/pool_integrity.h"
 
 #define BRIDGE_BUF_SIZE   65536
 #define MAX_BRIDGES       256
@@ -501,6 +502,12 @@ int main(int argc, char **argv)
 {
     struct sockaddr_storage dest_addr;
     int i;
+
+    /* T8/RT-U02: the bridge handles plaintext between decrypt and
+     * re-encrypt, so a replaced binary is a full confidentiality loss.
+     * Hash ourselves, report it, and refuse to run on mismatch. */
+    if (pool_integrity_selfcheck("pool_bridge") < 0)
+        return 1;
 
     signal(SIGINT, sighandler);
     signal(SIGTERM, sighandler);

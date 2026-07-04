@@ -111,6 +111,17 @@ static int pool_heartbeat_fn(void *data)
             }
 #endif
             pool.last_integrity_check = ktime_get_ns();
+
+            /* T7: publish the journal Merkle chain head to syslog as an
+             * external commitment. With remote syslog configured, this
+             * lands outside the modifiable domain — a retroactively
+             * rewritten journal no longer matches the published heads. */
+            {
+                uint8_t head[32];
+                pool_journal_head(head);
+                pr_notice("POOL: journal chain head %*phN (entries=%d)\n",
+                          32, head, pool.journal_count);
+            }
         }
 
         for (i = 0; i < POOL_MAX_SESSIONS; i++) {
@@ -134,10 +145,23 @@ static int pool_heartbeat_fn(void *data)
                 s->telemetry.state_digest = crc;
             }
 
+            /* T7: carry our journal chain head (truncated) so the peer
+             * keeps an independent replica of our audit log commitment */
+            {
+                uint8_t head[32];
+                uint64_t head64 = 0;
+                int b;
+
+                pool_journal_head(head);
+                for (b = 0; b < 8; b++)
+                    head64 = (head64 << 8) | head[b];
+                s->telemetry.journal_head = head64;
+            }
+
             /* T2/T4: Send periodic integrity challenge to peer (every 12 beats) */
             if (pool.heartbeat_count % 12 == 0 &&
                 !s->integrity_challenge_pending) {
-                get_random_bytes(s->integrity_challenge, 16);
+                pool_crypto_rng(s->integrity_challenge, 16);
                 s->integrity_challenge_pending = 1;
                 s->last_integrity_challenge = ktime_get_ns();
                 pool_net_send_packet(s, POOL_PKT_INTEGRITY, 0, 0,

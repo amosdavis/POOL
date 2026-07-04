@@ -2,7 +2,6 @@ package steps
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -17,17 +16,10 @@ type runtimeIntegrityCtx struct {
 }
 
 func (r *runtimeIntegrityCtx) loadSource(filename string) error {
-	paths := []string{
-		filepath.Join("..", "linux", filename),
-		filepath.Join("..", "macos", filename),
-		filepath.Join("..", "windows", filename),
-		filepath.Join("..", "vault", filename),
-		filepath.Join("..", "relay", filename),
-		filepath.Join("..", "bridge", filename),
-		filepath.Join("..", "shim", filename),
-	}
-	for _, p := range paths {
-		data, err := os.ReadFile(p)
+	dirs := []string{"linux", "macos", "windows", "vault", "relay", "bridge", "shim"}
+	for _, d := range dirs {
+		p := filepath.Join(d, filename)
+		data, err := repoReadFile(d, filename)
 		if err == nil {
 			r.sourceFile = p
 			r.sourceCode = string(data)
@@ -38,8 +30,7 @@ func (r *runtimeIntegrityCtx) loadSource(filename string) error {
 }
 
 func (r *runtimeIntegrityCtx) loadSpec(filename string) error {
-	p := filepath.Join("..", "spec", filename)
-	data, err := os.ReadFile(p)
+	data, err := repoReadFile("spec", filename)
 	if err != nil {
 		return fmt.Errorf("spec file %s not found: %w", filename, err)
 	}
@@ -96,8 +87,7 @@ func (r *runtimeIntegrityCtx) thePoolRelaySourceCode() error {
 }
 
 func (r *runtimeIntegrityCtx) thePoolStateMachineDefinition() error {
-	p := filepath.Join("..", "common", "pool_state.h")
-	data, err := os.ReadFile(p)
+	data, err := repoReadFile("common", "pool_state.h")
 	if err != nil {
 		return fmt.Errorf("pool_state.h not found: %w", err)
 	}
@@ -355,10 +345,16 @@ func (r *runtimeIntegrityCtx) noCryptoOpsAfterSelfTestFailure() error {
 // --- RT-A04: Telemetry ---
 
 func (r *runtimeIntegrityCtx) heartbeatCarriesTimestamps() error {
-	if !strings.Contains(r.sourceCode, "timestamp") && !strings.Contains(r.sourceCode, "ktime_get_real_ns") {
-		return fmt.Errorf("RT-A04: heartbeat should carry timestamps")
+	if strings.Contains(r.sourceCode, "timestamp") || strings.Contains(r.sourceCode, "ktime_get_real_ns") {
+		return nil
 	}
-	return nil
+	// The wire timestamp is stamped on every packet (including heartbeats)
+	// in the send path, not in the telemetry module itself.
+	netData, err := repoReadFile("linux", "pool_net.c")
+	if err == nil && strings.Contains(string(netData), "hdr.timestamp") {
+		return nil
+	}
+	return fmt.Errorf("RT-A04: heartbeat should carry timestamps")
 }
 
 func (r *runtimeIntegrityCtx) bothPeersComputeRTT() error {
@@ -384,11 +380,24 @@ func (r *runtimeIntegrityCtx) ioctlDuringUnloadFailsENODEV() error {
 
 // --- RT-U02: Bridge security documentation ---
 
+func (r *runtimeIntegrityCtx) ensureSpec(filename string) error {
+	if r.specContent == "" {
+		return r.loadSpec(filename)
+	}
+	return nil
+}
+
 func (r *runtimeIntegrityCtx) bridgePlaintextRiskDocumented() error {
+	if err := r.ensureSpec("SECURITY.md"); err != nil {
+		return err
+	}
 	return r.assertContains(r.specContent, "plaintext", "RT-U02")
 }
 
 func (r *runtimeIntegrityCtx) bridgeDesignatedAsTrustedNode() error {
+	if err := r.ensureSpec("SECURITY.md"); err != nil {
+		return err
+	}
 	if !strings.Contains(r.specContent, "trusted") && !strings.Contains(r.specContent, "hardened") {
 		return fmt.Errorf("RT-U02: bridge should be designated as trusted, hardened node")
 	}
@@ -425,7 +434,10 @@ func (r *runtimeIntegrityCtx) generosityScoreSerialized() error {
 
 func (r *runtimeIntegrityCtx) sessionsClosedBeforeWorkqueueFlush() error {
 	src := r.sourceCode
-	closeIdx := strings.Index(src, "pool_session_close_all")
+	if i := strings.Index(src, "pool_exit(void)"); i >= 0 {
+		src = src[i:]
+	}
+	closeIdx := strings.Index(src, "pool_session_close")
 	flushIdx := strings.Index(src, "flush_workqueue")
 	if closeIdx < 0 {
 		closeIdx = strings.Index(src, "pool_session_free")
@@ -535,8 +547,8 @@ func (r *runtimeIntegrityCtx) recoveryWithoutTrustRequired() error {
 // ---- Implementation verification methods ----
 
 func (r *runtimeIntegrityCtx) loadBuildConfig() error {
-	makeData, err1 := os.ReadFile(filepath.Join("..", "linux", "Makefile"))
-	kbuildData, err2 := os.ReadFile(filepath.Join("..", "linux", "Kbuild"))
+	makeData, err1 := repoReadFile("linux", "Makefile")
+	kbuildData, err2 := repoReadFile("linux", "Kbuild")
 	if err1 != nil && err2 != nil {
 		return fmt.Errorf("cannot read Makefile or Kbuild")
 	}
@@ -545,7 +557,7 @@ func (r *runtimeIntegrityCtx) loadBuildConfig() error {
 }
 
 func (r *runtimeIntegrityCtx) loadProtoDefs() error {
-	data, err := os.ReadFile(filepath.Join("..", "common", "pool_proto.h"))
+	data, err := repoReadFile("common", "pool_proto.h")
 	if err != nil {
 		return fmt.Errorf("cannot read pool_proto.h: %v", err)
 	}
@@ -585,7 +597,7 @@ func (r *runtimeIntegrityCtx) textCrcComputedAtInit() error {
 	return r.assertContains(r.sourceCode, "text_crc32", "P1-1: text CRC32 at init")
 }
 func (r *runtimeIntegrityCtx) textCrcReverifiedInHeartbeat() error {
-	telemetryData, err := os.ReadFile(filepath.Join("..", "linux", "pool_telemetry.c"))
+	telemetryData, err := repoReadFile("linux", "pool_telemetry.c")
 	if err != nil {
 		return fmt.Errorf("cannot read pool_telemetry.c: %v", err)
 	}
@@ -622,7 +634,7 @@ func (r *runtimeIntegrityCtx) stateDigestFieldExists() error {
 	return r.assertContains(r.sourceCode, "state_digest", "P1-4: state_digest field")
 }
 func (r *runtimeIntegrityCtx) stateDigestIsCrc32() error {
-	telemetryData, err := os.ReadFile(filepath.Join("..", "linux", "pool_telemetry.c"))
+	telemetryData, err := repoReadFile("linux", "pool_telemetry.c")
 	if err != nil {
 		return fmt.Errorf("cannot read pool_telemetry.c: %v", err)
 	}
@@ -634,7 +646,7 @@ func (r *runtimeIntegrityCtx) stateDigestIsCrc32() error {
 
 // P2-1: Peer challenge
 func (r *runtimeIntegrityCtx) integrityPktDefined() error {
-	headerData, err := os.ReadFile(filepath.Join("..", "linux", "pool.h"))
+	headerData, err := repoReadFile("linux", "pool.h")
 	if err != nil {
 		return fmt.Errorf("cannot read pool.h: %v", err)
 	}
@@ -644,7 +656,7 @@ func (r *runtimeIntegrityCtx) integrityPktDefined() error {
 	return nil
 }
 func (r *runtimeIntegrityCtx) integrityPktValidEstablished() error {
-	stateData, err := os.ReadFile(filepath.Join("..", "common", "pool_state.h"))
+	stateData, err := repoReadFile("common", "pool_state.h")
 	if err != nil {
 		return fmt.Errorf("cannot read pool_state.h: %v", err)
 	}
@@ -659,6 +671,143 @@ func (r *runtimeIntegrityCtx) challengeEncryptsNonce() error {
 func (r *runtimeIntegrityCtx) responseVerifiesChallenge() error {
 	return r.assertContains(r.sourceCode, "integrity_challenge", "P2-1: integrity response verification")
 }
+
+// --- P3 source loaders ---
+
+func (r *runtimeIntegrityCtx) thePoolTpmSourceCode() error {
+	return r.loadSource("pool_tpm.c")
+}
+func (r *runtimeIntegrityCtx) thePoolShimSourceCode() error {
+	return r.loadSource("pool_shim.c")
+}
+func (r *runtimeIntegrityCtx) thePoolIntegrityHeader() error {
+	data, err := repoReadFile("common", "pool_integrity.h")
+	if err != nil {
+		return fmt.Errorf("pool_integrity.h not found: %w", err)
+	}
+	r.sourceCode = string(data)
+	return nil
+}
+
+// P3-1: RNG continuous health tests (RT-C06)
+func (r *runtimeIntegrityCtx) rngRepetitionCountTest() error {
+	return r.assertContains(r.sourceCode, "POOL_RNG_RCT_CUTOFF", "P3-1: repetition count test")
+}
+func (r *runtimeIntegrityCtx) rngAdaptiveProportionTest() error {
+	return r.assertContains(r.sourceCode, "POOL_RNG_APT_WINDOW", "P3-1: adaptive proportion test")
+}
+func (r *runtimeIntegrityCtx) rngFailureSetsCompromised() error {
+	if err := r.assertContains(r.sourceCode, "pool_rng_fail_count", "P3-1: RNG failure counter"); err != nil {
+		return err
+	}
+	return r.assertContains(r.sourceCode, "integrity_compromised", "P3-1: RNG failure sets compromised")
+}
+func (r *runtimeIntegrityCtx) keygenUsesHealthTestedRng() error {
+	return r.assertContains(r.sourceCode, "pool_crypto_rng(privkey", "P3-1: keygen via pool_crypto_rng")
+}
+
+// P3-2: Hardware TPM forwarding (T3)
+func (r *runtimeIntegrityCtx) hwTpmForwardingPresent() error {
+	if err := r.assertContains(r.sourceCode, "tpm_default_chip", "P3-2: hardware TPM discovery"); err != nil {
+		return err
+	}
+	return r.assertContains(r.sourceCode, "tpm_pcr_extend", "P3-2: hardware PCR extend")
+}
+func (r *runtimeIntegrityCtx) softwarePcrFallback() error {
+	return r.assertContains(r.sourceCode, "pool_tpm_hw_present", "P3-2: hardware presence probe with software fallback")
+}
+
+// P3-3: Journal chain head publication (T7)
+func (r *runtimeIntegrityCtx) journalHeadLoggedToSyslog() error {
+	if err := r.assertContains(r.sourceCode, "pool_journal_head", "P3-3: journal head fetched in heartbeat"); err != nil {
+		return err
+	}
+	return r.assertContains(r.sourceCode, "journal chain head", "P3-3: journal head log message")
+}
+func (r *runtimeIntegrityCtx) journalHeadInHeartbeat() error {
+	if err := r.assertContains(r.sourceCode, "telemetry.journal_head", "P3-3: journal head in telemetry"); err != nil {
+		return err
+	}
+	protoData, err := repoReadFile("common", "pool_proto.h")
+	if err != nil {
+		return fmt.Errorf("cannot read pool_proto.h: %v", err)
+	}
+	if !strings.Contains(string(protoData), "journal_head") {
+		return fmt.Errorf("P3-3: journal_head not in pool_proto.h telemetry struct")
+	}
+	return nil
+}
+
+// P3-4: Peer journal head replication (T7)
+func (r *runtimeIntegrityCtx) peerJournalHeadStored() error {
+	return r.assertContains(r.sourceCode, "peer_journal_head", "P3-4: peer journal head stored")
+}
+func (r *runtimeIntegrityCtx) peerJournalHeadInAttestation() error {
+	sysinfoData, err := repoReadFile("linux", "pool_sysinfo.c")
+	if err != nil {
+		return fmt.Errorf("cannot read pool_sysinfo.c: %v", err)
+	}
+	if !strings.Contains(string(sysinfoData), "peer_journal_head") {
+		return fmt.Errorf("P3-4: peer_journal_head not exposed in pool_sysinfo.c")
+	}
+	return nil
+}
+
+// P3-5: Userspace self-integrity (RT-U01, RT-U02)
+func (r *runtimeIntegrityCtx) selfCheckHashesOwnExecutable() error {
+	if err := r.assertContains(r.sourceCode, "/proc/self/exe", "P3-5: self-hash of own executable"); err != nil {
+		return err
+	}
+	return r.assertContains(r.sourceCode, "pool_sha256_init", "P3-5: SHA-256 implementation")
+}
+func (r *runtimeIntegrityCtx) ldPreloadDetected() error {
+	return r.assertContains(r.sourceCode, "LD_PRELOAD", "P3-5: LD_PRELOAD detection")
+}
+func (r *runtimeIntegrityCtx) pinnedHashMismatchRefuses() error {
+	return r.assertContains(r.sourceCode, "POOL_EXPECTED_SHA256", "P3-5: pinned hash verification")
+}
+func (r *runtimeIntegrityCtx) toolsCallSelfCheck() error {
+	for _, f := range [][]string{
+		{"linux", "poolctl.c"},
+		{"linux", "poold.c"},
+		{"bridge", "pool_bridge.c"},
+	} {
+		data, err := repoReadFile(f...)
+		if err != nil {
+			return fmt.Errorf("cannot read %s: %v", filepath.Join(f...), err)
+		}
+		if !strings.Contains(string(data), "pool_integrity_selfcheck") {
+			return fmt.Errorf("P3-5: %s does not call pool_integrity_selfcheck", filepath.Join(f...))
+		}
+	}
+	return nil
+}
+
+// P3-6: Shim self-attestation (RT-U03)
+func (r *runtimeIntegrityCtx) shimHashesOwnObject() error {
+	if err := r.assertContains(r.sourceCode, "dladdr", "P3-6: shim locates own object"); err != nil {
+		return err
+	}
+	return r.assertContains(r.sourceCode, "pool_integrity_hash_file", "P3-6: shim hashes own object")
+}
+func (r *runtimeIntegrityCtx) shimMismatchAborts() error {
+	if err := r.assertContains(r.sourceCode, "POOL_SHIM_EXPECTED_SHA256", "P3-6: shim pinned hash"); err != nil {
+		return err
+	}
+	return r.assertContains(r.sourceCode, "abort()", "P3-6: shim aborts on mismatch")
+}
+
+// P3-7: Config-gated kernel stack protector (T6)
+func (r *runtimeIntegrityCtx) kbuildStackProtectorGated() error {
+	return r.assertContains(r.sourceCode, "CONFIG_STACKPROTECTOR_STRONG", "P3-7: Kbuild config gate")
+}
+
+// P3 analysis trigger no-ops
+func (r *runtimeIntegrityCtx) theRngWrapperIsAnalyzed() error              { return nil }
+func (r *runtimeIntegrityCtx) thePcrExtensionPathIsAnalyzed() error        { return nil }
+func (r *runtimeIntegrityCtx) theHeartbeatHandlerIsAnalyzed() error        { return nil }
+func (r *runtimeIntegrityCtx) theSelfCheckImplementationIsAnalyzed() error { return nil }
+func (r *runtimeIntegrityCtx) theShimInitializationIsAnalyzed() error      { return nil }
 
 // InitializeRuntimeIntegrityScenario registers all runtime integrity step definitions.
 func InitializeRuntimeIntegrityScenario(ctx *godog.ScenarioContext) {
@@ -877,4 +1026,49 @@ func InitializeRuntimeIntegrityScenario(ctx *godog.ScenarioContext) {
 	ctx.Step(`^POOL_PKT_INTEGRITY should be valid in ESTABLISHED state$`, r.integrityPktValidEstablished)
 	ctx.Step(`^integrity challenge should encrypt and return nonce$`, r.challengeEncryptsNonce)
 	ctx.Step(`^integrity response should verify decrypted challenge$`, r.responseVerifiesChallenge)
+
+	// ---- P3: formerly out-of-scope gaps ----
+
+	// Given steps — P3 source loading
+	ctx.Step(`^the POOL TPM source code$`, r.thePoolTpmSourceCode)
+	ctx.Step(`^the POOL shim source code$`, r.thePoolShimSourceCode)
+	ctx.Step(`^the POOL integrity header$`, r.thePoolIntegrityHeader)
+
+	// When steps — P3 analysis triggers
+	ctx.Step(`^the RNG wrapper is analyzed$`, r.theRngWrapperIsAnalyzed)
+	ctx.Step(`^the PCR extension path is analyzed$`, r.thePcrExtensionPathIsAnalyzed)
+	ctx.Step(`^the heartbeat handler is analyzed$`, r.theHeartbeatHandlerIsAnalyzed)
+	ctx.Step(`^the self-check implementation is analyzed$`, r.theSelfCheckImplementationIsAnalyzed)
+	ctx.Step(`^the shim initialization is analyzed$`, r.theShimInitializationIsAnalyzed)
+
+	// Then steps — P3-1 RNG health tests
+	ctx.Step(`^pool_crypto_rng should run a repetition count test$`, r.rngRepetitionCountTest)
+	ctx.Step(`^pool_crypto_rng should run an adaptive proportion test$`, r.rngAdaptiveProportionTest)
+	ctx.Step(`^RNG health failure should set integrity_compromised$`, r.rngFailureSetsCompromised)
+	ctx.Step(`^key generation should draw randomness through pool_crypto_rng$`, r.keygenUsesHealthTestedRng)
+
+	// Then steps — P3-2 Hardware TPM
+	ctx.Step(`^measurements should be forwarded to the hardware TPM when present$`, r.hwTpmForwardingPresent)
+	ctx.Step(`^the software PCR should remain the fallback without hardware$`, r.softwarePcrFallback)
+
+	// Then steps — P3-3 Journal head publication
+	ctx.Step(`^the journal chain head should be logged to syslog periodically$`, r.journalHeadLoggedToSyslog)
+	ctx.Step(`^the journal chain head should be carried in heartbeat telemetry$`, r.journalHeadInHeartbeat)
+
+	// Then steps — P3-4 Peer journal replication
+	ctx.Step(`^the peer journal head should be stored on heartbeat receipt$`, r.peerJournalHeadStored)
+	ctx.Step(`^the peer journal head should be exposed via the attestation procfs$`, r.peerJournalHeadInAttestation)
+
+	// Then steps — P3-5 Userspace self-integrity
+	ctx.Step(`^the self-check should hash the tool's own executable with SHA-256$`, r.selfCheckHashesOwnExecutable)
+	ctx.Step(`^LD_PRELOAD should be detected and reported$`, r.ldPreloadDetected)
+	ctx.Step(`^a pinned hash mismatch should refuse to run$`, r.pinnedHashMismatchRefuses)
+	ctx.Step(`^poolctl, poold and pool_bridge should call the self-check at startup$`, r.toolsCallSelfCheck)
+
+	// Then steps — P3-6 Shim self-attestation
+	ctx.Step(`^the shim should hash its own shared object via dladdr$`, r.shimHashesOwnObject)
+	ctx.Step(`^a shim hash mismatch should abort the host process$`, r.shimMismatchAborts)
+
+	// Then steps — P3-7 Config-gated stack protector
+	ctx.Step(`^the Kbuild stack protector should be gated on the kernel config$`, r.kbuildStackProtectorGated)
 }

@@ -491,12 +491,100 @@ out_sha256_1:
     return ret;
 }
 
-
+void pool_crypto_cleanup(void)
 {
     if (pool_hmac_tfm) {
         crypto_free_shash(pool_hmac_tfm);
         pool_hmac_tfm = NULL;
     }
+}
+
+/*
+ * RT-C06: Continuous RNG health tests (NIST SP 800-90B §4.4 style).
+ *
+ * POOL cannot attest the kernel CSPRNG's internal state, but it can refuse
+ * to trust output that is statistically impossible from a healthy source.
+ * All POOL randomness is drawn through pool_crypto_rng(), which runs two
+ * continuous tests across calls:
+ *
+ *   - Repetition Count Test: the same byte value repeating
+ *     POOL_RNG_RCT_CUTOFF times in a row (probability 2^-248 for a
+ *     healthy source) indicates a stuck or overlaid generator.
+ *   - Adaptive Proportion Test: within each POOL_RNG_APT_WINDOW-byte
+ *     window, the window's first byte value recurring more than
+ *     POOL_RNG_APT_CUTOFF times indicates severe bias.
+ *
+ * A failure sets pool.integrity_compromised (T8: refuse new sessions,
+ * alert via /proc/pool/integrity) and returns -EIO so callers on the
+ * key-generation path fail closed.
+ */
+#define POOL_RNG_RCT_CUTOFF   32   /* consecutive identical bytes */
+#define POOL_RNG_APT_WINDOW   512  /* bytes per APT window */
+#define POOL_RNG_APT_CUTOFF   128  /* max occurrences of first value */
+
+static DEFINE_SPINLOCK(pool_rng_lock);
+static uint8_t  pool_rng_rct_last;
+static uint32_t pool_rng_rct_count;
+static uint8_t  pool_rng_apt_ref;
+static uint32_t pool_rng_apt_seen;
+static uint32_t pool_rng_apt_hits;
+static uint32_t pool_rng_fail_count;
+
+int pool_crypto_rng(void *buf, size_t len)
+{
+    uint8_t *out = buf;
+    size_t i;
+    int failed = 0;
+    unsigned long irqflags;
+
+    get_random_bytes(out, len);
+
+    spin_lock_irqsave(&pool_rng_lock, irqflags);
+    for (i = 0; i < len; i++) {
+        uint8_t b = out[i];
+
+        /* Repetition count test */
+        if (pool_rng_rct_count > 0 && b == pool_rng_rct_last) {
+            if (++pool_rng_rct_count >= POOL_RNG_RCT_CUTOFF)
+                failed = 1;
+        } else {
+            pool_rng_rct_last = b;
+            pool_rng_rct_count = 1;
+        }
+
+        /* Adaptive proportion test */
+        if (pool_rng_apt_seen == 0) {
+            pool_rng_apt_ref = b;
+            pool_rng_apt_hits = 0;
+        } else if (b == pool_rng_apt_ref) {
+            if (++pool_rng_apt_hits > POOL_RNG_APT_CUTOFF)
+                failed = 1;
+        }
+        if (++pool_rng_apt_seen >= POOL_RNG_APT_WINDOW)
+            pool_rng_apt_seen = 0;
+    }
+    if (failed)
+        pool_rng_fail_count++;
+    spin_unlock_irqrestore(&pool_rng_lock, irqflags);
+
+    if (failed) {
+        pool.integrity_compromised = 1;
+        pr_crit("POOL: RNG continuous health test FAILED — "
+                "CSPRNG output statistically impossible (RT-C06)\n");
+        return -EIO;
+    }
+    return 0;
+}
+
+uint32_t pool_crypto_rng_failures(void)
+{
+    uint32_t n;
+    unsigned long irqflags;
+
+    spin_lock_irqsave(&pool_rng_lock, irqflags);
+    n = pool_rng_fail_count;
+    spin_unlock_irqrestore(&pool_rng_lock, irqflags);
+    return n;
 }
 
 /* Generate X25519 keypair - use random public key (KPP generates it) */
@@ -509,7 +597,10 @@ int pool_crypto_gen_keypair(uint8_t *privkey, uint8_t *pubkey)
     DECLARE_CRYPTO_WAIT(wait);
     int ret;
 
-    get_random_bytes(privkey, POOL_KEY_SIZE);
+    /* RT-C06: fail closed if the RNG health test rejects this output */
+    ret = pool_crypto_rng(privkey, POOL_KEY_SIZE);
+    if (ret)
+        return ret;
     privkey[0] &= 248;
     privkey[31] &= 127;
     privkey[31] |= 64;
@@ -731,8 +822,10 @@ int pool_crypto_derive_keys(struct pool_crypto_state *cs)
     if (ret)
         return ret;
 
-    /* Initialize CSPRNG sequence number */
-    get_random_bytes(&cs->local_seq, sizeof(cs->local_seq));
+    /* Initialize CSPRNG sequence number (RT-C06: health-tested) */
+    ret = pool_crypto_rng((uint8_t *)&cs->local_seq, sizeof(cs->local_seq));
+    if (ret)
+        return ret;
     cs->remote_seq = 0;
     cs->packets_since_rekey = 0;
     cs->last_rekey_jiffies = jiffies;
@@ -807,10 +900,14 @@ int pool_crypto_encrypt(struct pool_crypto_state *cs,
     /*
      * C01: Derive 12-byte nonce with full entropy. Use first 4 bytes of
      * hmac_key (unique per session) for bytes 0-3, then 8 bytes of
-     * sequence number. This eliminates the zero-prefix weakness.
+     * big-endian sequence number — canonical byte order so both peers
+     * derive identical nonces regardless of host endianness.
      */
     memcpy(nonce, cs->hmac_key, 4);
-    memcpy(nonce + 4, &seq, 8);
+    {
+        __be64 seq_be = cpu_to_be64(seq);
+        memcpy(nonce + 4, &seq_be, 8);
+    }
 
     ret = crypto_aead_setkey(cs->aead, cs->session_key, POOL_KEY_SIZE);
     if (ret)
@@ -864,9 +961,12 @@ int pool_crypto_decrypt(struct pool_crypto_state *cs,
     if (!cs->aead || cipher_len < POOL_TAG_SIZE)
         return -EINVAL;
 
-    /* C01: Match nonce construction from encrypt */
+    /* C01: Match nonce construction from encrypt (big-endian sequence) */
     memcpy(nonce, cs->hmac_key, 4);
-    memcpy(nonce + 4, &seq, 8);
+    {
+        __be64 seq_be = cpu_to_be64(seq);
+        memcpy(nonce + 4, &seq_be, 8);
+    }
 
     ret = crypto_aead_setkey(cs->aead, cs->session_key, POOL_KEY_SIZE);
     if (ret)
@@ -973,7 +1073,7 @@ void pool_crypto_gen_puzzle(uint8_t *seed, uint64_t server_secret,
     uint8_t input[28]; /* 16-byte addr + 8-byte secret + 4-byte timestamp */
 
     if (!pool_hmac_tfm) {
-        get_random_bytes(seed, 32);
+        pool_crypto_rng(seed, 32);
         return;
     }
 

@@ -1,7 +1,7 @@
 # POOL Socket Shim — Transparent POSIX Compatibility Layer
 
 CC = gcc
-CFLAGS = -Wall -O2 -fPIC -shared
+CFLAGS = -Wall -O2 -fPIC -shared -fstack-protector-strong -Wformat -Wformat-security -D_FORTIFY_SOURCE=2
 LDFLAGS = -ldl -lpthread
 
 all: libpool_shim.so

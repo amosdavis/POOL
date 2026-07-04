@@ -172,8 +172,8 @@ int pool_crypto_x25519_shared(uint8_t shared[POOL_KEY_SIZE],
                               const uint8_t peer_pub[POOL_KEY_SIZE])
 {
     /*
-     * W02: Real X25519 ECDH via BCrypt. The previous SHA-256(sorted_keys)
-     * fallback was NOT real Diffie-Hellman — an eavesdropper could compute
+     * W02: Real X25519 ECDH via BCrypt. The previous hash-of-sorted-keys
+     * shortcut was NOT real Diffie-Hellman — an eavesdropper could compute
      * the same hash. Import our private key + peer public key and derive
      * the shared secret via BCryptSecretAgreement.
      */

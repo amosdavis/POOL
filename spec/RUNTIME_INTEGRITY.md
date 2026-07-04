@@ -154,8 +154,14 @@ The attacker cannot:
 - **Impact:** Key generation predictable (keys reconstructable by attacker),
   session IDs guessable (session hijacking), puzzle nonces predictable
   (DoS protection defeated).
-- **Existing mitigation:** None beyond kernel's own CSPRNG integrity.
-- **Gap:** POOL trusts the kernel CSPRNG unconditionally.
+- **Existing mitigation (partial):** All POOL randomness is drawn through
+  `pool_crypto_rng()` (`pool_crypto.c`), which runs SP 800-90B-style
+  continuous health tests (repetition count + adaptive proportion) on every
+  output. A failure sets `integrity_compromised`, fails key generation
+  closed, and is reported in `/proc/pool/attestation`.
+- **Gap:** Health tests catch stuck/grossly biased output, not a
+  cryptographically backdoored generator that emits plausible-looking
+  values. Full mitigation requires hardware entropy attestation (T3).
 
 ### 2.2 Session & State Tampering
 
@@ -241,11 +247,15 @@ The attacker cannot:
   SHA256 hash computation to produce hashes consistent with falsified data.
 - **Impact:** Audit trail rewritten. Malicious state transitions hidden.
   Post-incident forensics based on the journal are unreliable.
-- **Existing mitigation (partial):** Each journal entry hashed with SHA256
-  (pool_journal.c:58-71). Circular buffer with version tracking.
-- **Gap:** Journal entries are hashed individually but NOT chained — each
-  hash covers only its own entry, not the prior chain. An attacker can
-  replace any single entry and recompute its hash independently.
+- **Existing mitigation (partial):** Journal entries are Merkle-chained:
+  each entry's SHA256 includes the prior entry's hash (pool_journal.c), and
+  every entry extends the software PCR. The chain head is published to
+  syslog every ~60s and replicated to peers in the heartbeat
+  (`journal_head` field), so retroactive rewrites diverge from externally
+  held commitments (T7).
+- **Gap:** An attacker who controls the node from the first entry onward
+  can fabricate a self-consistent chain; only the external copies
+  (peer replicas, remote syslog) expose the rewrite.
 
 **RT-A03: Crypto self-test result falsification**
 
@@ -285,9 +295,14 @@ The attacker cannot:
   terminate sessions, modify config, or extract sensitive data.
 - **Existing mitigation (partial):** ioctl requires `/dev/pool` access
   (restricted by file permissions). Module reference counting prevents
-  ioctl during unload.
-- **Gap:** If the binary is modified, file permissions don't help — the
-  modified binary already has the necessary access.
+  ioctl during unload. At startup both tools run
+  `pool_integrity_selfcheck()` (`common/pool_integrity.h`): they hash their
+  own binary, report the SHA-256 to stderr and syslog, refuse to run if it
+  differs from a pinned `POOL_EXPECTED_SHA256`, and warn (or refuse, under
+  `POOL_STRICT_INTEGRITY=1`) when started under `LD_PRELOAD`.
+- **Gap:** The self-check runs at startup; a binary overlaid *after* exec
+  is not detected by this mechanism (kernel-side T1/T2 checks and the
+  external syslog trail are the backstop).
 
 **RT-U02: Bridge plaintext interception during re-encryption**
 
@@ -298,9 +313,13 @@ The attacker cannot:
 - **Impact:** Complete confidentiality loss for all traffic traversing the
   bridge, even though both endpoints are using full POOL encryption.
 - **Existing mitigation (partial):** SECURITY.md §6.2 notes that "the bridge
-  must be a trusted, hardened node."
-- **Gap:** "Trusted and hardened" is aspirational, not enforceable, under
-  this threat model.
+  must be a trusted, hardened node." `pool_bridge` now runs
+  `pool_integrity_selfcheck()` at startup (self-hash attestation to syslog,
+  hard failure on `POOL_EXPECTED_SHA256` mismatch, LD_PRELOAD detection)
+  and is built with stack-protector/fortify hardening flags.
+- **Gap:** Startup attestation does not protect the plaintext window
+  against a runtime overlay; T4 multi-path bridging remains the full
+  mitigation.
 
 **RT-U03: Shim library interception**
 
@@ -310,8 +329,14 @@ The attacker cannot:
   instead of the intended POOL peer).
 - **Impact:** Application traffic silently redirected. Users believe they
   are communicating over POOL when traffic is actually routed elsewhere.
-- **Existing mitigation:** None beyond standard file integrity.
-- **Gap:** LD_PRELOAD is inherently a modification of running behavior.
+- **Existing mitigation (partial):** The shim attests itself at load: it
+  hashes its own shared object (located via `dladdr`), reports the SHA-256
+  to stderr and syslog, and aborts the host process if the hash differs
+  from a pinned `POOL_SHIM_EXPECTED_SHA256`. Other POOL tools detect and
+  (in strict mode) refuse unexpected `LD_PRELOAD` environments.
+- **Gap:** LD_PRELOAD is inherently a modification of running behavior;
+  a shim replaced together with its pinned hash cannot be caught locally —
+  the syslog-replicated hash trail is the external evidence.
 
 **RT-U04: Vault path validation bypass**
 
@@ -396,9 +421,9 @@ produced for given inputs — is more robust.
 **Addresses:** RT-C02, RT-C04, RT-C05, RT-S02
 
 > **See also:** `spec/BEHAVIORAL_NUMBERS.md` — The Behavioral Number primitive
-> implements this tenet externally: `BN(f, V) = balternary(SHA-256(f(v₁)‖…‖f(vₙ)))`
-> produces a balanced-ternary attestation string derived entirely from what a
-> cryptographic function *does* against RFC test vectors.
+> implements this tenet externally: `BN(f, V) = hex(SHA-256(f(v₁)‖…‖f(vₙ)))`
+> produces an attestation digest derived entirely from what a cryptographic
+> function *does* against RFC test vectors.
 
 ### Tenet T3: Hardware Root of Trust
 
@@ -491,9 +516,9 @@ proof speaks for itself.
 **Addresses:** RT-A02, RT-C05, RT-S04
 
 > **See also:** `spec/BEHAVIORAL_NUMBERS.md` — BN strings are a form of
-> cryptographic execution proof: they represent the SHA-256 of concatenated
-> RFC-vector outputs, encoded in balanced ternary, and can be independently
-> verified by any third party without access to POOL's source binary.
+> cryptographic execution proof: they are the SHA-256 of concatenated
+> RFC-vector outputs, in hex, and can be independently verified by any
+> third party without access to POOL's source binary.
 
 ### Tenet T6: Self-Verifying Code (Canaries)
 
@@ -594,7 +619,7 @@ This matrix maps each failure mode to the tenets that mitigate it.
 | RT-C03 X25519 private key extraction | | | ✓ | | | | | ✓ |
 | RT-C04 ChaCha20 key/nonce exfiltration | | ✓ | | | | | | ✓ |
 | RT-C05 HKDF output replacement | | ✓ | | | ✓ | | | ✓ |
-| RT-C06 RNG compromise | | | ✓ | | | | | ✓ |
+| RT-C06 RNG compromise | | ✓ | ✓ | | | | | ✓ |
 | RT-S01 Session struct modification | | | | ✓ | | | | ✓ |
 | RT-S02 Sequence number overlay | | ✓ | | | | | | ✓ |
 | RT-S03 Rekey suppression | | | | ✓ | | | | ✓ |
@@ -627,7 +652,7 @@ additional layers.
 | Constant-time HMAC comparison | `pool_crypto.c:640` | **Necessary but insufficient.** Protects against timing attacks but not overlay (RT-C02). Extended by T2 (behavioral cross-checks). |
 | Anti-replay window (64 packets) | `pool_net.c:273-289` | **Effective against network replay.** Does not address RT-S02 (local sequence overlay). Extended by T2 (secondary counter). |
 | State machine validation | `pool_state.h:16-80` | **Effective against protocol violations.** Does not address RT-S05 (overlay on validation code). Extended by T6 (CFI). |
-| SHA256 journal hashes | `pool_journal.c:58-71` | **Insufficient.** Entries hashed individually, not chained. Addressed by T5 (Merkle chain) and T7 (remote replication). |
+| SHA256 journal hashes | `pool_journal.c` | **Extended.** Entries are Merkle-chained (T5); the chain head is published to syslog and replicated to peers via heartbeat (T7). |
 | Module reference counting | `pool_main.c:44-46` | **Effective for lifecycle management.** Not relevant to this threat model. |
 | Heartbeat telemetry | `pool_telemetry.c` | **Partially effective.** Peer can detect anomalies in RTT/loss but not if both sides are overlaid (RT-A04). Extended by T7. |
 
@@ -701,7 +726,8 @@ codebase. Each maps to one or more tenets (T1–T8) and failure modes (RT-*).
 |-----------|-------|-------------|---------|
 | Journal hash chaining (Merkle chain) | T5 | RT-A02 | `pool_journal.c` |
 | Periodic crypto self-test re-execution (every ~60s) | T1 | RT-C01, RT-A03 | `pool_crypto.c`, `pool_telemetry.c` |
-| Compiler security flags (`-fstack-protector-strong`, `-Wformat-security`) | T6 | RT-S05, RT-C01 | `Makefile`, `Kbuild` |
+| Compiler security flags (`-fstack-protector-strong`, `-Wformat-security`, `-D_FORTIFY_SOURCE=2`) | T6 | RT-S05, RT-C01 | `linux/Makefile`, `bridge/`, `shim/`, `vault/`, `relay/` Makefiles |
+| Kernel-module stack protector, gated on `CONFIG_STACKPROTECTOR[_STRONG]` so module load never breaks | T6 | RT-S05, RT-C01 | `linux/Kbuild` |
 | Crypto behavioral spot-check (known-answer test) | T2 | RT-C02, RT-C04, RT-C05 | `pool_crypto.c` |
 
 ### 9.2 P1 — Medium Effort, High Impact (Complete)
@@ -724,12 +750,33 @@ codebase. Each maps to one or more tenets (T1–T8) and failure modes (RT-*).
 | CI/CD BN verification workflow | T2, T5 | RT-C01, RT-C02 | `.github/workflows/attestation.yml` |
 | pool_bridge `--pool-version` cross-version adapter | — | RT-U02 | `bridge/pool_bridge.c`, `linux/pool.h`, `linux/pool_main.c` |
 
-### 9.4 Out of Scope
+### 9.4 P3 — Formerly Out of Scope, Now Implemented (Software-Feasible Portion)
 
-- **TPM/SGX hardware attestation (T3):** Requires platform-specific TPM or SGX
-  support. Attestation hooks are provided via `/proc/pool/attestation`.
-- **External audit log replication (T7):** Requires external infrastructure
-  (syslog server, append-only storage). Journal hash chaining ensures local
-  integrity; external replication is a deployment concern.
-- **Hardware overlay detection:** Cannot be fully solved in software. Module
-  `.text` CRC32 and crypto spot-checks provide partial detection.
+| Mitigation | Tenet | Failure Mode | File(s) |
+|-----------|-------|-------------|---------|
+| Continuous RNG health tests (`pool_crypto_rng()`: repetition-count + adaptive-proportion, fail-closed, all module RNG draws routed through it) | T2, T8 | RT-C06 | `pool_crypto.c`, `pool_session.c`, `pool_telemetry.c`, `pool_pqc.c` |
+| Hardware TPM PCR forwarding: every software-PCR extend mirrored to hardware PCR 16 when `CONFIG_TCG_TPM` and a chip are present | T3 | RT-C01, RT-A01, RT-A03 | `linux/pool_tpm.c` |
+| Journal chain-head publication to syslog every ~60s (external commitment when remote syslog is configured) | T7 | RT-A02 | `pool_telemetry.c`, `pool_journal.c` |
+| Cross-peer journal replication: chain head carried in heartbeat (`journal_head`), peer's head stored and exposed in `/proc/pool/attestation` | T7 | RT-A01, RT-A02 | `pool_telemetry.c`, `pool_session.c`, `pool_sysinfo.c`, `pool.h`, `pool_proto.h` |
+| Userspace self-integrity: startup self-hash (SHA-256 of own binary) reported to stderr+syslog, pinned-hash verification (`POOL_EXPECTED_SHA256`), LD_PRELOAD detection with strict mode | T8 | RT-U01, RT-U02 | `common/pool_integrity.h`, `poolctl.c`, `poold.c`, `pool_bridge.c` |
+| Shim load-time self-attestation: hashes its own `.so` via `dladdr`, aborts on `POOL_SHIM_EXPECTED_SHA256` mismatch | T8 | RT-U03 | `shim/pool_shim.c`, `common/pool_integrity.h` |
+
+### 9.5 Remaining Out of Scope (Hardware/Infrastructure Required)
+
+- **SGX/TrustZone enclave execution (T3):** Requires platform enclave
+  support; no software equivalent exists. Crypto code paths are kept
+  enclave-compatible (no self-modifying code, table-driven vectors).
+- **TPM quote verification (T3):** POOL extends hardware PCR 16 when a TPM
+  is present, but requesting and verifying quotes is the external
+  verifier's job — a verifier inside the modifiable domain proves nothing.
+- **RNG backdoor beyond statistical failure (RT-C06):** Continuous health
+  tests catch stuck or biased output; a generator backdoored to emit
+  attacker-predictable but well-distributed values requires hardware
+  entropy attestation.
+- **Hardware overlay detection:** Cannot be fully solved in software.
+  Module `.text` CRC32, crypto spot-checks, BN digest checks, and peer
+  challenges provide behavioral detection; circuit-level interception that
+  faithfully emulates correct behavior is undetectable from inside.
+- **Append-only external storage (T7):** POOL now pushes commitments out
+  (syslog, peer heartbeats); operating an actually-immutable store
+  (transparency log, WORM storage) is a deployment concern.

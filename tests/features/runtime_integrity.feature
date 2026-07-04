@@ -30,7 +30,7 @@ Feature: POOL Runtime Integrity Failure Tenets
 
   @runtime-integrity @crypto
   Scenario: RT-C04 - Nonce construction must include entropy prefix
-    Given the POOL network source code
+    Given the POOL crypto source code
     When the nonce construction is analyzed
     Then the nonce should include hmac_key bytes not zeros
     And the nonce should include the big-endian sequence number
@@ -284,3 +284,58 @@ Feature: POOL Runtime Integrity Failure Tenets
     And POOL_PKT_INTEGRITY should be valid in ESTABLISHED state
     And integrity challenge should encrypt and return nonce
     And integrity response should verify decrypted challenge
+
+  # ---- P3: formerly out-of-scope gaps (RT-C06, T3 hardware, T7 external, RT-U01/U02/U03) ----
+
+  @runtime-integrity @implementation
+  Scenario: P3-1 - RNG output passes continuous health tests
+    Given the POOL crypto source code
+    When the RNG wrapper is analyzed
+    Then pool_crypto_rng should run a repetition count test
+    And pool_crypto_rng should run an adaptive proportion test
+    And RNG health failure should set integrity_compromised
+    And key generation should draw randomness through pool_crypto_rng
+
+  @runtime-integrity @implementation
+  Scenario: P3-2 - Hardware TPM PCR forwarding when available
+    Given the POOL TPM source code
+    When the PCR extension path is analyzed
+    Then measurements should be forwarded to the hardware TPM when present
+    And the software PCR should remain the fallback without hardware
+
+  @runtime-integrity @implementation
+  Scenario: P3-3 - Journal chain head is published externally
+    Given the POOL telemetry source code
+    When the heartbeat thread is analyzed
+    Then the journal chain head should be logged to syslog periodically
+    And the journal chain head should be carried in heartbeat telemetry
+
+  @runtime-integrity @implementation
+  Scenario: P3-4 - Peer journal head is replicated
+    Given the POOL session source code
+    When the heartbeat handler is analyzed
+    Then the peer journal head should be stored on heartbeat receipt
+    And the peer journal head should be exposed via the attestation procfs
+
+  @runtime-integrity @implementation
+  Scenario: P3-5 - Userspace tools verify their own integrity
+    Given the POOL integrity header
+    When the self-check implementation is analyzed
+    Then the self-check should hash the tool's own executable with SHA-256
+    And LD_PRELOAD should be detected and reported
+    And a pinned hash mismatch should refuse to run
+    And poolctl, poold and pool_bridge should call the self-check at startup
+
+  @runtime-integrity @implementation
+  Scenario: P3-6 - Shim attests itself at load time
+    Given the POOL shim source code
+    When the shim initialization is analyzed
+    Then the shim should hash its own shared object via dladdr
+    And a shim hash mismatch should abort the host process
+
+  @runtime-integrity @implementation
+  Scenario: P3-7 - Kernel module stack protector is config-gated
+    Given the POOL build configuration
+    When the compiler flags are analyzed
+    Then fstack-protector-strong should be enabled
+    And the Kbuild stack protector should be gated on the kernel config

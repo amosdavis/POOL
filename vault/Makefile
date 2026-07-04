@@ -1,7 +1,7 @@
 # pool_vault - Encrypted distributed file vault
 
 CC = gcc
-CFLAGS = -Wall -O2
+CFLAGS = -Wall -O2 -fstack-protector-strong -Wformat -Wformat-security -D_FORTIFY_SOURCE=2
 LDFLAGS =
 
 all: pool_vault

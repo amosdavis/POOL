@@ -230,6 +230,11 @@ static int pool_rx_thread_fn(void *data)
                 sess->telemetry.rtt_ns = t->rtt_ns;
                 sess->telemetry.jitter_ns = t->jitter_ns;
                 sess->telemetry.loss_rate_ppm = t->loss_rate_ppm;
+                /* T7: replicate the peer's journal chain head commitment.
+                 * Exposed via /proc/pool/attestation so an external
+                 * verifier can cross-check it against the peer's own
+                 * journal — divergence means someone rewrote history. */
+                sess->peer_journal_head = t->journal_head;
             }
             sess->last_heartbeat = ktime_get_ns();
             /* Send ACK back */
@@ -615,11 +620,12 @@ int pool_session_accept(struct socket *client_sock)
     memcpy(&init_pl, payload_buf, sizeof(init_pl));
     memcpy(sess->crypto.remote_pubkey, init_pl.client_pubkey, POOL_KEY_SIZE);
 
-    /* Generate session ID */
-    get_random_bytes(sess->session_id, POOL_SESSION_ID_SIZE);
+    /* Generate session ID (RT-C06: health-tested RNG) */
+    pool_crypto_rng(sess->session_id, POOL_SESSION_ID_SIZE);
 
     /* Generate puzzle (stateless: derived from client IP + rotating secret) */
-    get_random_bytes(&sess->server_secret, sizeof(sess->server_secret));
+    pool_crypto_rng((uint8_t *)&sess->server_secret,
+                    sizeof(sess->server_secret));
     pool_crypto_gen_puzzle(chal_pl.puzzle_seed, sess->server_secret,
                            sess->peer_addr);
     chal_pl.puzzle_difficulty = cpu_to_be16(POOL_PUZZLE_DIFFICULTY);

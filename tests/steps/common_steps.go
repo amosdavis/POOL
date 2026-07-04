@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -30,6 +31,17 @@ func NewPoolTestContext() *PoolTestContext {
 		SessionIdx: -1,
 		PoolFD:     -1,
 	}
+}
+
+// repoReadFile reads a file given repo-root-relative path parts, resolving
+// from either tests/ or tests/steps/ as the working directory (go test runs
+// packages with CWD = package dir, so both layouts occur in practice).
+func repoReadFile(parts ...string) ([]byte, error) {
+	p := filepath.Join(append([]string{".."}, parts...)...)
+	if data, err := os.ReadFile(p); err == nil {
+		return data, nil
+	}
+	return os.ReadFile(filepath.Join(append([]string{"..", ".."}, parts...)...))
 }
 
 // RunCommand executes a shell command and returns combined output.

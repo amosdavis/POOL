@@ -1,7 +1,7 @@
 # pool_migrate - Gradual TCP→POOL migration tool
 
 CC = gcc
-CFLAGS = -Wall -O2
+CFLAGS = -Wall -O2 -fstack-protector-strong -Wformat -Wformat-security -D_FORTIFY_SOURCE=2
 LDFLAGS = -lpthread
 
 all: pool_bridge pool_migrate

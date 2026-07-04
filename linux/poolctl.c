@@ -20,6 +20,7 @@
 #include <sys/ioctl.h>
 
 #include "pool.h"
+#include "../common/pool_integrity.h"
 
 static int pool_fd = -1;
 
@@ -184,6 +185,10 @@ static void usage(void)
 
 int main(int argc, char **argv)
 {
+    /* T8/RT-U01: refuse to run if tampered with or intercepted */
+    if (pool_integrity_selfcheck("poolctl") < 0)
+        return 1;
+
     if (argc < 2) {
         usage();
         return 1;

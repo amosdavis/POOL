@@ -14,6 +14,7 @@
 #include <sys/ioctl.h>
 
 #include "pool.h"
+#include "../common/pool_integrity.h"
 
 static int pool_fd = -1;
 static volatile int running = 1;
@@ -27,6 +28,10 @@ static void sighandler(int sig)
 int main(int argc, char **argv)
 {
     uint16_t port = POOL_LISTEN_PORT;
+
+    /* T8/RT-U01: refuse to run if tampered with or intercepted */
+    if (pool_integrity_selfcheck("poold") < 0)
+        return 1;
 
     if (argc > 1)
         port = (uint16_t)atoi(argv[1]);

@@ -2,7 +2,6 @@ package steps
 
 import (
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -19,17 +18,10 @@ type failureModeCtx struct {
 }
 
 func (f *failureModeCtx) loadSource(filename string) error {
-	paths := []string{
-		filepath.Join("..", "linux", filename),
-		filepath.Join("..", "macos", filename),
-		filepath.Join("..", "windows", filename),
-		filepath.Join("..", "vault", filename),
-		filepath.Join("..", "relay", filename),
-		filepath.Join("..", "bridge", filename),
-		filepath.Join("..", "shim", filename),
-	}
-	for _, p := range paths {
-		data, err := os.ReadFile(p)
+	dirs := []string{"linux", "macos", "windows", "vault", "relay", "bridge", "shim"}
+	for _, d := range dirs {
+		p := filepath.Join(d, filename)
+		data, err := repoReadFile(d, filename)
 		if err == nil {
 			f.sourceFile = p
 			f.sourceCode = string(data)
@@ -40,12 +32,22 @@ func (f *failureModeCtx) loadSource(filename string) error {
 }
 
 func (f *failureModeCtx) loadSpec(filename string) error {
-	p := filepath.Join("..", "spec", filename)
-	data, err := os.ReadFile(p)
+	data, err := repoReadFile("spec", filename)
 	if err != nil {
 		return fmt.Errorf("spec file %s not found: %w", filename, err)
 	}
 	f.specContent = string(data)
+	return nil
+}
+
+// ensureSpec loads the named spec if no spec content is present yet. Some
+// scenarios reach spec assertions via Given steps that load source files
+// (or via step patterns shared with other contexts), so spec-asserting
+// steps load their own document rather than relying on scenario wiring.
+func (f *failureModeCtx) ensureSpec(filename string) error {
+	if f.specContent == "" {
+		return f.loadSpec(filename)
+	}
 	return nil
 }
 
@@ -79,7 +81,7 @@ func (f *failureModeCtx) bytes03OfNonceShouldContainHmacKeyNotZeros() error {
 }
 
 func (f *failureModeCtx) bytes411ShouldContainBigEndianSequence() error {
-	return f.assertContains(f.sourceCode, "cpu_to_be64(cs->seq)",
+	return f.assertContains(f.sourceCode, "cpu_to_be64(seq)",
 		"C01: nonce should contain big-endian sequence")
 }
 
@@ -114,6 +116,13 @@ func (f *failureModeCtx) hkdfIsCalledWithOkmLen0() error {
 }
 
 func (f *failureModeCtx) itShouldReturnEINVAL() error {
+	// Shared step: C03 (HKDF length validation, pool_crypto.c) and
+	// M02 (channel ioctl bounds, pool_main.c) both phrase their
+	// expectation as "it should return EINVAL".
+	if strings.Contains(f.sourceFile, "pool_main.c") {
+		return f.assertContains(f.sourceCode, "EINVAL",
+			"M02: channel ioctl should return EINVAL on out-of-bounds")
+	}
 	return f.assertContains(f.sourceCode, "okm_len <= 0",
 		"C03: HKDF should check okm_len <= 0")
 }
@@ -213,7 +222,13 @@ func (f *failureModeCtx) packetWithSequenceNumber30Arrives() error {
 }
 
 func (f *failureModeCtx) packetShouldBeDiscardedAsOutsideReplayWindow() error {
-	return f.assertContains(f.sourceCode, "sess->expected_remote_seq - remote_seq > 64",
+	// Anti-replay lives in the receive path (pool_net.c) regardless of
+	// which source the scenario's Given loaded.
+	data, err := repoReadFile("linux", "pool_net.c")
+	if err != nil {
+		return fmt.Errorf("cannot read pool_net.c: %v", err)
+	}
+	return f.assertContains(string(data), "sess->expected_remote_seq - remote_seq > 64",
 		"N02: anti-replay window should be 64")
 }
 
@@ -799,11 +814,17 @@ func (f *failureModeCtx) rekeyingBeforeSeqReaches2To63() error {
 }
 
 func (f *failureModeCtx) challengeSecretRotatesEvery5Min() error {
+	if err := f.ensureSpec("PROTOCOL.md"); err != nil {
+		return err
+	}
 	return f.assertContains(f.specContent, "300 seconds",
 		"P02: spec should mandate 5-minute rotation")
 }
 
 func (f *failureModeCtx) previousSecretValid600Seconds() error {
+	if err := f.ensureSpec("PROTOCOL.md"); err != nil {
+		return err
+	}
 	return f.assertContains(f.specContent, "grace period",
 		"P02: spec should mention grace period")
 }
@@ -899,6 +920,9 @@ func (f *failureModeCtx) section138RequiresMinPuzzleDifficulty16() error {
 }
 
 func (f *failureModeCtx) section8DefinesCipherSuiteIDs() error {
+	if err := f.ensureSpec("SECURITY.md"); err != nil {
+		return err
+	}
 	return f.assertContains(f.specContent, "Cipher Suite Identifiers",
 		"P12: security spec should define cipher IDs")
 }

@@ -60,9 +60,11 @@ void pool_journal_add(uint16_t change_type, uint32_t ver_before,
     if (!IS_ERR(sha)) {
         desc->tfm = sha;
         crypto_shash_init(desc);
-        if (pool.journal_count > 0)
-            crypto_shash_update(desc,
-                pool.journal[pool.journal_count - 1].change_hash, 32);
+        if (pool.journal_count > 0) {
+            const uint8_t *prev_hash =
+                pool.journal[pool.journal_count - 1].change_hash;
+            crypto_shash_update(desc, prev_hash, 32);
+        }
         crypto_shash_update(desc, (uint8_t *)&e->timestamp, 8);
         crypto_shash_update(desc, (uint8_t *)&change_type, 2);
         if (detail && detail_len > 0)
@@ -76,5 +78,24 @@ void pool_journal_add(uint16_t change_type, uint32_t ver_before,
     }
 
     pool.journal_count++;
+    mutex_unlock(&pool.journal_lock);
+}
+
+/*
+ * pool_journal_head - Copy the Merkle chain head (hash of the newest entry).
+ * Zeroes out if the journal is empty. out must be a 32-byte buffer.
+ *
+ * T7: the chain head is a commitment to the entire journal history. It is
+ * periodically published to syslog and to peers (heartbeat journal_head
+ * field) so retroactive rewrites of the local journal are detectable from
+ * outside the modifiable domain.
+ */
+void pool_journal_head(uint8_t out[32])
+{
+    mutex_lock(&pool.journal_lock);
+    if (pool.journal_count > 0)
+        memcpy(out, pool.journal[pool.journal_count - 1].change_hash, 32);
+    else
+        memset(out, 0, 32);
     mutex_unlock(&pool.journal_lock);
 }

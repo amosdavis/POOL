@@ -127,6 +127,8 @@ struct pool_telemetry {
     uint64_t uptime_ns;
     uint32_t rekey_count;
     uint32_t config_version;
+    uint32_t state_digest;   /* T4: CRC32 of session state for cross-peer verification */
+    uint64_t journal_head;   /* T7: truncated journal Merkle chain head commitment */
 } __attribute__((packed));
 
 /* ---- Handshake payloads ---- */

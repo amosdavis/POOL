@@ -1,7 +1,7 @@
 # pool_relay - POOL relay daemon with operator incentives
 
 CC = gcc
-CFLAGS = -Wall -O2
+CFLAGS = -Wall -O2 -fstack-protector-strong -Wformat -Wformat-security -D_FORTIFY_SOURCE=2
 LDFLAGS = -lm
 
 all: pool_relay

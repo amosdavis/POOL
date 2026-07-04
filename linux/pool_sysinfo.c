@@ -133,9 +133,18 @@ static const struct proc_ops pool_proc_telemetry_ops = {
 static int pool_proc_journal_show(struct seq_file *m, void *v)
 {
     int i;
+    uint8_t head[32];
     static const char *change_names[] = {
         "NONE", "CONNECT", "DISCONNECT", "CONFIG", "REKEY", "ERROR", "DATA"
     };
+
+    /* T7: chain head first, so operators can record the commitment
+     * externally (e.g. into a transparency log) with a single read */
+    pool_journal_head(head);
+    seq_printf(m, "Chain head: ");
+    for (i = 0; i < 32; i++)
+        seq_printf(m, "%02x", head[i]);
+    seq_printf(m, "\n");
 
     seq_printf(m, "%-4s %-20s %-12s %-6s %-6s\n",
                "IDX", "TIMESTAMP", "TYPE", "V_BEF", "V_AFT");
@@ -213,6 +222,24 @@ static int pool_proc_attestation_show(struct seq_file *m, void *v)
     }
     seq_printf(m, "\n");
     seq_printf(m, "Sessions ready: %d\n", pool.sessions_ready);
+    /* RT-C06: continuous RNG health test status */
+    seq_printf(m, "RNG health failures: %u\n", pool_crypto_rng_failures());
+    /* T3: hardware TPM forwarding status */
+    seq_printf(m, "Hardware TPM: %s\n",
+               pool_tpm_hw_present() ? "present (PCR forwarding active)"
+                                     : "absent (software PCR only)");
+    /* T7: replicated peer journal chain heads (cross-check against each
+     * peer's own /proc/pool/journal to detect journal rewrites) */
+    {
+        int i;
+        for (i = 0; i < POOL_MAX_SESSIONS; i++) {
+            struct pool_session *s = &pool.sessions[i];
+            if (!s->active || s->state != POOL_STATE_ESTABLISHED)
+                continue;
+            seq_printf(m, "Peer journal head [%d]: %016llx\n",
+                       i, s->peer_journal_head);
+        }
+    }
     return 0;
 }
 
@@ -245,8 +272,11 @@ static int pool_proc_tpm_pcr_show(struct seq_file *m, void *v)
     for (i = 0; i < 32; i++)
         seq_printf(m, "%02x", pcr[i]);
     seq_printf(m, "\n");
-    seq_printf(m, "Note: software measurement chain, not hardware TPM\n");
-    seq_printf(m, "      See spec/RUNTIME_INTEGRITY.md tenet T3\n");
+    if (pool_tpm_hw_present())
+        seq_printf(m, "Hardware TPM: measurements forwarded to PCR 16\n");
+    else
+        seq_printf(m, "Note: software measurement chain, no hardware TPM found\n");
+    seq_printf(m, "See spec/RUNTIME_INTEGRITY.md tenet T3\n");
     return 0;
 }
 

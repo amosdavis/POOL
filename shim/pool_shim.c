@@ -34,6 +34,7 @@
 #include <poll.h>
 
 #include "../linux/pool.h"
+#include "../common/pool_integrity.h"
 
 /* ---- Configuration ---- */
 
@@ -160,6 +161,37 @@ static void shim_init(void)
         while (tok && shim_port_count < POOL_SHIM_MAX_PORTS) {
             shim_intercept_ports[shim_port_count++] = (uint16_t)atoi(tok);
             tok = strtok(NULL, ",");
+        }
+    }
+
+    /*
+     * T8/RT-U03: the shim is itself LD_PRELOAD code, so it cannot forbid
+     * preloading — instead it attests itself. Hash our own shared object
+     * and report it (stderr + syslog) so an external collector holds the
+     * evidence. If the operator pinned a hash via
+     * POOL_SHIM_EXPECTED_SHA256, a mismatch aborts the host process:
+     * better no connection than one silently redirected.
+     */
+    {
+        Dl_info info;
+
+        if (dladdr((void *)&shim_init, &info) && info.dli_fname) {
+            char hex[65];
+
+            if (pool_integrity_hash_file(info.dli_fname, hex) == 0) {
+                const char *expected = getenv("POOL_SHIM_EXPECTED_SHA256");
+
+                POOL_INTEGRITY_ALERT("pool_shim: self sha256=%s (%s)",
+                                     hex, info.dli_fname);
+                if (expected && *expected &&
+                    pool_integrity_hex_cmp(hex, expected) != 0) {
+                    POOL_INTEGRITY_ALERT(
+                        "pool_shim: SELF-INTEGRITY FAILED: shim hash does "
+                        "not match POOL_SHIM_EXPECTED_SHA256 — aborting "
+                        "(RT-U03)");
+                    abort();
+                }
+            }
         }
     }
 

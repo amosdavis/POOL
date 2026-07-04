@@ -491,7 +491,7 @@ information through observable ciphertext sizes.
 The CRC32 checksum used in POOL address derivation (§5) has a birthday
 bound of approximately 2^16 (~65,536) addresses before a 50% collision
 probability. For deployments exceeding 10,000 nodes, implementations
-SHOULD upgrade to a truncated SHA-256 (first 4 bytes) for address
+SHOULD upgrade to SHA-256 truncated to its first 4 bytes for address
 derivation in protocol v2+.
 
 #### 13.12 Anti-Replay Window (N02)

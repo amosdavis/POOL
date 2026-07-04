@@ -244,7 +244,7 @@ static void mlkem_gen_poly_uniform(struct mlkem_poly *p,
     sha = crypto_alloc_shash("sha256", 0, 0);
     if (IS_ERR(sha)) {
         /* Fallback: random coefficients */
-        get_random_bytes(p->coeffs, sizeof(p->coeffs));
+        pool_crypto_rng(p->coeffs, sizeof(p->coeffs));
         for (i = 0; i < MLKEM_N; i++)
             p->coeffs[i] = mlkem_barrett_reduce(p->coeffs[i] & 0x0FFF);
         return;
@@ -380,7 +380,7 @@ int pool_pqc_keygen(uint8_t *pk, uint8_t *sk)
     }
 
     /* Generate seeds */
-    get_random_bytes(seed, MLKEM_SYMBYTES);
+    pool_crypto_rng(seed, MLKEM_SYMBYTES);
     pool_crypto_hkdf(seed, MLKEM_SYMBYTES,
                      (const uint8_t *)"mlkem-seed", 10,
                      seed, MLKEM_SYMBYTES * 2);
@@ -388,14 +388,14 @@ int pool_pqc_keygen(uint8_t *pk, uint8_t *sk)
 
     /* Sample secret vector s (CBD) */
     for (i = 0; i < MLKEM_K; i++) {
-        get_random_bytes(noise_buf, 128);
+        pool_crypto_rng(noise_buf, 128);
         mlkem_cbd_eta2(&s->vec[i], noise_buf);
         mlkem_ntt(&s->vec[i]);
     }
 
     /* Sample error vector e (CBD) */
     for (i = 0; i < MLKEM_K; i++) {
-        get_random_bytes(noise_buf, 128);
+        pool_crypto_rng(noise_buf, 128);
         mlkem_cbd_eta2(&e->vec[i], noise_buf);
         mlkem_ntt(&e->vec[i]);
     }
@@ -443,7 +443,7 @@ int pool_pqc_keygen(uint8_t *pk, uint8_t *sk)
         crypto_free_shash(sha);
         if (ret) goto out;
     }
-    get_random_bytes(sk + MLKEM_K * MLKEM_POLYBYTES +
+    pool_crypto_rng(sk + MLKEM_K * MLKEM_POLYBYTES +
                      MLKEM_PUBKEY_SIZE + MLKEM_SYMBYTES, MLKEM_SYMBYTES);
 
 out:
@@ -497,7 +497,7 @@ int pool_pqc_encaps(const uint8_t *pk, uint8_t *ct, uint8_t *ss)
     memcpy(seed, pk + MLKEM_K * MLKEM_POLYBYTES, MLKEM_SYMBYTES);
 
     /* Generate random message */
-    get_random_bytes(msg, MLKEM_SYMBYTES);
+    pool_crypto_rng(msg, MLKEM_SYMBYTES);
 
     /* The shared secret is a hash of the message */
     /* C06: Propagate HKDF errors */
@@ -509,15 +509,15 @@ int pool_pqc_encaps(const uint8_t *pk, uint8_t *ct, uint8_t *ss)
 
     /* Sample r, e1, e2 vectors */
     for (i = 0; i < MLKEM_K; i++) {
-        get_random_bytes(noise_buf, 128);
+        pool_crypto_rng(noise_buf, 128);
         mlkem_cbd_eta2(&r_vec->vec[i], noise_buf);
         mlkem_ntt(&r_vec->vec[i]);
     }
     for (i = 0; i < MLKEM_K; i++) {
-        get_random_bytes(noise_buf, 128);
+        pool_crypto_rng(noise_buf, 128);
         mlkem_cbd_eta2(&e1[i], noise_buf);
     }
-    get_random_bytes(noise_buf, 128);
+    pool_crypto_rng(noise_buf, 128);
     mlkem_cbd_eta2(e2, noise_buf);
 
     /* Encode message as polynomial */

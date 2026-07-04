@@ -106,6 +106,11 @@ struct pool_session {
     /* T2: Shadow sequence counter for integrity verification */
     uint64_t shadow_local_seq;
 
+    /* T7: Peer's last announced journal chain head (truncated to 64 bits).
+     * An external verifier can cross-check this against the peer's own
+     * /proc/pool/journal — divergence indicates journal tampering. */
+    uint64_t peer_journal_head;
+
     /* T2/T4: Peer crypto challenge state */
     uint8_t  integrity_challenge[16]; /* pending challenge nonce */
     int      integrity_challenge_pending;
@@ -215,6 +220,8 @@ void pool_crypto_cleanup_session(struct pool_crypto_state *cs);
 int pool_crypto_runtime_selftest(void);
 int pool_crypto_spot_check(void);
 int pool_crypto_bn_digest_check(void);
+int pool_crypto_rng(void *buf, size_t len);          /* RT-C06: health-tested RNG */
+uint32_t pool_crypto_rng_failures(void);
 void pool_crypto_gen_puzzle(uint8_t *seed, uint64_t server_secret,
                             const uint8_t client_addr[16]);
 int pool_crypto_verify_puzzle(const uint8_t *seed, const uint8_t *solution,
@@ -296,6 +303,7 @@ int pool_journal_init(void);
 void pool_journal_cleanup(void);
 void pool_journal_add(uint16_t change_type, uint32_t ver_before,
                       uint32_t ver_after, const void *detail, int detail_len);
+void pool_journal_head(uint8_t out[32]);   /* T7: Merkle chain head */
 
 /* pool_config.c */
 void pool_config_init(void);
@@ -322,6 +330,7 @@ void pool_tpm_cleanup(void);
 void pool_tpm_extend(const uint8_t *data, size_t len);
 void pool_tpm_get_pcr(uint8_t out[32]);
 uint32_t pool_tpm_get_extend_count(void);
+int pool_tpm_hw_present(void);   /* T3: 1 if a hardware TPM is forwarding */
 
 /* pool_pqc.c — Post-quantum cryptography (ML-KEM-768 hybrid) */
 #define MLKEM_PUBKEY_SIZE   1184
