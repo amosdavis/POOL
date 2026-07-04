@@ -100,8 +100,12 @@ static int pool_heartbeat_fn(void *data)
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0)
             if (pool.text_crc32 != 0) {
                 struct module *mod = THIS_MODULE;
-                uint32_t current_crc = crc32(0, mod->core_layout.base,
-                                             mod->core_layout.text_size);
+                const void *text_base = NULL;
+                unsigned int text_size = 0;
+                uint32_t current_crc;
+
+                pool_module_text(mod, &text_base, &text_size);
+                current_crc = crc32(0, text_base, text_size);
                 if (current_crc != pool.text_crc32) {
                     pool.integrity_compromised = 1;
                     pr_crit("POOL: .text CRC32 mismatch (expected=0x%08x, "

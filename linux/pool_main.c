@@ -297,11 +297,14 @@ static int __init pool_init(void)
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0)
     {
         struct module *mod = THIS_MODULE;
-        if (mod->core_layout.base && mod->core_layout.text_size > 0) {
-            pool.text_crc32 = crc32(0, mod->core_layout.base,
-                                    mod->core_layout.text_size);
+        const void *text_base = NULL;
+        unsigned int text_size = 0;
+
+        pool_module_text(mod, &text_base, &text_size);
+        if (text_base && text_size > 0) {
+            pool.text_crc32 = crc32(0, text_base, text_size);
             pr_info("POOL: .text CRC32 = 0x%08x (size=%u)\n",
-                    pool.text_crc32, mod->core_layout.text_size);
+                    pool.text_crc32, text_size);
         }
     }
 #endif

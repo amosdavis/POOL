@@ -14,11 +14,29 @@
 #include <linux/workqueue.h>
 #include <linux/proc_fs.h>
 #include <linux/crypto.h>
+#include <linux/module.h>
+#include <linux/version.h>
 #include <crypto/hash.h>
 #include <crypto/skcipher.h>
 #include <crypto/aead.h>
 
 #include "pool.h"
+
+/*
+ * T1: locate the module's .text section across kernel API changes.
+ * struct module::core_layout was replaced by mem[MOD_TEXT] in kernel 6.4.
+ */
+static inline void pool_module_text(struct module *mod,
+                                    const void **base, unsigned int *size)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
+    *base = mod->mem[MOD_TEXT].base;
+    *size = mod->mem[MOD_TEXT].size;
+#else
+    *base = mod->core_layout.base;
+    *size = mod->core_layout.text_size;
+#endif
+}
 
 /* ---- Per-session crypto state ---- */
 
