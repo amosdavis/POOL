@@ -9,6 +9,14 @@ function behavior for attestation, audit, and cross-peer verification.
 Number primitive that all POOL implementations MAY use to satisfy Tenets T2
 and T5 of `RUNTIME_INTEGRITY.md`.
 
+**Revision note (v1.1):** BNs were originally encoded in balanced ternary
+(digits T/0/1). That encoding was a bijective re-encoding of the SHA-256
+digest — it added no detection power, tripled the string length (163 vs 64
+characters), required a bespoke encoder/decoder, and did not match the raw
+digest constants embedded in the kernel's `pool_crypto_bn_digest_check()`.
+As of v1.1 a BN **is** the digest, in lowercase hex. The underlying digest
+values are unchanged; only their representation changed. See §3.
+
 ---
 
 ## 1. Motivation
@@ -32,105 +40,39 @@ For a deterministic function `f` and a fixed ordered set of test vector inputs
 `V = {v₁, v₂, …, vₙ}`:
 
 ```
-BN(f, V) = balternary( SHA-256( f(v₁) ‖ f(v₂) ‖ … ‖ f(vₙ) ) )
+BN(f, V) = hex( SHA-256( f(v₁) ‖ f(v₂) ‖ … ‖ f(vₙ) ) )
 ```
 
 Where:
 - `f(vᵢ)` is the byte output of applying `f` to test vector input `vᵢ`
 - `‖` is byte concatenation
 - `SHA-256(…)` produces a 32-byte digest
-- `balternary(…)` converts the digest (interpreted as a big-endian unsigned
-  256-bit integer) to balanced ternary
+- `hex(…)` is the lowercase hexadecimal encoding of the digest
 
 ---
 
-## 3. Balanced Ternary Encoding
+## 3. Encoding
 
-### 3.1 Digit Set
+A BN is exactly **64 lowercase hex characters** (`0–9`, `a–f`), the standard
+encoding of a 32-byte SHA-256 digest. No prefix, no padding, no separators.
 
-Balanced ternary uses three digit values:
+**Comparison rule:** BN comparison is case-insensitive. Tools MUST normalize
+to lowercase before comparing, so an operator pasting an uppercase digest
+cannot produce a false mismatch.
 
-| Digit | Numeric value | Notes |
-|-------|--------------|-------|
-| `1`   | +1           |       |
-| `0`   |  0           |       |
-| `T`   | −1           | Knuth / Setun convention |
-
-### 3.2 Conversion Algorithm (Integer → Balanced Ternary)
-
-```
-Input:  n  (non-negative big integer)
-Output: string over {T, 0, 1}, MST-first, no leading zeros
-        (exception: the value zero is encoded as "0")
-
-digits ← empty list
-while n ≠ 0:
-    r ← n mod 3             // r ∈ {0, 1, 2}
-    if r = 0:
-        digits ← digits + ['0']
-        n ← n / 3
-    if r = 1:
-        digits ← digits + ['1']
-        n ← (n − 1) / 3
-    if r = 2:               // 2 ≡ −1 (mod 3)
-        digits ← digits + ['T']
-        n ← (n + 1) / 3
-reverse(digits)
-return join(digits)
-```
-
-### 3.3 Conversion Algorithm (Balanced Ternary → Integer)
-
-```
-Input:  s  (string over {T, 0, 1})
-Output: integer value
-
-n ← 0
-for each character c in s:
-    n ← n × 3
-    if c = '1': n ← n + 1
-    if c = 'T': n ← n − 1
-return n
-```
-
-### 3.4 Properties
+### 3.1 Properties
 
 | Property | Description |
 |----------|-------------|
 | **Deterministic** | Same input → identical BN on all platforms |
-| **Avalanche** | A 1-bit change in any `f(vᵢ)` output changes ~half the trits |
-| **Compact** | A 256-bit SHA-256 digest requires at most 163 trits |
-| **Signed-ready** | Negation is trivially `T↔1`, `0↔0` (not used here, but available) |
-| **No padding** | BN is a number, not a fixed-width field; leading zeros are omitted |
+| **Avalanche** | A 1-bit change in any `f(vᵢ)` output changes ~half the digest (SHA-256 property) |
+| **Fixed-width** | Always 64 characters; truncation is detectable by length |
+| **Kernel-aligned** | Byte-for-byte identical to the reference constants in `pool_crypto_bn_digest_check()` (`linux/pool_crypto.c`) |
+| **Toolchain-free** | Verifiable with `sha256sum` / any standard library; no bespoke decoder |
 
-**Size bound:** A 256-bit unsigned integer requires at most 163 trits because:
-
-```
-(3^163 − 1) / 2  ≈  2.95 × 10^77  >  2^256  ≈  1.16 × 10^77
-(3^162 − 1) / 2  ≈  9.83 × 10^76  <  2^256
-```
-
-Therefore the BN of any SHA-256 digest is always **≤ 163 trits**.
-
-### 3.5 Why Balanced Ternary (Not Decimal, Not Hex)
-
-| Encoding | Radix economy | Sign support | Char set | Ambiguity |
-|----------|--------------|-------------|----------|-----------|
-| Hex      | 4.34 | No  | 0–9, a–f | case (a vs A) |
-| Decimal  | 3.32 | No  | 0–9 | none |
-| Balanced ternary | **1.00** | Yes | T, 0, 1 | none |
-
-Balanced ternary achieves the theoretical minimum radix economy (the radix
-closest to *e* = 2.718… is 3). BNs encoded in balanced ternary are shorter
-than decimal for large values:
-
-- 256-bit value in decimal: up to 77 digits
-- 256-bit value in balanced ternary: up to 163 trits
-
-While balanced ternary strings are longer in character count, each trit carries
-log₂(3) ≈ 1.585 bits of information, outperforming binary-grouped bases (hex
-carries exactly 4 bits; decimal carries ~3.32 bits per digit). The
-sign-preserving property enables efficient tree arithmetic in audit logs.
+All security properties of a BN come from SHA-256 over the primitive's
+outputs. The string encoding is presentation only; it carries no security
+weight, which is why the simplest standard encoding is used.
 
 ---
 
@@ -142,7 +84,7 @@ RFCs so any independent implementation can reproduce them.
 
 The BN for a single-vector primitive is:
 ```
-BN = balternary( SHA-256( <primitive output> ) )
+BN = hex( SHA-256( <primitive output> ) )
 ```
 
 ### 4.1 HMAC-SHA256 — RFC 4231 Test Case 2
@@ -154,13 +96,8 @@ Data:   "what do ya want for nothing?"  (28 bytes, ASCII)
 HMAC output (hex):
   5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843
 
-SHA-256(HMAC output):
+Behavioral Number:
   86ea816be859ea16764f6371c1b0e0b5577efb5e6e72b20ed5f683c503f8e80f
-
-Behavioral Number (162 trits):
-  10T1011T1T1TTT001TT0T0101T10T1011111T0100T01T000T00011TT1T1TT0T01
-  TT1TTT1T111T00T01011010T0000T0T01T1T0T1010001T00110T11100TT1TT1010
-  TTTTT1TT11T11111T10T1T1T1T00TT0
 ```
 
 ### 4.2 ChaCha20-Poly1305 — RFC 7539 §2.8.2
@@ -175,16 +112,12 @@ Plaintext:    "Ladies and Gentlemen of the class of '99: If I could offer
 Ciphertext+Tag (hex):
   d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6
   3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36
-  92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3
-  ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691
+  92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc
+  3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd060
+  0691
 
-SHA-256(Ciphertext+Tag):
+Behavioral Number:
   4e54427e462f3beb69677d39865c5da8d57f603a85f7bf71368dce8ec9b9933c
-
-Behavioral Number (162 trits):
-  1TT0TT101TT1T1001T1T01T01T110110T1T0TT0T100T0101111000TT0T01T101T
-  1T00T0T0TT0T111110101111T0T0T11T0T10TT0TT1010T1011T10T10001T01100
-  T0T1TT0100T1T0T00T1T1TTT0T0011TT
 ```
 
 ### 4.3 HKDF-SHA256 — RFC 5869 Test Case 1
@@ -199,13 +132,8 @@ OKM (hex):
   3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf
   34007208d5b887185865
 
-SHA-256(OKM):
+Behavioral Number:
   b421bf493199866037dfe54b7dc67467326bad6055cdb78e48525eb1db5841a8
-
-Behavioral Number (162 trits):
-  11T1TT01T000010TTT1T1T1TT00TT0000TT101TTT101T000T0100101111T1T0T1
-  10000010T1TT000000001000000111T001T11011TT0111000TTTT1001T1111000T
-  0T0100T01T1T011011T10T0T01T1001
 ```
 
 ### 4.4 X25519 — RFC 7748 §6.1
@@ -220,13 +148,8 @@ Bob's public key (hex):
 Shared secret = X25519(alice_priv, bob_pub) (hex):
   4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742
 
-SHA-256(Shared secret):
+Behavioral Number:
   dead45a1d43d6902aa9240b43c0d75a0b5fc750660590d6d45461cbfc4010684
-
-Behavioral Number (163 trits):
-  1TTTT1111T101TT11T0T0101001T1T000TTT1T110011T001111011TT011000000
-  0TTT1T011T101T1TT01011TTT0001T1T1T0TT11T0110T010T1T10TT0TT111T10T
-  10T010T0TTT0TT10T011000110T1100T0
 ```
 
 ---
@@ -247,24 +170,30 @@ pool_behavioral_number --verify <expected_bn> <primitive>
 
 ### 5.2 Output Format
 
-For each primitive, three fields are printed:
+For each primitive, two fields are printed:
 
 ```
 <primitive>
   output: <hex encoding of the raw crypto output>
-  sha256: <hex encoding of SHA-256(output)>
-  bn:     <balanced ternary BN string>
+  bn:     <64-char hex BN = SHA-256 of output>
 ```
 
 ### 5.3 Attestation Mode (`--verify`)
 
 When `--verify <expected_bn>` is supplied:
-- The tool exits **0** if the computed BN equals the expected BN.
+- The tool exits **0** if the computed BN equals the expected BN
+  (case-insensitive).
 - The tool exits **1** if they differ, printing the discrepancy to stderr.
 
 This enables integration into deployment scripts:
 ```sh
-pool_behavioral_number --verify "10T1011T..." hmac || { echo "HMAC tampered"; exit 1; }
+pool_behavioral_number --verify "86ea816be859..." hmac || { echo "HMAC tampered"; exit 1; }
+```
+
+Because a BN is a standard SHA-256 hex digest, it can also be cross-checked
+without the tool:
+```sh
+pool_behavioral_number hmac | awk '/output:/{print $2}' | xxd -r -p | sha256sum
 ```
 
 ---
@@ -293,7 +222,10 @@ The BN of a crypto primitive is itself a cryptographic proof:
 ### 6.3 Relationship to `pool_crypto_spot_check`
 
 `pool_crypto_spot_check` (in `linux/pool_crypto.c`) is a **kernel-space
-runtime check** — it verifies behavior inline during operation.
+runtime check** — it verifies behavior inline during operation. Its companion
+`pool_crypto_bn_digest_check()` embeds the HMAC and AEAD reference digests
+from §4 as raw byte constants; those constants are the binary form of the BNs
+in this document.
 
 The BN tool is an **out-of-band attestation artifact** — it verifies behavior
 from the outside, before or alongside deployment. They are complementary.
@@ -301,7 +233,8 @@ from the outside, before or alongside deployment. They are complementary.
 | Mechanism | Where | When | Output |
 |-----------|-------|------|--------|
 | `pool_crypto_spot_check` | Kernel (in-process) | Periodic, during heartbeat | pass/fail |
-| `pool_behavioral_number` | Userspace (external) | At deploy time or on demand | BN string (attestable) |
+| `pool_crypto_bn_digest_check` | Kernel (in-process) | Periodic, after spot-check | pass/fail, `/proc/pool/attestation` |
+| `pool_behavioral_number` | Userspace (external) | At deploy time, on demand, and in CI | BN string (attestable) |
 
 ---
 

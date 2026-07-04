@@ -3,11 +3,11 @@
 //
 // A Behavioral Number is:
 //
-//	BN(f, V) = balternary( SHA-256( f(v₁) ‖ f(v₂) ‖ … ‖ f(vₙ) ) )
+//	BN(f, V) = hex( SHA-256( f(v₁) ‖ f(v₂) ‖ … ‖ f(vₙ) ) )
 //
-// where f is a crypto primitive, V is a fixed set of RFC test vectors, ‖ is
-// byte concatenation, and balternary() converts the digest to balanced ternary
-// (digits T=−1, 0, 1; MST-first; no padding).
+// where f is a crypto primitive, V is a fixed set of RFC test vectors, and ‖
+// is byte concatenation. The BN is the lowercase hex encoding of the digest:
+// exactly 64 characters. Comparison is case-insensitive.
 //
 // Usage:
 //
@@ -23,10 +23,9 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
-	"math/big"
 	"os"
+	"strings"
 
-	"github.com/pool-protocol/pool/tools/behavioral-number/balternary"
 	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/curve25519"
 	"golang.org/x/crypto/hkdf"
@@ -34,10 +33,9 @@ import (
 
 // result holds the output of one BN computation.
 type result struct {
-	Primitive  string
-	OutputHex  string
-	DigestHex  string
-	BN         string
+	Primitive string
+	OutputHex string
+	BN        string
 }
 
 // ---- RFC test vectors --------------------------------------------------------
@@ -47,7 +45,7 @@ type result struct {
 //	key  = "Jefe"
 //	data = "what do ya want for nothing?"
 func hmacVector() ([]byte, error) {
-	key  := []byte("Jefe")
+	key := []byte("Jefe")
 	data := []byte("what do ya want for nothing?")
 	mac := hmac.New(sha256.New, key)
 	mac.Write(data)
@@ -61,7 +59,7 @@ func aeadVector() ([]byte, error) {
 			"909192939495969798999a9b9c9d9e9f",
 	)
 	nonce := mustDecodeHex("070000004041424344454647")
-	aad   := mustDecodeHex("50515253c0c1c2c3c4c5c6c7")
+	aad := mustDecodeHex("50515253c0c1c2c3c4c5c6c7")
 	plain := []byte(
 		"Ladies and Gentlemen of the class of '99: " +
 			"If I could offer you only one tip for the future, " +
@@ -78,7 +76,7 @@ func aeadVector() ([]byte, error) {
 
 // hkdfVector derives 42 bytes using HKDF-SHA256 with RFC 5869 Test Case 1.
 func hkdfVector() ([]byte, error) {
-	ikm  := mustDecodeHex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")
+	ikm := mustDecodeHex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")
 	salt := mustDecodeHex("000102030405060708090a0b0c")
 	info := mustDecodeHex("f0f1f2f3f4f5f6f7f8f9")
 
@@ -117,14 +115,11 @@ func computeBN(name string, vector func() ([]byte, error)) (*result, error) {
 	}
 
 	digest := sha256.Sum256(output)
-	n := new(big.Int).SetBytes(digest[:])
-	bn := balternary.Encode(n)
 
 	return &result{
 		Primitive: name,
 		OutputHex: hex.EncodeToString(output),
-		DigestHex: hex.EncodeToString(digest[:]),
-		BN:        bn,
+		BN:        hex.EncodeToString(digest[:]),
 	}, nil
 }
 
@@ -133,7 +128,6 @@ func computeBN(name string, vector func() ([]byte, error)) (*result, error) {
 func printResult(r *result) {
 	fmt.Printf("%s\n", r.Primitive)
 	fmt.Printf("  output: %s\n", r.OutputHex)
-	fmt.Printf("  sha256: %s\n", r.DigestHex)
 	fmt.Printf("  bn:     %s\n", r.BN)
 }
 
@@ -160,7 +154,7 @@ func main() {
 
 	var expectedBN string
 	if len(args) >= 2 && args[0] == "--verify" {
-		expectedBN = args[1]
+		expectedBN = strings.ToLower(args[1])
 		args = args[2:]
 	}
 

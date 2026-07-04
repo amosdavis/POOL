@@ -1,6 +1,6 @@
 module github.com/pool-protocol/pool/tools/behavioral-number
 
-go 1.22
+go 1.21
 
 require golang.org/x/crypto v0.22.0
 

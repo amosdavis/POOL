@@ -1,9 +1,9 @@
 package steps
 
 import (
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"math/big"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,7 +16,6 @@ import (
 type bnResult struct {
 	primitive string
 	outputHex string
-	sha256Hex string
 	bn        string
 }
 
@@ -100,8 +99,7 @@ func (b *behavioralNumberCtx) runTool(args ...string) ([]bnResult, string, strin
 //
 //	hmac
 //	  output: <hex>
-//	  sha256: <hex>
-//	  bn:     <bt>
+//	  bn:     <hex digest>
 func parseToolOutput(s string) []bnResult {
 	var results []bnResult
 	var current *bnResult
@@ -123,8 +121,6 @@ func parseToolOutput(s string) []bnResult {
 		}
 		if after, ok := strings.CutPrefix(trimmed, "output: "); ok {
 			current.outputHex = after
-		} else if after, ok := strings.CutPrefix(trimmed, "sha256: "); ok {
-			current.sha256Hex = after
 		} else if after, ok := strings.CutPrefix(trimmed, "bn:     "); ok {
 			current.bn = after
 		}
@@ -180,28 +176,24 @@ func (b *behavioralNumberCtx) computeBNAgain(primitive string) error {
 	return b.computeBNSeparately(primitive)
 }
 
-func (b *behavioralNumberCtx) bnCharsetValid(primitive string) error {
-	r, err := b.findResult(primitive)
-	if err != nil {
-		// For a single-primitive run, use the first result.
-		if len(b.lastResult) == 1 {
-			r = &b.lastResult[0]
-		} else {
-			return err
-		}
+func (b *behavioralNumberCtx) bnCharsetValid() error {
+	if len(b.lastResult) == 0 {
+		return fmt.Errorf("no results")
 	}
-	for i, c := range r.bn {
-		if c != 'T' && c != '0' && c != '1' {
-			return fmt.Errorf("invalid character %q at position %d in bn for %s", c, i, r.primitive)
+	for _, r := range b.lastResult {
+		for i, c := range r.bn {
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+				return fmt.Errorf("invalid character %q at position %d in bn for %s", c, i, r.primitive)
+			}
 		}
 	}
 	return nil
 }
 
-func (b *behavioralNumberCtx) bnLengthAtMost(maxLen int) error {
+func (b *behavioralNumberCtx) bnLengthExactly(expected int) error {
 	for _, r := range b.lastResult {
-		if len(r.bn) > maxLen {
-			return fmt.Errorf("bn for %s has length %d, exceeds limit %d", r.primitive, len(r.bn), maxLen)
+		if len(r.bn) != expected {
+			return fmt.Errorf("bn for %s has length %d, expected exactly %d", r.primitive, len(r.bn), expected)
 		}
 	}
 	return nil
@@ -214,17 +206,6 @@ func (b *behavioralNumberCtx) outputHexMatches(expected string) error {
 	got := b.lastResult[0].outputHex
 	if got != expected {
 		return fmt.Errorf("output hex mismatch:\n  expected: %s\n  got:      %s", expected, got)
-	}
-	return nil
-}
-
-func (b *behavioralNumberCtx) sha256HexMatches(expected string) error {
-	if len(b.lastResult) == 0 {
-		return fmt.Errorf("no results")
-	}
-	got := b.lastResult[0].sha256Hex
-	if got != expected {
-		return fmt.Errorf("sha256 hex mismatch:\n  expected: %s\n  got:      %s", expected, got)
 	}
 	return nil
 }
@@ -271,37 +252,23 @@ func (b *behavioralNumberCtx) allBNsIdentical() error {
 	return nil
 }
 
-func (b *behavioralNumberCtx) bnRoundTripMatchesSHA256() error {
+// bnEqualsSHA256OfOutput independently recomputes SHA-256 over the decoded
+// output field and asserts it equals the bn field.
+func (b *behavioralNumberCtx) bnEqualsSHA256OfOutput() error {
 	if len(b.lastResult) == 0 {
 		return fmt.Errorf("no results")
 	}
 	r := &b.lastResult[0]
 
-	// Decode balanced ternary → big.Int
-	n := new(big.Int)
-	for _, c := range r.bn {
-		n.Mul(n, big.NewInt(3))
-		switch c {
-		case '1':
-			n.Add(n, big.NewInt(1))
-		case 'T':
-			n.Sub(n, big.NewInt(1))
-		case '0':
-			// nothing
-		default:
-			return fmt.Errorf("invalid bt digit %q", c)
-		}
-	}
-
-	// Decode sha256 hex → big.Int
-	digestBytes, err := hex.DecodeString(r.sha256Hex)
+	outputBytes, err := hex.DecodeString(r.outputHex)
 	if err != nil {
-		return fmt.Errorf("decoding sha256 hex: %w", err)
+		return fmt.Errorf("decoding output hex: %w", err)
 	}
-	expected := new(big.Int).SetBytes(digestBytes)
+	digest := sha256.Sum256(outputBytes)
+	expected := hex.EncodeToString(digest[:])
 
-	if n.Cmp(expected) != 0 {
-		return fmt.Errorf("round-trip mismatch:\n  from bn:     %s\n  from sha256: %s", n.Text(16), expected.Text(16))
+	if r.bn != expected {
+		return fmt.Errorf("bn is not SHA-256(output):\n  bn:              %s\n  sha256(output):  %s", r.bn, expected)
 	}
 	return nil
 }
@@ -356,6 +323,20 @@ func (b *behavioralNumberCtx) verifyWithCorrectBN(primitive string) error {
 	return nil
 }
 
+func (b *behavioralNumberCtx) verifyWithCorrectBNUppercase(primitive string) error {
+	results, _, _, _, err := b.runTool(primitive)
+	if err != nil || len(results) == 0 {
+		return fmt.Errorf("computing bn: %v", err)
+	}
+	correctBN := strings.ToUpper(results[0].bn)
+	_, _, _, exit, err := b.runTool("--verify", correctBN, primitive)
+	if err != nil {
+		return err
+	}
+	b.lastExit = exit
+	return nil
+}
+
 func (b *behavioralNumberCtx) verifyWithIncorrectBN(primitive, wrongBN string) error {
 	_, _, stderr, exit, err := b.runTool("--verify", wrongBN, primitive)
 	if err != nil {
@@ -402,19 +383,17 @@ func InitializeBehavioralNumberScenario(ctx *godog.ScenarioContext) {
 	ctx.Step(`^I compute the behavioral number for "([^"]+)"$`, b.computeBN)
 	ctx.Step(`^I compute the behavioral number for "([^"]+)" again$`, b.computeBNAgain)
 	ctx.Step(`^I separately compute the behavioral number for "([^"]+)"$`, b.computeBNSeparately)
-	ctx.Step(`^the bn field should contain only the characters "T", "0", and "1"$`, func() error {
-		return b.bnCharsetValid("")
-	})
-	ctx.Step(`^the bn field length should be at most (\d+)$`, b.bnLengthAtMost)
+	ctx.Step(`^the bn field should contain only lowercase hex characters$`, b.bnCharsetValid)
+	ctx.Step(`^the bn field length should be exactly (\d+)$`, b.bnLengthExactly)
 	ctx.Step(`^the output hex should be "([^"]+)"$`, b.outputHexMatches)
-	ctx.Step(`^the sha256 hex should be "([^"]+)"$`, b.sha256HexMatches)
 	ctx.Step(`^the bn field should be "([^"]+)"$`, b.bnMatches)
 	ctx.Step(`^both bn fields should be identical$`, b.bothBNsIdentical)
 	ctx.Step(`^all bn fields from both runs should be identical$`, b.allBNsIdentical)
-	ctx.Step(`^the bn field decoded as balanced ternary should equal the sha256 hex decoded as a big integer$`, b.bnRoundTripMatchesSHA256)
+	ctx.Step(`^the bn field should equal the SHA-256 of the output field$`, b.bnEqualsSHA256OfOutput)
 	ctx.Step(`^the output should contain entries for "hmac", "aead", "hkdf", and "ecdh"$`, b.allOutputContainsFour)
 	ctx.Step(`^the hmac bn from the "all" run should match the individual "hmac" bn$`, b.allHmacMatchesIndividual)
 	ctx.Step(`^I verify the behavioral number for "([^"]+)" with the correct expected BN$`, b.verifyWithCorrectBN)
+	ctx.Step(`^I verify the behavioral number for "([^"]+)" with the correct expected BN in uppercase$`, b.verifyWithCorrectBNUppercase)
 	ctx.Step(`^I verify the behavioral number for "([^"]+)" with an incorrect expected BN "([^"]+)"$`, b.verifyWithIncorrectBN)
 	ctx.Step(`^the exit code should be (\d+)$`, b.exitCodeIs)
 	ctx.Step(`^the exit code should be non-zero$`, b.exitCodeIsNonZero)
