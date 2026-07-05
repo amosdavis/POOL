@@ -60,6 +60,7 @@
 #define POOL_PKT_ROLLBACK       0x9
 #define POOL_PKT_DISCOVER       0xA
 #define POOL_PKT_JOURNAL        0xB
+#define POOL_PKT_INTEGRITY      0xC  /* T2/T4: Peer crypto challenge-response */
 
 /* ---- Flags (16 bits) ---- */
 

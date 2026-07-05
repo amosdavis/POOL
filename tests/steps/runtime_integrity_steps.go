@@ -13,6 +13,10 @@ type runtimeIntegrityCtx struct {
 	sourceFile  string
 	sourceCode  string
 	specContent string
+	// RT-X01: cached architecture model and linter contents.
+	architectureModel  string
+	architectureLinter string
+	traceabilityMatrix string
 }
 
 func (r *runtimeIntegrityCtx) loadSource(filename string) error {
@@ -87,11 +91,16 @@ func (r *runtimeIntegrityCtx) thePoolRelaySourceCode() error {
 }
 
 func (r *runtimeIntegrityCtx) thePoolStateMachineDefinition() error {
-	data, err := repoReadFile("common", "pool_state.h")
+	// Clean Architecture: declaration in pool_state.h, body in pool_state.c.
+	hdr, err := repoReadFile("common", "pool_state.h")
 	if err != nil {
 		return fmt.Errorf("pool_state.h not found: %w", err)
 	}
-	r.sourceCode = string(data)
+	body, err := repoReadFile("common", "pool_state.c")
+	if err != nil {
+		return fmt.Errorf("pool_state.c not found: %w", err)
+	}
+	r.sourceCode = string(hdr) + "\n" + string(body)
 	return nil
 }
 
@@ -656,9 +665,11 @@ func (r *runtimeIntegrityCtx) integrityPktDefined() error {
 	return nil
 }
 func (r *runtimeIntegrityCtx) integrityPktValidEstablished() error {
-	stateData, err := repoReadFile("common", "pool_state.h")
+	// Clean Architecture: the allowlist body lives in the compiled Entity
+	// unit common/pool_state.c; the header declares the API.
+	stateData, err := repoReadFile("common", "pool_state.c")
 	if err != nil {
-		return fmt.Errorf("cannot read pool_state.h: %v", err)
+		return fmt.Errorf("cannot read pool_state.c: %v", err)
 	}
 	if !strings.Contains(string(stateData), "POOL_PKT_INTEGRITY") {
 		return fmt.Errorf("P2-1: POOL_PKT_INTEGRITY not in ESTABLISHED valid packets")
@@ -886,6 +897,141 @@ func (r *runtimeIntegrityCtx) specDocumentsRelayOverlayGap() error {
 	}
 	return r.assertContains(r.specNorm(), "Both the counters and the computation can be overlaid",
 		"RT-U05: spec must document that relay counters and computation can be overlaid")
+}
+
+// --- RT-X01: Architecture drift (SAMM typed model + CI linter) ---
+
+// architectureContent loads (and caches) docs/architecture/model.toml.
+func (r *runtimeIntegrityCtx) architectureContent() (string, error) {
+	if r.architectureModel == "" {
+		data, err := repoReadFile("docs", "architecture", "model.toml")
+		if err != nil {
+			return "", fmt.Errorf("architecture model not found: %w", err)
+		}
+		r.architectureModel = string(data)
+	}
+	return r.architectureModel, nil
+}
+
+// linterContent loads (and caches) scripts/check-architecture.sh.
+func (r *runtimeIntegrityCtx) linterContent() (string, error) {
+	if r.architectureLinter == "" {
+		data, err := repoReadFile("scripts", "check-architecture.sh")
+		if err != nil {
+			return "", fmt.Errorf("architecture linter not found: %w", err)
+		}
+		r.architectureLinter = string(data)
+	}
+	return r.architectureLinter, nil
+}
+
+func (r *runtimeIntegrityCtx) thePoolArchitectureModel() error {
+	_, err := r.architectureContent()
+	return err
+}
+
+func (r *runtimeIntegrityCtx) thePoolArchitectureDriftLinter() error {
+	_, err := r.linterContent()
+	return err
+}
+
+func (r *runtimeIntegrityCtx) modelDeclaresLayer(layer string) error {
+	model, err := r.architectureContent()
+	if err != nil {
+		return err
+	}
+	// model.toml declares layers as keys under [layers], e.g. `interface = { rank = 0 ... }`.
+	needle := layer + " "
+	return r.assertContains(model, needle,
+		fmt.Sprintf("RT-X01: model.toml must declare the %q layer", layer))
+}
+
+func (r *runtimeIntegrityCtx) modelOrdersLayers() error {
+	model, err := r.architectureContent()
+	if err != nil {
+		return err
+	}
+	// The model documents the canonical order in its header comment.
+	want := "interface > container > component > framework > frame"
+	return r.assertContains(model, want,
+		"RT-X01: model.toml must document the layer order interface > container > component > framework > frame")
+}
+
+func (r *runtimeIntegrityCtx) linterReferencesModel() error {
+	linter, err := r.linterContent()
+	if err != nil {
+		return err
+	}
+	return r.assertContains(linter, "docs/architecture/model.toml",
+		"RT-X01: linter must reference the architecture model")
+}
+
+func (r *runtimeIntegrityCtx) linterEnforcesOutwardRejection() error {
+	linter, err := r.linterContent()
+	if err != nil {
+		return err
+	}
+	// The linter must (a) compute ranks, (b) detect outward edges, (c) honour DI ports.
+	if err := r.assertContains(linter, "RANK",
+		"RT-X01: linter must define layer ranks"); err != nil {
+		return err
+	}
+	if err := r.assertContains(linter, "Outward dependency",
+		"RT-X01: linter must detect outward dependencies"); err != nil {
+		return err
+	}
+	return r.assertContains(linter, "PORTS",
+		"RT-X01: linter must honour Dependency-Inversion ports")
+}
+
+func (r *runtimeIntegrityCtx) linterExitsNonZeroOnDrift() error {
+	linter, err := r.linterContent()
+	if err != nil {
+		return err
+	}
+	// The linter must exit 1 when drifts > 0.
+	return r.assertContains(linter, "exit 1",
+		"RT-X01: linter must exit non-zero when drift is detected")
+}
+
+// --- RT-X01: Traceability matrix coverage ---
+
+func (r *runtimeIntegrityCtx) traceabilityContent() (string, error) {
+	if r.traceabilityMatrix == "" {
+		data, err := repoReadFile("docs", "architecture", "traceability.md")
+		if err != nil {
+			return "", fmt.Errorf("traceability matrix not found: %w", err)
+		}
+		r.traceabilityMatrix = string(data)
+	}
+	return r.traceabilityMatrix, nil
+}
+
+func (r *runtimeIntegrityCtx) thePoolTraceabilityMatrix() error {
+	_, err := r.traceabilityContent()
+	return err
+}
+
+func (r *runtimeIntegrityCtx) matrixCoversTenet(tenet string) error {
+	matrix, err := r.traceabilityContent()
+	if err != nil {
+		return err
+	}
+	// The matrix lists tenets as "| T1 ... |" rows.
+	needle := "| " + tenet + " "
+	return r.assertContains(matrix, needle,
+		fmt.Sprintf("RT-X01: traceability matrix must cover %s", tenet))
+}
+
+func (r *runtimeIntegrityCtx) matrixCoversFailureMode(fm string) error {
+	matrix, err := r.traceabilityContent()
+	if err != nil {
+		return err
+	}
+	// Failure modes appear as "| RT-C01 ... |" rows.
+	needle := "| " + fm + " "
+	return r.assertContains(matrix, needle,
+		fmt.Sprintf("RT-X01: traceability matrix must cover %s", fm))
 }
 
 // InitializeRuntimeIntegrityScenario registers all runtime integrity step definitions.
@@ -1164,4 +1310,25 @@ func InitializeRuntimeIntegrityScenario(ctx *godog.ScenarioContext) {
 	ctx.Step(`^the spec should document that procfs output is trusted without independent verification$`, r.specDocumentsProcfsGap)
 	ctx.Step(`^the spec should document the lack of an out-of-band verification channel as a gap$`, r.specDocumentsOutOfBandGap)
 	ctx.Step(`^the spec should document that relay counters and computation can be overlaid$`, r.specDocumentsRelayOverlayGap)
+
+	// ---- RT-X01: Architecture drift (SAMM typed model + CI linter) ----
+	ctx.Step(`^the POOL architecture model$`, r.thePoolArchitectureModel)
+	ctx.Step(`^the POOL architecture drift linter$`, r.thePoolArchitectureDriftLinter)
+	ctx.Step(`^the layer declarations are analyzed$`, func() error { return nil })
+	ctx.Step(`^the linter is analyzed$`, func() error { return nil })
+	ctx.Step(`^the model should declare the interface layer$`, func() error { return r.modelDeclaresLayer("interface") })
+	ctx.Step(`^the model should declare the container layer$`, func() error { return r.modelDeclaresLayer("container") })
+	ctx.Step(`^the model should declare the component layer$`, func() error { return r.modelDeclaresLayer("component") })
+	ctx.Step(`^the model should declare the framework layer$`, func() error { return r.modelDeclaresLayer("framework") })
+	ctx.Step(`^the model should declare the frame layer$`, func() error { return r.modelDeclaresLayer("frame") })
+	ctx.Step(`^the model should order layers interface greater than container greater than component greater than framework greater than frame$`, r.modelOrdersLayers)
+	ctx.Step(`^the linter should reference the architecture model$`, r.linterReferencesModel)
+	ctx.Step(`^the linter should enforce outward dependency rejection$`, r.linterEnforcesOutwardRejection)
+	ctx.Step(`^the linter should exit non-zero on drift$`, r.linterExitsNonZeroOnDrift)
+
+	// ---- RT-X01: Traceability matrix coverage ----
+	ctx.Step(`^the POOL requirements traceability matrix$`, r.thePoolTraceabilityMatrix)
+	ctx.Step(`^the matrix coverage is analyzed$`, func() error { return nil })
+	ctx.Step(`^the matrix should cover Tenet (T[1-8])$`, r.matrixCoversTenet)
+	ctx.Step(`^the matrix should cover failure mode (RT-[A-Z][0-9]+)$`, r.matrixCoversFailureMode)
 }

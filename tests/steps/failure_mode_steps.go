@@ -969,11 +969,18 @@ func (f *failureModeCtx) binaryExists(name string) bool {
 // with runtimeIntegrityCtx.
 
 func (f *failureModeCtx) loadStateMachine() error {
-	data, err := repoReadFile("common", "pool_state.h")
+	// Clean Architecture: the state-machine declaration is in pool_state.h
+	// and the transition/allowlist body is in the compiled Entity unit
+	// pool_state.c. Load both so assertions about the matrix still hold.
+	hdr, err := repoReadFile("common", "pool_state.h")
 	if err != nil {
 		return fmt.Errorf("pool_state.h not found: %w", err)
 	}
-	f.sourceCode = string(data)
+	body, err := repoReadFile("common", "pool_state.c")
+	if err != nil {
+		return fmt.Errorf("pool_state.c not found: %w", err)
+	}
+	f.sourceCode = string(hdr) + "\n" + string(body)
 	return nil
 }
 

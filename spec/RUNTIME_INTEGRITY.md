@@ -359,6 +359,43 @@ The attacker cannot:
   from observed bandwidth counters.
 - **Gap:** Both the counters and the computation can be overlaid.
 
+### 2.5 Architecture Drift
+
+**RT-X01: Architecture drift — silent inward-dependency bypass of the crypto suite**
+
+- **Component:** all POOL source (`common/`, `linux/`, `macos/`, `windows/`,
+  `bridge/`, `shim/`, `relay/`, `vault/`)
+- **Attack:** A future change introduces a dependency from an inner layer
+  (e.g. `component`) to an outer layer (e.g. `interface`), or skips a layer
+  without going through a declared Dependency-Inversion port. The classic
+  realization is a component or platform adapter that grows a direct call
+  into the userspace CLI surface or that re-implements a crypto primitive
+  instead of routing through `pool_crypto.c` — quietly creating a second
+  crypto path that bypasses the fixed cipher suite and the self-tests.
+- **Impact:** Violates the Crypto Suite Policy (no negotiation, fail-hard)
+  and Tenets T1/T2/T6 by opening a code path the continuous attestation,
+  behavioral spot-checks, and function-level checksums do not cover. Once
+  such a path exists, an attacker need only overlay the *original* path to
+  force traffic onto the unmonitored duplicate.
+- **Existing mitigation (partial):** The fixed cipher suite is documented in
+  `.github/copilot-instructions.md` and `spec/PROTOCOL.md`, and the BDD
+  suite asserts no negotiation. Nothing, however, mechanically prevents a
+  new commit from adding an inward dependency that quietly establishes a
+  parallel path.
+- **Mitigation:** A SAMM-style typed architecture model
+  (`docs/architecture/model.toml`) declares five layers —
+  `interface > container > component > framework > frame` — and a CI linter
+  (`scripts/check-architecture.sh`) rejects any outward or layer-skipping
+  `#include` that is not a declared Dependency-Inversion port. The linter
+  runs in the kernel-build CI image so no PR can merge a drift.
+- **Gap:** The linter guards `#include` structure, not dynamic dispatch
+  (function pointers set up at runtime). Runtime DI bypass remains covered
+  by T6 (control flow integrity) and T8 (redundant verification paths).
+
+> **Provenance:** RT-X01 and the typed architecture model are derived from
+> Chinese software-architecture research (jos_5749 SAMM typed-architecture
+> modelling) applied to POOL.
+
 ---
 
 ## 3. Design Tenets
@@ -634,6 +671,7 @@ This matrix maps each failure mode to the tenets that mitigate it.
 | RT-U03 Shim interception | | | | | | | | ✓ |
 | RT-U04 Vault path bypass | | ✓ | | | | ✓ | | ✓ |
 | RT-U05 Relay score manipulation | | | | ✓ | | | ✓ | ✓ |
+| RT-X01 Architecture drift | | | | | | ✓ | | ✓ |
 
 Every failure mode is covered by T8 (Assume Compromise). No failure mode
 should have fewer than two tenet mitigations.
@@ -674,6 +712,7 @@ Mitigations are prioritized by implementability and impact:
 | **P2** | T4 (session state consistency) | Medium | Medium | Requires protocol extension |
 | **P3** | T3 (TPM attestation hooks) | High | High | Platform-dependent, complex |
 | **P3** | T3 (enclave integration) | High | High | Hardware-dependent |
+| **P0** | RT-X01 (architecture drift linter) | Low | High | `scripts/check-architecture.sh` enforces `docs/architecture/model.toml` in CI |
 
 ---
 

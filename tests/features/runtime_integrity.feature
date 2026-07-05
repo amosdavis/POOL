@@ -188,6 +188,69 @@ Feature: POOL Runtime Integrity Failure Tenets
     Then generosity score computation should be serialized
     And the spec should document that relay counters and computation can be overlaid
 
+  # ---- Category 2.5: Architecture Drift (RT-X01) ----
+  # RT-X01: silent inward-dependency bypass of the crypto suite.
+  # Derived from Chinese software-architecture research (jos_5749 SAMM
+  # typed-architecture modelling). The mitigation is a typed architecture
+  # model (docs/architecture/model.toml) plus a CI linter
+  # (scripts/check-architecture.sh) that rejects outward or layer-skipping
+  # includes.
+  @runtime-integrity @architecture
+  Scenario: RT-X01 - Typed architecture model declares five layers
+    Given the POOL architecture model
+    When the layer declarations are analyzed
+    Then the model should declare the interface layer
+    And the model should declare the container layer
+    And the model should declare the component layer
+    And the model should declare the framework layer
+    And the model should declare the frame layer
+    And the model should order layers interface greater than container greater than component greater than framework greater than frame
+
+  @runtime-integrity @architecture
+  Scenario: RT-X01 - Architecture drift linter is present and executable
+    Given the POOL architecture drift linter
+    When the linter is analyzed
+    Then the linter should reference the architecture model
+    And the linter should enforce outward dependency rejection
+    And the linter should exit non-zero on drift
+
+  # Requirements traceability matrix (jos_5749 SAMM). Verifies that every
+  # tenet and every failure mode documented in spec/RUNTIME_INTEGRITY.md
+  # has a corresponding row in docs/architecture/traceability.md.
+  @runtime-integrity @architecture
+  Scenario: RT-X01 - Traceability matrix covers all tenets and failure modes
+    Given the POOL requirements traceability matrix
+    When the matrix coverage is analyzed
+    Then the matrix should cover Tenet T1
+    And the matrix should cover Tenet T2
+    And the matrix should cover Tenet T3
+    And the matrix should cover Tenet T4
+    And the matrix should cover Tenet T5
+    And the matrix should cover Tenet T6
+    And the matrix should cover Tenet T7
+    And the matrix should cover Tenet T8
+    And the matrix should cover failure mode RT-C01
+    And the matrix should cover failure mode RT-C02
+    And the matrix should cover failure mode RT-C03
+    And the matrix should cover failure mode RT-C04
+    And the matrix should cover failure mode RT-C05
+    And the matrix should cover failure mode RT-C06
+    And the matrix should cover failure mode RT-S01
+    And the matrix should cover failure mode RT-S02
+    And the matrix should cover failure mode RT-S03
+    And the matrix should cover failure mode RT-S04
+    And the matrix should cover failure mode RT-S05
+    And the matrix should cover failure mode RT-A01
+    And the matrix should cover failure mode RT-A02
+    And the matrix should cover failure mode RT-A03
+    And the matrix should cover failure mode RT-A04
+    And the matrix should cover failure mode RT-U01
+    And the matrix should cover failure mode RT-U02
+    And the matrix should cover failure mode RT-U03
+    And the matrix should cover failure mode RT-U04
+    And the matrix should cover failure mode RT-U05
+    And the matrix should cover failure mode RT-X01
+
   # Additional userspace hardening not tied to a specific RT-U failure mode.
   @runtime-integrity @userspace
   Scenario: Module shutdown must close sessions before workqueue flush

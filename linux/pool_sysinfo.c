@@ -13,25 +13,105 @@
 
 #include "pool_internal.h"
 
+/* ---- DTO snapshot getters (Clean Architecture boundary) ----
+ *
+ * Fill a value-copy of Entity state under the appropriate lock. The procfs
+ * show functions below consume these DTOs and never index into struct pool,
+ * struct pool_session, or pool.journal[] directly. */
+
+int pool_status_snapshot(struct pool_status_dto *out)
+{
+    int i, active = 0;
+
+    memset(out, 0, sizeof(*out));
+    out->version = POOL_VERSION;
+    out->listening = pool.listening;
+    out->listen_port = pool.listen_port;
+    out->max_sessions = POOL_MAX_SESSIONS;
+    out->journal_count = pool.journal_count;
+    out->node_pubkey8 = pool.node_pubkey;
+
+    /* Active-session count is read under sessions_lock for consistency. */
+    mutex_lock(&pool.sessions_lock);
+    for (i = 0; i < POOL_MAX_SESSIONS; i++)
+        if (pool.sessions[i].active)
+            active++;
+    mutex_unlock(&pool.sessions_lock);
+    out->active_sessions = active;
+    return 0;
+}
+
+int pool_session_snapshot(int idx, struct pool_session_dto *out)
+{
+    struct pool_session *s;
+
+    if (idx < 0 || idx >= POOL_MAX_SESSIONS)
+        return -EINVAL;
+    memset(out, 0, sizeof(*out));
+
+    mutex_lock(&pool.sessions_lock);
+    s = &pool.sessions[idx];
+    out->idx = idx;
+    out->active = s->active;
+    if (!s->active) {
+        mutex_unlock(&pool.sessions_lock);
+        return 0;
+    }
+    out->state = s->state;
+    out->peer_addr = s->peer_addr;
+    out->peer_port = s->peer_port;
+    out->bytes_sent = s->bytes_sent;
+    out->bytes_recv = s->bytes_recv;
+    out->packets_sent = s->packets_sent;
+    out->packets_since_rekey = s->crypto.packets_since_rekey;
+    out->rtt_ns = s->telemetry.rtt_ns;
+    out->jitter_ns = s->telemetry.jitter_ns;
+    out->loss_rate_ppm = s->telemetry.loss_rate_ppm;
+    out->throughput_bps = s->telemetry.throughput_bps;
+    out->mtu_current = s->telemetry.mtu_current;
+    out->uptime_ns = s->telemetry.uptime_ns;
+    mutex_unlock(&pool.sessions_lock);
+    return 0;
+}
+
+int pool_journal_snapshot(int idx, struct pool_journal_dto *out)
+{
+    if (idx < 0)
+        return -EINVAL;
+    memset(out, 0, sizeof(*out));
+
+    mutex_lock(&pool.journal_lock);
+    if (idx >= pool.journal_count) {
+        mutex_unlock(&pool.journal_lock);
+        return -ENOENT;
+    }
+    out->idx = idx;
+    out->timestamp = pool.journal[idx].timestamp;
+    out->change_type = pool.journal[idx].change_type;
+    out->config_ver_before = pool.journal[idx].config_ver_before;
+    out->config_ver_after = pool.journal[idx].config_ver_after;
+    mutex_unlock(&pool.journal_lock);
+    return 0;
+}
+
 /* ---- /proc/pool/status ---- */
 
 static int pool_proc_status_show(struct seq_file *m, void *v)
 {
-    int i, active = 0;
+    struct pool_status_dto st;
+    int i;
 
-    for (i = 0; i < POOL_MAX_SESSIONS; i++)
-        if (pool.sessions[i].active)
-            active++;
+    pool_status_snapshot(&st);
 
-    seq_printf(m, "POOL Protocol v%d\n", POOL_VERSION);
-    seq_printf(m, "Status: %s\n", pool.listening ? "listening" : "idle");
-    seq_printf(m, "Listen port: %d\n", pool.listen_port);
-    seq_printf(m, "Active sessions: %d / %d\n", active, POOL_MAX_SESSIONS);
+    seq_printf(m, "POOL Protocol v%d\n", st.version);
+    seq_printf(m, "Status: %s\n", st.listening ? "listening" : "idle");
+    seq_printf(m, "Listen port: %d\n", st.listen_port);
+    seq_printf(m, "Active sessions: %d / %d\n", st.active_sessions, st.max_sessions);
     seq_printf(m, "Node pubkey: ");
     for (i = 0; i < 8; i++)
-        seq_printf(m, "%02x", pool.node_pubkey[i]);
+        seq_printf(m, "%02x", st.node_pubkey8[i]);
     seq_printf(m, "...\n");
-    seq_printf(m, "Journal entries: %d\n", pool.journal_count);
+    seq_printf(m, "Journal entries: %d\n", st.journal_count);
     return 0;
 }
 
@@ -52,6 +132,7 @@ static const struct proc_ops pool_proc_status_ops = {
 static int pool_proc_sessions_show(struct seq_file *m, void *v)
 {
     int i;
+    struct pool_session_dto s;
     static const char *state_names[] = {
         "IDLE", "INIT_SENT", "CHALLENGED", "ESTABLISHED", "REKEYING", "CLOSING"
     };
@@ -60,20 +141,17 @@ static int pool_proc_sessions_show(struct seq_file *m, void *v)
                "IDX", "PEER", "PORT", "STATE", "SENT", "RECV",
                "PKTS_SENT", "REKEYS");
 
-    mutex_lock(&pool.sessions_lock);
     for (i = 0; i < POOL_MAX_SESSIONS; i++) {
-        struct pool_session *s = &pool.sessions[i];
-        if (!s->active)
+        if (pool_session_snapshot(i, &s) != 0 || !s.active)
             continue;
 
         seq_printf(m, "%-4d %pI6c     %-6d %-12s %-12llu %-12llu %-12llu %-8u\n",
-                   i, s->peer_addr, s->peer_port,
-                   (s->state < 6) ? state_names[s->state] : "UNKNOWN",
-                   s->bytes_sent, s->bytes_recv,
-                   s->packets_sent,
-                   s->crypto.packets_since_rekey);
+                   s.idx, s.peer_addr, s.peer_port,
+                   (s.state < 6) ? state_names[s.state] : "UNKNOWN",
+                   s.bytes_sent, s.bytes_recv,
+                   s.packets_sent,
+                   s.packets_since_rekey);
     }
-    mutex_unlock(&pool.sessions_lock);
     return 0;
 }
 
@@ -94,24 +172,26 @@ static const struct proc_ops pool_proc_sessions_ops = {
 static int pool_proc_telemetry_show(struct seq_file *m, void *v)
 {
     int i;
+    struct pool_session_dto s;
 
     seq_printf(m, "%-4s %-12s %-12s %-12s %-12s %-6s %-12s\n",
                "IDX", "RTT(us)", "JITTER(us)", "LOSS(ppm)",
                "THRU(Mbps)", "MTU", "UPTIME(s)");
 
     for (i = 0; i < POOL_MAX_SESSIONS; i++) {
-        struct pool_session *s = &pool.sessions[i];
-        if (!s->active || s->state != POOL_STATE_ESTABLISHED)
+        if (pool_session_snapshot(i, &s) != 0 || !s.active)
+            continue;
+        if (s.state != POOL_STATE_ESTABLISHED)
             continue;
 
         seq_printf(m, "%-4d %-12llu %-12llu %-12u %-12u %-6u %-12llu\n",
-                   i,
-                   s->telemetry.rtt_ns / 1000,
-                   s->telemetry.jitter_ns / 1000,
-                   s->telemetry.loss_rate_ppm,
-                   s->telemetry.throughput_bps / 1000000,
-                   s->telemetry.mtu_current,
-                   s->telemetry.uptime_ns / 1000000000ULL);
+                   s.idx,
+                   s.rtt_ns / 1000,
+                   s.jitter_ns / 1000,
+                   s.loss_rate_ppm,
+                   s.throughput_bps / 1000000,
+                   s.mtu_current,
+                   s.uptime_ns / 1000000000ULL);
     }
     return 0;
 }
@@ -133,6 +213,8 @@ static const struct proc_ops pool_proc_telemetry_ops = {
 static int pool_proc_journal_show(struct seq_file *m, void *v)
 {
     int i;
+    struct pool_status_dto st;
+    struct pool_journal_dto e;
     uint8_t head[32];
     static const char *change_names[] = {
         "NONE", "CONNECT", "DISCONNECT", "CONFIG", "REKEY", "ERROR", "DATA"
@@ -149,16 +231,16 @@ static int pool_proc_journal_show(struct seq_file *m, void *v)
     seq_printf(m, "%-4s %-20s %-12s %-6s %-6s\n",
                "IDX", "TIMESTAMP", "TYPE", "V_BEF", "V_AFT");
 
-    mutex_lock(&pool.journal_lock);
-    for (i = 0; i < pool.journal_count; i++) {
-        struct pool_journal_entry *e = &pool.journal[i];
-        const char *tname = (e->change_type < 7) ?
-                            change_names[e->change_type] : "UNKNOWN";
+    pool_status_snapshot(&st);
+    for (i = 0; i < st.journal_count; i++) {
+        const char *tname;
+        if (pool_journal_snapshot(i, &e) != 0)
+            break;
+        tname = (e.change_type < 7) ? change_names[e.change_type] : "UNKNOWN";
         seq_printf(m, "%-4d %-20llu %-12s %-6u %-6u\n",
-                   i, e->timestamp, tname,
-                   e->config_ver_before, e->config_ver_after);
+                   e.idx, e.timestamp, tname,
+                   e.config_ver_before, e.config_ver_after);
     }
-    mutex_unlock(&pool.journal_lock);
     return 0;
 }
 

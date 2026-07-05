@@ -1,0 +1,84 @@
+# POOL Typed Architecture Model (SAMM-style)
+#
+# Derived from Chinese software-architecture research (jos_5749 SAMM
+# typed-architecture modelling) applied to POOL. See
+# spec/RUNTIME_INTEGRITY.md §2.5 (RT-X01: Architecture Drift).
+#
+# Layer order (outermost -> innermost):
+#   interface > container > component > framework > frame
+#
+# A layer may depend only on the layer immediately inside it or, via
+# Dependency Inversion, on a port declared by an inner layer. A dependency
+# that skips a layer or points outward is ARCHITECTURE DRIFT (RT-X01) and
+# is rejected by scripts/check-architecture.sh in CI.
+#
+# Each entry maps a source directory to its layer and lists the layers it is
+# permitted to depend on.
+
+schema = "pool.architecture.v1"
+
+# Numeric rank: lower = outer. A directory may depend on directories whose
+# rank is >= its own (i.e. inward), never strictly outward.
+[layers]
+interface  = { rank = 0, description = "Wire protocol, public headers, userspace CLI surface" }
+container  = { rank = 1, description = "Process / module boundaries: kernel module, daemons, services" }
+component  = { rank = 2, description = "Functional components: crypto, session, journal, net, telemetry" }
+framework  = { rank = 3, description = "Platform adapters: Linux/macOS/Windows platform glue, bridge/shim/relay/vault" }
+frame      = { rank = 4, description = "Foundational primitives: state machine, integrity, platform abstraction, proto" }
+
+# Directory -> layer mapping. Paths are repo-relative.
+[mapping]
+"common/pool_proto.h"      = "interface"
+"common/pool_state.h"      = "frame"
+"common/pool_integrity.h"  = "frame"
+"common/pool_platform.h"   = "frame"
+"linux/pool.h"             = "interface"
+"linux/poolctl.c"          = "interface"
+"linux/poold.c"            = "container"
+"linux/pool_main.c"        = "container"
+"linux/pool_config.c"      = "component"
+"linux/pool_crypto.c"      = "component"
+"linux/pool_data.c"        = "component"
+"linux/pool_discover.c"    = "component"
+"linux/pool_journal.c"     = "component"
+"linux/pool_mtu.c"         = "component"
+"linux/pool_net.c"         = "component"
+"linux/pool_net_raw.c"     = "component"
+"linux/pool_pqc.c"         = "component"
+"linux/pool_session.c"     = "component"
+"linux/pool_sysinfo.c"     = "component"
+"linux/pool_telemetry.c"   = "component"
+"linux/pool_test.c"        = "component"
+"linux/pool_tpm.c"         = "component"
+"linux/pool_internal.h"    = "framework"
+"linux/Kbuild"             = "framework"
+"linux/Makefile"           = "framework"
+"macos"                    = "framework"
+"windows"                  = "framework"
+"bridge"                   = "framework"
+"shim"                     = "framework"
+"relay"                    = "framework"
+"vault"                    = "framework"
+
+# Permitted inward dependency edges. An edge "A -> B" means a file in layer A
+# may #include / call / link against a file in layer B. Outward edges are
+# forbidden. Edges that skip a layer are forbidden unless they target a port
+# declared under [ports] (Dependency Inversion).
+[edges]
+"interface->container"  = true   # CLI invokes the module/daemon boundary
+"container->component"  = true   # module init drives components
+"component->framework"  = true   # components use platform adapters
+"framework->frame"      = true   # adapters depend on frame ports
+
+# Dependency Inversion: inner layers expose ports that outer layers implement.
+# An adapter in [framework] may depend on a [frame] port listed here without
+# that counting as drift.
+[ports]
+"common/pool_platform.h"     = { provided_by = "framework", consumed_by = "frame" }
+# Clean Architecture ports: the crypto policy and state machine are Entity/
+# Use-Case rules expressed in the [frame]/[interface] layer; platform
+# adapters in [framework] depend on them via DI rather than re-implementing
+# the primitives (RT-X01: prevents a parallel crypto path).
+"common/pool_crypto_policy.h" = { provided_by = "framework", consumed_by = "frame" }
+"common/pool_state.h"         = { provided_by = "framework", consumed_by = "frame" }
+"common/pool_proto.h"         = { provided_by = "framework", consumed_by = "interface" }

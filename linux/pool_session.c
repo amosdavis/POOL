@@ -159,6 +159,15 @@ static int pool_rx_thread_fn(void *data)
 
         pkt_type = hdr.ver_type & 0x0F;
 
+        /* RT-S05 / Clean Architecture: validate the packet against the
+         * state-machine Entity before dispatching. An invalid packet for
+         * the current state is dropped without touching session state. */
+        if (!pool_state_valid_pkt(sess->state, pkt_type)) {
+            pr_warn_ratelimited("POOL: pkt type %u invalid in state %u\n",
+                                pkt_type, sess->state);
+            continue;
+        }
+
         switch (pkt_type) {
         case POOL_PKT_DATA: {
             uint16_t pkt_flags = be16_to_cpu(hdr.flags);
@@ -262,7 +271,7 @@ static int pool_rx_thread_fn(void *data)
         case POOL_PKT_CLOSE:
             pr_info("POOL: peer sent CLOSE\n");
             pool_journal_add(POOL_JOURNAL_DISCONNECT, 0, 0, "peer-close", 10);
-            sess->state = POOL_STATE_CLOSING;
+            sess->state = pool_state_transition(sess->state, POOL_PKT_CLOSE);
             break;
 
         case POOL_PKT_DISCOVER:
@@ -408,7 +417,7 @@ int pool_session_connect(const uint8_t peer_addr[16], uint8_t addr_family,
     /* Send INIT (plaintext, no encryption yet) */
     memcpy(init_pl.client_pubkey, sess->crypto.local_pubkey, POOL_KEY_SIZE);
     memcpy(init_pl.client_addr, &pool.node_addr, POOL_ADDR_SIZE);
-    sess->state = POOL_STATE_INIT_SENT;
+    sess->state = pool_state_transition(sess->state, POOL_PKT_INIT);
 
     ret = pool_net_send_packet(sess, POOL_PKT_INIT, 0, 0,
                                &init_pl, sizeof(init_pl));
@@ -436,7 +445,7 @@ int pool_session_connect(const uint8_t peer_addr[16], uint8_t addr_family,
 
     /* Save session ID from challenge */
     memcpy(sess->session_id, hdr.session_id, POOL_SESSION_ID_SIZE);
-    sess->state = POOL_STATE_CHALLENGED;
+    sess->state = pool_state_transition(sess->state, POOL_PKT_CHALLENGE);
 
     /* Perform ECDH key agreement */
     memcpy(sess->crypto.remote_pubkey, chal_pl.server_pubkey, POOL_KEY_SIZE);
@@ -525,7 +534,7 @@ int pool_session_connect(const uint8_t peer_addr[16], uint8_t addr_family,
     }
 
     /* Now we consider ourselves established so RESPONSE will be encrypted+HMAC'd */
-    sess->state = POOL_STATE_ESTABLISHED;
+    sess->state = pool_state_transition(sess->state, POOL_PKT_RESPONSE);
     sess->connect_time = ktime_get_ns();
     sess->telemetry.mtu_current = POOL_DEFAULT_MTU;
     /* T3: Extend PCR with session establishment (server side) */
@@ -668,7 +677,7 @@ int pool_session_accept(struct socket *client_sock)
                             sess->crypto.hmac_key, POOL_KEY_SIZE);
 
     /* Now mark as established so we can decrypt the RESPONSE */
-    sess->state = POOL_STATE_ESTABLISHED;
+    sess->state = pool_state_transition(sess->state, POOL_PKT_ACK);
     sess->connect_time = ktime_get_ns();
     sess->telemetry.mtu_current = POOL_DEFAULT_MTU;
     /* T3: Extend PCR with session establishment (client side) */

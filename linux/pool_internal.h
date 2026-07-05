@@ -21,6 +21,7 @@
 #include <crypto/aead.h>
 
 #include "pool.h"
+#include "../common/pool_state.h"  /* Entity: session state machine */
 
 /*
  * T1: locate the module's .text section across kernel API changes.
@@ -206,6 +207,61 @@ struct pool_state {
 };
 
 extern struct pool_state pool;
+
+/* ---- Interface-Adapter DTOs (Clean Architecture boundary) ----
+ *
+ * These snapshots are the only shape in which Entity state (sessions,
+ * journal, module status) may cross the boundary into the procfs
+ * Interface Adapter. The adapter in pool_sysinfo.c fills them under the
+ * appropriate lock, then formats them WITHOUT holding any Entity lock or
+ * indexing into struct pool / struct pool_session / pool.journal[].
+ *
+ * This closes part of RT-A01 (procfs falsification): the adapter can no
+ * longer mutate or race Entity state during a read, because it only ever
+ * holds a value copy.
+ */
+
+struct pool_status_dto {
+    int      version;
+    int      listening;
+    uint16_t listen_port;
+    int      active_sessions;
+    int      max_sessions;
+    int      journal_count;
+    const uint8_t *node_pubkey8;  /* first 8 bytes of node pubkey */
+};
+
+struct pool_session_dto {
+    int      idx;
+    int      active;
+    uint8_t  state;
+    const uint8_t *peer_addr;  /* 16 bytes */
+    uint16_t peer_port;
+    uint64_t bytes_sent;
+    uint64_t bytes_recv;
+    uint64_t packets_sent;
+    uint32_t packets_since_rekey;
+    /* telemetry */
+    uint64_t rtt_ns;
+    uint64_t jitter_ns;
+    uint32_t loss_rate_ppm;
+    uint32_t throughput_bps;
+    uint32_t mtu_current;
+    uint64_t uptime_ns;
+};
+
+struct pool_journal_dto {
+    int        idx;
+    uint64_t   timestamp;
+    uint16_t   change_type;
+    uint32_t   config_ver_before;
+    uint32_t   config_ver_after;
+};
+
+/* Snapshot getters — implemented in pool_sysinfo.c. */
+int pool_status_snapshot(struct pool_status_dto *out);
+int pool_session_snapshot(int idx, struct pool_session_dto *out);
+int pool_journal_snapshot(int idx, struct pool_journal_dto *out);
 
 /* ---- Function declarations ---- */
 

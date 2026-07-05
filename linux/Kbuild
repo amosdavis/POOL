@@ -1,6 +1,12 @@
 # Kbuild file for POOL (Protected Orchestrated Overlay Link) module
 obj-m := pool.o
-pool-objs := pool_main.o pool_crypto.o pool_net.o pool_net_raw.o pool_session.o pool_data.o pool_telemetry.o pool_sysinfo.o pool_journal.o pool_mtu.o pool_config.o pool_discover.o pool_pqc.o pool_tpm.o
+# common/pool_state.c is the compiled Entity-layer state machine (Clean
+# Architecture). Built from ../common via VPATH so the kernel links one
+# canonical implementation instead of each call site open-coding it.
+pool-y := pool_main.o pool_crypto.o pool_net.o pool_net_raw.o pool_session.o \
+          pool_data.o pool_telemetry.o pool_sysinfo.o pool_journal.o \
+          pool_mtu.o pool_config.o pool_discover.o pool_pqc.o pool_tpm.o \
+          ../common/pool_state.o
 
 # T6: Security hardening flags
 ccflags-y += -Wformat -Wformat-security
