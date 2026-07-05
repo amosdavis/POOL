@@ -1,0 +1,3087 @@
+<!DOCTYPE html>
+<html lang="en" class="Internet-Draft">
+<head>
+<meta charset="utf-8">
+<meta content="Common,Latin" name="scripts">
+<meta content="initial-scale=1.0" name="viewport">
+<title>Protected Orchestrated Overlay Link (POOL): The Only Place Where Cowboys Can Water Their Horses</title>
+<meta content="Drake Davis" name="author">
+<meta content="
+       This document describes the Protected Orchestrated Overlay Link
+      (POOL), an experimental secure transport protocol. POOL provides
+      mandatory mutual authentication, always-on authenticated encryption
+      with no plaintext mode, a stateless handshake resistant to resource
+      exhaustion attacks, cryptographically unpredictable sequence numbers,
+      self-describing 256-bit addresses, active path MTU discovery,
+      per-flow telemetry, atomic configuration changes with automatic
+      rollback, and an append-only hash-chained change journal. POOL
+      operates either as an overlay above TCP (over IPv4 or IPv6) or
+      directly over IP using experimental protocol number 253; the raw-IP
+      transport is specified for IPv4 only in this document. 
+    " name="description">
+<meta content="xml2rfc 3.34.0" name="generator">
+<meta content="overlay" name="keyword">
+<meta content="encryption" name="keyword">
+<meta content="mutual authentication" name="keyword">
+<meta content="stateless handshake" name="keyword">
+<meta content="draft-davis-pool-03" name="ietf.draft">
+<!-- Generator version information:
+  xml2rfc 3.34.0
+    Python 3.12.0
+    ConfigArgParse 1.7.1
+    google-i18n-address 3.1.1
+    intervaltree 3.2.1
+    Jinja2 3.1.6
+    lxml 6.0.2
+    natsort 8.4.0
+    platformdirs 3.11.0
+    pycountry 26.2.16
+    pypdf 6.11.0
+    PyYAML 6.0.3
+    requests 2.32.5
+    wcwidth 0.6.0
+-->
+<link href="draft-davis-pool-03.xml" rel="alternate" type="application/rfc+xml">
+<link href="#copyright" rel="license">
+<style type="text/css">/*
+
+  NOTE: Changes at the bottom of this file overrides some earlier settings.
+
+  Once the style has stabilized and has been adopted as an official RFC style,
+  this can be consolidated so that style settings occur only in one place, but
+  for now the contents of this file consists first of the initial CSS work as
+  provided to the RFC Formatter (xml2rfc) work, followed by itemized and
+  commented changes found necessary during the development of the v3
+  formatters.
+
+*/
+
+/* fonts */
+@import url('https://static.ietf.org/fonts/noto-sans/import.css'); /* Sans-serif */
+@import url('https://static.ietf.org/fonts/noto-serif/import.css'); /* Serif (print) */
+@import url('https://static.ietf.org/fonts/roboto-mono/import.css'); /* Monospace */
+
+:root {
+  --font-sans: 'Noto Sans', Arial, Helvetica, sans-serif;
+  --font-serif: 'Noto Serif', 'Times', 'Times New Roman', serif;
+  --font-mono: 'Roboto Mono', Courier, 'Courier New', monospace;
+}
+
+@viewport {
+  zoom: 1.0;
+}
+@-ms-viewport {
+  width: extend-to-zoom;
+  zoom: 1.0;
+}
+/* general and mobile first */
+html {
+}
+body {
+  max-width: 90%;
+  margin: 1.5em auto;
+  color: #222;
+  background-color: #fff;
+  font-size: 14px;
+  font-family: var(--font-sans);
+  line-height: 1.6;
+  scroll-behavior: smooth;
+  overflow-wrap: break-word;
+}
+.ears {
+  display: none;
+}
+
+/* headings */
+#title, h1, h2, h3, h4, h5, h6 {
+  margin: 1em 0 0.5em;
+  font-weight: bold;
+  line-height: 1.3;
+}
+#title {
+  clear: both;
+  border-bottom: 1px solid #ddd;
+  margin: 0 0 0.5em 0;
+  padding: 1em 0 0.5em;
+}
+.author {
+  padding-bottom: 4px;
+}
+h1 {
+  font-size: 26px;
+  margin: 1em 0;
+}
+h2 {
+  font-size: 22px;
+  margin-top: -20px;  /* provide offset for in-page anchors */
+  padding-top: 33px;
+}
+h3 {
+  font-size: 18px;
+  margin-top: -36px;  /* provide offset for in-page anchors */
+  padding-top: 42px;
+}
+h4 {
+  font-size: 16px;
+  margin-top: -36px;  /* provide offset for in-page anchors */
+  padding-top: 42px;
+}
+h5, h6 {
+  font-size: 14px;
+}
+#n-copyright-notice {
+  border-bottom: 1px solid #ddd;
+  padding-bottom: 1em;
+  margin-bottom: 1em;
+}
+/* general structure */
+p {
+  padding: 0;
+  margin: 0 0 1em 0;
+  text-align: left;
+}
+div, span {
+  position: relative;
+}
+div {
+  margin: 0;
+}
+.alignRight.art-text {
+  background-color: #f9f9f9;
+  border: 1px solid #eee;
+  border-radius: 3px;
+  padding: 1em 1em 0;
+  margin-bottom: 1.5em;
+}
+.alignRight.art-text pre {
+  padding: 0;
+}
+.alignRight {
+  margin: 1em 0;
+}
+.alignRight > *:first-child {
+  border: none;
+  margin: 0;
+  float: right;
+  clear: both;
+}
+.alignRight > *:nth-child(2) {
+  clear: both;
+  display: block;
+  border: none;
+}
+svg {
+  display: block;
+}
+@media print {
+  svg {
+    max-height: 850px;
+    max-width: 660px;
+  }
+}
+svg[font-family~="serif" i], svg [font-family~="serif" i] {
+  font-family: var(--font-serif);
+}
+svg[font-family~="sans-serif" i], svg [font-family~="sans-serif" i] {
+  font-family: var(--font-sans);
+}
+svg[font-family~="monospace" i], svg [font-family~="monospace" i] {
+  font-family: var(--font-mono);
+}
+.alignCenter.art-text {
+  background-color: #f9f9f9;
+  border: 1px solid #eee;
+  border-radius: 3px;
+  padding: 1em 1em 0;
+  margin-bottom: 1.5em;
+}
+.alignCenter.art-text pre {
+  padding: 0;
+}
+.alignCenter {
+  margin: 1em 0;
+}
+.alignCenter > *:first-child {
+  display: table;
+  border: none;
+  margin: 0 auto;
+}
+
+/* lists */
+ol, ul {
+  padding: 0;
+  margin: 0 0 1em 2em;
+}
+ol ol, ul ul, ol ul, ul ol {
+  margin-left: 1em;
+}
+li {
+  margin: 0 0 0.25em 0;
+}
+.ulCompact li {
+  margin: 0;
+}
+ul.empty, .ulEmpty {
+  list-style-type: none;
+}
+ul.empty li, .ulEmpty li {
+  margin-top: 0.5em;
+}
+ul.ulBare, li.ulBare {
+  margin-left: 0em !important;
+}
+ul.compact, .ulCompact,
+ol.compact, .olCompact {
+  line-height: 100%;
+  margin: 0 0 0 2em;
+}
+
+/* definition lists */
+dl {
+}
+dl > dt {
+  float: left;
+  margin-right: 1em;
+}
+/* 
+dl.nohang > dt {
+  float: none;
+}
+*/
+dl > dd {
+  margin-bottom: .8em;
+  min-height: 1.3em;
+}
+dl.compact > dd, .dlCompact > dd {
+  margin-bottom: 0em;
+}
+dl > dd > dl {
+  margin-top: 0.5em;
+  margin-bottom: 0em;
+}
+
+/* links */
+a {
+  text-decoration: none;
+}
+a[href] {
+  color: #22e; /* Arlen: WCAG 2019 */
+}
+a[href]:hover {
+  background-color: #f2f2f2;
+}
+figcaption a[href],
+a[href].selfRef {
+  color: #222;
+}
+/* XXX probably not this:
+a.selfRef:hover {
+  background-color: transparent;
+  cursor: default;
+} */
+
+/* Figures */
+tt, code, pre {
+  background-color: #f9f9f9;
+  font-family: var(--font-mono);
+}
+pre {
+  border: 1px solid #eee;
+  margin: 0;
+  padding: 1em;
+}
+img {
+  max-width: 100%;
+}
+figure {
+  margin: 0;
+}
+figure blockquote {
+  margin: 0.8em 0.4em 0.4em;
+}
+figcaption {
+  font-style: italic;
+  margin: 0 0 1em 0;
+}
+@media screen {
+  pre {
+    overflow-x: auto;
+    max-width: 100%;
+    max-width: calc(100% - 22px);
+  }
+}
+
+/* aside, blockquote */
+aside, blockquote {
+  margin-left: 0;
+  padding: 1.2em 2em;
+}
+blockquote {
+  background-color: #f9f9f9;
+  color: #111; /* Arlen: WCAG 2019 */
+  border: 1px solid #ddd;
+  border-radius: 3px;
+  margin: 1em 0;
+}
+blockquote > *:last-child {
+  margin-bottom: 0;
+}
+cite {
+  display: block;
+  text-align: right;
+  font-style: italic;
+}
+.xref {
+  overflow-wrap: normal;
+}
+
+/* tables */
+table {
+  width: 100%;
+  margin: 0 0 1em;
+  border-collapse: collapse;
+  border: 1px solid #eee;
+}
+th, td {
+  text-align: left;
+  vertical-align: top;
+  padding: 0.5em 0.75em;
+}
+th {
+  text-align: left;
+  background-color: #e9e9e9;
+}
+tr:nth-child(2n+1) > td {
+  background-color: #f5f5f5;
+}
+table caption {
+  font-style: italic;
+  margin: 0;
+  padding: 0;
+  text-align: left;
+}
+table p {
+  /* XXX to avoid bottom margin on table row signifiers. If paragraphs should
+     be allowed within tables more generally, it would be far better to select on a class. */
+  margin: 0;
+}
+
+/* pilcrow */
+a.pilcrow {
+  color: #666; /* Arlen: AHDJ 2019 */
+  text-decoration: none;
+  visibility: hidden;
+  user-select: none;
+  -ms-user-select: none;
+  -o-user-select:none;
+  -moz-user-select: none;
+  -khtml-user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+@media screen {
+  aside:hover > a.pilcrow,
+  p:hover > a.pilcrow,
+  blockquote:hover > a.pilcrow,
+  div:hover > a.pilcrow,
+  li:hover > a.pilcrow,
+  pre:hover > a.pilcrow {
+    visibility: visible;
+  }
+  a.pilcrow:hover {
+    background-color: transparent;
+  }
+}
+
+/* misc */
+hr {
+  border: 0;
+  border-top: 1px solid #eee;
+}
+.bcp14 {
+  font-variant: small-caps;
+}
+
+.role {
+  font-variant: all-small-caps;
+}
+
+/* info block */
+#identifiers {
+  margin: 0;
+  font-size: 0.9em;
+}
+#identifiers dt {
+  width: 3em;
+  clear: left;
+}
+#identifiers dd {
+  float: left;
+  margin-bottom: 0;
+}
+/* Fix PDF info block run off issue */
+@media print {
+  #identifiers dd {
+    max-width: 100%;
+  }
+}
+#identifiers .authors .author {
+  display: inline-block;
+  margin-right: 1.5em;
+}
+#identifiers .authors .org {
+  font-style: italic;
+}
+
+/* The prepared/rendered info at the very bottom of the page */
+.docInfo {
+  color: #666; /* Arlen: WCAG 2019 */
+  font-size: 0.9em;
+  font-style: italic;
+  margin-top: 2em;
+}
+.docInfo .prepared {
+  float: left;
+}
+.docInfo .prepared {
+  float: right;
+}
+
+/* table of contents */
+#toc  {
+  padding: 0.75em 0 2em 0;
+  margin-bottom: 1em;
+}
+nav.toc ul {
+  margin: 0 0.5em 0 0;
+  padding: 0;
+  list-style: none;
+}
+nav.toc li {
+  line-height: 1.3em;
+  margin: 0.75em 0;
+  padding-left: 1.2em;
+  text-indent: -1.2em;
+}
+/* references */
+.references dt {
+  text-align: right;
+  font-weight: bold;
+  min-width: 7em;
+}
+.references dd {
+  margin-left: 8em;
+  overflow: auto;
+}
+
+.refInstance {
+  margin-bottom: 1.25em;
+}
+
+.refSubseries {
+  margin-bottom: 1.25em;
+}
+
+.references .ascii {
+  margin-bottom: 0.25em;
+}
+
+/* index */
+.index ul {
+  margin: 0 0 0 1em;
+  padding: 0;
+  list-style: none;
+}
+.index ul ul {
+  margin: 0;
+}
+.index li {
+  margin: 0;
+  text-indent: -2em;
+  padding-left: 2em;
+  padding-bottom: 5px;
+}
+.indexIndex {
+  margin: 0.5em 0 1em;
+}
+.index a {
+  font-weight: 700;
+}
+/* make the index two-column on all but the smallest screens */
+@media (min-width: 600px) {
+  .index ul {
+    -moz-column-count: 2;
+    -moz-column-gap: 20px;
+  }
+  .index ul ul {
+    -moz-column-count: 1;
+    -moz-column-gap: 0;
+  }
+}
+
+/* authors */
+address.vcard {
+  font-style: normal;
+  margin: 1em 0;
+}
+
+address.vcard .nameRole {
+  font-weight: 700;
+  margin-left: 0;
+}
+address.vcard .label {
+  font-family: var(--font-sans);
+  margin: 0.5em 0;
+}
+address.vcard .type {
+  display: none;
+}
+.alternative-contact {
+  margin: 1.5em 0 1em;
+}
+hr.addr {
+  border-top: 1px dashed;
+  margin: 0;
+  color: #ddd;
+  max-width: calc(100% - 16px);
+}
+
+/* temporary notes */
+.rfcEditorRemove::before {
+  position: absolute;
+  top: 0.2em;
+  right: 0.2em;
+  padding: 0.2em;
+  content: "The RFC Editor will remove this note";
+  color: #9e2a00; /* Arlen: WCAG 2019 */
+  background-color: #ffd; /* Arlen: WCAG 2019 */
+}
+.rfcEditorRemove {
+  position: relative;
+  padding-top: 1.8em;
+  background-color: #ffd; /* Arlen: WCAG 2019 */
+  border-radius: 3px;
+}
+.cref {
+  background-color: #ffd; /* Arlen: WCAG 2019 */
+  padding: 2px 4px;
+}
+.crefSource {
+  font-style: italic;
+}
+/* alternative layout for smaller screens */
+@media screen and (max-width: 1023px) {
+  body {
+    padding-top: 2em;
+  }
+  #title {
+    padding: 1em 0;
+  }
+  h1 {
+    font-size: 24px;
+  }
+  h2 {
+    font-size: 20px;
+    margin-top: -18px;  /* provide offset for in-page anchors */
+    padding-top: 38px;
+  }
+  #identifiers dd {
+    max-width: 60%;
+  }
+  #toc {
+    position: fixed;
+    z-index: 2;
+    top: 0;
+    right: 0;
+    padding: 0;
+    margin: 0;
+    background-color: inherit;
+    border-bottom: 1px solid #ccc;
+  }
+  #toc h2 {
+    margin: -1px 0 0 0;
+    padding: 4px 0 4px 6px;
+    padding-right: 1em;
+    min-width: 190px;
+    font-size: 1.1em;
+    text-align: right;
+    background-color: #444;
+    color: white;
+    cursor: pointer;
+  }
+  #toc h2::before { /* css hamburger */
+    float: right;
+    position: relative;
+    width: 1em;
+    height: 1px;
+    left: -164px;
+    margin: 6px 0 0 0;
+    background: white none repeat scroll 0 0;
+    box-shadow: 0 4px 0 0 white, 0 8px 0 0 white;
+    content: "";
+  }
+  #toc nav {
+    display: none;
+    padding: 0.5em 1em 1em;
+    overflow: auto;
+    height: calc(100vh - 48px);
+    border-left: 1px solid #ddd;
+  }
+}
+
+/* alternative layout for wide screens */
+@media screen and (min-width: 1024px) {
+  body {
+    max-width: 724px;
+    margin: 42px auto;
+    padding-left: 1.5em;
+    padding-right: 29em;
+  }
+  #toc {
+    position: fixed;
+    top: 42px;
+    right: 42px;
+    width: 25%;
+    margin: 0;
+    padding: 0 1em;
+    z-index: 1;
+  }
+  #toc h2 {
+    border-top: none;
+    border-bottom: 1px solid #ddd;
+    font-size: 1em;
+    font-weight: normal;
+    margin: 0;
+    padding: 0.25em 1em 1em 0;
+  }
+  #toc nav {
+    display: block;
+    height: calc(90vh - 84px);
+    bottom: 0;
+    padding: 0.5em 0 0;
+    overflow: auto;
+  }
+  img { /* future proofing */
+    max-width: 100%;
+    height: auto;
+  }
+}
+
+/* pagination */
+@media print {
+  body {
+    width: 100%;
+  }
+  p {
+    orphans: 3;
+    widows: 3;
+  }
+  #n-copyright-notice {
+    border-bottom: none;
+  }
+  #toc, #n-introduction {
+    page-break-before: always;
+  }
+  #toc {
+    border-top: none;
+    padding-top: 0;
+  }
+  figure, pre {
+    page-break-inside: avoid;
+  }
+  figure {
+    overflow: scroll;
+  }
+  .breakable pre {
+    break-inside: auto;
+  }
+  h1, h2, h3, h4, h5, h6 {
+    page-break-after: avoid;
+  }
+  h2+*, h3+*, h4+*, h5+*, h6+* {
+    page-break-before: avoid;
+  }
+  pre {
+    white-space: pre-wrap;
+    word-wrap: break-word;
+    font-size: 10pt;
+  }
+  table {
+    border: 1px solid #ddd;
+  }
+  td {
+    border-top: 1px solid #ddd;
+  }
+}
+
+/* This is commented out here, as the string-set: doesn't
+   pass W3C validation currently */
+/*
+.ears thead .left {
+  string-set: ears-top-left content();
+}
+
+.ears thead .center {
+  string-set: ears-top-center content();
+}
+
+.ears thead .right {
+  string-set: ears-top-right content();
+}
+
+.ears tfoot .left {
+  string-set: ears-bottom-left content();
+}
+
+.ears tfoot .center {
+  string-set: ears-bottom-center content();
+}
+
+.ears tfoot .right {
+  string-set: ears-bottom-right content();
+}
+*/
+
+@page :first {
+  padding-top: 0;
+  @top-left {
+    content: normal;
+    border: none;
+  }
+  @top-center {
+    content: normal;
+    border: none;
+  }
+  @top-right {
+    content: normal;
+    border: none;
+  }
+}
+
+@page {
+  size: A4;
+  margin-bottom: 45mm;
+  padding-top: 20px;
+  /* The following is commented out here, but set appropriately by in code, as
+     the content depends on the document */
+  /*
+  @top-left {
+    content: 'Internet-Draft';
+    vertical-align: bottom;
+    border-bottom: solid 1px #ccc;
+  }
+  @top-left {
+    content: string(ears-top-left);
+    vertical-align: bottom;
+    border-bottom: solid 1px #ccc;
+  }
+  @top-center {
+    content: string(ears-top-center);
+    vertical-align: bottom;
+    border-bottom: solid 1px #ccc;
+  }
+  @top-right {
+    content: string(ears-top-right);
+    vertical-align: bottom;
+    border-bottom: solid 1px #ccc;
+  }
+  @bottom-left {
+    content: string(ears-bottom-left);
+    vertical-align: top;
+    border-top: solid 1px #ccc;
+  }
+  @bottom-center {
+    content: string(ears-bottom-center);
+    vertical-align: top;
+    border-top: solid 1px #ccc;
+  }
+  @bottom-right {
+      content: '[Page ' counter(page) ']';
+      vertical-align: top;
+      border-top: solid 1px #ccc;
+  }
+  */
+
+}
+
+/* Changes introduced to fix issues found during implementation */
+/* Make sure links are clickable even if overlapped by following H* */
+a {
+  z-index: 2;
+}
+/* Separate body from document info even without intervening H1 */
+section {
+  clear: both;
+}
+
+
+/* Top align author divs, to avoid names without organization dropping level with org names */
+.author {
+  vertical-align: top;
+}
+
+/* Leave room in document info to show Internet-Draft on one line */
+#identifiers dt {
+  width: 8em;
+}
+
+/* Don't waste quite as much whitespace between label and value in doc info */
+#identifiers dd {
+  margin-left: 1em;
+}
+
+/* Give floating toc a background color (needed when it's a div inside section */
+#toc {
+  background-color: white;
+}
+
+/* Make the collapsed ToC header render white on gray also when it's a link */
+@media screen and (max-width: 1023px) {
+  #toc h2 a,
+  #toc h2 a:link,
+  #toc h2 a:focus,
+  #toc h2 a:hover,
+  #toc a.toplink,
+  #toc a.toplink:hover {
+    color: white;
+    background-color: #444;
+    text-decoration: none;
+  }
+}
+
+/* Give the bottom of the ToC some whitespace */
+@media screen and (min-width: 1024px) {
+  #toc {
+    padding: 0 0 1em 1em;
+  }
+}
+
+/* Style section numbers with more space between number and title */
+.section-number {
+  padding-right: 0.5em;
+}
+
+/* prevent monospace from becoming overly large */
+tt, code, pre {
+  font-size: 95%;
+}
+
+/* Fix the height/width aspect for ascii art*/
+.sourcecode pre,
+.art-text pre {
+  line-height: 1.12;
+}
+
+
+/* Add styling for a link in the ToC that points to the top of the document */
+a.toplink {
+  float: right;
+  margin-right: 0.5em;
+}
+
+/* Fix the dl styling to match the RFC 7992 attributes */
+dl > dt,
+dl.dlParallel > dt {
+  float: left;
+  margin-right: 1em;
+}
+dl.dlNewline > dt {
+  float: none;
+}
+
+/* Provide styling for table cell text alignment */
+table td.text-left,
+table th.text-left {
+  text-align: left;
+}
+table td.text-center,
+table th.text-center {
+  text-align: center;
+}
+table td.text-right,
+table th.text-right {
+  text-align: right;
+}
+
+/* Make the alternative author contact information look less like just another
+   author, and group it closer with the primary author contact information */
+.alternative-contact {
+  margin: 0.5em 0 0.25em 0;
+}
+address .non-ascii {
+  margin: 0 0 0 2em;
+}
+
+/* With it being possible to set tables with alignment
+  left, center, and right, { width: 100%; } does not make sense */
+table {
+  width: auto;
+}
+
+/* Avoid reference text that sits in a block with very wide left margin,
+   because of a long floating dt label.*/
+.references dd {
+  overflow: visible;
+}
+
+/* Control caption placement */
+caption {
+  caption-side: bottom;
+}
+
+/* Limit the width of the author address vcard, so names in right-to-left
+   script don't end up on the other side of the page. */
+
+address.vcard {
+  max-width: 30em;
+  margin-right: auto;
+}
+
+/* For address alignment dependent on LTR or RTL scripts */
+address div.left {
+  text-align: left;
+}
+address div.right {
+  text-align: right;
+}
+
+/* Provide table alignment support.  We can't use the alignX classes above
+   since they do unwanted things with caption and other styling. */
+table.right {
+ margin-left: auto;
+ margin-right: 0;
+}
+table.center {
+ margin-left: auto;
+ margin-right: auto;
+}
+table.left {
+ margin-left: 0;
+ margin-right: auto;
+}
+
+/* Give the table caption label the same styling as the figcaption */
+caption a[href] {
+  color: #222;
+}
+
+@media print {
+  .toplink {
+    display: none;
+  }
+
+  /* avoid overwriting the top border line with the ToC header */
+  #toc {
+    padding-top: 1px;
+  }
+
+  /* Avoid page breaks inside dl and author address entries */
+  .vcard {
+    page-break-inside: avoid;
+  }
+
+}
+/* Tweak the bcp14 keyword presentation */
+.bcp14 {
+  font-variant: small-caps;
+  font-weight: bold;
+  font-size: 0.9em;
+}
+/* Tweak the invisible space above H* in order not to overlay links in text above */
+ h2 {
+  margin-top: -18px;  /* provide offset for in-page anchors */
+  padding-top: 31px;
+ }
+ h3 {
+  margin-top: -18px;  /* provide offset for in-page anchors */
+  padding-top: 24px;
+ }
+ h4 {
+  margin-top: -18px;  /* provide offset for in-page anchors */
+  padding-top: 24px;
+ }
+/* Float artwork pilcrow to the right */
+@media screen {
+  .artwork a.pilcrow {
+    display: block;
+    line-height: 0.7;
+    margin-top: 0.15em;
+  }
+}
+/* Make pilcrows on dd visible */
+@media screen {
+  dd:hover > a.pilcrow {
+    visibility: visible;
+  }
+}
+/* Make the placement of figcaption match that of a table's caption
+   by removing the figure's added bottom margin */
+.alignLeft.art-text,
+.alignCenter.art-text,
+.alignRight.art-text {
+   margin-bottom: 0;
+}
+.alignLeft,
+.alignCenter,
+.alignRight {
+  margin: 1em 0 0 0;
+}
+/* In print, the pilcrow won't show on hover, so prevent it from taking up space,
+   possibly even requiring a new line */
+@media print {
+  a.pilcrow {
+    display: none;
+  }
+}
+/* Styling for the external metadata */
+div#external-metadata {
+  background-color: #eee;
+  padding: 0.5em;
+  margin-bottom: 0.5em;
+  display: none;
+}
+div#internal-metadata {
+  padding: 0.5em;                       /* to match the external-metadata padding */
+}
+/* Styling for title RFC Number */
+h1#rfcnum {
+  clear: both;
+  margin: 0 0 -1em;
+  padding: 1em 0 0 0;
+}
+/* Make .olPercent look the same as <ol><li> */
+dl.olPercent > dd {
+  margin-bottom: 0.25em;
+  min-height: initial;
+}
+/* Give aside some styling to set it apart */
+aside {
+  border-left: 1px solid #ddd;
+  margin: 1em 0 1em 2em;
+  padding: 0.2em 2em;
+}
+aside > dl,
+aside > ol,
+aside > ul,
+aside > table,
+aside > p {
+  margin-bottom: 0.5em;
+}
+/* Additional page break settings */
+@media print {
+  figcaption, table caption {
+    page-break-before: avoid;
+  }
+}
+/* Font size adjustments for print */
+@media print {
+  body  { font-size: 10pt;      line-height: normal; max-width: 96%; }
+  h1    { font-size: 1.72em;    padding-top: 1.5em; } /* 1*1.2*1.2*1.2 */
+  h2    { font-size: 1.44em;    padding-top: 1.5em; } /* 1*1.2*1.2 */
+  h3    { font-size: 1.2em;     padding-top: 1.5em; } /* 1*1.2 */
+  h4    { font-size: 1em;       padding-top: 1.5em; }
+  h5, h6 { font-size: 1em;      margin: initial; padding: 0.5em 0 0.3em; }
+}
+/* Sourcecode margin in print, when there's no pilcrow */
+@media print {
+  .artwork,
+  .artwork > pre,
+  .sourcecode {
+    margin-bottom: 1em;
+  }
+}
+/* Avoid narrow tables forcing too narrow table captions, which may render badly */
+table {
+  min-width: 20em;
+}
+/* ol type a */
+ol.type-a { list-style-type: lower-alpha; }
+ol.type-A { list-style-type: upper-alpha; }
+ol.type-i { list-style-type: lower-roman; }
+ol.type-I { list-style-type: upper-roman; }
+/* Apply the print table and row borders in general, on request from the RPC,
+and increase the contrast between border and odd row background slightly */
+table {
+  border: 1px solid #ddd;
+}
+td {
+  border-top: 1px solid #ddd;
+}
+tr {
+  break-inside: avoid;
+}
+tr:nth-child(2n+1) > td {
+  background-color: #f8f8f8;
+}
+/* Use style rules to govern display of the TOC. */
+@media screen and (max-width: 1023px) {
+  #toc nav { display: none; }
+  #toc.active nav { display: block; }
+}
+/* Add support for keepWithNext */
+.keepWithNext {
+  break-after: avoid-page;
+  break-after: avoid-page;
+}
+/* Add support for keepWithPrevious */
+.keepWithPrevious {
+  break-before: avoid-page;
+}
+/* Change the approach to avoiding breaks inside artwork etc. */
+figure, pre, table, .artwork, .sourcecode  {
+  break-before: auto;
+  break-after: auto;
+}
+/* Avoid breaks between <dt> and <dd> */
+dl {
+  break-before: auto;
+  break-inside: auto;
+}
+dt {
+  break-before: auto;
+  break-after: avoid-page;
+}
+dd {
+  break-before: avoid-page;
+  break-after: auto;
+  orphans: 3;
+  widows: 3
+}
+span.break, dd.break {
+  margin-bottom: 0;
+  min-height: 0;
+  break-before: auto;
+  break-inside: auto;
+  break-after: auto;
+}
+/* Undo break-before ToC */
+@media print {
+  #toc {
+    break-before: auto;
+  }
+}
+/* Text in compact lists should not get extra bottom margin space,
+   since that would makes the list not compact */
+ul.compact p, .ulCompact p,
+ol.compact p, .olCompact p {
+ margin: 0;
+}
+/* But the list as a whole needs the extra space at the end */
+section ul.compact,
+section .ulCompact,
+section ol.compact,
+section .olCompact {
+  margin-bottom: 1em;                    /* same as p not within ul.compact etc. */
+}
+/* The tt and code background above interferes with for instance table cell
+   backgrounds.  Changed to something a bit more selective. */
+tt, code {
+  background-color: transparent;
+}
+p tt, p code, li tt, li code, dt tt, dt code {
+  background-color: #f8f8f8;
+}
+/* Tweak the pre margin -- 0px doesn't come out well */
+pre {
+   margin-top: 0.5px;
+}
+/* Tweak the compact list text */
+ul.compact, .ulCompact,
+ol.compact, .olCompact,
+dl.compact, .dlCompact {
+  line-height: normal;
+}
+/* Don't add top margin for nested lists */
+li > ul, li > ol, li > dl,
+dd > ul, dd > ol, dd > dl,
+dl > dd > dl {
+  margin-top: initial;
+}
+/* Elements that should not be rendered on the same line as a <dt> */
+/* This should match the element list in writer.text.TextWriter.render_dl() */
+dd > div.artwork:first-child,
+dd > aside:first-child,
+dd > blockquote:first-child,
+dd > figure:first-child,
+dd > ol:first-child,
+dd > div.sourcecode:first-child,
+dd > table:first-child,
+dd > ul:first-child {
+  clear: left;
+}
+/* fix for weird browser behaviour when <dd/> is empty */
+dt+dd:empty::before{
+  content: "\00a0";
+}
+/* Make paragraph spacing inside <li> smaller than in body text, to fit better within the list */
+li > p {
+  margin-bottom: 0.5em
+}
+/* Don't let p margin spill out from inside list items */
+li > p:last-of-type:only-child {
+  margin-bottom: 0;
+}
+</style>
+<link href="rfc-local.css" rel="stylesheet" type="text/css">
+<script type="application/javascript">async function addMetadata(){try{const e=document.styleSheets[0].cssRules;for(let t=0;t<e.length;t++)if(/#identifiers/.exec(e[t].selectorText)){const a=e[t].cssText.replace("#identifiers","#external-updates");document.styleSheets[0].insertRule(a,document.styleSheets[0].cssRules.length)}}catch(e){console.log(e)}const e=document.getElementById("external-metadata");if(e)try{var t,a="",o=function(e){const t=document.getElementsByTagName("meta");for(let a=0;a<t.length;a++)if(t[a].getAttribute("name")===e)return t[a].getAttribute("content");return""}("rfc.number");if(o){t="https://www.rfc-editor.org/rfc/rfc"+o+".json";try{const e=await fetch(t);a=await e.json()}catch(e){t=document.URL.indexOf("html")>=0?document.URL.replace(/html$/,"json"):document.URL+".json";const o=await fetch(t);a=await o.json()}}if(!a)return;e.style.display="block";const s="",d="https://datatracker.ietf.org/doc",n="https://datatracker.ietf.org/ipr/search",c="https://www.rfc-editor.org/info",l=a.doc_id.toLowerCase(),i=a.doc_id.slice(0,3).toLowerCase(),f=a.doc_id.slice(3).replace(/^0+/,""),u={status:"Status",obsoletes:"Obsoletes",obsoleted_by:"Obsoleted By",updates:"Updates",updated_by:"Updated By",see_also:"See Also",errata_url:"Errata"};let h="<dl style='overflow:hidden' id='external-updates'>";["status","obsoletes","obsoleted_by","updates","updated_by","see_also","errata_url"].forEach(e=>{if("status"==e){a[e]=a[e].toLowerCase();var t=a[e].split(" "),o=t.length,w="",p=1;for(let e=0;e<o;e++)p<o?w=w+r(t[e])+" ":w+=r(t[e]),p++;a[e]=w}else if("obsoletes"==e||"obsoleted_by"==e||"updates"==e||"updated_by"==e){var g,m="",b=1;g=a[e].length;for(let t=0;t<g;t++)a[e][t]&&(a[e][t]=String(a[e][t]).toLowerCase(),m=b<g?m+"<a href='"+s+"/rfc/".concat(a[e][t])+"'>"+a[e][t].slice(3)+"</a>, ":m+"<a href='"+s+"/rfc/".concat(a[e][t])+"'>"+a[e][t].slice(3)+"</a>",b++);a[e]=m}else if("see_also"==e){var y,L="",C=1;y=a[e].length;for(let t=0;t<y;t++)if(a[e][t]){a[e][t]=String(a[e][t]);var _=a[e][t].slice(0,3),v=a[e][t].slice(3).replace(/^0+/,"");L=C<y?"RFC"!=_?L+"<a href='"+s+"/info/"+_.toLowerCase().concat(v.toLowerCase())+"'>"+_+" "+v+"</a>, ":L+"<a href='"+s+"/info/"+_.toLowerCase().concat(v.toLowerCase())+"'>"+v+"</a>, ":"RFC"!=_?L+"<a href='"+s+"/info/"+_.toLowerCase().concat(v.toLowerCase())+"'>"+_+" "+v+"</a>":L+"<a href='"+s+"/info/"+_.toLowerCase().concat(v.toLowerCase())+"'>"+v+"</a>",C++}a[e]=L}else if("errata_url"==e){var R="";R=a[e]?R+"<a href='"+a[e]+"'>Errata exist</a> | <a href='"+d+"/"+l+"'>Datatracker</a>| <a href='"+n+"/?"+i+"="+f+"&submit="+i+"'>IPR</a> | <a href='"+c+"/"+l+"'>Info page</a>":"<a href='"+d+"/"+l+"'>Datatracker</a> | <a href='"+n+"/?"+i+"="+f+"&submit="+i+"'>IPR</a> | <a href='"+c+"/"+l+"'>Info page</a>",a[e]=R}""!=a[e]?"Errata"==u[e]?h+=`<dt>More info:</dt><dd>${a[e]}</dd>`:h+=`<dt>${u[e]}:</dt><dd>${a[e]}</dd>`:"Errata"==u[e]&&(h+=`<dt>More info:</dt><dd>${a[e]}</dd>`)}),h+="</dl>",e.innerHTML=h}catch(e){console.log(e)}else console.log("Could not locate metadata <div> element");function r(e){return e.charAt(0).toUpperCase()+e.slice(1)}}window.removeEventListener("load",addMetadata),window.addEventListener("load",addMetadata);</script>
+</head>
+<body class="xml2rfc">
+<table class="ears">
+<thead><tr>
+<td class="left">Internet-Draft</td>
+<td class="center">POOL</td>
+<td class="right">July 2026</td>
+</tr></thead>
+<tfoot><tr>
+<td class="left">Davis</td>
+<td class="center">Expires 5 January 2027</td>
+<td class="right">[Page]</td>
+</tr></tfoot>
+</table>
+<div id="external-metadata" class="document-information"></div>
+<div id="internal-metadata" class="document-information">
+<dl id="identifiers">
+<dt class="label-workgroup">Workgroup:</dt>
+<dd class="workgroup">Network Working Group</dd>
+<dt class="label-internet-draft">Internet-Draft:</dt>
+<dd class="internet-draft">draft-davis-pool-03</dd>
+<dt class="label-published">Published:</dt>
+<dd class="published">
+<time datetime="2026-07-04" class="published">4 July 2026</time>
+    </dd>
+<dt class="label-intended-status">Intended Status:</dt>
+<dd class="intended-status">Experimental</dd>
+<dt class="label-expires">Expires:</dt>
+<dd class="expires"><time datetime="2027-01-05">5 January 2027</time></dd>
+<dt class="label-authors">Author:</dt>
+<dd class="authors">
+<div class="author">
+      <div class="author-name">D. Davis</div>
+</div>
+</dd>
+</dl>
+</div>
+<h1 id="title">Protected Orchestrated Overlay Link (POOL): The Only Place Where Cowboys Can Water Their Horses</h1>
+<section id="section-abstract">
+      <h2 id="abstract"><a href="#abstract" class="selfRef">Abstract</a></h2>
+<p id="section-abstract-1">This document describes the Protected Orchestrated Overlay Link
+      (POOL), an experimental secure transport protocol. POOL provides
+      mandatory mutual authentication, always-on authenticated encryption
+      with no plaintext mode, a stateless handshake resistant to resource
+      exhaustion attacks, cryptographically unpredictable sequence numbers,
+      self-describing 256-bit addresses, active path MTU discovery,
+      per-flow telemetry, atomic configuration changes with automatic
+      rollback, and an append-only hash-chained change journal. POOL
+      operates either as an overlay above TCP (over IPv4 or IPv6) or
+      directly over IP using experimental protocol number 253; the raw-IP
+      transport is specified for IPv4 only in this document.<a href="#section-abstract-1" class="pilcrow">¶</a></p>
+</section>
+<section class="note rfcEditorRemove" id="section-note.1">
+      <h2 id="name-about-this-document">
+<a href="#name-about-this-document" class="section-name selfRef">About This Document</a>
+      </h2>
+<p id="section-note.1-1">This note is to be removed before publishing as an RFC.<a href="#section-note.1-1" class="pilcrow">¶</a></p>
+<p id="section-note.1-2">Source for this draft and an implementation are maintained at
+      <span><a href="https://github.com/amosdavis/POOL">https://github.com/amosdavis/POOL</a></span>.<a href="#section-note.1-2" class="pilcrow">¶</a></p>
+</section>
+<div id="status-of-memo">
+<section id="section-boilerplate.1">
+        <h2 id="name-status-of-this-memo">
+<a href="#name-status-of-this-memo" class="section-name selfRef">Status of This Memo</a>
+        </h2>
+<p id="section-boilerplate.1-1">
+        This Internet-Draft is submitted in full conformance with the
+        provisions of BCP 78 and BCP 79.<a href="#section-boilerplate.1-1" class="pilcrow">¶</a></p>
+<p id="section-boilerplate.1-2">
+        Internet-Drafts are working documents of the Internet Engineering Task
+        Force (IETF). Note that other groups may also distribute working
+        documents as Internet-Drafts. The list of current Internet-Drafts is
+        at <span><a href="https://datatracker.ietf.org/drafts/current/">https://datatracker.ietf.org/drafts/current/</a></span>.<a href="#section-boilerplate.1-2" class="pilcrow">¶</a></p>
+<p id="section-boilerplate.1-3">
+        Internet-Drafts are draft documents valid for a maximum of six months
+        and may be updated, replaced, or obsoleted by other documents at any
+        time. It is inappropriate to use Internet-Drafts as reference
+        material or to cite them other than as "work in progress."<a href="#section-boilerplate.1-3" class="pilcrow">¶</a></p>
+<p id="section-boilerplate.1-4">
+        This Internet-Draft will expire on 5 January 2027.<a href="#section-boilerplate.1-4" class="pilcrow">¶</a></p>
+</section>
+</div>
+<div id="copyright">
+<section id="section-boilerplate.2">
+        <h2 id="name-copyright-notice">
+<a href="#name-copyright-notice" class="section-name selfRef">Copyright Notice</a>
+        </h2>
+<p id="section-boilerplate.2-1">
+            Copyright (c) 2026 IETF Trust and the persons identified as the
+            document authors. All rights reserved.<a href="#section-boilerplate.2-1" class="pilcrow">¶</a></p>
+<p id="section-boilerplate.2-2">
+            This document is subject to BCP 78 and the IETF Trust's Legal
+            Provisions Relating to IETF Documents
+            (<span><a href="https://trustee.ietf.org/license-info">https://trustee.ietf.org/license-info</a></span>) in effect on the date of
+            publication of this document. Please review these documents
+            carefully, as they describe your rights and restrictions with
+            respect to this document. Code Components extracted from this
+            document must include Revised BSD License text as described in
+            Section 4.e of the Trust Legal Provisions and are provided without
+            warranty as described in the Revised BSD License.<a href="#section-boilerplate.2-2" class="pilcrow">¶</a></p>
+</section>
+</div>
+<div id="toc">
+<section id="section-toc.1">
+        <a href="#" onclick="scroll(0,0)" class="toplink">▲</a><h2 id="name-table-of-contents">
+<a href="#name-table-of-contents" class="section-name selfRef">Table of Contents</a>
+        </h2>
+<nav class="toc"><ul class="compact toc ulBare ulEmpty">
+<li class="compact toc ulBare ulEmpty" id="section-toc.1-1.1">
+            <p id="section-toc.1-1.1.1" class="keepWithNext"><a href="#section-1" class="auto internal xref">1</a>.  <a href="#name-introduction" class="internal xref">Introduction</a></p>
+<ul class="compact toc ulBare ulEmpty">
+<li class="compact toc ulBare ulEmpty" id="section-toc.1-1.1.2.1">
+                <p id="section-toc.1-1.1.2.1.1" class="keepWithNext"><a href="#section-1.1" class="auto internal xref">1.1</a>.  <a href="#name-design-method-failure-modes" class="internal xref">Design Method: Failure Modes as Binding Tenets</a></p>
+</li>
+              <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.1.2.2">
+                <p id="section-toc.1-1.1.2.2.1" class="keepWithNext"><a href="#section-1.2" class="auto internal xref">1.2</a>.  <a href="#name-failure-modes-of-deployed-t" class="internal xref">Failure Modes of Deployed Transport and POOL's Responses</a></p>
+</li>
+            </ul>
+</li>
+          <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.2">
+            <p id="section-toc.1-1.2.1"><a href="#section-2" class="auto internal xref">2</a>.  <a href="#name-conventions-and-terminology" class="internal xref">Conventions and Terminology</a></p>
+</li>
+          <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.3">
+            <p id="section-toc.1-1.3.1"><a href="#section-3" class="auto internal xref">3</a>.  <a href="#name-packet-format" class="internal xref">Packet Format</a></p>
+<ul class="compact toc ulBare ulEmpty">
+<li class="compact toc ulBare ulEmpty" id="section-toc.1-1.3.2.1">
+                <p id="section-toc.1-1.3.2.1.1"><a href="#section-3.1" class="auto internal xref">3.1</a>.  <a href="#name-packet-types" class="internal xref">Packet Types</a></p>
+</li>
+              <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.3.2.2">
+                <p id="section-toc.1-1.3.2.2.1"><a href="#section-3.2" class="auto internal xref">3.2</a>.  <a href="#name-flags" class="internal xref">Flags</a></p>
+</li>
+            </ul>
+</li>
+          <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.4">
+            <p id="section-toc.1-1.4.1"><a href="#section-4" class="auto internal xref">4</a>.  <a href="#name-connection-establishment-st" class="internal xref">Connection Establishment (Stateless Handshake)</a></p>
+</li>
+          <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.5">
+            <p id="section-toc.1-1.5.1"><a href="#section-5" class="auto internal xref">5</a>.  <a href="#name-cryptography" class="internal xref">Cryptography</a></p>
+<ul class="compact toc ulBare ulEmpty">
+<li class="compact toc ulBare ulEmpty" id="section-toc.1-1.5.2.1">
+                <p id="section-toc.1-1.5.2.1.1"><a href="#section-5.1" class="auto internal xref">5.1</a>.  <a href="#name-key-exchange" class="internal xref">Key Exchange</a></p>
+</li>
+              <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.5.2.2">
+                <p id="section-toc.1-1.5.2.2.1"><a href="#section-5.2" class="auto internal xref">5.2</a>.  <a href="#name-symmetric-encryption" class="internal xref">Symmetric Encryption</a></p>
+</li>
+              <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.5.2.3">
+                <p id="section-toc.1-1.5.2.3.1"><a href="#section-5.3" class="auto internal xref">5.3</a>.  <a href="#name-packet-authentication" class="internal xref">Packet Authentication</a></p>
+</li>
+              <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.5.2.4">
+                <p id="section-toc.1-1.5.2.4.1"><a href="#section-5.4" class="auto internal xref">5.4</a>.  <a href="#name-key-rotation" class="internal xref">Key Rotation</a></p>
+</li>
+              <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.5.2.5">
+                <p id="section-toc.1-1.5.2.5.1"><a href="#section-5.5" class="auto internal xref">5.5</a>.  <a href="#name-sequence-numbers" class="internal xref">Sequence Numbers</a></p>
+</li>
+            </ul>
+</li>
+          <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.6">
+            <p id="section-toc.1-1.6.1"><a href="#section-6" class="auto internal xref">6</a>.  <a href="#name-addressing" class="internal xref">Addressing</a></p>
+</li>
+          <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.7">
+            <p id="section-toc.1-1.7.1"><a href="#section-7" class="auto internal xref">7</a>.  <a href="#name-mtu-discovery-and-fragmenta" class="internal xref">MTU Discovery and Fragmentation</a></p>
+</li>
+          <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.8">
+            <p id="section-toc.1-1.8.1"><a href="#section-8" class="auto internal xref">8</a>.  <a href="#name-built-in-telemetry" class="internal xref">Built-in Telemetry</a></p>
+</li>
+          <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.9">
+            <p id="section-toc.1-1.9.1"><a href="#section-9" class="auto internal xref">9</a>.  <a href="#name-atomic-configuration-and-ro" class="internal xref">Atomic Configuration and Rollback</a></p>
+</li>
+          <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.10">
+            <p id="section-toc.1-1.10.1"><a href="#section-10" class="auto internal xref">10</a>. <a href="#name-change-journal" class="internal xref">Change Journal</a></p>
+</li>
+          <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.11">
+            <p id="section-toc.1-1.11.1"><a href="#section-11" class="auto internal xref">11</a>. <a href="#name-error-handling" class="internal xref">Error Handling</a></p>
+</li>
+          <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.12">
+            <p id="section-toc.1-1.12.1"><a href="#section-12" class="auto internal xref">12</a>. <a href="#name-transports-and-ip-version-s" class="internal xref">Transports and IP Version Support</a></p>
+</li>
+          <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.13">
+            <p id="section-toc.1-1.13.1"><a href="#section-13" class="auto internal xref">13</a>. <a href="#name-deployment-and-incremental-" class="internal xref">Deployment and Incremental Migration from TCP/IP</a></p>
+<ul class="compact toc ulBare ulEmpty">
+<li class="compact toc ulBare ulEmpty" id="section-toc.1-1.13.2.1">
+                <p id="section-toc.1-1.13.2.1.1"><a href="#section-13.1" class="auto internal xref">13.1</a>.  <a href="#name-phase-1-edge-bridging-no-en" class="internal xref">Phase 1: Edge Bridging (No Endpoint Changes)</a></p>
+</li>
+              <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.13.2.2">
+                <p id="section-toc.1-1.13.2.2.1"><a href="#section-13.2" class="auto internal xref">13.2</a>.  <a href="#name-phase-2-socket-interpositio" class="internal xref">Phase 2: Socket Interposition (No Recompilation)</a></p>
+</li>
+              <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.13.2.3">
+                <p id="section-toc.1-1.13.2.3.1"><a href="#section-13.3" class="auto internal xref">13.3</a>.  <a href="#name-phase-3-native-pool-applica" class="internal xref">Phase 3: Native POOL Applications</a></p>
+</li>
+              <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.13.2.4">
+                <p id="section-toc.1-1.13.2.4.1"><a href="#section-13.4" class="auto internal xref">13.4</a>.  <a href="#name-adoption-order-and-ip-versi" class="internal xref">Adoption Order and IP Version Coexistence</a></p>
+</li>
+            </ul>
+</li>
+          <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.14">
+            <p id="section-toc.1-1.14.1"><a href="#section-14" class="auto internal xref">14</a>. <a href="#name-adoption-failure-modes-of-p" class="internal xref">Adoption Failure Modes of Prior Transport Proposals</a></p>
+</li>
+          <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.15">
+            <p id="section-toc.1-1.15.1"><a href="#section-15" class="auto internal xref">15</a>. <a href="#name-normative-hardening-require" class="internal xref">Normative Hardening Requirements</a></p>
+<ul class="compact toc ulBare ulEmpty">
+<li class="compact toc ulBare ulEmpty" id="section-toc.1-1.15.2.1">
+                <p id="section-toc.1-1.15.2.1.1"><a href="#section-15.1" class="auto internal xref">15.1</a>.  <a href="#name-nonce-construction-p01" class="internal xref">Nonce Construction (P01)</a></p>
+</li>
+              <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.15.2.2">
+                <p id="section-toc.1-1.15.2.2.1"><a href="#section-15.2" class="auto internal xref">15.2</a>.  <a href="#name-challenge-secret-rotation-p" class="internal xref">Challenge Secret Rotation (P02)</a></p>
+</li>
+              <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.15.2.3">
+                <p id="section-toc.1-1.15.2.3.1"><a href="#section-15.3" class="auto internal xref">15.3</a>.  <a href="#name-hmac-verification-timing-p0" class="internal xref">HMAC Verification Timing (P03)</a></p>
+</li>
+              <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.15.2.4">
+                <p id="section-toc.1-1.15.2.4.1"><a href="#section-15.4" class="auto internal xref">15.4</a>.  <a href="#name-fragment-resource-limits-p0" class="internal xref">Fragment Resource Limits (P04)</a></p>
+</li>
+              <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.15.2.5">
+                <p id="section-toc.1-1.15.2.5.1"><a href="#section-15.5" class="auto internal xref">15.5</a>.  <a href="#name-mtu-probe-rate-limiting-p05" class="internal xref">MTU Probe Rate Limiting (P05)</a></p>
+</li>
+              <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.15.2.6">
+                <p id="section-toc.1-1.15.2.6.1"><a href="#section-15.6" class="auto internal xref">15.6</a>.  <a href="#name-rekey-tie-breaking-p06" class="internal xref">Rekey Tie-Breaking (P06)</a></p>
+</li>
+              <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.15.2.7">
+                <p id="section-toc.1-1.15.2.7.1"><a href="#section-15.7" class="auto internal xref">15.7</a>.  <a href="#name-configuration-rollback-sema" class="internal xref">Configuration Rollback Semantics (P07)</a></p>
+</li>
+              <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.15.2.8">
+                <p id="section-toc.1-1.15.2.8.1"><a href="#section-15.8" class="auto internal xref">15.8</a>.  <a href="#name-init-replay-protection-and-" class="internal xref">INIT Replay Protection and Minimum Puzzle Difficulty (P10, P11)</a></p>
+</li>
+              <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.15.2.9">
+                <p id="section-toc.1-1.15.2.9.1"><a href="#section-15.9" class="auto internal xref">15.9</a>.  <a href="#name-version-downgrade-preventio" class="internal xref">Version Downgrade Prevention (P13)</a></p>
+</li>
+              <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.15.2.10">
+                <p id="section-toc.1-1.15.2.10.1"><a href="#section-15.10" class="auto internal xref">15.10</a>. <a href="#name-compression-oracle-mitigati" class="internal xref">Compression Oracle Mitigation (P08)</a></p>
+</li>
+              <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.15.2.11">
+                <p id="section-toc.1-1.15.2.11.1"><a href="#section-15.11" class="auto internal xref">15.11</a>. <a href="#name-address-checksum-collision-" class="internal xref">Address Checksum Collision Bound (P09)</a></p>
+</li>
+              <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.15.2.12">
+                <p id="section-toc.1-1.15.2.12.1"><a href="#section-15.12" class="auto internal xref">15.12</a>. <a href="#name-anti-replay-window-n02" class="internal xref">Anti-Replay Window (N02)</a></p>
+</li>
+            </ul>
+</li>
+          <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.16">
+            <p id="section-toc.1-1.16.1"><a href="#section-16" class="auto internal xref">16</a>. <a href="#name-iana-considerations" class="internal xref">IANA Considerations</a></p>
+</li>
+          <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.17">
+            <p id="section-toc.1-1.17.1"><a href="#section-17" class="auto internal xref">17</a>. <a href="#name-security-considerations" class="internal xref">Security Considerations</a></p>
+<ul class="compact toc ulBare ulEmpty">
+<li class="compact toc ulBare ulEmpty" id="section-toc.1-1.17.2.1">
+                <p id="section-toc.1-1.17.2.1.1"><a href="#section-17.1" class="auto internal xref">17.1</a>.  <a href="#name-design-goals-met-by-constru" class="internal xref">Design Goals Met by Construction</a></p>
+</li>
+              <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.17.2.2">
+                <p id="section-toc.1-1.17.2.2.1"><a href="#section-17.2" class="auto internal xref">17.2</a>.  <a href="#name-residual-risks" class="internal xref">Residual Risks</a></p>
+</li>
+              <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.17.2.3">
+                <p id="section-toc.1-1.17.2.3.1"><a href="#section-17.3" class="auto internal xref">17.3</a>.  <a href="#name-runtime-integrity-failure-m" class="internal xref">Runtime Integrity Failure Modes</a></p>
+</li>
+              <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.17.2.4">
+                <p id="section-toc.1-1.17.2.4.1"><a href="#section-17.4" class="auto internal xref">17.4</a>.  <a href="#name-cryptographic-agility" class="internal xref">Cryptographic Agility</a></p>
+</li>
+            </ul>
+</li>
+          <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.18">
+            <p id="section-toc.1-1.18.1"><a href="#section-18" class="auto internal xref">18</a>. <a href="#name-references" class="internal xref">References</a></p>
+<ul class="compact toc ulBare ulEmpty">
+<li class="compact toc ulBare ulEmpty" id="section-toc.1-1.18.2.1">
+                <p id="section-toc.1-1.18.2.1.1"><a href="#section-18.1" class="auto internal xref">18.1</a>.  <a href="#name-normative-references" class="internal xref">Normative References</a></p>
+</li>
+              <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.18.2.2">
+                <p id="section-toc.1-1.18.2.2.1"><a href="#section-18.2" class="auto internal xref">18.2</a>.  <a href="#name-informative-references" class="internal xref">Informative References</a></p>
+</li>
+            </ul>
+</li>
+          <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.19">
+            <p id="section-toc.1-1.19.1"><a href="#appendix-A" class="auto internal xref"></a><a href="#name-glossary" class="internal xref">Glossary</a></p>
+</li>
+          <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.20">
+            <p id="section-toc.1-1.20.1"><a href="#appendix-B" class="auto internal xref"></a><a href="#name-acknowledgments" class="internal xref">Acknowledgments</a></p>
+</li>
+          <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.21">
+            <p id="section-toc.1-1.21.1"><a href="#appendix-C" class="auto internal xref"></a><a href="#name-authors-address" class="internal xref">Author's Address</a></p>
+</li>
+        </ul>
+</nav>
+</section>
+</div>
+<div id="intro">
+<section id="section-1">
+      <h2 id="name-introduction">
+<a href="#section-1" class="section-number selfRef">1. </a><a href="#name-introduction" class="section-name selfRef">Introduction</a>
+      </h2>
+<p id="section-1-1">TCP/IP was designed for a cooperative network and acquired its
+      security, observability, and operational-safety mechanisms as
+      afterthoughts. The consequences are well documented: trust-by-default
+      transport, spoofable sources, resource-exhausting handshakes,
+      predictable sequence numbers, unauthenticated control packets,
+      plaintext defaults, silent path MTU failures, and configuration
+      changes with no protocol-level audit trail or rollback.<a href="#section-1-1" class="pilcrow">¶</a></p>
+<p id="section-1-2">POOL (Protected Orchestrated Overlay Link) is an experimental
+      transport protocol that makes the opposite defaults mandatory:<a href="#section-1-2" class="pilcrow">¶</a></p>
+<ul class="normal">
+<li class="normal" id="section-1-3.1">Mutual authentication on every connection; there is no
+        unauthenticated mode.<a href="#section-1-3.1" class="pilcrow">¶</a>
+</li>
+        <li class="normal" id="section-1-3.2">Authenticated encryption on every data packet; there is no
+        plaintext mode.<a href="#section-1-3.2" class="pilcrow">¶</a>
+</li>
+        <li class="normal" id="section-1-3.3">A stateless challenge-response handshake in which the server
+        commits no resources until the client has proven reachability and
+        expended computation.<a href="#section-1-3.3" class="pilcrow">¶</a>
+</li>
+        <li class="normal" id="section-1-3.4">Sequence numbers that are unpredictable to off-path and on-path
+        observers.<a href="#section-1-3.4" class="pilcrow">¶</a>
+</li>
+        <li class="normal" id="section-1-3.5">Self-describing 256-bit addresses bound to node identity
+        keys.<a href="#section-1-3.5" class="pilcrow">¶</a>
+</li>
+        <li class="normal" id="section-1-3.6">Active, authenticated path MTU discovery.<a href="#section-1-3.6" class="pilcrow">¶</a>
+</li>
+        <li class="normal" id="section-1-3.7">Telemetry (RTT, jitter, loss, throughput) embedded in the
+        protocol itself.<a href="#section-1-3.7" class="pilcrow">¶</a>
+</li>
+        <li class="normal" id="section-1-3.8">Versioned, atomically applied configuration with
+        deadline-based automatic rollback.<a href="#section-1-3.8" class="pilcrow">¶</a>
+</li>
+        <li class="normal" id="section-1-3.9">An append-only, hash-chained journal of protocol state
+        transitions.<a href="#section-1-3.9" class="pilcrow">¶</a>
+</li>
+      </ul>
+<p id="section-1-4">This document specifies the POOL version 1 wire protocol and the
+      normative hardening requirements labeled P01 through P13 and N02.
+      It is published as an Experimental document to solicit review of the
+      design and operational experience from independent
+      implementations.<a href="#section-1-4" class="pilcrow">¶</a></p>
+<div id="method">
+<section id="section-1.1">
+        <h3 id="name-design-method-failure-modes">
+<a href="#section-1.1" class="section-number selfRef">1.1. </a><a href="#name-design-method-failure-modes" class="section-name selfRef">Design Method: Failure Modes as Binding Tenets</a>
+        </h3>
+<p id="section-1.1-1">POOL was designed by inversion: before any mechanism was
+        specified, the ways the system could fail were cataloged, and
+        that catalog was adopted as a set of binding design tenets. No
+        protocol mechanism is accepted if it creates a new path to a
+        documented failure mode. Four failure catalogs govern this
+        document:<a href="#section-1.1-1" class="pilcrow">¶</a></p>
+<ol start="1" type="1" class="normal type-1" id="section-1.1-2">
+          <li id="section-1.1-2.1">Failure modes of deployed Internet transport (TCP/IP),
+          addressed by the core protocol design
+          (<a href="#tcp-failures" class="auto internal xref">Section 1.2</a>).<a href="#section-1.1-2.1" class="pilcrow">¶</a>
+</li>
+          <li id="section-1.1-2.2">Protocol-level failure modes of POOL itself (P01-P13,
+          N02), addressed by the normative requirements in
+          <a href="#hardening" class="auto internal xref">Section 15</a>.<a href="#section-1.1-2.2" class="pilcrow">¶</a>
+</li>
+          <li id="section-1.1-2.3">Adoption failure modes — the documented reasons previous
+          transport-replacement efforts stalled or died — addressed by
+          the migration design in <a href="#migration" class="auto internal xref">Section 13</a> and
+          <a href="#stalled" class="auto internal xref">Section 14</a>.<a href="#section-1.1-2.3" class="pilcrow">¶</a>
+</li>
+          <li id="section-1.1-2.4">Runtime-integrity failure modes, in which correctly
+          specified code is modified after it is loaded, addressed in
+          <a href="#security" class="auto internal xref">Section 17</a>.<a href="#section-1.1-2.4" class="pilcrow">¶</a>
+</li>
+        </ol>
+</section>
+</div>
+<div id="tcp-failures">
+<section id="section-1.2">
+        <h3 id="name-failure-modes-of-deployed-t">
+<a href="#section-1.2" class="section-number selfRef">1.2. </a><a href="#name-failure-modes-of-deployed-t" class="section-name selfRef">Failure Modes of Deployed Transport and POOL's Responses</a>
+        </h3>
+<span id="name-tcp-ip-failure-categories-a"></span><div id="tcp-fail-table">
+<table class="center" id="table-1">
+          <caption>
+<a href="#table-1" class="selfRef">Table 1</a>:
+<a href="#name-tcp-ip-failure-categories-a" class="selfRef">TCP/IP Failure Categories and POOL Mechanisms</a>
+          </caption>
+<thead>
+            <tr>
+              <th class="text-left" rowspan="1" colspan="1">Failure Category</th>
+              <th class="text-left" rowspan="1" colspan="1">TCP/IP Problem</th>
+              <th class="text-left" rowspan="1" colspan="1">POOL Mechanism</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">No built-in security</td>
+              <td class="text-left" rowspan="1" colspan="1">Trust by default</td>
+              <td class="text-left" rowspan="1" colspan="1">Mandatory mutual authentication and encryption</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">IP spoofing</td>
+              <td class="text-left" rowspan="1" colspan="1">Unverified source</td>
+              <td class="text-left" rowspan="1" colspan="1">Challenge-response proves reachability</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">SYN flood</td>
+              <td class="text-left" rowspan="1" colspan="1">Stateful handshake</td>
+              <td class="text-left" rowspan="1" colspan="1">Stateless challenge; zero pre-allocation</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">Sequence prediction</td>
+              <td class="text-left" rowspan="1" colspan="1">Predictable ISN</td>
+              <td class="text-left" rowspan="1" colspan="1">CSPRNG-derived sequence numbers</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">RST injection</td>
+              <td class="text-left" rowspan="1" colspan="1">Unauthenticated control</td>
+              <td class="text-left" rowspan="1" colspan="1">Every packet HMAC-authenticated</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">No encryption</td>
+              <td class="text-left" rowspan="1" colspan="1">Plaintext default</td>
+              <td class="text-left" rowspan="1" colspan="1">ChaCha20-Poly1305, always on</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">Man-in-the-middle</td>
+              <td class="text-left" rowspan="1" colspan="1">No channel binding</td>
+              <td class="text-left" rowspan="1" colspan="1">Ephemeral ECDH plus per-packet HMAC</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">Header manipulation</td>
+              <td class="text-left" rowspan="1" colspan="1">No header authentication</td>
+              <td class="text-left" rowspan="1" colspan="1">HMAC-SHA256 covers the entire packet</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">Address exhaustion</td>
+              <td class="text-left" rowspan="1" colspan="1">32-bit IPv4</td>
+              <td class="text-left" rowspan="1" colspan="1">256-bit self-describing addresses</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">Address conflicts</td>
+              <td class="text-left" rowspan="1" colspan="1">DHCP/static clashes</td>
+              <td class="text-left" rowspan="1" colspan="1">Cryptographically derived unique node IDs</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">MTU silent drops</td>
+              <td class="text-left" rowspan="1" colspan="1">PMTUD failures</td>
+              <td class="text-left" rowspan="1" colspan="1">Active authenticated probing; mandatory fragmentation</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">No monitoring</td>
+              <td class="text-left" rowspan="1" colspan="1">External tools only</td>
+              <td class="text-left" rowspan="1" colspan="1">Built-in per-flow telemetry</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">Configuration drift</td>
+              <td class="text-left" rowspan="1" colspan="1">No versioning</td>
+              <td class="text-left" rowspan="1" colspan="1">Atomic versioned configuration with rollback</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">No audit trail</td>
+              <td class="text-left" rowspan="1" colspan="1">External logging</td>
+              <td class="text-left" rowspan="1" colspan="1">Built-in hash-chained change journal</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">Unsaved configuration</td>
+              <td class="text-left" rowspan="1" colspan="1">Volatile state</td>
+              <td class="text-left" rowspan="1" colspan="1">Persistent versioned configuration</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">Vendor lock-in</td>
+              <td class="text-left" rowspan="1" colspan="1">Proprietary behavior</td>
+              <td class="text-left" rowspan="1" colspan="1">Single open canonical specification</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">Route origin forgery</td>
+              <td class="text-left" rowspan="1" colspan="1">No route authentication</td>
+              <td class="text-left" rowspan="1" colspan="1">Addresses cryptographically bound to node identity</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">Name-service dependency</td>
+              <td class="text-left" rowspan="1" colspan="1">Separate DNS service</td>
+              <td class="text-left" rowspan="1" colspan="1">Embedded peer discovery</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">Cascading failure</td>
+              <td class="text-left" rowspan="1" colspan="1">No backpressure</td>
+              <td class="text-left" rowspan="1" colspan="1">OVERLOAD signal and built-in flow control</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">Change-window risk</td>
+              <td class="text-left" rowspan="1" colspan="1">No automatic rollback</td>
+              <td class="text-left" rowspan="1" colspan="1">Deadline-based automatic rollback</td>
+            </tr>
+          </tbody>
+        </table>
+</div>
+</section>
+</div>
+</section>
+</div>
+<div id="conventions">
+<section id="section-2">
+      <h2 id="name-conventions-and-terminology">
+<a href="#section-2" class="section-number selfRef">2. </a><a href="#name-conventions-and-terminology" class="section-name selfRef">Conventions and Terminology</a>
+      </h2>
+<p id="section-2-1">The key words "<span class="bcp14">MUST</span>", "<span class="bcp14">MUST NOT</span>",
+      "<span class="bcp14">REQUIRED</span>", "<span class="bcp14">SHALL</span>",
+      "<span class="bcp14">SHALL NOT</span>", "<span class="bcp14">SHOULD</span>",
+      "<span class="bcp14">SHOULD NOT</span>", "<span class="bcp14">RECOMMENDED</span>",
+      "<span class="bcp14">NOT RECOMMENDED</span>", "<span class="bcp14">MAY</span>", and
+      "<span class="bcp14">OPTIONAL</span>" in this document are to be interpreted as
+      described in BCP 14 <span>[<a href="#RFC2119" class="cite xref">RFC2119</a>]</span> <span>[<a href="#RFC8174" class="cite xref">RFC8174</a>]</span>
+      when, and only when, they appear in all capitals, as shown here.<a href="#section-2-1" class="pilcrow">¶</a></p>
+<span class="break"></span><dl class="dlParallel" id="section-2-2">
+        <dt id="section-2-2.1">Session:</dt>
+        <dd style="margin-left: 1.5em" id="section-2-2.2">A mutually authenticated, encrypted association between two
+        POOL nodes, identified by a 128-bit Session ID.<a href="#section-2-2.2" class="pilcrow">¶</a>
+</dd>
+        <dd class="break"></dd>
+<dt id="section-2-2.3">Channel:</dt>
+        <dd style="margin-left: 1.5em" id="section-2-2.4">One of 256 multiplexed logical streams within a session.<a href="#section-2-2.4" class="pilcrow">¶</a>
+</dd>
+        <dd class="break"></dd>
+<dt id="section-2-2.5">Node identity key:</dt>
+        <dd style="margin-left: 1.5em" id="section-2-2.6">A long-lived X25519 key pair from which a node's address Node
+        ID is derived.<a href="#section-2-2.6" class="pilcrow">¶</a>
+</dd>
+        <dd class="break"></dd>
+<dt id="section-2-2.7">Ephemeral key:</dt>
+        <dd style="margin-left: 1.5em" id="section-2-2.8">A per-session X25519 key pair used for key agreement and
+        discarded when the session ends.<a href="#section-2-2.8" class="pilcrow">¶</a>
+</dd>
+      <dd class="break"></dd>
+</dl>
+</section>
+</div>
+<div id="packet">
+<section id="section-3">
+      <h2 id="name-packet-format">
+<a href="#section-3" class="section-number selfRef">3. </a><a href="#name-packet-format" class="section-name selfRef">Packet Format</a>
+      </h2>
+<p id="section-3-1">All POOL packets share a common 80-byte header. Multi-byte fields
+      are big-endian (network byte order).<a href="#section-3-1" class="pilcrow">¶</a></p>
+<span id="name-pool-common-header"></span><div id="header-fig">
+<figure id="figure-1">
+        <div class="alignLeft art-ascii-art art-text artwork" id="section-3-2.1">
+<pre>
+ 0                   1                   2                   3
+ 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|  Version (4)  |  Type (4)     |          Flags (16)           |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                      Sequence Number (64)                     |
+|                                                               |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                      Acknowledgment (64)                      |
+|                                                               |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                      Session ID (128)                         |
+|                                                               |
+|                                                               |
+|                                                               |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                      Timestamp (64)                           |
+|                                                               |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|        Payload Length (16)    |    Channel (8)  | Reserved (8)|
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                      HMAC (256)                               |
+|                         ...                                   |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                      Payload (variable)                       |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+</pre>
+</div>
+<figcaption><a href="#figure-1" class="selfRef">Figure 1</a>:
+<a href="#name-pool-common-header" class="selfRef">POOL Common Header</a>
+        </figcaption></figure>
+</div>
+<span class="break"></span><dl class="dlParallel" id="section-3-3">
+        <dt id="section-3-3.1">Version (4 bits):</dt>
+        <dd style="margin-left: 1.5em" id="section-3-3.2">Protocol version. This document defines version 1.<a href="#section-3-3.2" class="pilcrow">¶</a>
+</dd>
+        <dd class="break"></dd>
+<dt id="section-3-3.3">Type (4 bits):</dt>
+        <dd style="margin-left: 1.5em" id="section-3-3.4">Packet type; see <a href="#pkt-types" class="auto internal xref">Section 3.1</a>.<a href="#section-3-3.4" class="pilcrow">¶</a>
+</dd>
+        <dd class="break"></dd>
+<dt id="section-3-3.5">Flags (16 bits):</dt>
+        <dd style="margin-left: 1.5em" id="section-3-3.6">Bit field; see <a href="#flags" class="auto internal xref">Section 3.2</a>.<a href="#section-3-3.6" class="pilcrow">¶</a>
+</dd>
+        <dd class="break"></dd>
+<dt id="section-3-3.7">Sequence Number (64 bits):</dt>
+        <dd style="margin-left: 1.5em" id="section-3-3.8">Cryptographic sequence number; see
+        <a href="#crypto-seq" class="auto internal xref">Section 5.5</a>.<a href="#section-3-3.8" class="pilcrow">¶</a>
+</dd>
+        <dd class="break"></dd>
+<dt id="section-3-3.9">Acknowledgment (64 bits):</dt>
+        <dd style="margin-left: 1.5em" id="section-3-3.10">Acknowledges the peer's highest received sequence number.<a href="#section-3-3.10" class="pilcrow">¶</a>
+</dd>
+        <dd class="break"></dd>
+<dt id="section-3-3.11">Session ID (128 bits):</dt>
+        <dd style="margin-left: 1.5em" id="section-3-3.12">Unique session identifier generated during connection
+        establishment.<a href="#section-3-3.12" class="pilcrow">¶</a>
+</dd>
+        <dd class="break"></dd>
+<dt id="section-3-3.13">Timestamp (64 bits):</dt>
+        <dd style="margin-left: 1.5em" id="section-3-3.14">Nanosecond-precision clock sample used for RTT and jitter
+        measurement and for INIT replay protection
+        (<a href="#p10" class="auto internal xref">Section 15.8</a>).<a href="#section-3-3.14" class="pilcrow">¶</a>
+</dd>
+        <dd class="break"></dd>
+<dt id="section-3-3.15">Payload Length (16 bits):</dt>
+        <dd style="margin-left: 1.5em" id="section-3-3.16">Length of the (encrypted) payload in bytes.<a href="#section-3-3.16" class="pilcrow">¶</a>
+</dd>
+        <dd class="break"></dd>
+<dt id="section-3-3.17">Channel (8 bits):</dt>
+        <dd style="margin-left: 1.5em" id="section-3-3.18">Multiplexed channel number within the session (0-255).<a href="#section-3-3.18" class="pilcrow">¶</a>
+</dd>
+        <dd class="break"></dd>
+<dt id="section-3-3.19">Reserved (8 bits):</dt>
+        <dd style="margin-left: 1.5em" id="section-3-3.20">MUST be zero on transmission and ignored on receipt.<a href="#section-3-3.20" class="pilcrow">¶</a>
+</dd>
+        <dd class="break"></dd>
+<dt id="section-3-3.21">HMAC (256 bits):</dt>
+        <dd style="margin-left: 1.5em" id="section-3-3.22">HMAC-SHA256 over the header and the plaintext payload; see
+        <a href="#crypto-hmac" class="auto internal xref">Section 5.3</a>.<a href="#section-3-3.22" class="pilcrow">¶</a>
+</dd>
+      <dd class="break"></dd>
+</dl>
+<div id="pkt-types">
+<section id="section-3.1">
+        <h3 id="name-packet-types">
+<a href="#section-3.1" class="section-number selfRef">3.1. </a><a href="#name-packet-types" class="section-name selfRef">Packet Types</a>
+        </h3>
+<span id="name-pool-packet-types"></span><div id="pkt-type-table">
+<table class="center" id="table-2">
+          <caption>
+<a href="#table-2" class="selfRef">Table 2</a>:
+<a href="#name-pool-packet-types" class="selfRef">POOL Packet Types</a>
+          </caption>
+<thead>
+            <tr>
+              <th class="text-left" rowspan="1" colspan="1">Value</th>
+              <th class="text-left" rowspan="1" colspan="1">Name</th>
+              <th class="text-left" rowspan="1" colspan="1">Description</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">0x0</td>
+              <td class="text-left" rowspan="1" colspan="1">INIT</td>
+              <td class="text-left" rowspan="1" colspan="1">Connection initiation (carries client ephemeral public key)</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">0x1</td>
+              <td class="text-left" rowspan="1" colspan="1">CHALLENGE</td>
+              <td class="text-left" rowspan="1" colspan="1">Server challenge (carries puzzle and server ephemeral key)</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">0x2</td>
+              <td class="text-left" rowspan="1" colspan="1">RESPONSE</td>
+              <td class="text-left" rowspan="1" colspan="1">Client puzzle solution and key-agreement completion</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">0x3</td>
+              <td class="text-left" rowspan="1" colspan="1">DATA</td>
+              <td class="text-left" rowspan="1" colspan="1">Encrypted application data</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">0x4</td>
+              <td class="text-left" rowspan="1" colspan="1">ACK</td>
+              <td class="text-left" rowspan="1" colspan="1">Pure acknowledgment</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">0x5</td>
+              <td class="text-left" rowspan="1" colspan="1">HEARTBEAT</td>
+              <td class="text-left" rowspan="1" colspan="1">Keepalive with embedded telemetry</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">0x6</td>
+              <td class="text-left" rowspan="1" colspan="1">REKEY</td>
+              <td class="text-left" rowspan="1" colspan="1">Session key rotation</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">0x7</td>
+              <td class="text-left" rowspan="1" colspan="1">CLOSE</td>
+              <td class="text-left" rowspan="1" colspan="1">Graceful authenticated close</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">0x8</td>
+              <td class="text-left" rowspan="1" colspan="1">CONFIG</td>
+              <td class="text-left" rowspan="1" colspan="1">Configuration change announcement</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">0x9</td>
+              <td class="text-left" rowspan="1" colspan="1">ROLLBACK</td>
+              <td class="text-left" rowspan="1" colspan="1">Atomic rollback to previous configuration</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">0xA</td>
+              <td class="text-left" rowspan="1" colspan="1">DISCOVER</td>
+              <td class="text-left" rowspan="1" colspan="1">Network/MTU/peer discovery</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">0xB</td>
+              <td class="text-left" rowspan="1" colspan="1">JOURNAL</td>
+              <td class="text-left" rowspan="1" colspan="1">Change journal synchronization</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">0xC</td>
+              <td class="text-left" rowspan="1" colspan="1">INTEGRITY</td>
+              <td class="text-left" rowspan="1" colspan="1">Peer cryptographic challenge-response (runtime behavioral verification)</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">0xD-0xF</td>
+              <td class="text-left" rowspan="1" colspan="1">RESERVED</td>
+              <td class="text-left" rowspan="1" colspan="1">Reserved for future use</td>
+            </tr>
+          </tbody>
+        </table>
+</div>
+</section>
+</div>
+<div id="flags">
+<section id="section-3.2">
+        <h3 id="name-flags">
+<a href="#section-3.2" class="section-number selfRef">3.2. </a><a href="#name-flags" class="section-name selfRef">Flags</a>
+        </h3>
+<span id="name-pool-header-flags"></span><div id="flags-table">
+<table class="center" id="table-3">
+          <caption>
+<a href="#table-3" class="selfRef">Table 3</a>:
+<a href="#name-pool-header-flags" class="selfRef">POOL Header Flags</a>
+          </caption>
+<thead>
+            <tr>
+              <th class="text-left" rowspan="1" colspan="1">Bit</th>
+              <th class="text-left" rowspan="1" colspan="1">Name</th>
+              <th class="text-left" rowspan="1" colspan="1">Description</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">0</td>
+              <td class="text-left" rowspan="1" colspan="1">ENCRYPTED</td>
+              <td class="text-left" rowspan="1" colspan="1">Payload is encrypted (always set after the handshake)</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">1</td>
+              <td class="text-left" rowspan="1" colspan="1">COMPRESSED</td>
+              <td class="text-left" rowspan="1" colspan="1">Payload was compressed before encryption (see <a href="#p08" class="auto internal xref">Section 15.10</a>)</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">2</td>
+              <td class="text-left" rowspan="1" colspan="1">PRIORITY</td>
+              <td class="text-left" rowspan="1" colspan="1">High-priority packet</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">3</td>
+              <td class="text-left" rowspan="1" colspan="1">FRAGMENT</td>
+              <td class="text-left" rowspan="1" colspan="1">Packet is a fragment of a larger message</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">4</td>
+              <td class="text-left" rowspan="1" colspan="1">LAST_FRAG</td>
+              <td class="text-left" rowspan="1" colspan="1">Packet is the last fragment</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">5</td>
+              <td class="text-left" rowspan="1" colspan="1">REQUIRE_ACK</td>
+              <td class="text-left" rowspan="1" colspan="1">Sender requires explicit acknowledgment</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">6</td>
+              <td class="text-left" rowspan="1" colspan="1">TELEMETRY</td>
+              <td class="text-left" rowspan="1" colspan="1">Heartbeat carries telemetry data</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">7</td>
+              <td class="text-left" rowspan="1" colspan="1">ROLLBACK_READY</td>
+              <td class="text-left" rowspan="1" colspan="1">Node supports atomic rollback</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">8</td>
+              <td class="text-left" rowspan="1" colspan="1">CONFIG_LOCKED</td>
+              <td class="text-left" rowspan="1" colspan="1">Configuration changes are frozen</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">9</td>
+              <td class="text-left" rowspan="1" colspan="1">JOURNAL_SYNC</td>
+              <td class="text-left" rowspan="1" colspan="1">Journal synchronization in progress</td>
+            </tr>
+            <tr>
+              <td class="text-left" rowspan="1" colspan="1">10-15</td>
+              <td class="text-left" rowspan="1" colspan="1">RESERVED</td>
+              <td class="text-left" rowspan="1" colspan="1">MUST be zero on transmission and ignored on receipt</td>
+            </tr>
+          </tbody>
+        </table>
+</div>
+</section>
+</div>
+</section>
+</div>
+<div id="handshake">
+<section id="section-4">
+      <h2 id="name-connection-establishment-st">
+<a href="#section-4" class="section-number selfRef">4. </a><a href="#name-connection-establishment-st" class="section-name selfRef">Connection Establishment (Stateless Handshake)</a>
+      </h2>
+<p id="section-4-1">Unlike TCP's three-way handshake, which allocates server resources
+      upon SYN receipt, POOL uses a stateless challenge-response in which
+      the server allocates no per-connection state until the client has
+      proven that it can receive replies at its claimed address and has
+      solved a computational puzzle.<a href="#section-4-1" class="pilcrow">¶</a></p>
+<span id="name-stateless-handshake"></span><div id="handshake-fig">
+<figure id="figure-2">
+        <div class="alignLeft art-ascii-art art-text artwork" id="section-4-2.1">
+<pre>
+Client                                Server
+  |                                     |
+  |--- INIT (client ephemeral pubkey) -&gt;|  Server allocates NOTHING
+  |                                     |  Challenge derived from
+  |                                     |  hash(client_addr, time,
+  |                                     |       server_secret)
+  |&lt;-- CHALLENGE (puzzle, server key) --|  Still ZERO server state
+  |                                     |
+  |  Client solves puzzle               |
+  |  Client derives shared secret       |
+  |                                     |
+  |--- RESPONSE (solution, proof) -----&gt;|  Server verifies solution
+  |                                     |  Server derives shared secret
+  |                                     |  NOW session state is created
+  |&lt;-- DATA (first payload) ------------|
+  |                                     |
+</pre>
+</div>
+<figcaption><a href="#figure-2" class="selfRef">Figure 2</a>:
+<a href="#name-stateless-handshake" class="selfRef">Stateless Handshake</a>
+        </figcaption></figure>
+</div>
+<p id="section-4-3">The server derives the challenge from a keyed hash over the
+      client's address, a timestamp, and a rotating server secret
+      (<a href="#p02" class="auto internal xref">Section 15.2</a>); it can therefore regenerate and verify the
+      challenge statelessly. The puzzle is a hash-preimage search whose
+      difficulty is adjustable under load
+      (<a href="#p10" class="auto internal xref">Section 15.8</a>).<a href="#section-4-3" class="pilcrow">¶</a></p>
+<p id="section-4-4">This construction resists SYN-flood-style resource exhaustion
+      because unanswered INITs consume no server memory, and it resists
+      source-address spoofing because a client that cannot receive the
+      CHALLENGE cannot proceed.<a href="#section-4-4" class="pilcrow">¶</a></p>
+<p id="section-4-5">The proof-of-work puzzle input binds the full 16-byte client
+      address (IPv4 addresses are represented as IPv4-mapped IPv6,
+      <a href="#ipv6" class="auto internal xref">Section 12</a>), an 8-byte server secret, and a 4-byte
+      timestamp.<a href="#section-4-5" class="pilcrow">¶</a></p>
+</section>
+</div>
+<div id="crypto">
+<section id="section-5">
+      <h2 id="name-cryptography">
+<a href="#section-5" class="section-number selfRef">5. </a><a href="#name-cryptography" class="section-name selfRef">Cryptography</a>
+      </h2>
+<div id="crypto-kx">
+<section id="section-5.1">
+        <h3 id="name-key-exchange">
+<a href="#section-5.1" class="section-number selfRef">5.1. </a><a href="#name-key-exchange" class="section-name selfRef">Key Exchange</a>
+        </h3>
+<p id="section-5.1-1">Key agreement uses X25519 <span>[<a href="#RFC7748" class="cite xref">RFC7748</a>]</span> with
+        ephemeral key pairs generated per session by both sides. The
+        shared secret is processed with HKDF-SHA256
+        <span>[<a href="#RFC5869" class="cite xref">RFC5869</a>]</span> to derive the session encryption key,
+        the HMAC key, and the sequence key, using distinct info labels
+        for each.<a href="#section-5.1-1" class="pilcrow">¶</a></p>
+</section>
+</div>
+<div id="crypto-aead">
+<section id="section-5.2">
+        <h3 id="name-symmetric-encryption">
+<a href="#section-5.2" class="section-number selfRef">5.2. </a><a href="#name-symmetric-encryption" class="section-name selfRef">Symmetric Encryption</a>
+        </h3>
+<p id="section-5.2-1">All payload encryption uses the ChaCha20-Poly1305 AEAD
+        <span>[<a href="#RFC8439" class="cite xref">RFC8439</a>]</span> with a 256-bit session key. The 96-bit
+        nonce is constructed from session-unique material and the packet
+        sequence number as specified normatively in
+        <a href="#p01" class="auto internal xref">Section 15.1</a>; a nonce value is never reused under the
+        same key.<a href="#section-5.2-1" class="pilcrow">¶</a></p>
+</section>
+</div>
+<div id="crypto-hmac">
+<section id="section-5.3">
+        <h3 id="name-packet-authentication">
+<a href="#section-5.3" class="section-number selfRef">5.3. </a><a href="#name-packet-authentication" class="section-name selfRef">Packet Authentication</a>
+        </h3>
+<p id="section-5.3-1">Every packet carries an HMAC-SHA256 <span>[<a href="#RFC2104" class="cite xref">RFC2104</a>]</span>
+        computed over the header and the plaintext payload using the
+        session HMAC key, which is derived separately from the encryption
+        key. This prevents header manipulation, reset injection, and
+        sequence corruption. Verification timing requirements are given
+        in <a href="#p03" class="auto internal xref">Section 15.3</a>.<a href="#section-5.3-1" class="pilcrow">¶</a></p>
+</section>
+</div>
+<div id="crypto-rekey">
+<section id="section-5.4">
+        <h3 id="name-key-rotation">
+<a href="#section-5.4" class="section-number selfRef">5.4. </a><a href="#name-key-rotation" class="section-name selfRef">Key Rotation</a>
+        </h3>
+<p id="section-5.4-1">Sessions rekey automatically after 2^28 packets or one hour,
+        whichever comes first, via a new ephemeral X25519 exchange carried
+        inside the encrypted session. Old key material MUST be zeroed
+        immediately after rotation. Simultaneous-initiation tie-breaking
+        is specified in <a href="#p06" class="auto internal xref">Section 15.6</a>.<a href="#section-5.4-1" class="pilcrow">¶</a></p>
+</section>
+</div>
+<div id="crypto-seq">
+<section id="section-5.5">
+        <h3 id="name-sequence-numbers">
+<a href="#section-5.5" class="section-number selfRef">5.5. </a><a href="#name-sequence-numbers" class="section-name selfRef">Sequence Numbers</a>
+        </h3>
+<p id="section-5.5-1">The initial sequence number is drawn from a cryptographically
+        secure random number generator. Sequence numbers are unpredictable
+        to external observers, which prevents the prediction and injection
+        attacks that plague cleartext transports. The 64-bit space removes
+        wraparound concerns in practice; rekeying is required well before
+        exhaustion (<a href="#p01" class="auto internal xref">Section 15.1</a>). Anti-replay requirements are
+        given in <a href="#n02" class="auto internal xref">Section 15.12</a>.<a href="#section-5.5-1" class="pilcrow">¶</a></p>
+</section>
+</div>
+</section>
+</div>
+<div id="addressing">
+<section id="section-6">
+      <h2 id="name-addressing">
+<a href="#section-6" class="section-number selfRef">6. </a><a href="#name-addressing" class="section-name selfRef">Addressing</a>
+      </h2>
+<p id="section-6-1">POOL uses 256-bit self-describing addresses:<a href="#section-6-1" class="pilcrow">¶</a></p>
+<div class="alignLeft art-ascii-art art-text artwork" id="section-6-2">
+<pre>
+[32-bit : address type + version]
+[64-bit : organization/network ID]
+[64-bit : subnet/segment ID]
+[64-bit : node ID (derived from the node's public key hash)]
+[32-bit : checksum]
+</pre><a href="#section-6-2" class="pilcrow">¶</a>
+</div>
+<p id="section-6-3">Properties:<a href="#section-6-3" class="pilcrow">¶</a></p>
+<ul class="normal">
+<li class="normal" id="section-6-4.1">No exhaustion: 2^256 address space.<a href="#section-6-4.1" class="pilcrow">¶</a>
+</li>
+        <li class="normal" id="section-6-4.2">No conflicts: the Node ID is derived from a cryptographic
+        identity key and is therefore globally unique with overwhelming
+        probability.<a href="#section-6-4.2" class="pilcrow">¶</a>
+</li>
+        <li class="normal" id="section-6-4.3">Self-authenticating: an address is bound to its node's
+        identity key.<a href="#section-6-4.3" class="pilcrow">¶</a>
+</li>
+        <li class="normal" id="section-6-4.4">Hierarchical: organization and segment fields provide
+        subnetting structure.<a href="#section-6-4.4" class="pilcrow">¶</a>
+</li>
+        <li class="normal" id="section-6-4.5">The checksum catches transcription errors in manual entry;
+        its collision bound and required upgrade path are discussed in
+        <a href="#p09" class="auto internal xref">Section 15.11</a>.<a href="#section-6-4.5" class="pilcrow">¶</a>
+</li>
+      </ul>
+</section>
+</div>
+<div id="mtu">
+<section id="section-7">
+      <h2 id="name-mtu-discovery-and-fragmenta">
+<a href="#section-7" class="section-number selfRef">7. </a><a href="#name-mtu-discovery-and-fragmenta" class="section-name selfRef">MTU Discovery and Fragmentation</a>
+      </h2>
+<ul class="normal">
+<li class="normal" id="section-7-1.1">DISCOVER packets probe the path MTU using binary search;
+        probe rate limits and authentication requirements are given in
+        <a href="#p05" class="auto internal xref">Section 15.5</a>.<a href="#section-7-1.1" class="pilcrow">¶</a>
+</li>
+        <li class="normal" id="section-7-1.2">There are no silent drops: every fragment requires HMAC
+        verification, and reassembly uses cryptographic ordering.<a href="#section-7-1.2" class="pilcrow">¶</a>
+</li>
+        <li class="normal" id="section-7-1.3">The minimum MTU is 512 bytes.<a href="#section-7-1.3" class="pilcrow">¶</a>
+</li>
+        <li class="normal" id="section-7-1.4">The path MTU is re-probed every 60 seconds and upon loss
+        detection, and is cached per session.<a href="#section-7-1.4" class="pilcrow">¶</a>
+</li>
+        <li class="normal" id="section-7-1.5">Fragment reassembly resource limits are normative; see
+        <a href="#p04" class="auto internal xref">Section 15.4</a>.<a href="#section-7-1.5" class="pilcrow">¶</a>
+</li>
+      </ul>
+</section>
+</div>
+<div id="telemetry">
+<section id="section-8">
+      <h2 id="name-built-in-telemetry">
+<a href="#section-8" class="section-number selfRef">8. </a><a href="#name-built-in-telemetry" class="section-name selfRef">Built-in Telemetry</a>
+      </h2>
+<p id="section-8-1">Every HEARTBEAT packet (default interval: 5 seconds) carries a
+      telemetry block:<a href="#section-8-1" class="pilcrow">¶</a></p>
+<div class="lang-c sourcecode" id="section-8-2">
+<pre>
+struct pool_telemetry {
+    uint64_t rtt_ns;         /* round-trip time, nanoseconds     */
+    uint64_t jitter_ns;      /* RTT variance                     */
+    uint32_t loss_rate_ppm;  /* packet loss, parts per million   */
+    uint32_t throughput_bps; /* current throughput estimate      */
+    uint16_t mtu_current;    /* current path MTU                 */
+    uint16_t queue_depth;    /* local send queue depth           */
+    uint64_t uptime_ns;      /* session uptime                   */
+    uint32_t rekey_count;    /* completed key rotations          */
+    uint32_t config_version; /* current configuration version    */
+    uint32_t state_digest;   /* CRC32 of session state, for
+                                cross-peer consistency checks    */
+    uint64_t journal_head;   /* truncated journal chain head
+                                commitment (see Section 10)      */
+};
+</pre><a href="#section-8-2" class="pilcrow">¶</a>
+</div>
+<p id="section-8-3">Both peers timestamp heartbeats and independently compute RTT,
+      jitter, and loss, giving each side a view it can cross-check
+      against the other's reported values. The state_digest and
+      journal_head fields support the cross-peer integrity mechanisms
+      described in <a href="#security" class="auto internal xref">Section 17</a>.<a href="#section-8-3" class="pilcrow">¶</a></p>
+</section>
+</div>
+<div id="config">
+<section id="section-9">
+      <h2 id="name-atomic-configuration-and-ro">
+<a href="#section-9" class="section-number selfRef">9. </a><a href="#name-atomic-configuration-and-ro" class="section-name selfRef">Atomic Configuration and Rollback</a>
+      </h2>
+<p id="section-9-1">POOL nodes maintain a versioned configuration state consisting of
+      a monotonically increasing version, the previous version, SHA-256
+      hashes of the serialized current and previous configurations, an
+      application timestamp, and a rollback deadline.<a href="#section-9-1" class="pilcrow">¶</a></p>
+<ol start="1" type="1" class="normal type-1" id="section-9-2">
+        <li id="section-9-2.1">A CONFIG packet proposes a new configuration together with a
+        rollback deadline.<a href="#section-9-2.1" class="pilcrow">¶</a>
+</li>
+        <li id="section-9-2.2">The peer applies the new configuration tentatively.<a href="#section-9-2.2" class="pilcrow">¶</a>
+</li>
+        <li id="section-9-2.3">If confirmation is not received before the deadline, the node
+        automatically rolls back; semantics that prevent an attacker from
+        forcing rollback by suppressing a single packet are specified in
+        <a href="#p07" class="auto internal xref">Section 15.7</a>.<a href="#section-9-2.3" class="pilcrow">¶</a>
+</li>
+        <li id="section-9-2.4">Rollback restores the exact previous state, verified against
+        the stored previous-configuration hash.<a href="#section-9-2.4" class="pilcrow">¶</a>
+</li>
+        <li id="section-9-2.5">Every configuration change is recorded in the change
+        journal.<a href="#section-9-2.5" class="pilcrow">¶</a>
+</li>
+      </ol>
+</section>
+</div>
+<div id="journal">
+<section id="section-10">
+      <h2 id="name-change-journal">
+<a href="#section-10" class="section-number selfRef">10. </a><a href="#name-change-journal" class="section-name selfRef">Change Journal</a>
+      </h2>
+<p id="section-10-1">Every POOL node maintains an append-only journal of protocol
+      state changes. Each entry records a timestamp, the configuration
+      versions before and after, a change type, serialized change detail,
+      and a SHA-256 entry hash. Entry hashes are chained: each entry's
+      hash includes the previous entry's hash, so modification of any
+      past entry invalidates all subsequent hashes.<a href="#section-10-1" class="pilcrow">¶</a></p>
+<p id="section-10-2">The chain head is a commitment to the entire journal history.
+      Implementations SHOULD publish the chain head outside the node
+      (for example, to remote logging infrastructure) and carry a
+      truncated chain head in heartbeat telemetry so that each peer
+      retains an independent replica; divergence between a node's journal
+      and externally held commitments indicates tampering.<a href="#section-10-2" class="pilcrow">¶</a></p>
+<p id="section-10-3">Journals synchronize between peers via JOURNAL packets and
+      provide a complete audit trail with before/after hashes for every
+      change.<a href="#section-10-3" class="pilcrow">¶</a></p>
+</section>
+</div>
+<div id="errors">
+<section id="section-11">
+      <h2 id="name-error-handling">
+<a href="#section-11" class="section-number selfRef">11. </a><a href="#name-error-handling" class="section-name selfRef">Error Handling</a>
+      </h2>
+<p id="section-11-1">POOL never silently drops packets. Every error condition
+      produces a journal entry and a telemetry counter increment, and MAY
+      produce an encrypted error notification to the peer.<a href="#section-11-1" class="pilcrow">¶</a></p>
+<span id="name-error-codes"></span><div id="err-table">
+<table class="center" id="table-4">
+        <caption>
+<a href="#table-4" class="selfRef">Table 4</a>:
+<a href="#name-error-codes" class="selfRef">Error Codes</a>
+        </caption>
+<thead>
+          <tr>
+            <th class="text-left" rowspan="1" colspan="1">Code</th>
+            <th class="text-left" rowspan="1" colspan="1">Category</th>
+            <th class="text-left" rowspan="1" colspan="1">Description</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="text-left" rowspan="1" colspan="1">0x01</td>
+            <td class="text-left" rowspan="1" colspan="1">AUTH_FAIL</td>
+            <td class="text-left" rowspan="1" colspan="1">Authentication or HMAC verification failed</td>
+          </tr>
+          <tr>
+            <td class="text-left" rowspan="1" colspan="1">0x02</td>
+            <td class="text-left" rowspan="1" colspan="1">DECRYPT_FAIL</td>
+            <td class="text-left" rowspan="1" colspan="1">Decryption failed</td>
+          </tr>
+          <tr>
+            <td class="text-left" rowspan="1" colspan="1">0x03</td>
+            <td class="text-left" rowspan="1" colspan="1">SEQ_INVALID</td>
+            <td class="text-left" rowspan="1" colspan="1">Sequence number outside the valid window</td>
+          </tr>
+          <tr>
+            <td class="text-left" rowspan="1" colspan="1">0x04</td>
+            <td class="text-left" rowspan="1" colspan="1">FRAG_TIMEOUT</td>
+            <td class="text-left" rowspan="1" colspan="1">Fragment reassembly timed out</td>
+          </tr>
+          <tr>
+            <td class="text-left" rowspan="1" colspan="1">0x05</td>
+            <td class="text-left" rowspan="1" colspan="1">MTU_EXCEEDED</td>
+            <td class="text-left" rowspan="1" colspan="1">Packet exceeds the negotiated MTU</td>
+          </tr>
+          <tr>
+            <td class="text-left" rowspan="1" colspan="1">0x06</td>
+            <td class="text-left" rowspan="1" colspan="1">CONFIG_REJECT</td>
+            <td class="text-left" rowspan="1" colspan="1">Configuration change rejected by policy</td>
+          </tr>
+          <tr>
+            <td class="text-left" rowspan="1" colspan="1">0x07</td>
+            <td class="text-left" rowspan="1" colspan="1">REKEY_FAIL</td>
+            <td class="text-left" rowspan="1" colspan="1">Key rotation failed</td>
+          </tr>
+          <tr>
+            <td class="text-left" rowspan="1" colspan="1">0x08</td>
+            <td class="text-left" rowspan="1" colspan="1">JOURNAL_FULL</td>
+            <td class="text-left" rowspan="1" colspan="1">Journal storage exhausted</td>
+          </tr>
+          <tr>
+            <td class="text-left" rowspan="1" colspan="1">0x09</td>
+            <td class="text-left" rowspan="1" colspan="1">OVERLOAD</td>
+            <td class="text-left" rowspan="1" colspan="1">Node is overloaded (backpressure signal)</td>
+          </tr>
+          <tr>
+            <td class="text-left" rowspan="1" colspan="1">0x0A</td>
+            <td class="text-left" rowspan="1" colspan="1">VERSION_MISMATCH</td>
+            <td class="text-left" rowspan="1" colspan="1">Protocol version incompatible</td>
+          </tr>
+        </tbody>
+      </table>
+</div>
+</section>
+</div>
+<div id="ipv6">
+<section id="section-12">
+      <h2 id="name-transports-and-ip-version-s">
+<a href="#section-12" class="section-number selfRef">12. </a><a href="#name-transports-and-ip-version-s" class="section-name selfRef">Transports and IP Version Support</a>
+      </h2>
+<p id="section-12-1">POOL runs over two transports:<a href="#section-12-1" class="pilcrow">¶</a></p>
+<ul class="normal">
+<li class="normal" id="section-12-2.1">A TCP overlay (the default), which traverses existing
+        networks and middleboxes unchanged; and<a href="#section-12-2.1" class="pilcrow">¶</a>
+</li>
+        <li class="normal" id="section-12-2.2">Raw IP using experimental protocol number 253
+        <span>[<a href="#RFC3692" class="cite xref">RFC3692</a>]</span>, for networks that permit it.<a href="#section-12-2.2" class="pilcrow">¶</a>
+</li>
+      </ul>
+<p id="section-12-3">IP addresses are not carried in POOL packet headers; the
+      underlying transport handles network addressing, so the wire
+      protocol is identical over IPv4 and IPv6. Internally,
+      implementations represent all addresses as 128-bit values, storing
+      IPv4 addresses in IPv4-mapped IPv6 form (::ffff:a.b.c.d). A single
+      dual-stack listener accepts both families. The handshake puzzle
+      binds the full 16-byte client address for both families
+      (<a href="#handshake" class="auto internal xref">Section 4</a>). The raw IP transport is currently
+      specified for IPv4 only.<a href="#section-12-3" class="pilcrow">¶</a></p>
+</section>
+</div>
+<div id="migration">
+<section id="section-13">
+      <h2 id="name-deployment-and-incremental-">
+<a href="#section-13" class="section-number selfRef">13. </a><a href="#name-deployment-and-incremental-" class="section-name selfRef">Deployment and Incremental Migration from TCP/IP</a>
+      </h2>
+<p id="section-13-1">Every transport that has tried to replace TCP failed in part
+      because it demanded a flag-day cutover: both endpoints had to
+      change simultaneously, and neither side had an incentive to move
+      first. POOL is designed so that no adopter ever has to be first,
+      through three coexisting mechanisms that can be deployed
+      independently and rolled back independently. TCP continues to work
+      at every stage.<a href="#section-13-1" class="pilcrow">¶</a></p>
+<div id="mig-bridge">
+<section id="section-13.1">
+        <h3 id="name-phase-1-edge-bridging-no-en">
+<a href="#section-13.1" class="section-number selfRef">13.1. </a><a href="#name-phase-1-edge-bridging-no-en" class="section-name selfRef">Phase 1: Edge Bridging (No Endpoint Changes)</a>
+        </h3>
+<p id="section-13.1-1">A bridge daemon terminates TCP from legacy clients at the
+        network edge, establishes a POOL session to the destination, and
+        forwards traffic in both directions:<a href="#section-13.1-1" class="pilcrow">¶</a></p>
+<div class="alignLeft art-ascii-art art-text artwork" id="section-13.1-2">
+<pre>
+TCP client -&gt; [tcp2pool] -&gt; POOL -&gt; [pool2tcp] -&gt; TCP server
+</pre><a href="#section-13.1-2" class="pilcrow">¶</a>
+</div>
+<p id="section-13.1-3">Neither the client nor the server changes. The operator
+        immediately gains encrypted and mutually authenticated internal
+        transport, per-flow telemetry, and the audit journal on the
+        bridged path. Rollback is stopping the bridge; traffic reverts
+        to direct TCP.<a href="#section-13.1-3" class="pilcrow">¶</a></p>
+<p id="section-13.1-4">Because the bridge decrypts and re-encrypts, it handles
+        plaintext and MUST be operated as a hardened, trusted node; see
+        <a href="#security" class="auto internal xref">Section 17</a>.<a href="#section-13.1-4" class="pilcrow">¶</a></p>
+</section>
+</div>
+<div id="mig-shim">
+<section id="section-13.2">
+        <h3 id="name-phase-2-socket-interpositio">
+<a href="#section-13.2" class="section-number selfRef">13.2. </a><a href="#name-phase-2-socket-interpositio" class="section-name selfRef">Phase 2: Socket Interposition (No Recompilation)</a>
+        </h3>
+<p id="section-13.2-1">A dynamic-linker interposition library (for example, an
+        LD_PRELOAD shared object) intercepts POSIX socket calls and
+        routes TCP connections through POOL transparently. Existing
+        applications run unmodified; interception can be limited to
+        selected destination ports; optional fallback to TCP covers
+        peers without POOL. Rollback is removing the interposition.<a href="#section-13.2-1" class="pilcrow">¶</a></p>
+</section>
+</div>
+<div id="mig-native">
+<section id="section-13.3">
+        <h3 id="name-phase-3-native-pool-applica">
+<a href="#section-13.3" class="section-number selfRef">13.3. </a><a href="#name-phase-3-native-pool-applica" class="section-name selfRef">Phase 3: Native POOL Applications</a>
+        </h3>
+<p id="section-13.3-1">Applications built directly against a POOL API gain access to
+        all protocol features (channels, telemetry, journaling) with no
+        TCP involvement. This phase is reached only after phases 1 and 2
+        have established operational confidence, and phase 2's fallback
+        mechanism remains available.<a href="#section-13.3-1" class="pilcrow">¶</a></p>
+</section>
+</div>
+<div id="mig-order">
+<section id="section-13.4">
+        <h3 id="name-adoption-order-and-ip-versi">
+<a href="#section-13.4" class="section-number selfRef">13.4. </a><a href="#name-adoption-order-and-ip-versi" class="section-name selfRef">Adoption Order and IP Version Coexistence</a>
+        </h3>
+<p id="section-13.4-1">The intended order is: encrypted east-west traffic via edge
+        bridges first; per-service interposition next; inter-organization
+        relaying and native applications last. All phases operate
+        dual-stack (<a href="#ipv6" class="auto internal xref">Section 12</a>); the raw IP protocol 253
+        transport is an optimization adopted last and only on networks
+        that permit it, because middlebox tolerance is itself an adoption
+        requirement (<a href="#stalled" class="auto internal xref">Section 14</a>).<a href="#section-13.4-1" class="pilcrow">¶</a></p>
+</section>
+</div>
+</section>
+</div>
+<div id="stalled">
+<section id="section-14">
+      <h2 id="name-adoption-failure-modes-of-p">
+<a href="#section-14" class="section-number selfRef">14. </a><a href="#name-adoption-failure-modes-of-p" class="section-name selfRef">Adoption Failure Modes of Prior Transport Proposals</a>
+      </h2>
+<p id="section-14-1">The historical record of stalled and abandoned transport
+      protocols is itself a failure catalog, and POOL treats it as
+      binding: each documented cause of death is answered by a specific
+      design decision.<a href="#section-14-1" class="pilcrow">¶</a></p>
+<span id="name-why-prior-transports-stalle"></span><div id="stall-table">
+<table class="center" id="table-5">
+        <caption>
+<a href="#table-5" class="selfRef">Table 5</a>:
+<a href="#name-why-prior-transports-stalle" class="selfRef">Why Prior Transports Stalled, and POOL's Countermeasures</a>
+        </caption>
+<thead>
+          <tr>
+            <th class="text-left" rowspan="1" colspan="1">Adoption failure mode</th>
+            <th class="text-left" rowspan="1" colspan="1">Protocols it killed or stalled</th>
+            <th class="text-left" rowspan="1" colspan="1">POOL countermeasure</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="text-left" rowspan="1" colspan="1">Flag-day requirement: both endpoints must upgrade
+            simultaneously</td>
+            <td class="text-left" rowspan="1" colspan="1">CurveCP, MinimaLT, SST, tcpcrypt, HIP</td>
+            <td class="text-left" rowspan="1" colspan="1">Three-phase migration with per-phase rollback
+            (<a href="#migration" class="auto internal xref">Section 13</a>); no adopter is ever
+            required to move first</td>
+          </tr>
+          <tr>
+            <td class="text-left" rowspan="1" colspan="1">Middlebox ossification: NATs and firewalls drop unknown
+            protocols</td>
+            <td class="text-left" rowspan="1" colspan="1">DCCP, SCTP, CurveCP (UDP-blocked), raw-protocol
+            designs</td>
+            <td class="text-left" rowspan="1" colspan="1">Default transport is a TCP overlay that traverses
+            existing middleboxes; raw protocol 253 is optional</td>
+          </tr>
+          <tr>
+            <td class="text-left" rowspan="1" colspan="1">Applications must be rewritten for a new API</td>
+            <td class="text-left" rowspan="1" colspan="1">SST, XTP, IL</td>
+            <td class="text-left" rowspan="1" colspan="1">Bridge and socket-interposition phases require no
+            application changes</td>
+          </tr>
+          <tr>
+            <td class="text-left" rowspan="1" colspan="1">Opportunistic security without authentication invites
+            active MITM and undermines the value proposition</td>
+            <td class="text-left" rowspan="1" colspan="1">tcpcrypt</td>
+            <td class="text-left" rowspan="1" colspan="1">Authentication is mandatory; there is no
+            unauthenticated or plaintext mode to fall back into</td>
+          </tr>
+          <tr>
+            <td class="text-left" rowspan="1" colspan="1">Complexity without a deployment story; no reference
+            implementation or OS support</td>
+            <td class="text-left" rowspan="1" colspan="1">MinimaLT, XTP, NEAT</td>
+            <td class="text-left" rowspan="1" colspan="1">A complete open reference implementation (kernel
+            module, bridge, interposition library, tooling) is
+            maintained with the specification</td>
+          </tr>
+          <tr>
+            <td class="text-left" rowspan="1" colspan="1">Per-flow state in the network core does not scale</td>
+            <td class="text-left" rowspan="1" colspan="1">RSVP/IntServ</td>
+            <td class="text-left" rowspan="1" colspan="1">All POOL state is end-to-end; the network core carries
+            opaque traffic</td>
+          </tr>
+          <tr>
+            <td class="text-left" rowspan="1" colspan="1">Identifier-locator split requires new infrastructure
+            (rendezvous, DNS records)</td>
+            <td class="text-left" rowspan="1" colspan="1">HIP</td>
+            <td class="text-left" rowspan="1" colspan="1">POOL addresses are self-describing and
+            self-authenticating; no new global infrastructure is
+            required for basic operation</td>
+          </tr>
+          <tr>
+            <td class="text-left" rowspan="1" colspan="1">A better-backed alternative absorbed the design
+            space</td>
+            <td class="text-left" rowspan="1" colspan="1">SST, Minion, DCCP (absorbed by QUIC and HTTP/2)</td>
+            <td class="text-left" rowspan="1" colspan="1">POOL targets properties no deployed protocol provides
+            (see below) rather than re-solving multiplexing or
+            0-RTT</td>
+          </tr>
+        </tbody>
+      </table>
+</div>
+<p id="section-14-3">Conversely, POOL deliberately targets capabilities that no
+      widely deployed transport provides: protocol-level atomic
+      configuration with automatic rollback, a transport-level audit
+      journal, built-in per-flow telemetry, self-describing
+      cryptographically bound addresses, MTU discovery with no silent
+      drops, mandatory (non-negotiable) authentication and encryption,
+      and integrated backpressure signaling.<a href="#section-14-3" class="pilcrow">¶</a></p>
+</section>
+</div>
+<div id="hardening">
+<section id="section-15">
+      <h2 id="name-normative-hardening-require">
+<a href="#section-15" class="section-number selfRef">15. </a><a href="#name-normative-hardening-require" class="section-name selfRef">Normative Hardening Requirements</a>
+      </h2>
+<p id="section-15-1">The following requirements address protocol-level failure modes
+      identified during security analysis of POOL version 1. All are
+      normative for compliant implementations.<a href="#section-15-1" class="pilcrow">¶</a></p>
+<div id="p01">
+<section id="section-15.1">
+        <h3 id="name-nonce-construction-p01">
+<a href="#section-15.1" class="section-number selfRef">15.1. </a><a href="#name-nonce-construction-p01" class="section-name selfRef">Nonce Construction (P01)</a>
+        </h3>
+<p id="section-15.1-1">The 96-bit nonce for ChaCha20-Poly1305 MUST be constructed
+        as:<a href="#section-15.1-1" class="pilcrow">¶</a></p>
+<div class="alignLeft art-ascii-art art-text artwork" id="section-15.1-2">
+<pre>
+nonce[0:3]  = hmac_key[0:4]    (session-unique prefix)
+nonce[4:11] = big-endian(seq)  (64-bit sequence number)
+</pre><a href="#section-15.1-2" class="pilcrow">¶</a>
+</div>
+<p id="section-15.1-3">Implementations MUST trigger rekeying before the sequence
+        counter reaches 2^63 to prevent nonce reuse. After rekeying, the
+        new HMAC key provides a fresh prefix, guaranteeing nonce
+        uniqueness across key epochs.<a href="#section-15.1-3" class="pilcrow">¶</a></p>
+<p id="section-15.1-4">Rationale: using zero bytes for nonce[0:3] would reduce the
+        effective nonce space by 32 bits, increasing collision
+        probability across concurrent sessions.<a href="#section-15.1-4" class="pilcrow">¶</a></p>
+</section>
+</div>
+<div id="p02">
+<section id="section-15.2">
+        <h3 id="name-challenge-secret-rotation-p">
+<a href="#section-15.2" class="section-number selfRef">15.2. </a><a href="#name-challenge-secret-rotation-p" class="section-name selfRef">Challenge Secret Rotation (P02)</a>
+        </h3>
+<p id="section-15.2-1">The server MUST rotate its challenge secret at least every
+        300 seconds. During rotation, the server MUST accept challenges
+        generated with the previous secret for a grace period of twice
+        the rotation interval, to avoid rejecting in-flight
+        handshakes.<a href="#section-15.2-1" class="pilcrow">¶</a></p>
+<p id="section-15.2-2">Rationale: without rotation, captured challenge parameters
+        could be solved offline and replayed indefinitely.<a href="#section-15.2-2" class="pilcrow">¶</a></p>
+</section>
+</div>
+<div id="p03">
+<section id="section-15.3">
+        <h3 id="name-hmac-verification-timing-p0">
+<a href="#section-15.3" class="section-number selfRef">15.3. </a><a href="#name-hmac-verification-timing-p0" class="section-name selfRef">HMAC Verification Timing (P03)</a>
+        </h3>
+<p id="section-15.3-1">All HMAC verification MUST use constant-time comparison.
+        Variable-time memory comparison MUST NOT be used for any
+        authentication tag or HMAC comparison.<a href="#section-15.3-1" class="pilcrow">¶</a></p>
+<p id="section-15.3-2">Rationale: variable-time comparison leaks tag bytes through
+        timing side channels, enabling byte-by-byte forgery.<a href="#section-15.3-2" class="pilcrow">¶</a></p>
+</section>
+</div>
+<div id="p04">
+<section id="section-15.4">
+        <h3 id="name-fragment-resource-limits-p0">
+<a href="#section-15.4" class="section-number selfRef">15.4. </a><a href="#name-fragment-resource-limits-p0" class="section-name selfRef">Fragment Resource Limits (P04)</a>
+        </h3>
+<p id="section-15.4-1">Implementations MUST enforce all of the following:<a href="#section-15.4-1" class="pilcrow">¶</a></p>
+<ul class="normal">
+<li class="normal" id="section-15.4-2.1">a maximum of 16 concurrent fragment reassembly slots per
+          peer;<a href="#section-15.4-2.1" class="pilcrow">¶</a>
+</li>
+          <li class="normal" id="section-15.4-2.2">a maximum 5-second timeout per incomplete fragment
+          sequence;<a href="#section-15.4-2.2" class="pilcrow">¶</a>
+</li>
+          <li class="normal" id="section-15.4-2.3">least-recently-used eviction when all fragment slots are
+          occupied; and<a href="#section-15.4-2.3" class="pilcrow">¶</a>
+</li>
+          <li class="normal" id="section-15.4-2.4">total fragment buffer memory capped at 16 times the MTU
+          per peer.<a href="#section-15.4-2.4" class="pilcrow">¶</a>
+</li>
+        </ul>
+<p id="section-15.4-3">Rationale: without limits, an attacker can exhaust reassembly
+        memory with many small fragment sequences that are never
+        completed.<a href="#section-15.4-3" class="pilcrow">¶</a></p>
+</section>
+</div>
+<div id="p05">
+<section id="section-15.5">
+        <h3 id="name-mtu-probe-rate-limiting-p05">
+<a href="#section-15.5" class="section-number selfRef">15.5. </a><a href="#name-mtu-probe-rate-limiting-p05" class="section-name selfRef">MTU Probe Rate Limiting (P05)</a>
+        </h3>
+<p id="section-15.5-1">DISCOVER packets used for MTU probing MUST be rate-limited to
+        at most one probe per second per peer. Probe responses MUST only
+        be accepted from peers with established sessions, authenticated
+        by the session HMAC.<a href="#section-15.5-1" class="pilcrow">¶</a></p>
+<p id="section-15.5-2">Rationale: unauthenticated probes can be amplified by
+        spoofing, causing probe storms between peers.<a href="#section-15.5-2" class="pilcrow">¶</a></p>
+</section>
+</div>
+<div id="p06">
+<section id="section-15.6">
+        <h3 id="name-rekey-tie-breaking-p06">
+<a href="#section-15.6" class="section-number selfRef">15.6. </a><a href="#name-rekey-tie-breaking-p06" class="section-name selfRef">Rekey Tie-Breaking (P06)</a>
+        </h3>
+<p id="section-15.6-1">When both peers initiate REKEY simultaneously, the peer with
+        the lexicographically lower Session ID MUST proceed as the rekey
+        initiator; the other peer MUST abort its own attempt and process
+        the received REKEY as a responder. Each rekey MUST include a
+        monotonically increasing epoch number to disambiguate key
+        material.<a href="#section-15.6-1" class="pilcrow">¶</a></p>
+</section>
+</div>
+<div id="p07">
+<section id="section-15.7">
+        <h3 id="name-configuration-rollback-sema">
+<a href="#section-15.7" class="section-number selfRef">15.7. </a><a href="#name-configuration-rollback-sema" class="section-name selfRef">Configuration Rollback Semantics (P07)</a>
+        </h3>
+<p id="section-15.7-1">If no configuration confirmation is received within the
+        rollback deadline, implementations MUST treat silence as
+        confirmation, not as failure. The CONFIG sender MUST retry the
+        confirmation request at least three times with exponential
+        backoff (1, 2, and 4 seconds) before the deadline expires.<a href="#section-15.7-1" class="pilcrow">¶</a></p>
+<p id="section-15.7-2">Rationale: an attacker who can suppress a single packet must
+        not be able to force a rollback to a less secure
+        configuration.<a href="#section-15.7-2" class="pilcrow">¶</a></p>
+</section>
+</div>
+<div id="p10">
+<section id="section-15.8">
+        <h3 id="name-init-replay-protection-and-">
+<a href="#section-15.8" class="section-number selfRef">15.8. </a><a href="#name-init-replay-protection-and-" class="section-name selfRef">INIT Replay Protection and Minimum Puzzle Difficulty (P10, P11)</a>
+        </h3>
+<p id="section-15.8-1">INIT packets MUST include a 64-bit nanosecond timestamp. The
+        server MUST reject INIT packets whose timestamps deviate more
+        than 30 seconds from the server's current time. The puzzle
+        difficulty MUST be at least 16, requiring 2^16 hash operations
+        on average.<a href="#section-15.8-1" class="pilcrow">¶</a></p>
+<p id="section-15.8-2">Rationale: without timestamps, captured INIT packets can be
+        replayed indefinitely; without a difficulty floor, INIT-to-
+        CHALLENGE reflection has zero computational cost for the
+        sender.<a href="#section-15.8-2" class="pilcrow">¶</a></p>
+</section>
+</div>
+<div id="p13">
+<section id="section-15.9">
+        <h3 id="name-version-downgrade-preventio">
+<a href="#section-15.9" class="section-number selfRef">15.9. </a><a href="#name-version-downgrade-preventio" class="section-name selfRef">Version Downgrade Prevention (P13)</a>
+        </h3>
+<p id="section-15.9-1">This document specifies POOL version 1 only. Downgrade
+        prevention applies once a higher protocol version exists: after a
+        successful handshake with a peer at a version greater than 1, a
+        POOL version 1 implementation that also supports the higher
+        version MUST record that peer's maximum supported version and
+        MUST reject subsequent connection attempts from that peer at a
+        lower version with a CLOSE packet carrying a version-downgrade
+        error. A version 1-only implementation has no higher version to
+        protect and takes no downgrade-prevention action.<a href="#section-15.9-1" class="pilcrow">¶</a></p>
+<p id="section-15.9-2">The version 2 wire format (hybrid X25519 + ML-KEM-768 key
+        agreement) is not specified in this document; the downgrade-
+        prevention requirement above is stated normatively so that
+        version 1 implementations that later add version 2 support are
+        conformant from first deployment. Rationale: an active attacker
+        could otherwise strip version negotiation and force peers into
+        the X25519-only mode, which lacks post-quantum protection.<a href="#section-15.9-2" class="pilcrow">¶</a></p>
+</section>
+</div>
+<div id="p08">
+<section id="section-15.10">
+        <h3 id="name-compression-oracle-mitigati">
+<a href="#section-15.10" class="section-number selfRef">15.10. </a><a href="#name-compression-oracle-mitigati" class="section-name selfRef">Compression Oracle Mitigation (P08)</a>
+        </h3>
+<p id="section-15.10-1">When the COMPRESSED flag is set, compression occurs before
+        encryption, and ciphertext length therefore leaks plaintext
+        information (a CRIME/BREACH-style oracle). Applications handling
+        secrets SHOULD either disable compression for sensitive channels
+        or pad compressed output to fixed block sizes (for example,
+        256-byte blocks).<a href="#section-15.10-1" class="pilcrow">¶</a></p>
+</section>
+</div>
+<div id="p09">
+<section id="section-15.11">
+        <h3 id="name-address-checksum-collision-">
+<a href="#section-15.11" class="section-number selfRef">15.11. </a><a href="#name-address-checksum-collision-" class="section-name selfRef">Address Checksum Collision Bound (P09)</a>
+        </h3>
+<p id="section-15.11-1">The CRC32 checksum used in POOL address derivation
+        (<a href="#addressing" class="auto internal xref">Section 6</a>) has a birthday bound of
+        approximately 2^16 addresses before a 50% collision probability.
+        Deployments exceeding 10,000 nodes SHOULD upgrade to SHA-256
+        truncated to its first 4 bytes for address derivation in
+        protocol version 2 and later.<a href="#section-15.11-1" class="pilcrow">¶</a></p>
+</section>
+</div>
+<div id="n02">
+<section id="section-15.12">
+        <h3 id="name-anti-replay-window-n02">
+<a href="#section-15.12" class="section-number selfRef">15.12. </a><a href="#name-anti-replay-window-n02" class="section-name selfRef">Anti-Replay Window (N02)</a>
+        </h3>
+<p id="section-15.12-1">Implementations MUST maintain a sliding window of at least 64
+        sequence numbers. Packets with sequence numbers older than the
+        highest seen minus 64 MUST be silently discarded, as MUST
+        duplicate sequence numbers within the window.<a href="#section-15.12-1" class="pilcrow">¶</a></p>
+</section>
+</div>
+</section>
+</div>
+<div id="iana">
+<section id="section-16">
+      <h2 id="name-iana-considerations">
+<a href="#section-16" class="section-number selfRef">16. </a><a href="#name-iana-considerations" class="section-name selfRef">IANA Considerations</a>
+      </h2>
+<p id="section-16-1">This document has no IANA actions.<a href="#section-16-1" class="pilcrow">¶</a></p>
+<p id="section-16-2">POOL's raw IP transport uses IP protocol number 253, which is
+      reserved for experimentation and testing by
+      <span>[<a href="#RFC3692" class="cite xref">RFC3692</a>]</span>; this document requests no permanent
+      assignment. The TCP overlay transport uses port 9253 by local
+      convention; no port assignment is requested at Experimental
+      status. Should the protocol advance, a dedicated protocol number
+      and a registered port would be requested, and registries for POOL
+      packet types, flags, and error codes would be established.<a href="#section-16-2" class="pilcrow">¶</a></p>
+</section>
+</div>
+<div id="security">
+<section id="section-17">
+      <h2 id="name-security-considerations">
+<a href="#section-17" class="section-number selfRef">17. </a><a href="#name-security-considerations" class="section-name selfRef">Security Considerations</a>
+      </h2>
+<p id="section-17-1">This entire document concerns security; this section summarizes
+      the threat model, residual risks, and the runtime-integrity design
+      that accompanies the protocol.<a href="#section-17-1" class="pilcrow">¶</a></p>
+<section id="section-17.1">
+        <h3 id="name-design-goals-met-by-constru">
+<a href="#section-17.1" class="section-number selfRef">17.1. </a><a href="#name-design-goals-met-by-constru" class="section-name selfRef">Design Goals Met by Construction</a>
+        </h3>
+<p id="section-17.1-1">Source-address spoofing is countered by the reachability proof
+        inherent in the challenge-response handshake
+        (<a href="#handshake" class="auto internal xref">Section 4</a>). Resource-exhaustion attacks on the
+        handshake are countered by statelessness and proof-of-work.
+        Sequence prediction, reset injection, and header manipulation are
+        countered by CSPRNG-seeded sequence numbers and per-packet HMAC.
+        Passive interception is countered by mandatory AEAD encryption.
+        On-path key compromise exposure is bounded by ephemeral keys and
+        automatic rekeying.<a href="#section-17.1-1" class="pilcrow">¶</a></p>
+</section>
+<section id="section-17.2">
+        <h3 id="name-residual-risks">
+<a href="#section-17.2" class="section-number selfRef">17.2. </a><a href="#name-residual-risks" class="section-name selfRef">Residual Risks</a>
+        </h3>
+<ul class="normal">
+<li class="normal" id="section-17.2-1.1">The compression oracle (<a href="#p08" class="auto internal xref">Section 15.10</a>) is mitigated
+          by guidance, not eliminated; implementations cannot detect
+          which application data is secret.<a href="#section-17.2-1.1" class="pilcrow">¶</a>
+</li>
+          <li class="normal" id="section-17.2-1.2">The CRC32 address checksum is an error-detection code, not
+          a security mechanism (<a href="#p09" class="auto internal xref">Section 15.11</a>).<a href="#section-17.2-1.2" class="pilcrow">¶</a>
+</li>
+          <li class="normal" id="section-17.2-1.3">A migration bridge (<a href="#mig-bridge" class="auto internal xref">Section 13.1</a>)
+          decrypts and re-encrypts, so plaintext exists in its memory;
+          bridges MUST be operated as hardened, trusted nodes, SHOULD
+          attest their own binaries at startup, and are candidates for
+          replicated multi-path operation in high-assurance
+          deployments.<a href="#section-17.2-1.3" class="pilcrow">¶</a>
+</li>
+          <li class="normal" id="section-17.2-1.4">Traffic analysis (packet timing and sizes) is not
+          addressed by this version of the protocol.<a href="#section-17.2-1.4" class="pilcrow">¶</a>
+</li>
+          <li class="normal" id="section-17.2-1.5">Denial of service by a resourceful attacker willing to
+          solve puzzles at scale is made expensive, not impossible.<a href="#section-17.2-1.5" class="pilcrow">¶</a>
+</li>
+        </ul>
+</section>
+<div id="rt-integrity">
+<section id="section-17.3">
+        <h3 id="name-runtime-integrity-failure-m">
+<a href="#section-17.3" class="section-number selfRef">17.3. </a><a href="#name-runtime-integrity-failure-m" class="section-name selfRef">Runtime Integrity Failure Modes</a>
+        </h3>
+<p id="section-17.3-1">The POOL design includes a companion runtime-integrity threat
+        model that assumes running code can be modified after it has
+        been loaded and verified: live patching of code pages, hardware
+        "overlay" interception of instruction or data flow, microcode
+        or firmware modification, and memory-bus interception. Under
+        this model, twenty failure modes are cataloged in four
+        classes:<a href="#section-17.3-1" class="pilcrow">¶</a></p>
+<span class="break"></span><dl class="dlParallel" id="section-17.3-2">
+          <dt id="section-17.3-2.1">Crypto-path tampering (RT-C01 to RT-C06):</dt>
+          <dd style="margin-left: 1.5em" id="section-17.3-2.2">modification of module code after load; authentication
+          verification overlaid to always succeed; private-key
+          exfiltration during ECDH; AEAD key or nonce exfiltration; key
+          derivation replaced with attacker-known output; and compromise
+          of the random number generator.<a href="#section-17.3-2.2" class="pilcrow">¶</a>
+</dd>
+          <dd class="break"></dd>
+<dt id="section-17.3-2.3">Session and state tampering (RT-S01 to RT-S05):</dt>
+          <dd style="margin-left: 1.5em" id="section-17.3-2.4">direct modification of session state in memory;
+          sequence-number generation overlay; suppression of rekeying;
+          bypass of puzzle verification; and state-machine transition
+          override.<a href="#section-17.3-2.4" class="pilcrow">¶</a>
+</dd>
+          <dd class="break"></dd>
+<dt id="section-17.3-2.5">Observability and audit tampering (RT-A01 to RT-A04):</dt>
+          <dd style="margin-left: 1.5em" id="section-17.3-2.6">falsified status reporting; journal forgery; falsified
+          self-test results; and telemetry manipulation.<a href="#section-17.3-2.6" class="pilcrow">¶</a>
+</dd>
+          <dd class="break"></dd>
+<dt id="section-17.3-2.7">Userspace tool tampering (RT-U01 to RT-U05):</dt>
+          <dd style="margin-left: 1.5em" id="section-17.3-2.8">replacement of control tools; interception of bridge
+          plaintext during re-encryption; interposition-library
+          tampering; validation bypass in auxiliary services; and
+          manipulation of relay accounting.<a href="#section-17.3-2.8" class="pilcrow">¶</a>
+</dd>
+        <dd class="break"></dd>
+</dl>
+<p id="section-17.3-3">Eight design tenets counter these: continuous (not only
+        load-time) attestation; behavioral verification over binary
+        verification (verify what code does, not what it is); a
+        hardware root of trust where available; replicated execution
+        with cross-peer consensus; cryptographic execution proofs;
+        self-verifying code; append-only external audit logs; and
+        assuming compromise while designing for detection and
+        recovery.<a href="#section-17.3-3" class="pilcrow">¶</a></p>
+<p id="section-17.3-4">Protocol-visible mechanisms implementing these tenets
+        include: the INTEGRITY packet type (a peer sends a random
+        challenge that must be returned encrypted under the session
+        key, proving the remote crypto path's behavior end to end);
+        the state_digest and journal_head fields in heartbeat telemetry
+        (<a href="#telemetry" class="auto internal xref">Section 8</a>), which let each peer hold an
+        independent replica of the other's state and audit-log
+        commitments; and the hash-chained journal with external
+        chain-head publication (<a href="#journal" class="auto internal xref">Section 10</a>).
+        Implementation-level mechanisms include periodic re-execution
+        of known-answer self-tests with reference-digest comparison,
+        code-section checksumming, continuous statistical health tests
+        on all randomness, startup self-hash attestation of userspace
+        tools, and a measurement chain forwarded to a hardware TPM when
+        one is present. A node that fails any of these checks marks
+        itself compromised, alerts through channels outside the
+        potentially compromised code path, and refuses new sessions.<a href="#section-17.3-4" class="pilcrow">¶</a></p>
+<p id="section-17.3-5">Honest limits: a verifier co-located with the system under
+        test can itself be overlaid; hardware-level interception that
+        faithfully emulates correct behavior is undetectable from
+        inside. Cross-peer replication and hardware roots of trust
+        bound, but do not eliminate, this residual risk.<a href="#section-17.3-5" class="pilcrow">¶</a></p>
+<p id="section-17.3-6">Implementation status of the tenets varies. The reference
+        implementation realizes Tenets T1, T2, T6, T7, and T8 in code
+        (periodic self-tests, code-section checksumming, journal
+        chaining with external chain-head publication, compiler
+        hardening, and fail-closed integrity handling). Tenets T3
+        (hardware root of trust), T4 (replicated execution with
+        consensus), and T5 (cryptographic execution proofs such as
+        zero-knowledge attestation) are specified normatively for future
+        implementations but are only partially realized today: T3
+        forwards measurements to a hardware TPM when one is present but
+        cannot verify the TPM's integrity from the module; T4 exists in
+        the partial form of cross-peer HMAC verification and
+        state-digest replication; T5's Merkle-chained journal is
+        implemented, but general cryptographic execution proofs are not.
+        The full threat model, its mitigation matrix, and implementation
+        status are maintained with the reference implementation.<a href="#section-17.3-6" class="pilcrow">¶</a></p>
+</section>
+</div>
+<section id="section-17.4">
+        <h3 id="name-cryptographic-agility">
+<a href="#section-17.4" class="section-number selfRef">17.4. </a><a href="#name-cryptographic-agility" class="section-name selfRef">Cryptographic Agility</a>
+        </h3>
+<p id="section-17.4-1">POOL version 1 deliberately ships a single fixed cipher suite
+        (X25519, HKDF-SHA256, ChaCha20-Poly1305, HMAC-SHA256) and no
+        runtime negotiation, eliminating downgrade surface within a
+        version. Algorithm migration happens only through whole protocol
+        versions. A version 2 with hybrid X25519 + ML-KEM-768 key
+        agreement is planned; its wire format is not specified in this
+        document. Downgrade prevention between versions is specified in
+        <a href="#p13" class="auto internal xref">Section 15.9</a>.<a href="#section-17.4-1" class="pilcrow">¶</a></p>
+</section>
+</section>
+</div>
+<section id="section-18">
+      <h2 id="name-references">
+<a href="#section-18" class="section-number selfRef">18. </a><a href="#name-references" class="section-name selfRef">References</a>
+      </h2>
+<section id="section-18.1">
+        <h3 id="name-normative-references">
+<a href="#section-18.1" class="section-number selfRef">18.1. </a><a href="#name-normative-references" class="section-name selfRef">Normative References</a>
+        </h3>
+<dl class="references">
+<dt id="RFC2104">[RFC2104]</dt>
+        <dd>
+<span class="refAuthor">Krawczyk, H.</span>, <span class="refAuthor">Bellare, M.</span>, and <span class="refAuthor">R. Canetti</span>, <span class="refTitle">"HMAC: Keyed-Hashing for Message Authentication"</span>, <span class="seriesInfo">RFC 2104</span>, <span class="seriesInfo">DOI 10.17487/RFC2104</span>, <time datetime="1997-02" class="refDate">February 1997</time>, <span>&lt;<a href="https://www.rfc-editor.org/info/rfc2104">https://www.rfc-editor.org/info/rfc2104</a>&gt;</span>. </dd>
+<dd class="break"></dd>
+<dt id="RFC2119">[RFC2119]</dt>
+        <dd>
+<span class="refAuthor">Bradner, S.</span>, <span class="refTitle">"Key words for use in RFCs to Indicate Requirement Levels"</span>, <span class="seriesInfo">BCP 14</span>, <span class="seriesInfo">RFC 2119</span>, <span class="seriesInfo">DOI 10.17487/RFC2119</span>, <time datetime="1997-03" class="refDate">March 1997</time>, <span>&lt;<a href="https://www.rfc-editor.org/info/rfc2119">https://www.rfc-editor.org/info/rfc2119</a>&gt;</span>. </dd>
+<dd class="break"></dd>
+<dt id="RFC5869">[RFC5869]</dt>
+        <dd>
+<span class="refAuthor">Krawczyk, H.</span> and <span class="refAuthor">P. Eronen</span>, <span class="refTitle">"HMAC-based Extract-and-Expand Key Derivation Function (HKDF)"</span>, <span class="seriesInfo">RFC 5869</span>, <span class="seriesInfo">DOI 10.17487/RFC5869</span>, <time datetime="2010-05" class="refDate">May 2010</time>, <span>&lt;<a href="https://www.rfc-editor.org/info/rfc5869">https://www.rfc-editor.org/info/rfc5869</a>&gt;</span>. </dd>
+<dd class="break"></dd>
+<dt id="RFC7748">[RFC7748]</dt>
+        <dd>
+<span class="refAuthor">Langley, A.</span>, <span class="refAuthor">Hamburg, M.</span>, and <span class="refAuthor">S. Turner</span>, <span class="refTitle">"Elliptic Curves for Security"</span>, <span class="seriesInfo">RFC 7748</span>, <span class="seriesInfo">DOI 10.17487/RFC7748</span>, <time datetime="2016-01" class="refDate">January 2016</time>, <span>&lt;<a href="https://www.rfc-editor.org/info/rfc7748">https://www.rfc-editor.org/info/rfc7748</a>&gt;</span>. </dd>
+<dd class="break"></dd>
+<dt id="RFC8174">[RFC8174]</dt>
+        <dd>
+<span class="refAuthor">Leiba, B.</span>, <span class="refTitle">"Ambiguity of Uppercase vs Lowercase in RFC 2119 Key Words"</span>, <span class="seriesInfo">BCP 14</span>, <span class="seriesInfo">RFC 8174</span>, <span class="seriesInfo">DOI 10.17487/RFC8174</span>, <time datetime="2017-05" class="refDate">May 2017</time>, <span>&lt;<a href="https://www.rfc-editor.org/info/rfc8174">https://www.rfc-editor.org/info/rfc8174</a>&gt;</span>. </dd>
+<dd class="break"></dd>
+<dt id="RFC8439">[RFC8439]</dt>
+      <dd>
+<span class="refAuthor">Nir, Y.</span> and <span class="refAuthor">A. Langley</span>, <span class="refTitle">"ChaCha20 and Poly1305 for IETF Protocols"</span>, <span class="seriesInfo">RFC 8439</span>, <span class="seriesInfo">DOI 10.17487/RFC8439</span>, <time datetime="2018-06" class="refDate">June 2018</time>, <span>&lt;<a href="https://www.rfc-editor.org/info/rfc8439">https://www.rfc-editor.org/info/rfc8439</a>&gt;</span>. </dd>
+<dd class="break"></dd>
+</dl>
+</section>
+<section id="section-18.2">
+        <h3 id="name-informative-references">
+<a href="#section-18.2" class="section-number selfRef">18.2. </a><a href="#name-informative-references" class="section-name selfRef">Informative References</a>
+        </h3>
+<dl class="references">
+<dt id="RFC3692">[RFC3692]</dt>
+      <dd>
+<span class="refAuthor">Narten, T.</span>, <span class="refTitle">"Assigning Experimental and Testing Numbers Considered Useful"</span>, <span class="seriesInfo">BCP 82</span>, <span class="seriesInfo">RFC 3692</span>, <span class="seriesInfo">DOI 10.17487/RFC3692</span>, <time datetime="2004-01" class="refDate">January 2004</time>, <span>&lt;<a href="https://www.rfc-editor.org/info/rfc3692">https://www.rfc-editor.org/info/rfc3692</a>&gt;</span>. </dd>
+<dd class="break"></dd>
+</dl>
+</section>
+</section>
+<div id="glossary">
+<section id="appendix-A">
+      <h2 id="name-glossary">
+<a href="#name-glossary" class="section-name selfRef">Glossary</a>
+      </h2>
+<p id="appendix-A-1">This appendix collects POOL-specific terms used in the body of
+      this document that are not defined in <a href="#conventions" class="auto internal xref">Section 2</a>.
+      Core protocol terms (Session, Channel, Node identity key, Ephemeral
+      key) are defined in <a href="#conventions" class="auto internal xref">Section 2</a>.<a href="#appendix-A-1" class="pilcrow">¶</a></p>
+<span class="break"></span><dl class="dlParallel" id="appendix-A-2">
+        <dt id="appendix-A-2.1">Challenge secret:</dt>
+        <dd style="margin-left: 1.5em" id="appendix-A-2.2">A server-held secret rotated at least every 300 seconds
+        (<a href="#p02" class="auto internal xref">Section 15.2</a>) used to construct the stateless handshake
+        puzzle so that only the server that issued a challenge can verify
+        its solution.<a href="#appendix-A-2.2" class="pilcrow">¶</a>
+</dd>
+        <dd class="break"></dd>
+<dt id="appendix-A-2.3">Change journal:</dt>
+        <dd style="margin-left: 1.5em" id="appendix-A-2.4">The append-only, hash-chained record of protocol state
+        transitions maintained by every node (<a href="#journal" class="auto internal xref">Section 10</a>).
+        Each entry's SHA-256 includes the prior entry's hash.<a href="#appendix-A-2.4" class="pilcrow">¶</a>
+</dd>
+        <dd class="break"></dd>
+<dt id="appendix-A-2.5">Chain head:</dt>
+        <dd style="margin-left: 1.5em" id="appendix-A-2.6">The SHA-256 hash of the most recent journal entry. It is a
+        commitment to the entire journal history and is published
+        externally and carried in heartbeat telemetry so peers hold
+        independent replicas.<a href="#appendix-A-2.6" class="pilcrow">¶</a>
+</dd>
+        <dd class="break"></dd>
+<dt id="appendix-A-2.7">Generosity score:</dt>
+        <dd style="margin-left: 1.5em" id="appendix-A-2.8">A per-node value computed locally from observed bandwidth
+        counters in the relay network, used to prioritize routing and
+        enforce bandwidth reciprocity.<a href="#appendix-A-2.8" class="pilcrow">¶</a>
+</dd>
+        <dd class="break"></dd>
+<dt id="appendix-A-2.9">INTEGRITY packet:</dt>
+        <dd style="margin-left: 1.5em" id="appendix-A-2.10">A packet type by which one peer sends a random challenge that
+        must be returned encrypted under the session key, proving the
+        remote crypto path's behavior end to end (a Tenet T2 mechanism).<a href="#appendix-A-2.10" class="pilcrow">¶</a>
+</dd>
+        <dd class="break"></dd>
+<dt id="appendix-A-2.11">Journal head:</dt>
+        <dd style="margin-left: 1.5em" id="appendix-A-2.12">Synonym for chain head when carried in heartbeat telemetry
+        (the <code>journal_head</code> field).<a href="#appendix-A-2.12" class="pilcrow">¶</a>
+</dd>
+        <dd class="break"></dd>
+<dt id="appendix-A-2.13">Overlay (runtime-integrity sense):</dt>
+        <dd style="margin-left: 1.5em" id="appendix-A-2.14">Hardware or firmware-level interception of instruction fetch,
+        data read/write, or bus signals that substitutes different bit
+        patterns at the circuit level, making a binary behave as if
+        modified even when the on-disk binary is unchanged. Distinct from
+        "POOL overlay" (the protocol running above TCP).<a href="#appendix-A-2.14" class="pilcrow">¶</a>
+</dd>
+        <dd class="break"></dd>
+<dt id="appendix-A-2.15">Puzzle:</dt>
+        <dd style="margin-left: 1.5em" id="appendix-A-2.16">The proof-of-work challenge in the stateless handshake
+        (<a href="#handshake" class="auto internal xref">Section 4</a>); the client must find a nonce whose
+        HMAC under the challenge secret is below a difficulty target.<a href="#appendix-A-2.16" class="pilcrow">¶</a>
+</dd>
+        <dd class="break"></dd>
+<dt id="appendix-A-2.17">State digest:</dt>
+        <dd style="margin-left: 1.5em" id="appendix-A-2.18">A CRC32 of a node's session state, carried in the
+        <code>state_digest</code> field of heartbeat telemetry, allowing each
+        peer to hold an independent replica of the other's state
+        commitment.<a href="#appendix-A-2.18" class="pilcrow">¶</a>
+</dd>
+        <dd class="break"></dd>
+<dt id="appendix-A-2.19">Text CRC:</dt>
+        <dd style="margin-left: 1.5em" id="appendix-A-2.20">A CRC32 (or SHA-256) computed over the kernel module's
+        <code>.text</code> section at init and re-verified periodically as a
+        continuous runtime attestation mechanism (Tenet T1).<a href="#appendix-A-2.20" class="pilcrow">¶</a>
+</dd>
+      <dd class="break"></dd>
+</dl>
+</section>
+</div>
+<div id="ack">
+<section id="appendix-B">
+      <h2 id="name-acknowledgments">
+<a href="#name-acknowledgments" class="section-name selfRef">Acknowledgments</a>
+      </h2>
+<p id="appendix-B-1">The failure-mode-driven design method used throughout POOL —
+      documenting the ways a system can fail and treating that list as
+      binding design tenets — shaped every normative requirement in
+      <a href="#hardening" class="auto internal xref">Section 15</a>.<a href="#appendix-B-1" class="pilcrow">¶</a></p>
+</section>
+</div>
+<div id="authors-addresses">
+<section id="appendix-C">
+      <h2 id="name-authors-address">
+<a href="#name-authors-address" class="section-name selfRef">Author's Address</a>
+      </h2>
+<address class="vcard">
+        <div dir="auto" class="left"><span class="fn nameRole">Drake Davis</span></div>
+<div class="email">
+<span>Email:</span>
+<a href="mailto:adavi068@gmail.com" class="email">adavi068@gmail.com</a>
+</div>
+</address>
+</section>
+</div>
+<script>const toc = document.getElementById("toc");
+toc.querySelector("h2").addEventListener("click", e => {
+  toc.classList.toggle("active");
+});
+toc.querySelector("nav").addEventListener("click", e => {
+  toc.classList.remove("active");
+});
+</script>
+</body>
+</html>

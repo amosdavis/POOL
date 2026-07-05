@@ -1,36 +1,45 @@
 # IETF Internet-Draft for POOL
 
-`draft-davis-pool-00.xml` is the xml2rfc v3 source for the POOL protocol
-Internet-Draft, generated from `spec/PROTOCOL.md`. The `.txt` and `.html`
-renderings are produced with:
+`draft-davis-pool-NN.xml` (highest `NN` is current) is the xml2rfc v3
+source for the POOL protocol Internet-Draft, generated from
+`spec/PROTOCOL.md`. The `.txt` and `.html` renderings are produced with:
 
 ```sh
 pip install xml2rfc
-xml2rfc --text --html draft-davis-pool-00.xml
+xml2rfc --text --html draft-davis-pool-NN.xml
 ```
 
-## Submitting to datatracker.ietf.org
+Revision `-03` is the current posted revision at
+<https://datatracker.ietf.org/doc/draft-davis-pool/>.
 
-1. Sign in (or create an account) at <https://datatracker.ietf.org/accounts/create/>
-   using the author email in the draft (adavi068@gmail.com).
-2. Go to <https://datatracker.ietf.org/submit/> and upload
-   `draft-davis-pool-00.xml` (XML v3 is the preferred format; the .txt is
-   auto-generated server-side).
-3. The tool runs validation/idnits checks; fix and re-upload if anything
+## Submitting a new revision to datatracker.ietf.org
+
+1. Bump `docName`/`seriesInfo` to the next revision (the API rejects
+   anything other than posted revision + 1), update the `<date>`, and
+   re-render.
+2. Submit non-interactively (the datatracker account for the author
+   email already exists):
+
+   ```sh
+   curl -X POST https://datatracker.ietf.org/api/submission \
+     -F "user=adavi068@gmail.com" \
+     -F "xml=@draft-davis-pool-NN.xml"
+   ```
+
+   or upload manually at <https://datatracker.ietf.org/submit/>.
+3. The tool runs validation/idnits checks; fix and re-submit if anything
    is flagged (this source renders clean with xml2rfc 3.34.0).
-4. Confirm the submission via the email sent to the author address.
-   Posting is immediate after confirmation.
-5. The draft then appears at
-   <https://datatracker.ietf.org/doc/draft-davis-pool/>.
+4. Approve the new revision via the confirmation email sent to the
+   author address, or the submission status URL returned by the API.
+   Posting is immediate after approval.
 
 Notes:
 
 - Submission implies agreement to BCP 78/79 (IETF Note Well): the text
   becomes a permanent, public IETF contribution.
-- Drafts expire after ~6 months (this one on 5 January 2027); refresh by
-  submitting `-01` before expiry.
+- Drafts expire ~6 months after their date; refresh by submitting the
+  next revision before expiry (`-03` is dated 4 July 2026, so it expires
+  5 January 2027).
 - Around IETF meetings there is a submission blackout: for IETF 126 the
   cutoff is 2026-07-06 23:59 UTC; after that, submissions reopen when the
   meeting starts.
-- Subsequent versions: bump `docName`/`seriesInfo` to `-01`, update the
-  `<date>`, re-render, re-submit.
