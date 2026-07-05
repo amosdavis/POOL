@@ -809,6 +809,85 @@ func (r *runtimeIntegrityCtx) theHeartbeatHandlerIsAnalyzed() error        { ret
 func (r *runtimeIntegrityCtx) theSelfCheckImplementationIsAnalyzed() error { return nil }
 func (r *runtimeIntegrityCtx) theShimInitializationIsAnalyzed() error      { return nil }
 
+// ---- Spec-gap documentation steps ----
+// These load the runtime-integrity spec and assert that gaps are honestly
+// documented where no mitigation exists. The spec file is loaded lazily so
+// the same context can serve source-based and spec-based scenarios.
+// specContentNorm is the spec with runs of whitespace collapsed to single
+// spaces so assertions can match phrases that span line breaks in the source.
+func (r *runtimeIntegrityCtx) ensureRuntimeIntegritySpec() error {
+	if r.specContent == "" {
+		if err := r.loadSpec("RUNTIME_INTEGRITY.md"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *runtimeIntegrityCtx) specNorm() string {
+	return strings.Join(strings.Fields(r.specContent), " ")
+}
+
+func (r *runtimeIntegrityCtx) rtC05FailureModeAnalyzed() error {
+	return r.ensureRuntimeIntegritySpec()
+}
+
+func (r *runtimeIntegrityCtx) rtA01FailureModeAnalyzed() error {
+	return r.ensureRuntimeIntegritySpec()
+}
+
+func (r *runtimeIntegrityCtx) generosityScoreComputationAnalyzed() error {
+	return r.ensureRuntimeIntegritySpec()
+}
+
+func (r *runtimeIntegrityCtx) specDocumentsHkdfGap() error {
+	if err := r.ensureRuntimeIntegritySpec(); err != nil {
+		return err
+	}
+	return r.assertContains(r.specNorm(), "HKDF output is trusted without independent verification",
+		"RT-C05: spec must document that HKDF output is trusted without independent verification")
+}
+
+func (r *runtimeIntegrityCtx) specDocumentsHkdfCrossVerificationGap() error {
+	if err := r.ensureRuntimeIntegritySpec(); err != nil {
+		return err
+	}
+	return r.assertContains(r.specNorm(), "No cross-verification of derived key material",
+		"RT-C05: spec must document the lack of cross-verification as a gap")
+}
+
+func (r *runtimeIntegrityCtx) specDocumentsRngBackdoorGap() error {
+	if err := r.ensureRuntimeIntegritySpec(); err != nil {
+		return err
+	}
+	return r.assertContains(r.specNorm(), "not a cryptographically backdoored generator that emits plausible-looking values",
+		"RT-C06: spec must document that health tests do not catch a backdoored generator")
+}
+
+func (r *runtimeIntegrityCtx) specDocumentsProcfsGap() error {
+	if err := r.ensureRuntimeIntegritySpec(); err != nil {
+		return err
+	}
+	return r.assertContains(r.specNorm(), "Procfs output is trusted without independent verification",
+		"RT-A01: spec must document that procfs output is trusted without independent verification")
+}
+
+func (r *runtimeIntegrityCtx) specDocumentsOutOfBandGap() error {
+	if err := r.ensureRuntimeIntegritySpec(); err != nil {
+		return err
+	}
+	return r.assertContains(r.specNorm(), "No out-of-band verification channel",
+		"RT-A01: spec must document the lack of an out-of-band verification channel as a gap")
+}
+
+func (r *runtimeIntegrityCtx) specDocumentsRelayOverlayGap() error {
+	if err := r.ensureRuntimeIntegritySpec(); err != nil {
+		return err
+	}
+	return r.assertContains(r.specNorm(), "Both the counters and the computation can be overlaid",
+		"RT-U05: spec must document that relay counters and computation can be overlaid")
+}
+
 // InitializeRuntimeIntegrityScenario registers all runtime integrity step definitions.
 func InitializeRuntimeIntegrityScenario(ctx *godog.ScenarioContext) {
 	r := &runtimeIntegrityCtx{PoolTestContext: NewPoolTestContext()}
@@ -1071,4 +1150,18 @@ func InitializeRuntimeIntegrityScenario(ctx *godog.ScenarioContext) {
 
 	// Then steps — P3-7 Config-gated stack protector
 	ctx.Step(`^the Kbuild stack protector should be gated on the kernel config$`, r.kbuildStackProtectorGated)
+
+	// ---- Spec-gap documentation steps (RT-C05, RT-C06, RT-A01, RT-U05) ----
+	// These scenarios assert that the runtime-integrity spec honestly
+	// documents gaps where no mitigation exists, rather than pretending a
+	// partial mitigation covers the failure mode.
+	ctx.Step(`^the RT-C05 failure mode is analyzed$`, r.rtC05FailureModeAnalyzed)
+	ctx.Step(`^the RT-A01 failure mode is analyzed$`, r.rtA01FailureModeAnalyzed)
+	ctx.Step(`^the generosity score computation is analyzed$`, r.generosityScoreComputationAnalyzed)
+	ctx.Step(`^the spec should document that HKDF output is trusted without independent verification$`, r.specDocumentsHkdfGap)
+	ctx.Step(`^the spec should document the lack of cross-verification of derived key material as a gap$`, r.specDocumentsHkdfCrossVerificationGap)
+	ctx.Step(`^the spec should document that health tests do not catch a backdoored generator$`, r.specDocumentsRngBackdoorGap)
+	ctx.Step(`^the spec should document that procfs output is trusted without independent verification$`, r.specDocumentsProcfsGap)
+	ctx.Step(`^the spec should document the lack of an out-of-band verification channel as a gap$`, r.specDocumentsOutOfBandGap)
+	ctx.Step(`^the spec should document that relay counters and computation can be overlaid$`, r.specDocumentsRelayOverlayGap)
 }

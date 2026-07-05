@@ -15,8 +15,9 @@
       self-describing 256-bit addresses, active path MTU discovery,
       per-flow telemetry, atomic configuration changes with automatic
       rollback, and an append-only hash-chained change journal. POOL
-      operates either as an overlay above TCP or directly over IP using
-      experimental protocol number 253. 
+      operates either as an overlay above TCP (over IPv4 or IPv6) or
+      directly over IP using experimental protocol number 253; the raw-IP
+      transport is specified for IPv4 only in this document. 
     " name="description">
 <meta content="xml2rfc 3.34.0" name="generator">
 <meta content="overlay" name="keyword">
@@ -1271,8 +1272,9 @@ li > p:last-of-type:only-child {
       self-describing 256-bit addresses, active path MTU discovery,
       per-flow telemetry, atomic configuration changes with automatic
       rollback, and an append-only hash-chained change journal. POOL
-      operates either as an overlay above TCP or directly over IP using
-      experimental protocol number 253.<a href="#section-abstract-1" class="pilcrow">¶</a></p>
+      operates either as an overlay above TCP (over IPv4 or IPv6) or
+      directly over IP using experimental protocol number 253; the raw-IP
+      transport is specified for IPv4 only in this document.<a href="#section-abstract-1" class="pilcrow">¶</a></p>
 </section>
 <section class="note rfcEditorRemove" id="section-note.1">
       <h2 id="name-about-this-document">
@@ -1492,10 +1494,13 @@ li > p:last-of-type:only-child {
             </ul>
 </li>
           <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.19">
-            <p id="section-toc.1-1.19.1"><a href="#appendix-A" class="auto internal xref"></a><a href="#name-acknowledgments" class="internal xref">Acknowledgments</a></p>
+            <p id="section-toc.1-1.19.1"><a href="#appendix-A" class="auto internal xref"></a><a href="#name-glossary" class="internal xref">Glossary</a></p>
 </li>
           <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.20">
-            <p id="section-toc.1-1.20.1"><a href="#appendix-B" class="auto internal xref"></a><a href="#name-authors-address" class="internal xref">Author's Address</a></p>
+            <p id="section-toc.1-1.20.1"><a href="#appendix-B" class="auto internal xref"></a><a href="#name-acknowledgments" class="internal xref">Acknowledgments</a></p>
+</li>
+          <li class="compact toc ulBare ulEmpty" id="section-toc.1-1.21">
+            <p id="section-toc.1-1.21.1"><a href="#appendix-C" class="auto internal xref"></a><a href="#name-authors-address" class="internal xref">Author's Address</a></p>
 </li>
         </ul>
 </nav>
@@ -2695,14 +2700,22 @@ nonce[4:11] = big-endian(seq)  (64-bit sequence number)
         <h3 id="name-version-downgrade-preventio">
 <a href="#section-15.9" class="section-number selfRef">15.9. </a><a href="#name-version-downgrade-preventio" class="section-name selfRef">Version Downgrade Prevention (P13)</a>
         </h3>
-<p id="section-15.9-1">After a successful version 2 (hybrid post-quantum) handshake
-        with a peer, implementations MUST record that peer's maximum
-        supported version. Subsequent connection attempts from that peer
-        at a lower version MUST be rejected with a CLOSE packet carrying
-        a version-downgrade error.<a href="#section-15.9-1" class="pilcrow">¶</a></p>
-<p id="section-15.9-2">Rationale: an active attacker could otherwise strip version
-        negotiation and force peers into the X25519-only mode, which
-        lacks post-quantum protection.<a href="#section-15.9-2" class="pilcrow">¶</a></p>
+<p id="section-15.9-1">This document specifies POOL version 1 only. Downgrade
+        prevention applies once a higher protocol version exists: after a
+        successful handshake with a peer at a version greater than 1, a
+        POOL version 1 implementation that also supports the higher
+        version MUST record that peer's maximum supported version and
+        MUST reject subsequent connection attempts from that peer at a
+        lower version with a CLOSE packet carrying a version-downgrade
+        error. A version 1-only implementation has no higher version to
+        protect and takes no downgrade-prevention action.<a href="#section-15.9-1" class="pilcrow">¶</a></p>
+<p id="section-15.9-2">The version 2 wire format (hybrid X25519 + ML-KEM-768 key
+        agreement) is not specified in this document; the downgrade-
+        prevention requirement above is stated normatively so that
+        version 1 implementations that later add version 2 support are
+        conformant from first deployment. Rationale: an active attacker
+        could otherwise strip version negotiation and force peers into
+        the X25519-only mode, which lacks post-quantum protection.<a href="#section-15.9-2" class="pilcrow">¶</a></p>
 </section>
 </div>
 <div id="p08">
@@ -2879,9 +2892,23 @@ nonce[4:11] = big-endian(seq)  (64-bit sequence number)
         test can itself be overlaid; hardware-level interception that
         faithfully emulates correct behavior is undetectable from
         inside. Cross-peer replication and hardware roots of trust
-        bound, but do not eliminate, this residual risk. The full
-        threat model, its mitigation matrix, and implementation status
-        are maintained with the reference implementation.<a href="#section-17.3-5" class="pilcrow">¶</a></p>
+        bound, but do not eliminate, this residual risk.<a href="#section-17.3-5" class="pilcrow">¶</a></p>
+<p id="section-17.3-6">Implementation status of the tenets varies. The reference
+        implementation realizes Tenets T1, T2, T6, T7, and T8 in code
+        (periodic self-tests, code-section checksumming, journal
+        chaining with external chain-head publication, compiler
+        hardening, and fail-closed integrity handling). Tenets T3
+        (hardware root of trust), T4 (replicated execution with
+        consensus), and T5 (cryptographic execution proofs such as
+        zero-knowledge attestation) are specified normatively for future
+        implementations but are only partially realized today: T3
+        forwards measurements to a hardware TPM when one is present but
+        cannot verify the TPM's integrity from the module; T4 exists in
+        the partial form of cross-peer HMAC verification and
+        state-digest replication; T5's Merkle-chained journal is
+        implemented, but general cryptographic execution proofs are not.
+        The full threat model, its mitigation matrix, and implementation
+        status are maintained with the reference implementation.<a href="#section-17.3-6" class="pilcrow">¶</a></p>
 </section>
 </div>
 <section id="section-17.4">
@@ -2892,9 +2919,10 @@ nonce[4:11] = big-endian(seq)  (64-bit sequence number)
         (X25519, HKDF-SHA256, ChaCha20-Poly1305, HMAC-SHA256) and no
         runtime negotiation, eliminating downgrade surface within a
         version. Algorithm migration happens only through whole protocol
-        versions (a version 2 with hybrid X25519 + ML-KEM-768 key
-        agreement is defined by the implementation), with downgrade
-        prevention as specified in <a href="#p13" class="auto internal xref">Section 15.9</a>.<a href="#section-17.4-1" class="pilcrow">¶</a></p>
+        versions. A version 2 with hybrid X25519 + ML-KEM-768 key
+        agreement is planned; its wire format is not specified in this
+        document. Downgrade prevention between versions is specified in
+        <a href="#p13" class="auto internal xref">Section 15.9</a>.<a href="#section-17.4-1" class="pilcrow">¶</a></p>
 </section>
 </section>
 </div>
@@ -2945,19 +2973,96 @@ nonce[4:11] = big-endian(seq)  (64-bit sequence number)
 </dl>
 </section>
 </section>
-<div id="ack">
+<div id="glossary">
 <section id="appendix-A">
+      <h2 id="name-glossary">
+<a href="#name-glossary" class="section-name selfRef">Glossary</a>
+      </h2>
+<p id="appendix-A-1">This appendix collects POOL-specific terms used in the body of
+      this document that are not defined in <a href="#conventions" class="auto internal xref">Section 2</a>.
+      Core protocol terms (Session, Channel, Node identity key, Ephemeral
+      key) are defined in <a href="#conventions" class="auto internal xref">Section 2</a>.<a href="#appendix-A-1" class="pilcrow">¶</a></p>
+<span class="break"></span><dl class="dlParallel" id="appendix-A-2">
+        <dt id="appendix-A-2.1">Challenge secret:</dt>
+        <dd style="margin-left: 1.5em" id="appendix-A-2.2">A server-held secret rotated at least every 300 seconds
+        (<a href="#p02" class="auto internal xref">Section 15.2</a>) used to construct the stateless handshake
+        puzzle so that only the server that issued a challenge can verify
+        its solution.<a href="#appendix-A-2.2" class="pilcrow">¶</a>
+</dd>
+        <dd class="break"></dd>
+<dt id="appendix-A-2.3">Change journal:</dt>
+        <dd style="margin-left: 1.5em" id="appendix-A-2.4">The append-only, hash-chained record of protocol state
+        transitions maintained by every node (<a href="#journal" class="auto internal xref">Section 10</a>).
+        Each entry's SHA-256 includes the prior entry's hash.<a href="#appendix-A-2.4" class="pilcrow">¶</a>
+</dd>
+        <dd class="break"></dd>
+<dt id="appendix-A-2.5">Chain head:</dt>
+        <dd style="margin-left: 1.5em" id="appendix-A-2.6">The SHA-256 hash of the most recent journal entry. It is a
+        commitment to the entire journal history and is published
+        externally and carried in heartbeat telemetry so peers hold
+        independent replicas.<a href="#appendix-A-2.6" class="pilcrow">¶</a>
+</dd>
+        <dd class="break"></dd>
+<dt id="appendix-A-2.7">Generosity score:</dt>
+        <dd style="margin-left: 1.5em" id="appendix-A-2.8">A per-node value computed locally from observed bandwidth
+        counters in the relay network, used to prioritize routing and
+        enforce bandwidth reciprocity.<a href="#appendix-A-2.8" class="pilcrow">¶</a>
+</dd>
+        <dd class="break"></dd>
+<dt id="appendix-A-2.9">INTEGRITY packet:</dt>
+        <dd style="margin-left: 1.5em" id="appendix-A-2.10">A packet type by which one peer sends a random challenge that
+        must be returned encrypted under the session key, proving the
+        remote crypto path's behavior end to end (a Tenet T2 mechanism).<a href="#appendix-A-2.10" class="pilcrow">¶</a>
+</dd>
+        <dd class="break"></dd>
+<dt id="appendix-A-2.11">Journal head:</dt>
+        <dd style="margin-left: 1.5em" id="appendix-A-2.12">Synonym for chain head when carried in heartbeat telemetry
+        (the <code>journal_head</code> field).<a href="#appendix-A-2.12" class="pilcrow">¶</a>
+</dd>
+        <dd class="break"></dd>
+<dt id="appendix-A-2.13">Overlay (runtime-integrity sense):</dt>
+        <dd style="margin-left: 1.5em" id="appendix-A-2.14">Hardware or firmware-level interception of instruction fetch,
+        data read/write, or bus signals that substitutes different bit
+        patterns at the circuit level, making a binary behave as if
+        modified even when the on-disk binary is unchanged. Distinct from
+        "POOL overlay" (the protocol running above TCP).<a href="#appendix-A-2.14" class="pilcrow">¶</a>
+</dd>
+        <dd class="break"></dd>
+<dt id="appendix-A-2.15">Puzzle:</dt>
+        <dd style="margin-left: 1.5em" id="appendix-A-2.16">The proof-of-work challenge in the stateless handshake
+        (<a href="#handshake" class="auto internal xref">Section 4</a>); the client must find a nonce whose
+        HMAC under the challenge secret is below a difficulty target.<a href="#appendix-A-2.16" class="pilcrow">¶</a>
+</dd>
+        <dd class="break"></dd>
+<dt id="appendix-A-2.17">State digest:</dt>
+        <dd style="margin-left: 1.5em" id="appendix-A-2.18">A CRC32 of a node's session state, carried in the
+        <code>state_digest</code> field of heartbeat telemetry, allowing each
+        peer to hold an independent replica of the other's state
+        commitment.<a href="#appendix-A-2.18" class="pilcrow">¶</a>
+</dd>
+        <dd class="break"></dd>
+<dt id="appendix-A-2.19">Text CRC:</dt>
+        <dd style="margin-left: 1.5em" id="appendix-A-2.20">A CRC32 (or SHA-256) computed over the kernel module's
+        <code>.text</code> section at init and re-verified periodically as a
+        continuous runtime attestation mechanism (Tenet T1).<a href="#appendix-A-2.20" class="pilcrow">¶</a>
+</dd>
+      <dd class="break"></dd>
+</dl>
+</section>
+</div>
+<div id="ack">
+<section id="appendix-B">
       <h2 id="name-acknowledgments">
 <a href="#name-acknowledgments" class="section-name selfRef">Acknowledgments</a>
       </h2>
-<p id="appendix-A-1">The failure-mode-driven design method used throughout POOL —
+<p id="appendix-B-1">The failure-mode-driven design method used throughout POOL —
       documenting the ways a system can fail and treating that list as
       binding design tenets — shaped every normative requirement in
-      <a href="#hardening" class="auto internal xref">Section 15</a>.<a href="#appendix-A-1" class="pilcrow">¶</a></p>
+      <a href="#hardening" class="auto internal xref">Section 15</a>.<a href="#appendix-B-1" class="pilcrow">¶</a></p>
 </section>
 </div>
 <div id="authors-addresses">
-<section id="appendix-B">
+<section id="appendix-C">
       <h2 id="name-authors-address">
 <a href="#name-authors-address" class="section-name selfRef">Author's Address</a>
       </h2>

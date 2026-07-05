@@ -36,19 +36,32 @@ Feature: POOL Runtime Integrity Failure Tenets
     And the nonce should include the big-endian sequence number
     And rekeying should be triggered before nonce reuse
 
+  # RT-C05: HKDF output replacement with attacker-known values.
+  # Per spec/RUNTIME_INTEGRITY.md §2.1, the existing mitigation is "None":
+  # HKDF output is trusted without independent verification. This scenario
+  # asserts that the gap is documented and tracked (Tenet T5 cross-verification
+  # is the planned mitigation), not that a partial mitigation covers it.
   @runtime-integrity @crypto
-  Scenario: RT-C05 - HKDF must validate output lengths
-    Given the POOL crypto source code
-    When the HKDF implementation is analyzed
-    Then HKDF should reject zero-length output requests
-    And HKDF should reject output lengths exceeding 255 times hash length
+  Scenario: RT-C05 - HKDF output replacement gap is documented
+    Given the POOL runtime integrity specification
+    When the RT-C05 failure mode is analyzed
+    Then the spec should document that HKDF output is trusted without independent verification
+    And the spec should document the lack of cross-verification of derived key material as a gap
 
+  # RT-C06: Random number generator compromise.
+  # Per spec/RUNTIME_INTEGRITY.md §2.1, the existing mitigation (continuous
+  # health tests via pool_crypto_rng) catches stuck/grossly biased output but
+  # NOT a cryptographically backdoored generator. This scenario asserts the
+  # partial mitigation that exists AND documents its honest limit, rather than
+  # claiming self-test load-time checks (which address RT-A03) cover RT-C06.
   @runtime-integrity @crypto
-  Scenario: RT-C06 - Self-test results must prevent module load on failure
-    Given the POOL main source code
-    When the self-test error handling is analyzed
-    Then crypto init failure should trigger goto err_crypto
-    And the module should not complete initialization on crypto failure
+  Scenario: RT-C06 - RNG health tests mitigate biased output with documented limit
+    Given the POOL crypto source code
+    When the RNG wrapper is analyzed
+    Then pool_crypto_rng should run a repetition count test
+    And pool_crypto_rng should run an adaptive proportion test
+    And RNG health failure should set integrity_compromised
+    And the spec should document that health tests do not catch a backdoored generator
 
   # ---- Category 2: Session & State Tampering (RT-S01 through RT-S05) ----
 
@@ -91,20 +104,27 @@ Feature: POOL Runtime Integrity Failure Tenets
 
   # ---- Category 3: Observability & Audit Tampering (RT-A01 through RT-A04) ----
 
+  # RT-A01: /proc/pool/* output falsification.
+  # Per spec/RUNTIME_INTEGRITY.md §2.3, the existing mitigation is "None":
+  # procfs output is trusted without independent verification. This scenario
+  # asserts that the gap is documented and tracked (out-of-band verification
+  # channel is the planned mitigation), not that journal hashing (which
+  # addresses RT-A02) covers RT-A01.
   @runtime-integrity @audit
-  Scenario: RT-A01 - Journal entries must be individually hashed
+  Scenario: RT-A01 - Procfs falsification gap is documented
+    Given the POOL runtime integrity specification
+    When the RT-A01 failure mode is analyzed
+    Then the spec should document that procfs output is trusted without independent verification
+    And the spec should document the lack of an out-of-band verification channel as a gap
+
+  @runtime-integrity @audit
+  Scenario: RT-A02 - Journal chain forgery is mitigated by Merkle chaining
     Given the POOL journal source code
     When the journal add function is analyzed
     Then each entry should be hashed with SHA256
     And the hash should cover timestamp and change_type and detail
+    And the previous entry hash should be included in SHA256 input
     And the journal should use a circular buffer with version tracking
-
-  @runtime-integrity @audit
-  Scenario: RT-A02 - Journal should support chained hashing for tamper evidence
-    Given the POOL runtime integrity specification
-    When the journal chaining requirement is analyzed
-    Then Tenet T5 should require Merkle chain linking of journal entries
-    And modification of past entries should invalidate subsequent hashes
 
   @runtime-integrity @audit
   Scenario: RT-A03 - Self-test failure must prevent all crypto operations
@@ -138,22 +158,39 @@ Feature: POOL Runtime Integrity Failure Tenets
     Then the bridge plaintext transit risk should be documented
     And the bridge must be designated as a trusted hardened node
 
+  # RT-U03: Shim library interception (libpool_shim.so redirection).
+  # Per spec/RUNTIME_INTEGRITY.md §2.4, the shim attests itself at load via
+  # dladdr self-hash and aborts on pinned-hash mismatch.
   @runtime-integrity @userspace
-  Scenario: RT-U03 - Vault must reject path traversal attempts
+  Scenario: RT-U03 - Shim attests itself at load time
+    Given the POOL shim source code
+    When the shim initialization is analyzed
+    Then the shim should hash its own shared object via dladdr
+    And a shim hash mismatch should abort the host process
+
+  # RT-U04: Vault path validation bypass.
+  # Per spec/RUNTIME_INTEGRITY.md §2.4, path traversal rejection is implemented
+  # but the validation code itself can be bypassed by overlay.
+  @runtime-integrity @userspace
+  Scenario: RT-U04 - Vault must reject path traversal attempts
     Given the POOL vault source code
     When the path validation logic is analyzed
     Then dot-dot-slash sequences should be detected and rejected
     And path length should be validated against VAULT_MAX_PATH
 
+  # RT-U05: Relay generosity score manipulation.
+  # Per spec/RUNTIME_INTEGRITY.md §2.4, generosity scores are computed locally
+  # from observed bandwidth counters; both counters and computation can be overlaid.
   @runtime-integrity @userspace
-  Scenario: RT-U04 - Relay state access must be mutex-protected
+  Scenario: RT-U05 - Relay generosity score computation is documented with overlay limit
     Given the POOL relay source code
-    When the thread safety implementation is analyzed
-    Then pthread_mutex_lock should protect relay state access
-    And generosity score computation should be serialized
+    When the generosity score computation is analyzed
+    Then generosity score computation should be serialized
+    And the spec should document that relay counters and computation can be overlaid
 
+  # Additional userspace hardening not tied to a specific RT-U failure mode.
   @runtime-integrity @userspace
-  Scenario: RT-U05 - Module shutdown must close sessions before workqueue flush
+  Scenario: Module shutdown must close sessions before workqueue flush
     Given the POOL main source code
     When the module exit sequence is analyzed
     Then all sessions should be closed before workqueue flush

@@ -34,8 +34,9 @@
       self-describing 256-bit addresses, active path MTU discovery,
       per-flow telemetry, atomic configuration changes with automatic
       rollback, and an append-only hash-chained change journal. POOL
-      operates either as an overlay above TCP or directly over IP using
-      experimental protocol number 253.</t>
+      operates either as an overlay above TCP (over IPv4 or IPv6) or
+      directly over IP using experimental protocol number 253; the raw-IP
+      transport is specified for IPv4 only in this document.</t>
     </abstract>
 
     <note removeInRFC="true">
@@ -772,14 +773,22 @@ nonce[4:11] = big-endian(seq)  (64-bit sequence number)
 
       <section anchor="p13">
         <name>Version Downgrade Prevention (P13)</name>
-        <t>After a successful version 2 (hybrid post-quantum) handshake
-        with a peer, implementations MUST record that peer's maximum
-        supported version. Subsequent connection attempts from that peer
-        at a lower version MUST be rejected with a CLOSE packet carrying
-        a version-downgrade error.</t>
-        <t>Rationale: an active attacker could otherwise strip version
-        negotiation and force peers into the X25519-only mode, which
-        lacks post-quantum protection.</t>
+        <t>This document specifies POOL version 1 only. Downgrade
+        prevention applies once a higher protocol version exists: after a
+        successful handshake with a peer at a version greater than 1, a
+        POOL version 1 implementation that also supports the higher
+        version MUST record that peer's maximum supported version and
+        MUST reject subsequent connection attempts from that peer at a
+        lower version with a CLOSE packet carrying a version-downgrade
+        error. A version 1-only implementation has no higher version to
+        protect and takes no downgrade-prevention action.</t>
+        <t>The version 2 wire format (hybrid X25519 + ML-KEM-768 key
+        agreement) is not specified in this document; the downgrade-
+        prevention requirement above is stated normatively so that
+        version 1 implementations that later add version 2 support are
+        conformant from first deployment. Rationale: an active attacker
+        could otherwise strip version negotiation and force peers into
+        the X25519-only mode, which lacks post-quantum protection.</t>
       </section>
 
       <section anchor="p08">
@@ -920,9 +929,23 @@ nonce[4:11] = big-endian(seq)  (64-bit sequence number)
         test can itself be overlaid; hardware-level interception that
         faithfully emulates correct behavior is undetectable from
         inside. Cross-peer replication and hardware roots of trust
-        bound, but do not eliminate, this residual risk. The full
-        threat model, its mitigation matrix, and implementation status
-        are maintained with the reference implementation.</t>
+        bound, but do not eliminate, this residual risk.</t>
+        <t>Implementation status of the tenets varies. The reference
+        implementation realizes Tenets T1, T2, T6, T7, and T8 in code
+        (periodic self-tests, code-section checksumming, journal
+        chaining with external chain-head publication, compiler
+        hardening, and fail-closed integrity handling). Tenets T3
+        (hardware root of trust), T4 (replicated execution with
+        consensus), and T5 (cryptographic execution proofs such as
+        zero-knowledge attestation) are specified normatively for future
+        implementations but are only partially realized today: T3
+        forwards measurements to a hardware TPM when one is present but
+        cannot verify the TPM's integrity from the module; T4 exists in
+        the partial form of cross-peer HMAC verification and
+        state-digest replication; T5's Merkle-chained journal is
+        implemented, but general cryptographic execution proofs are not.
+        The full threat model, its mitigation matrix, and implementation
+        status are maintained with the reference implementation.</t>
       </section>
       <section>
         <name>Cryptographic Agility</name>
@@ -930,9 +953,10 @@ nonce[4:11] = big-endian(seq)  (64-bit sequence number)
         (X25519, HKDF-SHA256, ChaCha20-Poly1305, HMAC-SHA256) and no
         runtime negotiation, eliminating downgrade surface within a
         version. Algorithm migration happens only through whole protocol
-        versions (a version 2 with hybrid X25519 + ML-KEM-768 key
-        agreement is defined by the implementation), with downgrade
-        prevention as specified in <xref target="p13"/>.</t>
+        versions. A version 2 with hybrid X25519 + ML-KEM-768 key
+        agreement is planned; its wire format is not specified in this
+        document. Downgrade prevention between versions is specified in
+        <xref target="p13"/>.</t>
       </section>
     </section>
   </middle>
@@ -954,6 +978,59 @@ nonce[4:11] = big-endian(seq)  (64-bit sequence number)
         <xi:include href="https://bib.ietf.org/public/rfc/bibxml/reference.RFC.3692.xml"/>
       </references>
     </references>
+    <section anchor="glossary" numbered="false">
+      <name>Glossary</name>
+      <t>This appendix collects POOL-specific terms used in the body of
+      this document that are not defined in <xref target="conventions"/>.
+      Core protocol terms (Session, Channel, Node identity key, Ephemeral
+      key) are defined in <xref target="conventions"/>.</t>
+      <dl>
+        <dt>Challenge secret:</dt>
+        <dd>A server-held secret rotated at least every 300 seconds
+        (<xref target="p02"/>) used to construct the stateless handshake
+        puzzle so that only the server that issued a challenge can verify
+        its solution.</dd>
+        <dt>Change journal:</dt>
+        <dd>The append-only, hash-chained record of protocol state
+        transitions maintained by every node (<xref target="journal"/>).
+        Each entry's SHA-256 includes the prior entry's hash.</dd>
+        <dt>Chain head:</dt>
+        <dd>The SHA-256 hash of the most recent journal entry. It is a
+        commitment to the entire journal history and is published
+        externally and carried in heartbeat telemetry so peers hold
+        independent replicas.</dd>
+        <dt>Generosity score:</dt>
+        <dd>A per-node value computed locally from observed bandwidth
+        counters in the relay network, used to prioritize routing and
+        enforce bandwidth reciprocity.</dd>
+        <dt>INTEGRITY packet:</dt>
+        <dd>A packet type by which one peer sends a random challenge that
+        must be returned encrypted under the session key, proving the
+        remote crypto path's behavior end to end (a Tenet T2 mechanism).</dd>
+        <dt>Journal head:</dt>
+        <dd>Synonym for chain head when carried in heartbeat telemetry
+        (the <tt>journal_head</tt> field).</dd>
+        <dt>Overlay (runtime-integrity sense):</dt>
+        <dd>Hardware or firmware-level interception of instruction fetch,
+        data read/write, or bus signals that substitutes different bit
+        patterns at the circuit level, making a binary behave as if
+        modified even when the on-disk binary is unchanged. Distinct from
+        "POOL overlay" (the protocol running above TCP).</dd>
+        <dt>Puzzle:</dt>
+        <dd>The proof-of-work challenge in the stateless handshake
+        (<xref target="handshake"/>); the client must find a nonce whose
+        HMAC under the challenge secret is below a difficulty target.</dd>
+        <dt>State digest:</dt>
+        <dd>A CRC32 of a node's session state, carried in the
+        <tt>state_digest</tt> field of heartbeat telemetry, allowing each
+        peer to hold an independent replica of the other's state
+        commitment.</dd>
+        <dt>Text CRC:</dt>
+        <dd>A CRC32 (or SHA-256) computed over the kernel module's
+        <tt>.text</tt> section at init and re-verified periodically as a
+        continuous runtime attestation mechanism (Tenet T1).</dd>
+      </dl>
+    </section>
     <section anchor="ack" numbered="false">
       <name>Acknowledgments</name>
       <t>The failure-mode-driven design method used throughout POOL —

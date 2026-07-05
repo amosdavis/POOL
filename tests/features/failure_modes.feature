@@ -376,3 +376,41 @@ Feature: POOL Failure Mode Mitigations
     Given the POOL protocol specification
     Then section 13.9 should require recording peer max version
     And rejecting connections at lower version from known peers
+
+  # ---- Forward-compatibility robustness (unknown codes) ----
+  # As the protocol advances and IANA registries for packet types, flags,
+  # and error codes are established (Section 16), implementations must
+  # handle unknown values gracefully rather than crashing. These scenarios
+  # verify the state machine's allowlist approach and defensive parsing.
+
+  @protocol @robustness
+  Scenario: ROB-01 - Unknown packet types are rejected by the state machine allowlist
+    Given the POOL state machine definition
+    When an unknown packet type is evaluated against the valid-packet allowlist
+    Then pool_state_valid_packet should return false for any type not in the allowlist
+    And the session state should not change on an unknown type
+
+  @protocol @robustness
+  Scenario: ROB-02 - Packet type range is bounded and documented
+    Given the POOL protocol definitions
+    Then the maximum defined packet type should be POOL_PKT_INTEGRITY 0xC
+    And packet type values 0xD through 0xFF should not appear in the valid-packet allowlist
+
+  @protocol @robustness
+  Scenario: ROB-03 - Reserved flag bits are documented
+    Given the POOL protocol definitions
+    Then the flag field definition should document reserved bits
+    And reserved bits should be ignored or rejected per the specification
+
+  @protocol @robustness
+  Scenario: ROB-04 - Error code table is bounded
+    Given the POOL protocol definitions
+    Then the maximum defined error code should be POOL_ERR_VERSION_MISMATCH 0x0A
+    And unknown error code values should be handled without crashing
+
+  @protocol @robustness
+  Scenario: ROB-05 - Unknown codes are counted as protocol errors
+    Given the POOL state machine definition
+    When an unknown packet type is received in any state
+    Then it should be counted as a protocol error via telemetry
+    And no crash or memory corruption should occur

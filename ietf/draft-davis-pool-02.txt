@@ -22,8 +22,9 @@ Abstract
    self-describing 256-bit addresses, active path MTU discovery, per-
    flow telemetry, atomic configuration changes with automatic rollback,
    and an append-only hash-chained change journal.  POOL operates either
-   as an overlay above TCP or directly over IP using experimental
-   protocol number 253.
+   as an overlay above TCP (over IPv4 or IPv6) or directly over IP using
+   experimental protocol number 253; the raw-IP transport is specified
+   for IPv4 only in this document.
 
 About This Document
 
@@ -48,7 +49,6 @@ Status of This Memo
    material or to cite them other than as "work in progress."
 
    This Internet-Draft will expire on 5 January 2027.
-
 
 
 
@@ -125,16 +125,17 @@ Internet-Draft                    POOL                         July 2026
      15.11. Address Checksum Collision Bound (P09) . . . . . . . . .  21
      15.12. Anti-Replay Window (N02) . . . . . . . . . . . . . . . .  21
    16. IANA Considerations . . . . . . . . . . . . . . . . . . . . .  21
-   17. Security Considerations . . . . . . . . . . . . . . . . . . .  21
+   17. Security Considerations . . . . . . . . . . . . . . . . . . .  22
      17.1.  Design Goals Met by Construction . . . . . . . . . . . .  22
      17.2.  Residual Risks . . . . . . . . . . . . . . . . . . . . .  22
      17.3.  Runtime Integrity Failure Modes  . . . . . . . . . . . .  22
      17.4.  Cryptographic Agility  . . . . . . . . . . . . . . . . .  24
    18. References  . . . . . . . . . . . . . . . . . . . . . . . . .  24
      18.1.  Normative References . . . . . . . . . . . . . . . . . .  24
-     18.2.  Informative References . . . . . . . . . . . . . . . . .  24
-   Acknowledgments . . . . . . . . . . . . . . . . . . . . . . . . .  25
-   Author's Address  . . . . . . . . . . . . . . . . . . . . . . . .  25
+     18.2.  Informative References . . . . . . . . . . . . . . . . .  25
+   Glossary  . . . . . . . . . . . . . . . . . . . . . . . . . . . .  25
+   Acknowledgments . . . . . . . . . . . . . . . . . . . . . . . . .  26
+   Author's Address  . . . . . . . . . . . . . . . . . . . . . . . .  26
 
 1.  Introduction
 
@@ -161,7 +162,6 @@ Internet-Draft                    POOL                         July 2026
 
    *  Sequence numbers that are unpredictable to off-path and on-path
       observers.
-
 
 
 
@@ -1098,15 +1098,15 @@ Internet-Draft                    POOL                         July 2026
 
 15.9.  Version Downgrade Prevention (P13)
 
-   After a successful version 2 (hybrid post-quantum) handshake with a
-   peer, implementations MUST record that peer's maximum supported
-   version.  Subsequent connection attempts from that peer at a lower
-   version MUST be rejected with a CLOSE packet carrying a version-
-   downgrade error.
-
-   Rationale: an active attacker could otherwise strip version
-   negotiation and force peers into the X25519-only mode, which lacks
-   post-quantum protection.
+   This document specifies POOL version 1 only.  Downgrade prevention
+   applies once a higher protocol version exists: after a successful
+   handshake with a peer at a version greater than 1, a POOL version 1
+   implementation that also supports the higher version MUST record that
+   peer's maximum supported version and MUST reject subsequent
+   connection attempts from that peer at a lower version with a CLOSE
+   packet carrying a version-downgrade error.  A version 1-only
+   implementation has no higher version to protect and takes no
+   downgrade-prevention action.
 
 
 
@@ -1121,6 +1121,14 @@ Davis                    Expires 5 January 2027                [Page 20]
 
 Internet-Draft                    POOL                         July 2026
 
+
+   The version 2 wire format (hybrid X25519 + ML-KEM-768 key agreement)
+   is not specified in this document; the downgrade- prevention
+   requirement above is stated normatively so that version 1
+   implementations that later add version 2 support are conformant from
+   first deployment.  Rationale: an active attacker could otherwise
+   strip version negotiation and force peers into the X25519-only mode,
+   which lacks post-quantum protection.
 
 15.10.  Compression Oracle Mitigation (P08)
 
@@ -1159,14 +1167,6 @@ Internet-Draft                    POOL                         July 2026
    registries for POOL packet types, flags, and error codes would be
    established.
 
-17.  Security Considerations
-
-   This entire document concerns security; this section summarizes the
-   threat model, residual risks, and the runtime-integrity design that
-   accompanies the protocol.
-
-
-
 
 
 
@@ -1177,6 +1177,12 @@ Davis                    Expires 5 January 2027                [Page 21]
 
 Internet-Draft                    POOL                         July 2026
 
+
+17.  Security Considerations
+
+   This entire document concerns security; this section summarizes the
+   threat model, residual risks, and the runtime-integrity design that
+   accompanies the protocol.
 
 17.1.  Design Goals Met by Construction
 
@@ -1220,12 +1226,6 @@ Internet-Draft                    POOL                         July 2026
    failure modes are cataloged in four classes:
 
    Crypto-path tampering (RT-C01 to RT-C06):  modification of module
-      code after load; authentication verification overlaid to always
-      succeed; private-key exfiltration during ECDH; AEAD key or nonce
-      exfiltration; key derivation replaced with attacker-known output;
-      and compromise of the random number generator.
-
-   Session and state tampering (RT-S01 to RT-S05):  direct modification
 
 
 
@@ -1234,6 +1234,12 @@ Davis                    Expires 5 January 2027                [Page 22]
 Internet-Draft                    POOL                         July 2026
 
 
+      code after load; authentication verification overlaid to always
+      succeed; private-key exfiltration during ECDH; AEAD key or nonce
+      exfiltration; key derivation replaced with attacker-known output;
+      and compromise of the random number generator.
+
+   Session and state tampering (RT-S01 to RT-S05):  direct modification
       of session state in memory; sequence-number generation overlay;
       suppression of rekeying; bypass of puzzle verification; and state-
       machine transition override.
@@ -1275,13 +1281,7 @@ Internet-Draft                    POOL                         July 2026
    itself be overlaid; hardware-level interception that faithfully
    emulates correct behavior is undetectable from inside.  Cross-peer
    replication and hardware roots of trust bound, but do not eliminate,
-   this residual risk.  The full threat model, its mitigation matrix,
-   and implementation status are maintained with the reference
-   implementation.
-
-
-
-
+   this residual risk.
 
 
 
@@ -1290,15 +1290,31 @@ Davis                    Expires 5 January 2027                [Page 23]
 Internet-Draft                    POOL                         July 2026
 
 
+   Implementation status of the tenets varies.  The reference
+   implementation realizes Tenets T1, T2, T6, T7, and T8 in code
+   (periodic self-tests, code-section checksumming, journal chaining
+   with external chain-head publication, compiler hardening, and fail-
+   closed integrity handling).  Tenets T3 (hardware root of trust), T4
+   (replicated execution with consensus), and T5 (cryptographic
+   execution proofs such as zero-knowledge attestation) are specified
+   normatively for future implementations but are only partially
+   realized today: T3 forwards measurements to a hardware TPM when one
+   is present but cannot verify the TPM's integrity from the module; T4
+   exists in the partial form of cross-peer HMAC verification and state-
+   digest replication; T5's Merkle-chained journal is implemented, but
+   general cryptographic execution proofs are not.  The full threat
+   model, its mitigation matrix, and implementation status are
+   maintained with the reference implementation.
+
 17.4.  Cryptographic Agility
 
    POOL version 1 deliberately ships a single fixed cipher suite
    (X25519, HKDF-SHA256, ChaCha20-Poly1305, HMAC-SHA256) and no runtime
    negotiation, eliminating downgrade surface within a version.
-   Algorithm migration happens only through whole protocol versions (a
-   version 2 with hybrid X25519 + ML-KEM-768 key agreement is defined by
-   the implementation), with downgrade prevention as specified in
-   Section 15.9.
+   Algorithm migration happens only through whole protocol versions.  A
+   version 2 with hybrid X25519 + ML-KEM-768 key agreement is planned;
+   its wire format is not specified in this document.  Downgrade
+   prevention between versions is specified in Section 15.9.
 
 18.  References
 
@@ -1323,6 +1339,13 @@ Internet-Draft                    POOL                         July 2026
               for Security", RFC 7748, DOI 10.17487/RFC7748, January
               2016, <https://www.rfc-editor.org/info/rfc7748>.
 
+
+
+Davis                    Expires 5 January 2027                [Page 24]
+
+Internet-Draft                    POOL                         July 2026
+
+
    [RFC8174]  Leiba, B., "Ambiguity of Uppercase vs Lowercase in RFC
               2119 Key Words", BCP 14, RFC 8174, DOI 10.17487/RFC8174,
               May 2017, <https://www.rfc-editor.org/info/rfc8174>.
@@ -1338,13 +1361,65 @@ Internet-Draft                    POOL                         July 2026
               DOI 10.17487/RFC3692, January 2004,
               <https://www.rfc-editor.org/info/rfc3692>.
 
+Glossary
+
+   This appendix collects POOL-specific terms used in the body of this
+   document that are not defined in Section 2.  Core protocol terms
+   (Session, Channel, Node identity key, Ephemeral key) are defined in
+   Section 2.
+
+   Challenge secret:  A server-held secret rotated at least every 300
+      seconds (Section 15.2) used to construct the stateless handshake
+      puzzle so that only the server that issued a challenge can verify
+      its solution.
+
+   Change journal:  The append-only, hash-chained record of protocol
+      state transitions maintained by every node (Section 10).  Each
+      entry's SHA-256 includes the prior entry's hash.
+
+   Chain head:  The SHA-256 hash of the most recent journal entry.  It
+      is a commitment to the entire journal history and is published
+      externally and carried in heartbeat telemetry so peers hold
+      independent replicas.
+
+   Generosity score:  A per-node value computed locally from observed
+      bandwidth counters in the relay network, used to prioritize
+      routing and enforce bandwidth reciprocity.
+
+   INTEGRITY packet:  A packet type by which one peer sends a random
+      challenge that must be returned encrypted under the session key,
+      proving the remote crypto path's behavior end to end (a Tenet T2
+      mechanism).
+
+   Journal head:  Synonym for chain head when carried in heartbeat
+      telemetry (the journal_head field).
 
 
 
-Davis                    Expires 5 January 2027                [Page 24]
+
+Davis                    Expires 5 January 2027                [Page 25]
 
 Internet-Draft                    POOL                         July 2026
 
+
+   Overlay (runtime-integrity sense):  Hardware or firmware-level
+      interception of instruction fetch, data read/write, or bus signals
+      that substitutes different bit patterns at the circuit level,
+      making a binary behave as if modified even when the on-disk binary
+      is unchanged.  Distinct from "POOL overlay" (the protocol running
+      above TCP).
+
+   Puzzle:  The proof-of-work challenge in the stateless handshake
+      (Section 4); the client must find a nonce whose HMAC under the
+      challenge secret is below a difficulty target.
+
+   State digest:  A CRC32 of a node's session state, carried in the
+      state_digest field of heartbeat telemetry, allowing each peer to
+      hold an independent replica of the other's state commitment.
+
+   Text CRC:  A CRC32 (or SHA-256) computed over the kernel module's
+      .text section at init and re-verified periodically as a continuous
+      runtime attestation mechanism (Tenet T1).
 
 Acknowledgments
 
@@ -1378,23 +1453,4 @@ Author's Address
 
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-Davis                    Expires 5 January 2027                [Page 25]
+Davis                    Expires 5 January 2027                [Page 26]
