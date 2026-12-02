@@ -134,15 +134,21 @@ func (s *shimCtx) aPoolSessionIsEstablishedViaTheShim() error {
 	s.shimSockFD = fd
 	s.PoolFD = fd
 
-	type connectReq struct {
-		PeerIP   uint32
-		PeerPort uint16
-		Reserved uint16
+	req, err := newPoolConnectReq("127.0.0.1", 9253)
+	if err != nil {
+		return err
 	}
-	req := connectReq{PeerIP: 0x7F000001, PeerPort: 9253}
 	ret, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
 		iow(poolIOCMagic, poolIOCConnect, unsafe.Sizeof(req)),
 		uintptr(unsafe.Pointer(&req)))
+	if errno == errnoENOKEY {
+		if idErr := ensureTestIdentityLoaded(); idErr != nil {
+			return fmt.Errorf("connect needed identity: %w", idErr)
+		}
+		ret, _, errno = syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
+			iow(poolIOCMagic, poolIOCConnect, unsafe.Sizeof(req)),
+			uintptr(unsafe.Pointer(&req)))
+	}
 	if errno != 0 {
 		return fmt.Errorf("connect failed: %v", errno)
 	}

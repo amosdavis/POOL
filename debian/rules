@@ -23,7 +23,7 @@ override_dh_auto_install:
 	install -d $(DKMS_SRC)/linux
 	install -d $(DKMS_SRC)/common
 	cp linux/*.c linux/*.h linux/Kbuild linux/Makefile $(DKMS_SRC)/linux/
-	cp common/*.h $(DKMS_SRC)/common/
+	cp common/*.c common/*.h $(DKMS_SRC)/common/
 	install -m 644 linux/packaging/dkms.conf $(DKMS_SRC)/dkms.conf
 	# Install userspace binaries
 	install -d $(TOOLS_DST)/usr/sbin
@@ -51,7 +51,7 @@ override_dh_auto_install:
 	install -d $(TOOLS_DST)/usr/share/man/man8
 	install -m 644 linux/packaging/man/*.8 $(TOOLS_DST)/usr/share/man/man8/
 	# Install runtime directories
-	install -d $(TOOLS_DST)/var/lib/pool
+	install -d -m 700 $(TOOLS_DST)/var/lib/pool
 	install -d $(TOOLS_DST)/var/log/pool
 
 override_dh_auto_clean:
