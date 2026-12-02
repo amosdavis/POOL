@@ -15,6 +15,11 @@ const REPO_ROOT = path.resolve(__dirname, '..');
 const EXT_DIR = path.join(REPO_ROOT, 'extension');
 const DIST_DIR = path.join(REPO_ROOT, 'dist');
 const FIREFOX_ADDON_ID = 'pool-extension@amosdavis.github.io';
+// Every published Edge CRX must carry the extension ID in this file. Edge
+// derives the ID from the CRX signing key (EDGE_CRX_PRIVATE_KEY); policy
+// allowlists and installed copies are keyed to it, so a release with any other
+// ID breaks them (docs/extension-distribution-failure-modes.md, D1 and D2).
+const PINNED_EDGE_ID_FILE = path.join(__dirname, 'edge-extension-id.txt');
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -178,6 +183,16 @@ function validateManifest(manifestPath) {
       throw new Error(`Missing file referenced in manifest.json: ${rel}`);
     }
   }
+
+  // page-bridge.js reports the version to pages (window.pool.version); it must
+  // match the manifest (docs/extension-distribution-failure-modes.md, D16).
+  const bridge = fs.readFileSync(path.join(EXT_DIR, 'page-bridge.js'), 'utf8');
+  const bridgeVersion = bridge.match(/const EXT_VERSION = '([^']*)'/)?.[1];
+  if (bridgeVersion !== manifest.version) {
+    throw new Error(
+      `page-bridge.js EXT_VERSION is ${bridgeVersion ?? 'missing'}, manifest.json version is ${manifest.version}`,
+    );
+  }
   return manifest;
 }
 
@@ -225,12 +240,26 @@ function crxIdToExtensionId(crxId) {
   return chars.join('');
 }
 
+function readPinnedEdgeExtensionId() {
+  const id = fs.readFileSync(PINNED_EDGE_ID_FILE, 'utf8').trim();
+  if (!/^[a-p]{32}$/.test(id)) {
+    throw new Error(`scripts/edge-extension-id.txt must hold one 32-letter (a-p) extension ID, got "${id}"`);
+  }
+  return id;
+}
+
 function loadOrGenerateRsaKeypair() {
   const pem = (process.env.EDGE_CRX_PRIVATE_KEY || '').trim();
   if (pem) {
     const privateKey = crypto.createPrivateKey(pem);
     const publicKey = crypto.createPublicKey(privateKey);
     return { privateKey, publicKey, mode: 'persistent-secret' };
+  }
+  if (process.env.EDGE_CRX_REQUIRE_PERSISTENT_KEY === '1') {
+    throw new Error(
+      'EDGE_CRX_PRIVATE_KEY is not set. Release builds must be signed with the persistent key; ' +
+        'a throwaway key gives the CRX a new extension ID (docs/extension-distribution-failure-modes.md, D1).',
+    );
   }
   const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', {
     modulusLength: 2048,
@@ -332,6 +361,13 @@ function main() {
   fs.writeFileSync(path.join(DIST_DIR, stableXpiName), firefoxXpi);
 
   const { crxBuf, edgeExtensionId, crxSigningMode } = buildCrx3(chromiumZip);
+  const pinnedEdgeId = readPinnedEdgeExtensionId();
+  if (crxSigningMode === 'persistent-secret' && edgeExtensionId !== pinnedEdgeId) {
+    throw new Error(
+      `EDGE_CRX_PRIVATE_KEY gives extension ID ${edgeExtensionId}, but releases carry ${pinnedEdgeId} ` +
+        '(scripts/edge-extension-id.txt). Use the original key; change the ID only as a deliberate key rotation (D2).',
+    );
+  }
   fs.writeFileSync(path.join(DIST_DIR, crxName), crxBuf);
   fs.writeFileSync(path.join(DIST_DIR, stableCrxName), crxBuf);
 

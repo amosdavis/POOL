@@ -39,9 +39,18 @@ The [`Browser Extension Build` workflow](https://github.com/amosdavis/POOL/actio
 3. **Unsigned builds**: Open in Firefox Developer Edition / Nightly / ESR with `xpinstall.signatures.required = false`, or load via `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on...** and select the `.xpi` (or `extension/manifest.json`).
 
 ### Microsoft Edge (`.crx`)
-1. Open `edge://extensions` and enable **Developer mode**.
-2. Drag-and-drop `pool-extension-edge.crx` onto the `edge://extensions` page — Edge prompts **"Add extension?"** immediately without unzipping.
-3. Direct one-click `.crx` download prompts without Developer mode require either publishing through Microsoft Edge Add-ons or configuring Edge's `ExtensionInstallSources` / `ExtensionInstallForcelist` policy pointing to `pool-extension-updates.xml`. Add the `EDGE_CRX_PRIVATE_KEY` RSA private key as a GitHub Actions secret to keep the Edge Extension ID consistent across builds.
+Extension ID: `kehdehinjagkijmgfjakmclgdbfeacea`, the same for every release.
+
+Edge turns off any `.crx` that doesn't come from the Edge Add-ons store ("This extension is not from any known source"). On Windows, trust POOL once on each PC:
+
+1. From a checkout of this repo, run `powershell -ExecutionPolicy Bypass -File scripts\edge-trust-pool.ps1` and approve the administrator prompt. It adds POOL's ID to Edge's `ExtensionInstallAllowlist` policy and this repo's release downloads to `ExtensionInstallSources`, for the current Windows user. Existing entries are kept. `-Scope LocalMachine` covers every user on the PC, and `-Remove` undoes the change.
+2. Open `edge://policy` and click **Reload policies**, or restart Edge.
+3. On the [latest release page](https://github.com/amosdavis/POOL/releases/latest), click `pool-extension-edge.crx` and choose **Add extension**. You can also drag the file onto `edge://extensions` with **Developer mode** on.
+4. Remove any POOL copy installed before v1.0.1. Each of those was signed with its own throwaway key and has a different ID.
+
+Without the policy, the only way to clear the warning is a listing on Microsoft Edge Add-ons. `ExtensionInstallForcelist` with `pool-extension-updates.xml` only installs from GitHub on domain-joined or MDM-enrolled PCs.
+
+**Signing:** CI signs the CRX with the RSA key in the `EDGE_CRX_PRIVATE_KEY` repository secret. Release builds fail if the secret is missing, or if its key gives an ID other than the one in [`scripts/edge-extension-id.txt`](../scripts/edge-extension-id.txt). Pull-request builds sign with a throwaway key and aren't published. Keep an offline backup of the key, because without it no future release can carry this ID. See [`docs/extension-distribution-failure-modes.md`](../docs/extension-distribution-failure-modes.md).
 
 ### Chrome / Chromium / Edge (Unpacked `.zip`)
 1. Extract `pool-extension.zip` (or use a local `extension/` checkout).

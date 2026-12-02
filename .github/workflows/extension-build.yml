@@ -8,6 +8,7 @@ on:
     paths:
       - 'extension/**'
       - 'scripts/build-extension.mjs'
+      - 'scripts/edge-extension-id.txt'
       - 'tests/extension-test-harness.mjs'
       - '.github/workflows/extension-build.yml'
   pull_request:
@@ -15,6 +16,7 @@ on:
     paths:
       - 'extension/**'
       - 'scripts/build-extension.mjs'
+      - 'scripts/edge-extension-id.txt'
       - 'tests/extension-test-harness.mjs'
       - '.github/workflows/extension-build.yml'
   workflow_dispatch:
@@ -47,6 +49,8 @@ jobs:
         id: build
         env:
           EDGE_CRX_PRIVATE_KEY: ${{ secrets.EDGE_CRX_PRIVATE_KEY }}
+          # Anything that can publish a release must use the persistent key (D1).
+          EDGE_CRX_REQUIRE_PERSISTENT_KEY: ${{ github.event_name != 'pull_request' && '1' || '0' }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
@@ -166,6 +170,9 @@ jobs:
             - **Unpacked (ZIP):** `pool-extension.zip`
             - **Edge Policy Update Manifest:** `pool-extension-updates.xml`
             - **Checksums:** `SHA256SUMS.txt`
+
+            ### Trusting the CRX in Microsoft Edge
+            Edge turns off `.crx` files that don't come from the Edge Add-ons store ("This extension is not from any known source"). On Windows, run `scripts/edge-trust-pool.ps1` from a checkout of this repo, reload `edge://policy`, then click `pool-extension-edge.crx` on this page. Every release is signed with the same key, so the extension ID stays `${{ steps.build.outputs.edge_extension_id }}`.
           files: |
             dist/pool-extension-edge.crx
             dist/pool-extension-firefox.xpi

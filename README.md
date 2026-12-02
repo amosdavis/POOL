@@ -197,9 +197,15 @@ The **POOL Browser Extension (MV3)** lets Microsoft Edge, Chrome/Chromium, and F
 - **Firefox (`.xpi`)**:
   - Opening a Mozilla-signed `.xpi` directly in Firefox automatically triggers Firefox's **"Add POOL?"** install prompt.
   - To enable automatic Mozilla AMO unlisted signing in CI, add `AMO_JWT_ISSUER` and `AMO_JWT_SECRET` (free API keys from [Mozilla Developer Hub](https://addons.mozilla.org/developers/addon/api/key/)) as GitHub repository secrets. Unsigned `.xpi` builds work in Firefox Developer Edition / Nightly / ESR (`xpinstall.signatures.required = false`) or via `about:debugging#/runtime/this-firefox`.
-- **Microsoft Edge (`.crx`)**:
-  - Open `edge://extensions`, toggle **Developer mode**, and drag-and-drop `pool-extension-edge.crx` onto the page — Edge immediately prompts **"Add extension?"** without unzipping.
-  - Direct one-click `.crx` download prompts without Developer mode require either publishing to Microsoft Edge Add-ons or configuring Edge's `ExtensionInstallSources` / `ExtensionInstallForcelist` policy with `pool-extension-updates.xml`. Add an `EDGE_CRX_PRIVATE_KEY` RSA private key secret in GitHub Actions to keep the Edge Extension ID stable across builds.
+- **Microsoft Edge (`.crx`)**: the extension ID is `kehdehinjagkijmgfjakmclgdbfeacea` for every release, because all releases are signed with the same key.
+  - Edge turns off any `.crx` that doesn't come from the Edge Add-ons store ("This extension is not from any known source"). To trust POOL on a Windows PC, run this from a checkout of the repo and approve the administrator prompt:
+    ```powershell
+    powershell -ExecutionPolicy Bypass -File scripts\edge-trust-pool.ps1
+    ```
+    It sets two Edge policies for the current Windows user. `ExtensionInstallAllowlist` gets POOL's ID, so Edge leaves POOL on. `ExtensionInstallSources` gets this repo's release downloads, so clicking the `.crx` brings up Edge's **Add extension** prompt. Existing entries are kept, and `-Remove` takes POOL's entries out again. While the policies are set, Edge shows "Managed by your organization".
+  - Open `edge://policy` and click **Reload policies**. Then, on the [latest release page](https://github.com/amosdavis/POOL/releases/latest), click `pool-extension-edge.crx` and choose **Add extension**. Dragging the file onto `edge://extensions` with **Developer mode** on also works.
+  - Remove any POOL copy installed before v1.0.1. Those builds were signed with throwaway keys, so each one has a different ID.
+  - The policy only covers the PC it's set on. Other PCs still show the warning unless POOL is published on Microsoft Edge Add-ons. `ExtensionInstallForcelist` can't install from GitHub on Windows PCs that aren't domain-joined or MDM-enrolled, because Edge ignores it there.
 - **Unpacked `.zip` (Edge / Chrome / Chromium)**: Download and unzip `pool-extension.zip`, open `edge://extensions` (or `chrome://extensions`), enable **Developer mode**, click **Load unpacked**, and select the extracted folder.
 
 See [`extension/README.md`](extension/README.md) for architecture details, signing configuration, and test commands.
