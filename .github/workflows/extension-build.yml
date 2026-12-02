@@ -7,12 +7,14 @@ on:
       - 'v*'
     paths:
       - 'extension/**'
+      - 'scripts/build-extension.mjs'
       - 'tests/extension-test-harness.mjs'
       - '.github/workflows/extension-build.yml'
   pull_request:
     branches: [master]
     paths:
       - 'extension/**'
+      - 'scripts/build-extension.mjs'
       - 'tests/extension-test-harness.mjs'
       - '.github/workflows/extension-build.yml'
   workflow_dispatch:
@@ -32,54 +34,112 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Validate extension manifest and JavaScript syntax
-        id: meta
+      - name: Validate JavaScript syntax
         run: |
           set -euo pipefail
-          VERSION=$(node -e '
-            const fs = require("node:fs");
-            const path = require("node:path");
-            const manifest = JSON.parse(fs.readFileSync("extension/manifest.json", "utf8"));
-            if (manifest.manifest_version !== 3) throw new Error("Expected manifest_version 3");
-            if (!manifest.version) throw new Error("Missing manifest version");
-            const files = [
-              manifest.background?.service_worker,
-              manifest.action?.default_popup,
-              ...Object.values(manifest.icons || {}),
-              ...(manifest.content_scripts || []).flatMap(cs => cs.js || [])
-            ].filter(Boolean);
-            for (const rel of files) {
-              const full = path.join("extension", rel);
-              if (!fs.existsSync(full)) throw new Error(`Missing file referenced in manifest: ${full}`);
-            }
-            console.log(manifest.version);
-          ')
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "Validated POOL extension v$VERSION"
           find extension -type f -name '*.js' -print0 | xargs -0 -n1 node --check
+          node --check scripts/build-extension.mjs
 
       - name: Run extension test harness
         run: node tests/extension-test-harness.mjs all
 
-      - name: Package extension archives
+      - name: Build Chromium ZIP, Edge CRX3, and Firefox XPI
+        id: build
         env:
-          EXT_VERSION: ${{ steps.meta.outputs.version }}
+          EDGE_CRX_PRIVATE_KEY: ${{ secrets.EDGE_CRX_PRIVATE_KEY }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          mkdir -p dist
-          (cd extension && zip -rq "../dist/pool-extension-${EXT_VERSION}.zip" . -x "README.md")
-          cp "dist/pool-extension-${EXT_VERSION}.zip" "dist/pool-extension-${EXT_VERSION}.xpi"
-          (cd dist && sha256sum "pool-extension-${EXT_VERSION}.zip" "pool-extension-${EXT_VERSION}.xpi" > SHA256SUMS.txt)
-          unzip -l "dist/pool-extension-${EXT_VERSION}.zip"
+          node scripts/build-extension.mjs
+          node -e '
+            const fs = require("node:fs");
+            const meta = JSON.parse(fs.readFileSync("dist/build-meta.json", "utf8"));
+            fs.appendFileSync(
+              process.env.GITHUB_OUTPUT,
+              `version=${meta.version}\nedge_extension_id=${meta.edgeExtensionId}\ncrx_signing_mode=${meta.crxSigningMode}\nfirefox_addon_id=${meta.firefoxAddonId}\n`
+            );
+          '
+
+      - name: Lint Firefox extension with web-ext
+        run: npx --yes web-ext lint --source-dir dist/stage/firefox --warnings-as-errors=false
+
+      - name: Sign Firefox XPI with Mozilla AMO (unlisted)
+        id: firefox_sign
+        env:
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+          EXT_VERSION: ${{ steps.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -n "${AMO_JWT_ISSUER}" ] && [ -n "${AMO_JWT_SECRET}" ]; then
+            npx --yes web-ext sign \
+              --channel=unlisted \
+              --source-dir dist/stage/firefox \
+              --artifacts-dir dist/signed \
+              --api-key "${AMO_JWT_ISSUER}" \
+              --api-secret "${AMO_JWT_SECRET}"
+            SIGNED_XPI=$(find dist/signed -maxdepth 1 -type f -name '*.xpi' | head -n 1)
+            if [ -z "${SIGNED_XPI}" ]; then
+              echo "Error: web-ext sign completed without producing an .xpi file" >&2
+              exit 1
+            fi
+            mv -f "${SIGNED_XPI}" "dist/pool-extension-${EXT_VERSION}-firefox.xpi"
+            (
+              cd dist
+              sha256sum \
+                "pool-extension-${EXT_VERSION}-edge.crx" \
+                "pool-extension-${EXT_VERSION}-firefox.xpi" \
+                "pool-extension-${EXT_VERSION}.zip" \
+                "pool-extension-updates.xml" > SHA256SUMS.txt
+            )
+            echo "firefox_signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::AMO_JWT_ISSUER and AMO_JWT_SECRET secrets are not set; publishing unsigned Firefox XPI (works in Firefox Developer Edition / Nightly / ESR or about:debugging). Add both secrets for automatic Mozilla AMO unlisted signing so standard Firefox Release prompts on download."
+            echo "firefox_signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify packaged outputs
+        env:
+          EXT_VERSION: ${{ steps.build.outputs.version }}
+          EDGE_EXT_ID: ${{ steps.build.outputs.edge_extension_id }}
+          CRX_SIGNING_MODE: ${{ steps.build.outputs.crx_signing_mode }}
+          FIREFOX_ADDON_ID: ${{ steps.build.outputs.firefox_addon_id }}
+          FIREFOX_SIGNED: ${{ steps.firefox_sign.outputs.firefox_signed }}
+        run: |
+          set -euo pipefail
+          for f in \
+            "dist/pool-extension-${EXT_VERSION}-edge.crx" \
+            "dist/pool-extension-${EXT_VERSION}-firefox.xpi" \
+            "dist/pool-extension-${EXT_VERSION}.zip" \
+            "dist/pool-extension-updates.xml" \
+            "dist/SHA256SUMS.txt"; do
+            test -s "$f"
+          done
+          ls -lh dist/
           cat dist/SHA256SUMS.txt
+          {
+            echo "## POOL Browser Extension Build (v${EXT_VERSION})"
+            echo ""
+            echo "| Property | Value |"
+            echo "|---|---|"
+            echo "| Edge Extension ID | \`${EDGE_EXT_ID}\` (${CRX_SIGNING_MODE}) |"
+            echo "| Firefox Add-on ID | \`${FIREFOX_ADDON_ID}\` (AMO signed: \`${FIREFOX_SIGNED}\`) |"
+            echo ""
+            echo "### SHA-256 Checksums"
+            echo '```text'
+            cat dist/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload extension artifact
         uses: actions/upload-artifact@v4
         with:
           name: pool-extension
           path: |
-            dist/pool-extension-*.zip
+            dist/pool-extension-*.crx
             dist/pool-extension-*.xpi
+            dist/pool-extension-*.zip
+            dist/pool-extension-updates.xml
             dist/SHA256SUMS.txt
           if-no-files-found: error
 
@@ -88,6 +148,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/pool-extension-*.zip
+            dist/pool-extension-*.crx
             dist/pool-extension-*.xpi
+            dist/pool-extension-*.zip
+            dist/pool-extension-updates.xml
             dist/SHA256SUMS.txt

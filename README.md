@@ -184,16 +184,21 @@ See [`spec/OPERATORS.md`](spec/OPERATORS.md) for the incentive model.
 
 [![Browser Extension Build](https://github.com/amosdavis/POOL/actions/workflows/extension-build.yml/badge.svg)](https://github.com/amosdavis/POOL/actions/workflows/extension-build.yml)
 
-The **POOL Browser Extension (MV3)** lets Chromium/Edge and Firefox route `fetch()` requests over the POOL protocol (X25519 + ChaCha20-Poly1305 + HMAC-SHA256 via WebSockets) without installing the `pool.ko` kernel module on the client.
+The **POOL Browser Extension (MV3)** lets Microsoft Edge, Chrome/Chromium, and Firefox route `fetch()` requests over the POOL protocol (X25519 + ChaCha20-Poly1305 + HMAC-SHA256 via WebSockets) without installing `pool.ko` on the client.
 
-- **Latest build artifact (`pool-extension`)**: Download `pool-extension-<version>.zip`, `pool-extension-<version>.xpi`, and `SHA256SUMS.txt` from the latest passing run of the [Browser Extension Build workflow](https://github.com/amosdavis/POOL/actions/workflows/extension-build.yml).
-- **Tagged releases**: Published release archives are attached on [GitHub Releases](https://github.com/amosdavis/POOL/releases).
+- **Latest build artifact (`pool-extension`)**: Download `pool-extension-<version>-edge.crx` (Microsoft Edge CRX3), `pool-extension-<version>-firefox.xpi` (Firefox MV3), `pool-extension-<version>.zip` (unpacked bundle), `pool-extension-updates.xml`, and `SHA256SUMS.txt` from the latest passing run of the [Browser Extension Build workflow](https://github.com/amosdavis/POOL/actions/workflows/extension-build.yml).
+- **Tagged releases**: All packaged `.crx`, `.xpi`, `.zip`, and update manifest files are attached to [GitHub Releases](https://github.com/amosdavis/POOL/releases).
 
-### Quick Install
-- **Chrome / Chromium / Edge**: Download and unzip `pool-extension-<version>.zip`, open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the extracted folder.
-- **Firefox**: Open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on...**, and select `manifest.json` from the extracted archive (or `pool-extension-<version>.xpi`).
+### Install
+- **Firefox (`.xpi`)**:
+  - Opening a Mozilla-signed `.xpi` directly in Firefox automatically triggers Firefox's **"Add POOL?"** install prompt.
+  - To enable automatic Mozilla AMO unlisted signing in CI, add `AMO_JWT_ISSUER` and `AMO_JWT_SECRET` (free API keys from [Mozilla Developer Hub](https://addons.mozilla.org/developers/addon/api/key/)) as GitHub repository secrets. Unsigned `.xpi` builds work in Firefox Developer Edition / Nightly / ESR (`xpinstall.signatures.required = false`) or via `about:debugging#/runtime/this-firefox`.
+- **Microsoft Edge (`.crx`)**:
+  - Open `edge://extensions`, toggle **Developer mode**, and drag-and-drop `pool-extension-<version>-edge.crx` onto the page — Edge immediately prompts **"Add extension?"** without unzipping.
+  - Direct one-click `.crx` download prompts without Developer mode require either publishing to Microsoft Edge Add-ons or configuring Edge's `ExtensionInstallSources` / `ExtensionInstallForcelist` policy with `pool-extension-updates.xml`. Add an `EDGE_CRX_PRIVATE_KEY` RSA private key secret in GitHub Actions to keep the Edge Extension ID stable across builds.
+- **Unpacked `.zip` (Edge / Chrome / Chromium)**: Download and unzip `pool-extension-<version>.zip`, open `edge://extensions` (or `chrome://extensions`), enable **Developer mode**, click **Load unpacked**, and select the extracted folder.
 
-See [`extension/README.md`](extension/README.md) for architecture details and test commands.
+See [`extension/README.md`](extension/README.md) for architecture details, signing configuration, and test commands.
 
 ## Security
 

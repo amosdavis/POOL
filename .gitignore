@@ -1,3 +1,4 @@
 # Local runtime artifacts
 /tracker.log
 /.claude/scheduled_tasks.lock
+/dist/
