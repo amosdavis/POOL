@@ -18,6 +18,9 @@
 #include <crypto/kpp.h>
 #include <crypto/ecdh.h>
 #include <crypto/algapi.h>
+#if IS_ENABLED(CONFIG_CRYPTO_LIB_CURVE25519)
+#include <crypto/curve25519.h>
+#endif
 #include <linux/string.h>
 
 #include "pool_internal.h"
@@ -591,11 +594,6 @@ uint32_t pool_crypto_rng_failures(void)
 /* Generate X25519 keypair - use random public key (KPP generates it) */
 int pool_crypto_gen_keypair(uint8_t *privkey, uint8_t *pubkey)
 {
-    struct crypto_kpp *kpp;
-    struct kpp_request *req;
-    struct scatterlist sg;
-    uint8_t *out_buf;
-    DECLARE_CRYPTO_WAIT(wait);
     int ret;
 
     /* RT-C06: fail closed if the RNG health test rejects this output */
@@ -606,61 +604,85 @@ int pool_crypto_gen_keypair(uint8_t *privkey, uint8_t *pubkey)
     privkey[31] &= 127;
     privkey[31] |= 64;
 
-    kpp = crypto_alloc_kpp("curve25519", 0, 0);
-    if (IS_ERR(kpp)) {
-        /*
-         * C02: POOL mandates X25519 for key exchange — no fallback.
-         * A SHA256-based substitute would not provide CDH security:
-         * any observer of both public keys could compute the shared
-         * secret.  Fail hard instead of silently downgrading.
-         */
-        pr_err("POOL: curve25519 KPP unavailable — cannot generate keypair (no fallback)\n");
-        return -ENOENT;
+#if IS_ENABLED(CONFIG_CRYPTO_LIB_CURVE25519)
+    if (!curve25519_generate_public(pubkey, privkey)) {
+        pr_err("POOL: curve25519_generate_public failed\n");
+        return -EIO;
     }
+    return 0;
+#else
+    {
+        struct crypto_kpp *kpp;
+        struct kpp_request *req;
+        struct scatterlist sg;
+        uint8_t *out_buf;
+        DECLARE_CRYPTO_WAIT(wait);
 
-    ret = crypto_kpp_set_secret(kpp, privkey, POOL_KEY_SIZE);
-    if (ret) {
+        kpp = crypto_alloc_kpp("curve25519", 0, 0);
+        if (IS_ERR(kpp)) {
+            /*
+             * C02: POOL mandates X25519 for key exchange — no fallback.
+             * A SHA256-based substitute would not provide CDH security:
+             * any observer of both public keys could compute the shared
+             * secret.  Fail hard instead of silently downgrading.
+             */
+            pr_err("POOL: curve25519 KPP unavailable — cannot generate keypair (no fallback)\n");
+            return -ENOENT;
+        }
+
+        ret = crypto_kpp_set_secret(kpp, privkey, POOL_KEY_SIZE);
+        if (ret) {
+            crypto_free_kpp(kpp);
+            return ret;
+        }
+
+        req = kpp_request_alloc(kpp, GFP_KERNEL);
+        if (!req) {
+            crypto_free_kpp(kpp);
+            return -ENOMEM;
+        }
+
+        out_buf = kmalloc(POOL_KEY_SIZE, GFP_KERNEL);
+        if (!out_buf) {
+            kpp_request_free(req);
+            crypto_free_kpp(kpp);
+            return -ENOMEM;
+        }
+
+        sg_init_one(&sg, out_buf, POOL_KEY_SIZE);
+        kpp_request_set_output(req, &sg, POOL_KEY_SIZE);
+        kpp_request_set_callback(req, CRYPTO_TFM_REQ_MAY_BACKLOG,
+                                 crypto_req_done, &wait);
+
+        ret = crypto_wait_req(crypto_kpp_generate_public_key(req), &wait);
+        if (ret == 0)
+            memcpy(pubkey, out_buf, POOL_KEY_SIZE);
+
+        kfree(out_buf);
+        kpp_request_free(req);
         crypto_free_kpp(kpp);
         return ret;
     }
-
-    req = kpp_request_alloc(kpp, GFP_KERNEL);
-    if (!req) {
-        crypto_free_kpp(kpp);
-        return -ENOMEM;
-    }
-
-    out_buf = kmalloc(POOL_KEY_SIZE, GFP_KERNEL);
-    if (!out_buf) {
-        kpp_request_free(req);
-        crypto_free_kpp(kpp);
-        return -ENOMEM;
-    }
-
-    sg_init_one(&sg, out_buf, POOL_KEY_SIZE);
-    kpp_request_set_output(req, &sg, POOL_KEY_SIZE);
-    kpp_request_set_callback(req, CRYPTO_TFM_REQ_MAY_BACKLOG,
-                             crypto_req_done, &wait);
-
-    ret = crypto_wait_req(crypto_kpp_generate_public_key(req), &wait);
-    if (ret == 0)
-        memcpy(pubkey, out_buf, POOL_KEY_SIZE);
-
-    kfree(out_buf);
-    kpp_request_free(req);
-    crypto_free_kpp(kpp);
-    return ret;
+#endif
 }
 
 /*
  * X25519 ECDH shared secret.
- * Uses KPP API.  POOL mandates X25519 — no fallback cipher.
+ * Uses KPP API (or kernel curve25519 library when CONFIG_CRYPTO_LIB_CURVE25519
+ * is enabled). POOL mandates X25519 — no fallback cipher.
  * Both sides MUST produce the same shared_secret from the same
  * (privkey, peer_pubkey) pair.
  */
 int pool_crypto_ecdh(const uint8_t *privkey, const uint8_t *peer_pubkey,
                      uint8_t *shared_secret)
 {
+#if IS_ENABLED(CONFIG_CRYPTO_LIB_CURVE25519)
+    if (!curve25519(shared_secret, privkey, peer_pubkey)) {
+        pr_err("POOL: curve25519 ECDH produced low-order point\n");
+        return -EINVAL;
+    }
+    return 0;
+#else
     struct crypto_kpp *kpp;
     struct kpp_request *req;
     struct scatterlist sg_in, sg_out;
@@ -720,6 +742,7 @@ int pool_crypto_ecdh(const uint8_t *privkey, const uint8_t *peer_pubkey,
     kpp_request_free(req);
     crypto_free_kpp(kpp);
     return ret;
+#endif
 }
 
 /* HKDF-SHA256 extract+expand (simplified: single output block) */
