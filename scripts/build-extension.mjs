@@ -318,18 +318,24 @@ function main() {
   const zipName = `pool-extension-${version}.zip`;
   const xpiName = `pool-extension-${version}-firefox.xpi`;
   const crxName = `pool-extension-${version}-edge.crx`;
+  const stableZipName = 'pool-extension.zip';
+  const stableXpiName = 'pool-extension-firefox.xpi';
+  const stableCrxName = 'pool-extension-edge.crx';
   const updatesXmlName = 'pool-extension-updates.xml';
 
   const chromiumZip = createZipBuffer(chromiumStage);
   fs.writeFileSync(path.join(DIST_DIR, zipName), chromiumZip);
+  fs.writeFileSync(path.join(DIST_DIR, stableZipName), chromiumZip);
 
   const firefoxXpi = createZipBuffer(firefoxStage);
   fs.writeFileSync(path.join(DIST_DIR, xpiName), firefoxXpi);
+  fs.writeFileSync(path.join(DIST_DIR, stableXpiName), firefoxXpi);
 
   const { crxBuf, edgeExtensionId, crxSigningMode } = buildCrx3(chromiumZip);
   fs.writeFileSync(path.join(DIST_DIR, crxName), crxBuf);
+  fs.writeFileSync(path.join(DIST_DIR, stableCrxName), crxBuf);
 
-  const codebase = `https://github.com/${repo}/releases/latest/download/${crxName}`;
+  const codebase = `https://github.com/${repo}/releases/latest/download/${stableCrxName}`;
   const updatesXml = `<?xml version='1.0' encoding='UTF-8'?>
 <gupdate xmlns='http://www.google.com/update2/response' protocol='2.0'>
   <app appid='${escapeXml(edgeExtensionId)}'>
@@ -339,7 +345,15 @@ function main() {
 `;
   fs.writeFileSync(path.join(DIST_DIR, updatesXmlName), updatesXml, 'utf8');
 
-  const shaLines = [crxName, xpiName, zipName, updatesXmlName].map((name) => {
+  const shaLines = [
+    crxName,
+    xpiName,
+    zipName,
+    stableCrxName,
+    stableXpiName,
+    stableZipName,
+    updatesXmlName,
+  ].map((name) => {
     const hash = crypto
       .createHash('sha256')
       .update(fs.readFileSync(path.join(DIST_DIR, name)))

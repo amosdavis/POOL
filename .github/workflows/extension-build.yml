@@ -84,12 +84,16 @@ jobs:
               exit 1
             fi
             mv -f "${SIGNED_XPI}" "dist/pool-extension-${EXT_VERSION}-firefox.xpi"
+            cp -f "dist/pool-extension-${EXT_VERSION}-firefox.xpi" "dist/pool-extension-firefox.xpi"
             (
               cd dist
               sha256sum \
                 "pool-extension-${EXT_VERSION}-edge.crx" \
                 "pool-extension-${EXT_VERSION}-firefox.xpi" \
                 "pool-extension-${EXT_VERSION}.zip" \
+                "pool-extension-edge.crx" \
+                "pool-extension-firefox.xpi" \
+                "pool-extension.zip" \
                 "pool-extension-updates.xml" > SHA256SUMS.txt
             )
             echo "firefox_signed=true" >> "$GITHUB_OUTPUT"
@@ -108,6 +112,9 @@ jobs:
         run: |
           set -euo pipefail
           for f in \
+            "dist/pool-extension-edge.crx" \
+            "dist/pool-extension-firefox.xpi" \
+            "dist/pool-extension.zip" \
             "dist/pool-extension-${EXT_VERSION}-edge.crx" \
             "dist/pool-extension-${EXT_VERSION}-firefox.xpi" \
             "dist/pool-extension-${EXT_VERSION}.zip" \
@@ -143,13 +150,28 @@ jobs:
             dist/SHA256SUMS.txt
           if-no-files-found: error
 
-      - name: Attach to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Publish GitHub Release
+        if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v{0}', steps.build.outputs.version) }}
+          name: POOL Browser Extension v${{ steps.build.outputs.version }}
+          make_latest: true
+          body: |
+            POOL MV3 Browser Extension **v${{ steps.build.outputs.version }}**
+
+            ### Direct Downloads
+            - **Microsoft Edge (CRX3):** `pool-extension-edge.crx` (Edge Extension ID: `${{ steps.build.outputs.edge_extension_id }}`)
+            - **Firefox (XPI):** `pool-extension-firefox.xpi` (Add-on ID: `${{ steps.build.outputs.firefox_addon_id }}`, AMO signed: `${{ steps.firefox_sign.outputs.firefox_signed }}`)
+            - **Unpacked (ZIP):** `pool-extension.zip`
+            - **Edge Policy Update Manifest:** `pool-extension-updates.xml`
+            - **Checksums:** `SHA256SUMS.txt`
           files: |
-            dist/pool-extension-*.crx
-            dist/pool-extension-*.xpi
-            dist/pool-extension-*.zip
+            dist/pool-extension-edge.crx
+            dist/pool-extension-firefox.xpi
+            dist/pool-extension.zip
+            dist/pool-extension-${{ steps.build.outputs.version }}-edge.crx
+            dist/pool-extension-${{ steps.build.outputs.version }}-firefox.xpi
+            dist/pool-extension-${{ steps.build.outputs.version }}.zip
             dist/pool-extension-updates.xml
             dist/SHA256SUMS.txt

@@ -23,28 +23,28 @@ If any primitive fails or a gateway is unreachable, the extension fails hard wit
 
 [![Browser Extension Build](https://github.com/amosdavis/POOL/actions/workflows/extension-build.yml/badge.svg)](https://github.com/amosdavis/POOL/actions/workflows/extension-build.yml)
 
-The [`Browser Extension Build` workflow](https://github.com/amosdavis/POOL/actions/workflows/extension-build.yml) publishes the **`pool-extension`** artifact (also attached to [GitHub Releases](https://github.com/amosdavis/POOL/releases) on `v*` tags) containing:
+The [`Browser Extension Build` workflow](https://github.com/amosdavis/POOL/actions/workflows/extension-build.yml) publishes directly to [GitHub Releases](https://github.com/amosdavis/POOL/releases/latest) (and uploads the **`pool-extension`** workflow artifact):
 
-- `pool-extension-<version>-edge.crx` — Signed CRX3 package for Microsoft Edge
-- `pool-extension-<version>-firefox.xpi` — Gecko MV3 package for Firefox (auto-signed unlisted when AMO secrets are configured)
-- `pool-extension-<version>.zip` — Unpacked Chromium/Edge ZIP bundle
-- `pool-extension-updates.xml` — Edge/Chromium `gupdate` policy update manifest
-- `SHA256SUMS.txt` — Checksums for all packages
+- [`pool-extension-edge.crx`](https://github.com/amosdavis/POOL/releases/latest/download/pool-extension-edge.crx) — Signed CRX3 package for Microsoft Edge
+- [`pool-extension-firefox.xpi`](https://github.com/amosdavis/POOL/releases/latest/download/pool-extension-firefox.xpi) — Gecko MV3 package for Firefox (auto-signed unlisted when AMO secrets are configured)
+- [`pool-extension.zip`](https://github.com/amosdavis/POOL/releases/latest/download/pool-extension.zip) — Unpacked Chromium/Edge ZIP bundle
+- [`pool-extension-updates.xml`](https://github.com/amosdavis/POOL/releases/latest/download/pool-extension-updates.xml) — Edge/Chromium `gupdate` policy update manifest
+- [`SHA256SUMS.txt`](https://github.com/amosdavis/POOL/releases/latest/download/SHA256SUMS.txt) — Checksums for all packages
 
 ## Install
 
 ### Firefox (`.xpi`)
-1. Download `pool-extension-<version>-firefox.xpi` (from [GitHub Releases](https://github.com/amosdavis/POOL/releases) or extracted from the `pool-extension` workflow artifact).
+1. Download [`pool-extension-firefox.xpi`](https://github.com/amosdavis/POOL/releases/latest/download/pool-extension-firefox.xpi) (or extract it from the `pool-extension` workflow artifact).
 2. **Release Firefox**: Opening a Mozilla-signed `.xpi` directly in Firefox automatically triggers the **"Add POOL?"** installation prompt. To enable automatic Mozilla AMO unlisted signing in CI, add `AMO_JWT_ISSUER` and `AMO_JWT_SECRET` (from [Mozilla Developer Hub](https://addons.mozilla.org/developers/addon/api/key/)) as repository secrets.
 3. **Unsigned builds**: Open in Firefox Developer Edition / Nightly / ESR with `xpinstall.signatures.required = false`, or load via `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on...** and select the `.xpi` (or `extension/manifest.json`).
 
 ### Microsoft Edge (`.crx`)
 1. Open `edge://extensions` and enable **Developer mode**.
-2. Drag-and-drop `pool-extension-<version>-edge.crx` onto the `edge://extensions` page — Edge prompts **"Add extension?"** immediately without unzipping.
+2. Drag-and-drop `pool-extension-edge.crx` onto the `edge://extensions` page — Edge prompts **"Add extension?"** immediately without unzipping.
 3. Direct one-click `.crx` download prompts without Developer mode require either publishing through Microsoft Edge Add-ons or configuring Edge's `ExtensionInstallSources` / `ExtensionInstallForcelist` policy pointing to `pool-extension-updates.xml`. Add the `EDGE_CRX_PRIVATE_KEY` RSA private key as a GitHub Actions secret to keep the Edge Extension ID consistent across builds.
 
 ### Chrome / Chromium / Edge (Unpacked `.zip`)
-1. Extract `pool-extension-<version>.zip` (or use a local `extension/` checkout).
+1. Extract `pool-extension.zip` (or use a local `extension/` checkout).
 2. Open `edge://extensions` or `chrome://extensions` and enable **Developer mode**.
 3. Click **Load unpacked** and select the extracted folder (or `extension/`).
 4. Open a POOL-enabled site (such as Proofpool). Pages with `<meta name="x-pool-gateway" content="ws://...">` auto-enable POOL and load automatically.
