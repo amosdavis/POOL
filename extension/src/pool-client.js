@@ -732,6 +732,14 @@ export class PoolClient {
         this._emit('state', this.state);
     }
 
+    _handleClose() {
+        if (this.state === P.POOL_STATE_CLOSING)
+            return;
+        this.state = P.POOL_STATE_CLOSING;
+        this._emit('close', 'peer closed');
+        this._teardown('peer closed');
+    }
+
     /* ---- teardown ---- */
 
     async close() {
@@ -748,6 +756,8 @@ export class PoolClient {
         if (this._destroyed)
             return;
         this._destroyed = true;
+        if (this.state !== P.POOL_STATE_IDLE)
+            this.state = P.POOL_STATE_CLOSING;
         if (this._heartbeatTimer) {
             clearInterval(this._heartbeatTimer);
             this._heartbeatTimer = null;
@@ -796,7 +806,7 @@ export class PoolClient {
     }
 
     get established() {
-        return this.state === P.POOL_STATE_ESTABLISHED;
+        return this.state === P.POOL_STATE_ESTABLISHED && !this._destroyed;
     }
 
     get stats() {

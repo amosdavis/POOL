@@ -995,6 +995,12 @@ scenarios['http-proxy'] = async () => {
     return { status: result.httpStatus, body: result.httpBody };
 };
 
+scenarios['keepalive'] = async () => {
+    const result = await runFullSession('keepalive');
+    assert(result.keepaliveCount === 3, 'expected 3 keepalive responses');
+    return { requests: result.keepaliveCount, serverCloseHandled: true };
+};
+
 scenarios['gateway-fail'] = async () => {
     let failed = false;
     let message = '';
@@ -1129,6 +1135,39 @@ async function runFullSession(mode, opts = {}) {
             await httpSess.close();
             await serverDone;
             if (serverErr) throw serverErr;
+            finish();
+            return outcomes;
+        }
+
+        if (mode === 'keepalive') {
+            const httpSess = new proxyMod.PoolHttpSession({
+                url, keepAlive: true, ...extra,
+            });
+            await httpSess.connect();
+            assert(httpSess.established, 'keepalive session must be established');
+
+            const r1 = await httpSess.fetch('http://pool.test/chunked');
+            assert(r1.status === 200, 'r1 status mismatch');
+            assert((await r1.text()) === 'chunk-one-two', 'r1 chunked body mismatch');
+            assert(httpSess.established, 'session must stay open after chunked response');
+
+            const [r2, r3] = await Promise.all([
+                httpSess.fetch('http://pool.test/k1'),
+                httpSess.fetch('http://pool.test/k2'),
+            ]);
+            assert(r2.status === 200 && (await r2.text()) === 'ok-k1', 'r2 mismatch');
+            assert(r3.status === 200 && (await r3.text()) === 'ok-k2', 'r3 mismatch');
+            assert(httpSess.established, 'session must stay open after concurrent fetches');
+
+            for (let i = 0; i < 50 && httpSess.established; i++)
+                await new Promise((r) => setTimeout(r, 50));
+            assert(!httpSess.established, 'peer CLOSE must mark session closed');
+            assert(!httpSess.session || !httpSess.session.established,
+                'underlying client must not remain established');
+            await httpSess.close();
+            await serverDone;
+            if (serverErr) throw serverErr;
+            outcomes.keepaliveCount = 3;
             finish();
             return outcomes;
         }
@@ -1328,6 +1367,48 @@ async function establishedPhase(ws, server, state, mode, outcomes) {
         outcomes.fragCount = count;
         outcomes.serverGot = Buffer.concat(completed);
         await sendServerFragmented(ws, server, 1, outcomes.serverGot);
+        return;
+    }
+
+    if (mode === 'keepalive') {
+        const expectedPaths = ['/chunked', '/k1', '/k2'];
+        for (const p of expectedPaths) {
+            let res;
+            for (;;) {
+                const rpkts = await readPackets(ws, state, 1);
+                res = server.processClientPacket(rpkts[0]);
+                if (res.error)
+                    throw new Error('server rejected keepalive packet: ' + res.error);
+                if (res.hdr.type === PKT.DATA)
+                    break;
+            }
+            const reqText = res.payload.toString('utf8');
+            assert(reqText.startsWith(`GET ${p} HTTP/1.1\r\n`),
+                'bad keepalive request path: ' + reqText.split('\r\n')[0]);
+            assert(reqText.includes('connection: keep-alive'),
+                'expected keep-alive header');
+            let httpResp;
+            if (p === '/chunked') {
+                httpResp =
+                    'HTTP/1.1 200 OK\r\n' +
+                    'transfer-encoding: chunked\r\n' +
+                    'connection: keep-alive\r\n\r\n' +
+                    '6\r\nchunk-\r\n7\r\none-two\r\n0\r\n\r\n';
+            } else {
+                const body = p === '/k1' ? 'ok-k1' : 'ok-k2';
+                httpResp =
+                    'HTTP/1.1 200 OK\r\n' +
+                    'content-type: text/plain\r\n' +
+                    'connection: keep-alive\r\n' +
+                    'content-length: ' + body.length + '\r\n\r\n' + body;
+            }
+            const replyPkt = await server.makePacket(
+                P.POOL_PKT_DATA, 0, 1, Buffer.from(httpResp));
+            sendCtrl(ws, replyPkt);
+        }
+        const closePkt = await server.makePacket(
+            P.POOL_PKT_CLOSE, 0, 0, Buffer.alloc(0));
+        sendCtrl(ws, closePkt);
         return;
     }
 

@@ -66,13 +66,16 @@ async function getSession(explicitUrl, pageAddr) {
     activeGatewayUrl = gw;
 
     const existing = sessions.get(gw);
-    if (existing && existing.session && existing.session.established) {
-        const peer = existing.peer;
-        if (want && !(peer && peer.addrHex === toHex(want)))
-            throw new Error('gateway ' + gw + ' proved POOL address ' +
-                            (peer ? peer.addrHex : '(none)') +
-                            ', not the ' + toHex(want) + ' this page names');
-        return existing;
+    if (existing) {
+        if (existing.established) {
+            const peer = existing.peer;
+            if (want && !(peer && peer.addrHex === toHex(want)))
+                throw new Error('gateway ' + gw + ' proved POOL address ' +
+                                (peer ? peer.addrHex : '(none)') +
+                                ', not the ' + toHex(want) + ' this page names');
+            return existing;
+        }
+        sessions.delete(gw);
     }
 
     if (connecting.has(gw))
@@ -82,6 +85,7 @@ async function getSession(explicitUrl, pageAddr) {
         let verdict = null;
         const s = new PoolHttpSession({
             url: gw,
+            keepAlive: true,
             expectAddr: want,
             verifyPeer: async (peer) => {
                 verdict = await pins.check(gw, peer, { expectAddr: want });
@@ -118,20 +122,42 @@ async function closeAllSessions() {
     }
 }
 
+async function fetchOnce(request, session) {
+    const headers = new Headers(request.headers || []);
+    headers.set('x-pool-transport', '1');
+    const body = request.body && request.body.length
+        ? new Uint8Array(request.body)
+        : null;
+    return await session.fetch(request.url, {
+        method: request.method || 'GET',
+        headers,
+        body,
+    });
+}
+
 async function handleFetch(request) {
+    let gw = null;
     try {
-        const session = await getSession(request.gateway, request.address);
-        const headers = new Headers(request.headers || []);
-        headers.set('x-pool-transport', '1');
-        const body = request.body && request.body.length
-            ? new Uint8Array(request.body)
-            : null;
-        return await session.fetch(request.url, {
-            method: request.method || 'GET',
-            headers,
-            body,
-        });
+        gw = await resolveGateway(request.gateway);
+        const existing = sessions.get(gw);
+        const hadExistingSession = Boolean(existing && existing.established);
+        let session = await getSession(gw, request.address);
+        try {
+            return await fetchOnce(request, session);
+        } catch (err) {
+            if (!hadExistingSession)
+                throw err;
+            sessions.delete(gw);
+            try { await session.close(); } catch (_) {}
+            session = await getSession(gw, request.address);
+            return await fetchOnce(request, session);
+        }
     } catch (e) {
+        if (gw) {
+            const s = sessions.get(gw);
+            if (s && !s.established)
+                sessions.delete(gw);
+        }
         lastError = e && e.message ? e.message : String(e);
         return new Response(
             JSON.stringify({ error: 'POOL transport failure',
@@ -165,7 +191,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         getSession(msg.url, msg.address).then((s) => {
             sendResponse({
                 ok: true,
-                connected: !!(s && s.session && s.session.established),
+                connected: !!(s && s.established),
+                protocolVersion: 2,
                 gateway: s.gatewayUrl,
                 stats: s.stats,
                 identity: peerInfo.get(s.gatewayUrl) || null,
@@ -174,6 +201,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             sendResponse({
                 ok: false,
                 connected: false,
+                protocolVersion: 2,
                 error: e && e.message ? e.message : String(e),
             });
         });
@@ -187,14 +215,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const gw = s ? s.gatewayUrl : activeGatewayUrl;
         pins.pinFor(gw).then((pin) => {
             sendResponse({
-                connected: !!(s && s.session && s.session.established),
+                connected: !!(s && s.established),
+                protocolVersion: 2,
                 gateway: gw,
                 stats,
                 identity: (s && peerInfo.get(gw)) || null,
                 pin,
                 lastError,
             });
-        }).catch(() => sendResponse({ connected: false, gateway: gw, lastError }));
+        }).catch(() => sendResponse({
+            connected: false,
+            protocolVersion: 2,
+            gateway: gw,
+            lastError,
+        }));
         return true;
     }
 

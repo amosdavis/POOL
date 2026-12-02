@@ -26,21 +26,21 @@ const CONNECT_TIMEOUT_MS = 30000;
  * Generates origin-form request with Host header (like a proxy's
  * absolute-form → origin-form conversion).
  */
-export function serializeRequest(method, url, headers, body) {
+export function serializeRequest(method, url, headers, body, opts = {}) {
     const u = new URL(url);
     let req = method + ' ' + u.pathname + (u.search || '') + ' HTTP/1.1\r\n';
     const h = new Headers(headers || {});
     if (!h.has('host'))
         req += 'host: ' + u.host + '\r\n';
     for (const [k, v] of h.entries()) {
-        if (k.toLowerCase() === 'host')
-            req += 'host: ' + v + '\r\n';
-        else
-            req += k.toLowerCase() + ': ' + v + '\r\n';
+        const lower = k.toLowerCase();
+        if (lower === 'connection')
+            continue;
+        req += lower + ': ' + v + '\r\n';
     }
     if (body && body.length > 0 && !h.has('content-length'))
         req += 'content-length: ' + body.length + '\r\n';
-    req += 'connection: close\r\n';
+    req += opts.keepAlive ? 'connection: keep-alive\r\n' : 'connection: close\r\n';
     req += '\r\n';
     const head = new TextEncoder().encode(req);
     return body && body.length ? concatBytes(head, body) : head;
@@ -59,9 +59,8 @@ function concatBytes(a, b) {
  * headers are complete AND body is complete per Content-Length/chunked/
  * connection-close rules.
  */
-export async function parseResponse(reader) {
+export async function parseResponse(reader, method = 'GET') {
     /* accumulate until \r\n\r\n */
-    const headBuf = [];
     let headBytes = new Uint8Array(0);
     while (true) {
         const idx = findDoubleCRLF(headBytes);
@@ -91,6 +90,7 @@ export async function parseResponse(reader) {
     const headers = [];
     let contentLength = -1;
     let chunked = false;
+    let closeRequested = false;
     for (let i = 1; i < lines.length; i++) {
         const line = lines[i];
         if (!line) continue;
@@ -103,21 +103,37 @@ export async function parseResponse(reader) {
             contentLength = parseInt(value, 10);
         if (name === 'transfer-encoding' && value.toLowerCase().includes('chunked'))
             chunked = true;
+        if (name === 'connection' && value.toLowerCase().includes('close'))
+            closeRequested = true;
     }
 
-    /* read body to completion (connection: close semantics from our
-     * serialized request mean the server closes after the response) */
+    const upperMethod = String(method || 'GET').toUpperCase();
     let body = rest;
-    if (chunked) {
-        body = await readChunked(reader, rest, findDoubleCRLF, readMore);
+    let extra = new Uint8Array(0);
+    if (upperMethod === 'HEAD' || status === 204 || status === 304 ||
+        (status >= 100 && status < 200)) {
+        body = new Uint8Array(0);
+        extra = rest;
+    } else if (chunked) {
+        const res = await readChunked(reader, rest, findDoubleCRLF);
+        body = res.body;
+        extra = res.extra;
     } else if (contentLength >= 0) {
         while (body.length < contentLength) {
             const chunk = await reader();
-            if (!chunk || chunk.length === 0) break;
+            if (!chunk || chunk.length === 0) {
+                closeRequested = true;
+                break;
+            }
             body = concatBytes(body, chunk);
         }
+        if (body.length > contentLength) {
+            extra = body.subarray(contentLength);
+            body = body.subarray(0, contentLength);
+        }
     } else {
-        /* read until stream close */
+        /* Close-delimited body: cannot reuse stream after EOF */
+        closeRequested = true;
         for (;;) {
             const chunk = await reader();
             if (!chunk || chunk.length === 0) break;
@@ -125,7 +141,7 @@ export async function parseResponse(reader) {
         }
     }
 
-    return { status, statusText, headers, body };
+    return { status, statusText, headers, body, closeRequested, extra };
 }
 
 async function readChunked(reader, initial, findDoubleCRLF) {
@@ -147,13 +163,30 @@ async function readChunked(reader, initial, findDoubleCRLF) {
             throw new Error('bad chunk size: ' + sizeText);
         buf = buf.subarray(lineEnd + 2);
         if (size === 0) {
-            /* trailers until CRLF */
-            while (findDoubleCRLF(buf) === -1) {
+            /* End of chunks: either bare CRLF (no trailers) or trailers terminated by CRLF CRLF */
+            for (;;) {
+                if (buf.length >= 2 && buf[0] === 13 && buf[1] === 10) {
+                    return {
+                        body: concatAll(parts),
+                        extra: buf.subarray(2),
+                    };
+                }
+                const endIdx = findDoubleCRLF(buf);
+                if (endIdx !== -1) {
+                    return {
+                        body: concatAll(parts),
+                        extra: buf.subarray(endIdx + 4),
+                    };
+                }
                 const chunk = await reader();
-                if (!chunk || chunk.length === 0) break;
+                if (!chunk || chunk.length === 0) {
+                    return {
+                        body: concatAll(parts),
+                        extra: new Uint8Array(0),
+                    };
+                }
                 buf = concatBytes(buf, chunk);
             }
-            return concatAll(parts);
         }
         while (buf.length < size + 2) {
             const chunk = await reader();
@@ -165,8 +198,6 @@ async function readChunked(reader, initial, findDoubleCRLF) {
         buf = buf.subarray(size + 2); /* skip trailing CRLF */
     }
 }
-
-function readMore() { /* placeholder, unused */ }
 
 function findCRLF(buf) {
     for (let i = 0; i < buf.length - 1; i++) {
@@ -213,14 +244,32 @@ export class PoolHttpSession {
         if (!opts || !opts.url)
             throw new Error('gateway url required');
         this.gatewayUrl = opts.url;
+        this.keepAlive = Boolean(opts.keepAlive);
         this.expectAddr = opts.expectAddr || null;
         this.verifyPeer = opts.verifyPeer || null;
         this.session = null;
         this.rxQueue = [];
         this.rxWaiters = [];
+        this._closed = false;
+        this._fetchChain = Promise.resolve();
+    }
+
+    get established() {
+        return Boolean(this.session && this.session.established && !this._closed);
+    }
+
+    _markClosed() {
+        if (this._closed)
+            return;
+        this._closed = true;
+        while (this.rxWaiters.length > 0) {
+            const w = this.rxWaiters.shift();
+            w(new Uint8Array(0));
+        }
     }
 
     async connect() {
+        this._closed = false;
         const session = new PoolClient({
             url: this.gatewayUrl,
             channel: HTTP_CHANNEL,
@@ -228,6 +277,10 @@ export class PoolHttpSession {
             verifyPeer: this.verifyPeer,
         });
         session.onData = (channel, bytes) => this._onData(bytes);
+        session.onEvent = (kind) => {
+            if (kind === 'close')
+                this._markClosed();
+        };
         await session.connect();
         this.session = session;
         return this;
@@ -247,6 +300,8 @@ export class PoolHttpSession {
     _readChunk() {
         if (this.rxQueue.length > 0)
             return Promise.resolve(this.rxQueue.shift());
+        if (this._closed || !this.session || !this.session.established)
+            return Promise.resolve(new Uint8Array(0));
         return new Promise((resolve) => {
             this.rxWaiters.push(resolve);
         });
@@ -254,21 +309,35 @@ export class PoolHttpSession {
 
     /**
      * fetch()-compatible method over POOL.
+     * Serializes requests on the underlying single HTTP stream so concurrent
+     * calls never interleave response frames.
      * @param {Request|URL|string} input
      * @param {Object} init
      */
-    async fetch(input, init) {
-        if (!this.session || !this.session.established)
+    fetch(input, init) {
+        const run = this._fetchChain.then(() => this._fetchSingle(input, init));
+        this._fetchChain = run.catch(() => {});
+        return run;
+    }
+
+    async _fetchSingle(input, init) {
+        if (!this.established)
             throw new Error('POOL session not established');
         const req = input instanceof Request ? input : new Request(input, init);
         const method = (init && init.method) || req.method;
         const headers = req.headers;
         const body = await serializeBody(method, req);
 
-        const serialized = serializeRequest(method, req.url, headers, body);
+        const serialized = serializeRequest(method, req.url, headers, body, {
+            keepAlive: this.keepAlive,
+        });
         await this.session.send(serialized, HTTP_CHANNEL);
 
-        const response = await parseResponse(() => this._readChunk());
+        const response = await parseResponse(() => this._readChunk(), method);
+        if (response.extra && response.extra.length > 0)
+            this.rxQueue.unshift(response.extra);
+        if (!this.keepAlive || response.closeRequested)
+            this._markClosed();
         return new Response(response.body, {
             status: response.status,
             statusText: response.statusText,
@@ -277,13 +346,11 @@ export class PoolHttpSession {
     }
 
     async close() {
+        this._markClosed();
         if (this.session) {
             await this.session.close();
             this.session = null;
         }
-        /* fail any pending readers */
-        for (const w of this.rxWaiters) w(new Uint8Array(0));
-        this.rxWaiters = [];
     }
 
     get stats() {
