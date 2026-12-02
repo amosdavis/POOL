@@ -28,6 +28,7 @@ func TestFeatures(t *testing.T) {
 			InitializeFailureModeScenario(ctx)
 			InitializeRuntimeIntegrityScenario(ctx)
 			InitializeBehavioralNumberScenario(ctx)
+			InitializeExtensionScenario(ctx)
 		},
 		Options: &opts,
 	}

@@ -23,5 +23,8 @@ test-vault:
 test-relay:
 	$(GODOG) --format pretty --tags @relay ./features/
 
+test-extension:
+	$(GODOG) --format pretty --tags @extension ./features/
+
 clean:
 	go clean -testcache
