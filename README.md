@@ -180,6 +180,21 @@ pool_relay status                   # Check reputation score
 ```
 See [`spec/OPERATORS.md`](spec/OPERATORS.md) for the incentive model.
 
+## Browser Extension
+
+[![Browser Extension Build](https://github.com/amosdavis/POOL/actions/workflows/extension-build.yml/badge.svg)](https://github.com/amosdavis/POOL/actions/workflows/extension-build.yml)
+
+The **POOL Browser Extension (MV3)** lets Chromium/Edge and Firefox route `fetch()` requests over the POOL protocol (X25519 + ChaCha20-Poly1305 + HMAC-SHA256 via WebSockets) without installing the `pool.ko` kernel module on the client.
+
+- **Latest build artifact (`pool-extension`)**: Download `pool-extension-<version>.zip`, `pool-extension-<version>.xpi`, and `SHA256SUMS.txt` from the latest passing run of the [Browser Extension Build workflow](https://github.com/amosdavis/POOL/actions/workflows/extension-build.yml).
+- **Tagged releases**: Published release archives are attached on [GitHub Releases](https://github.com/amosdavis/POOL/releases).
+
+### Quick Install
+- **Chrome / Chromium / Edge**: Download and unzip `pool-extension-<version>.zip`, open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the extracted folder.
+- **Firefox**: Open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on...**, and select `manifest.json` from the extracted archive (or `pool-extension-<version>.xpi`).
+
+See [`extension/README.md`](extension/README.md) for architecture details and test commands.
+
 ## Security
 
 See [`spec/SECURITY.md`](spec/SECURITY.md) for the vulnerability response playbook covering triage, coordinated disclosure, emergency patching, crypto-specific incident procedures, and version transition guidance.
@@ -249,6 +264,7 @@ POOL/
 │   └── Makefile
 ├── windows/                  # (Future: Windows driver)
 ├── common/                   # (Future: cross-platform code)
+├── extension/                # Browser Extension (MV3 WebSocket-over-POOL client)
 └── tools/                    # (Future: additional tools)
 ```
 

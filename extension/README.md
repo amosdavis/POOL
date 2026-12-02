@@ -19,16 +19,25 @@ Matches the POOL v1 kernel protocol (`linux/pool_crypto.c`, `linux/pool_session.
 
 If any primitive fails or a gateway is unreachable, the extension fails hard without falling back to plaintext TCP.
 
+## Download Published Extension
+
+[![Browser Extension Build](https://github.com/amosdavis/POOL/actions/workflows/extension-build.yml/badge.svg)](https://github.com/amosdavis/POOL/actions/workflows/extension-build.yml)
+
+- **GitHub Actions artifact (`pool-extension`)**: Download the latest `pool-extension-<version>.zip`, `pool-extension-<version>.xpi`, and `SHA256SUMS.txt` from the [Browser Extension Build workflow](https://github.com/amosdavis/POOL/actions/workflows/extension-build.yml).
+- **Tagged releases**: Download packaged `.zip` and `.xpi` archives directly from [GitHub Releases](https://github.com/amosdavis/POOL/releases).
+
 ## Install (Unpacked)
 
 ### Chrome / Chromium / Edge
-1. Open `chrome://extensions` and enable **Developer mode**.
-2. Click **Load unpacked** and select `extension/`.
-3. Open a POOL-enabled site (such as Proofpool). Pages with `<meta name="x-pool-gateway" content="ws://...">` auto-enable POOL and load automatically.
+1. Extract the downloaded `pool-extension-<version>.zip` (or use a local `extension/` checkout).
+2. Open `chrome://extensions` and enable **Developer mode**.
+3. Click **Load unpacked** and select the extracted extension directory (or `extension/`).
+4. Open a POOL-enabled site (such as Proofpool). Pages with `<meta name="x-pool-gateway" content="ws://...">` auto-enable POOL and load automatically.
 
 ### Firefox
-1. Open `about:debugging#/runtime/this-firefox`.
-2. Click **Load Temporary Add-on...** and select `extension/manifest.json`.
+1. Extract `pool-extension-<version>.zip` (or use `pool-extension-<version>.xpi` / a local `extension/` checkout).
+2. Open `about:debugging#/runtime/this-firefox`.
+3. Click **Load Temporary Add-on...** and select `manifest.json` (or `pool-extension-<version>.xpi`).
 
 ## Verification
 

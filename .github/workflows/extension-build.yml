@@ -1,0 +1,93 @@
+name: Browser Extension Build
+
+on:
+  push:
+    branches: [master]
+    tags:
+      - 'v*'
+    paths:
+      - 'extension/**'
+      - 'tests/extension-test-harness.mjs'
+      - '.github/workflows/extension-build.yml'
+  pull_request:
+    branches: [master]
+    paths:
+      - 'extension/**'
+      - 'tests/extension-test-harness.mjs'
+      - '.github/workflows/extension-build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-extension:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Validate extension manifest and JavaScript syntax
+        id: meta
+        run: |
+          set -euo pipefail
+          VERSION=$(node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const manifest = JSON.parse(fs.readFileSync("extension/manifest.json", "utf8"));
+            if (manifest.manifest_version !== 3) throw new Error("Expected manifest_version 3");
+            if (!manifest.version) throw new Error("Missing manifest version");
+            const files = [
+              manifest.background?.service_worker,
+              manifest.action?.default_popup,
+              ...Object.values(manifest.icons || {}),
+              ...(manifest.content_scripts || []).flatMap(cs => cs.js || [])
+            ].filter(Boolean);
+            for (const rel of files) {
+              const full = path.join("extension", rel);
+              if (!fs.existsSync(full)) throw new Error(`Missing file referenced in manifest: ${full}`);
+            }
+            console.log(manifest.version);
+          ')
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Validated POOL extension v$VERSION"
+          find extension -type f -name '*.js' -print0 | xargs -0 -n1 node --check
+
+      - name: Run extension test harness
+        run: node tests/extension-test-harness.mjs all
+
+      - name: Package extension archives
+        env:
+          EXT_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          (cd extension && zip -rq "../dist/pool-extension-${EXT_VERSION}.zip" . -x "README.md")
+          cp "dist/pool-extension-${EXT_VERSION}.zip" "dist/pool-extension-${EXT_VERSION}.xpi"
+          (cd dist && sha256sum "pool-extension-${EXT_VERSION}.zip" "pool-extension-${EXT_VERSION}.xpi" > SHA256SUMS.txt)
+          unzip -l "dist/pool-extension-${EXT_VERSION}.zip"
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload extension artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pool-extension
+          path: |
+            dist/pool-extension-*.zip
+            dist/pool-extension-*.xpi
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Attach to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/pool-extension-*.zip
+            dist/pool-extension-*.xpi
+            dist/SHA256SUMS.txt
