@@ -2,7 +2,7 @@
 
 Routes HTTP `fetch()` traffic over the **POOL** (Protected Orchestrated Overlay Link) secure transport without requiring the `pool.ko` Linux kernel module on the client device.
 
-Version 2.0.0 speaks POOL protocol version 2 only: every gateway must prove its POOL address before a session exists. It cannot connect to version 1 gateways.
+Version 2.0.x speaks POOL protocol version 2 only: every gateway must prove its POOL address before a session exists. It cannot connect to version 1 gateways.
 
 ## Architecture
 
