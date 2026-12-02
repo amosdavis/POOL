@@ -39,6 +39,16 @@ static inline void pool_module_text(struct module *mod,
 #endif
 }
 
+/*
+ * kernel_bind() / kernel_connect() changed their second parameter from
+ * struct sockaddr * to struct sockaddr_unsized * in kernel 6.19.
+ */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+#define pool_sockaddr(addr) ((struct sockaddr_unsized *)(addr))
+#else
+#define pool_sockaddr(addr) ((struct sockaddr *)(addr))
+#endif
+
 /* ---- Per-session crypto state ---- */
 
 struct pool_crypto_state {

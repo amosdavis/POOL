@@ -13,7 +13,9 @@
 #ifndef POOL_STATE_H
 #define POOL_STATE_H
 
+#ifndef _POOL_H
 #include "pool_proto.h"
+#endif
 
 /* Packet type validity matrix per session state.
  * Returns 1 if the given packet type is valid in the given state.

@@ -391,7 +391,7 @@ int pool_discover_start(void)
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
     addr.sin_port = htons(POOL_DISCOVER_PORT);
 
-    ret = kernel_bind(mcast_sock, (struct sockaddr *)&addr, sizeof(addr));
+    ret = kernel_bind(mcast_sock, pool_sockaddr(&addr), sizeof(addr));
     if (ret) {
         pr_warn("POOL: discover bind failed: %d\n", ret);
         sock_release(mcast_sock);

@@ -13,8 +13,13 @@
 #ifndef POOL_PROTO_H
 #define POOL_PROTO_H
 
+#ifdef __KERNEL__
+#include <linux/types.h>
+#include <linux/stddef.h>
+#else
 #include <stdint.h>
 #include <stddef.h>
+#endif
 
 /* ---- Protocol Constants ---- */
 

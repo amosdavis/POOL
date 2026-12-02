@@ -21,7 +21,7 @@
 #include <linux/string.h>
 
 #include "pool_internal.h"
-#include "pool_crypto_policy.h"  /* Entity: fixed cipher suite policy */
+#include "../common/pool_crypto_policy.h"  /* Entity: fixed cipher suite policy */
 
 /* Global HMAC tfm for key derivation (not session-specific) */
 static struct crypto_shash *pool_hmac_tfm;

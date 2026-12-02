@@ -375,7 +375,7 @@ int pool_net_listen(uint16_t port)
     addr6.sin6_addr = in6addr_any;
     addr6.sin6_port = htons(port);
 
-    ret = kernel_bind(pool.listen_sock, (struct sockaddr *)&addr6,
+    ret = kernel_bind(pool.listen_sock, pool_sockaddr(&addr6),
                       sizeof(addr6));
     if (ret) {
         pr_err("POOL: bind to port %d failed: %d\n", port, ret);
@@ -502,7 +502,7 @@ int pool_net_connect(struct pool_session *sess, const uint8_t addr[16],
                         SO_SNDTIMEO_NEW, optval, sizeof(tv));
     }
 
-    ret = kernel_connect(sess->sock, (struct sockaddr *)&saddr, slen, 0);
+    ret = kernel_connect(sess->sock, pool_sockaddr(&saddr), slen, 0);
     if (ret) {
         pr_err("POOL: connect to %pI6c:%d failed: %d\n", addr, port, ret);
         sock_release(sess->sock);
