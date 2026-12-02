@@ -22,19 +22,41 @@
 #include <crypto/curve25519.h>
 #endif
 #include <linux/string.h>
+#include <linux/mutex.h>
+#include <linux/sched.h>
+#include <linux/sched/signal.h>
 
 #include "pool_internal.h"
 #include "../common/pool_crypto_policy.h"  /* Entity: fixed cipher suite policy */
+#include "../common/pool_ed25519.h"        /* v2 identity signatures (one implementation) */
 
-/* Global HMAC tfm for key derivation (not session-specific) */
+/* Global HMAC tfm for key derivation (not session-specific). It is keyed
+ * per call, so every user holds pool_hmac_lock: handshakes run
+ * concurrently on the workqueue and must not see each other's keys. */
 static struct crypto_shash *pool_hmac_tfm;
+static DEFINE_MUTEX(pool_hmac_lock);
+
+/* Unkeyed SHA-256 for the v2 identity and handshake (desc per call). */
+static struct crypto_shash *pool_sha256_tfm;
 
 /*
  * Self-test: Known-answer test for HMAC-SHA256.
  * RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
  * Expected HMAC: 5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843
  */
+static int pool_crypto_selftest_hmac_locked(void);
+
 static int pool_crypto_selftest_hmac(void)
+{
+    int ret;
+
+    mutex_lock(&pool_hmac_lock);
+    ret = pool_crypto_selftest_hmac_locked();
+    mutex_unlock(&pool_hmac_lock);
+    return ret;
+}
+
+static int pool_crypto_selftest_hmac_locked(void)
 {
     static const uint8_t key[] = "Jefe";
     static const uint8_t data[] = "what do ya want for nothing?";
@@ -67,6 +89,54 @@ static int pool_crypto_selftest_hmac(void)
         return -EACCES;
     }
     return 0;
+}
+
+/*
+ * Self-test: Ed25519 (RFC 8032 section 7.1, test 1). The v2 identity
+ * depends on it, so a wrong answer refuses the module like the others.
+ */
+static int pool_crypto_selftest_ed25519(void)
+{
+    static const uint8_t seed[32] = {
+        0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60,
+        0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
+        0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19,
+        0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60
+    };
+    static const uint8_t pk_ref[32] = {
+        0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7,
+        0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07, 0x3a,
+        0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25,
+        0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a
+    };
+    static const uint8_t sig_ref[64] = {
+        0xe5, 0x56, 0x43, 0x00, 0xc3, 0x60, 0xac, 0x72,
+        0x90, 0x86, 0xe2, 0xcc, 0x80, 0x6e, 0x82, 0x8a,
+        0x84, 0x87, 0x7f, 0x1e, 0xb8, 0xe5, 0xd9, 0x74,
+        0xd8, 0x73, 0xe0, 0x65, 0x22, 0x49, 0x01, 0x55,
+        0x5f, 0xb8, 0x82, 0x15, 0x90, 0xa3, 0x3b, 0xac,
+        0xc6, 0x1e, 0x39, 0x70, 0x1c, 0xf9, 0xb4, 0x6b,
+        0xd2, 0x5b, 0xf5, 0xf0, 0x59, 0x5b, 0xbe, 0x24,
+        0x65, 0x51, 0x41, 0x43, 0x8e, 0x7a, 0x10, 0x0b
+    };
+    uint8_t pk[32], sk[64], sig[64];
+    int ret = 0;
+
+    pool_ed25519_keypair(seed, pk, sk);
+    if (crypto_memneq(pk, pk_ref, 32) ||
+        pool_ed25519_sign(sk, NULL, 0, sig) ||
+        crypto_memneq(sig, sig_ref, 64) ||
+        pool_ed25519_verify(pk, NULL, 0, sig)) {
+        pr_err("POOL: Ed25519 self-test FAILED\n");
+        ret = -EACCES;
+    }
+    sig[0] ^= 1;
+    if (!ret && pool_ed25519_verify(pk, NULL, 0, sig) == 0) {
+        pr_err("POOL: Ed25519 self-test FAILED (bad signature accepted)\n");
+        ret = -EACCES;
+    }
+    memzero_explicit(sk, sizeof(sk));
+    return ret;
 }
 
 /*
@@ -188,6 +258,25 @@ int pool_crypto_init(void)
         return ret;
     }
 
+    pool_sha256_tfm = crypto_alloc_shash("sha256", 0, 0);
+    if (IS_ERR(pool_sha256_tfm)) {
+        pr_err("POOL: failed to allocate sha256, refusing to load\n");
+        pool_sha256_tfm = NULL;
+        crypto_free_shash(pool_hmac_tfm);
+        pool_hmac_tfm = NULL;
+        return -ENOMEM;
+    }
+
+    ret = pool_crypto_selftest_ed25519();
+    if (ret) {
+        pr_err("POOL: Ed25519 self-test failed, refusing to load\n");
+        crypto_free_shash(pool_sha256_tfm);
+        pool_sha256_tfm = NULL;
+        crypto_free_shash(pool_hmac_tfm);
+        pool_hmac_tfm = NULL;
+        return ret;
+    }
+
     pr_info("POOL: crypto subsystem initialized (self-tests passed)\n");
     return 0;
 }
@@ -209,6 +298,11 @@ int pool_crypto_runtime_selftest(void)
     ret = pool_crypto_selftest_aead();
     if (ret) {
         pr_crit("POOL: RUNTIME AEAD self-test FAILED — integrity compromised\n");
+        return ret;
+    }
+    ret = pool_crypto_selftest_ed25519();
+    if (ret) {
+        pr_crit("POOL: RUNTIME Ed25519 self-test FAILED — integrity compromised\n");
         return ret;
     }
     return 0;
@@ -384,16 +478,15 @@ int pool_crypto_bn_digest_check(void)
         SHASH_DESC_ON_STACK(hmac_desc, pool_hmac_tfm);
 
         hmac_desc->tfm = pool_hmac_tfm;
+        mutex_lock(&pool_hmac_lock);
         ret = crypto_shash_setkey(pool_hmac_tfm, hmac_key, 4);
-        if (ret)
-            return ret;
-        ret = crypto_shash_init(hmac_desc);
-        if (ret)
-            return ret;
-        ret = crypto_shash_update(hmac_desc, hmac_data, 28);
-        if (ret)
-            return ret;
-        ret = crypto_shash_final(hmac_desc, hmac_out);
+        if (!ret)
+            ret = crypto_shash_init(hmac_desc);
+        if (!ret)
+            ret = crypto_shash_update(hmac_desc, hmac_data, 28);
+        if (!ret)
+            ret = crypto_shash_final(hmac_desc, hmac_out);
+        mutex_unlock(&pool_hmac_lock);
         if (ret)
             return ret;
     }
@@ -497,6 +590,10 @@ out_sha256_1:
 
 void pool_crypto_cleanup(void)
 {
+    if (pool_sha256_tfm) {
+        crypto_free_shash(pool_sha256_tfm);
+        pool_sha256_tfm = NULL;
+    }
     if (pool_hmac_tfm) {
         crypto_free_shash(pool_hmac_tfm);
         pool_hmac_tfm = NULL;
@@ -745,14 +842,18 @@ int pool_crypto_ecdh(const uint8_t *privkey, const uint8_t *peer_pubkey,
 #endif
 }
 
-/* HKDF-SHA256 extract+expand (simplified: single output block) */
-int pool_crypto_hkdf(const uint8_t *ikm, int ikm_len,
-                     const uint8_t *info, int info_len,
-                     uint8_t *okm, int okm_len)
+/*
+ * HKDF-SHA256 (RFC 5869) extract+expand, at most two output blocks.
+ * One implementation for every caller: session keys use a zero salt
+ * (pool_crypto_hkdf); the v2 handshake salts with its transcript hash.
+ */
+int pool_crypto_hkdf_salted(const uint8_t *salt, int salt_len,
+                            const uint8_t *ikm, int ikm_len,
+                            const uint8_t *info, int info_len,
+                            uint8_t *okm, int okm_len)
 {
     SHASH_DESC_ON_STACK(desc, pool_hmac_tfm);
     uint8_t prk[32]; /* extract output */
-    uint8_t salt[32];
     uint8_t counter = 1;
     int ret;
 
@@ -762,62 +863,87 @@ int pool_crypto_hkdf(const uint8_t *ikm, int ikm_len,
     /* C03: Enforce RFC 5869 output length limit: 255 * HashLen */
     if (okm_len <= 0 || okm_len > 255 * 32)
         return -EINVAL;
+    /* This implementation produces at most two blocks */
+    if (okm_len > 64 || !salt || salt_len <= 0)
+        return -EINVAL;
 
     desc->tfm = pool_hmac_tfm;
+    mutex_lock(&pool_hmac_lock);
 
-    /* Extract: PRK = HMAC-SHA256(salt=zeros, IKM) */
-    memset(salt, 0, sizeof(salt));
-    ret = crypto_shash_setkey(pool_hmac_tfm, salt, sizeof(salt));
+    /* Extract: PRK = HMAC-SHA256(salt, IKM) */
+    ret = crypto_shash_setkey(pool_hmac_tfm, salt, salt_len);
     if (ret)
-        return ret;
+        goto out;
     ret = crypto_shash_init(desc);
     if (ret)
-        return ret;
+        goto out;
     ret = crypto_shash_update(desc, ikm, ikm_len);
     if (ret)
-        return ret;
+        goto out;
     ret = crypto_shash_final(desc, prk);
     if (ret)
-        return ret;
+        goto out;
 
     /* Expand: OKM = HMAC-SHA256(PRK, info || 0x01) */
     ret = crypto_shash_setkey(pool_hmac_tfm, prk, sizeof(prk));
     if (ret)
-        return ret;
+        goto out;
     ret = crypto_shash_init(desc);
     if (ret)
-        return ret;
+        goto out;
     if (info && info_len > 0) {
         ret = crypto_shash_update(desc, info, info_len);
         if (ret)
-            return ret;
+            goto out;
     }
     ret = crypto_shash_update(desc, &counter, 1);
     if (ret)
-        return ret;
-    ret = crypto_shash_final(desc, okm);
-    if (ret)
-        return ret;
+        goto out;
+    {
+        uint8_t t1[32];
 
-    /* If more than 32 bytes requested, produce another block */
-    if (okm_len > 32) {
-        counter = 2;
-        ret = crypto_shash_init(desc);
-        if (ret) return ret;
-        ret = crypto_shash_update(desc, okm, 32); /* T(1) */
-        if (ret) return ret;
-        if (info && info_len > 0) {
-            ret = crypto_shash_update(desc, info, info_len);
-            if (ret) return ret;
+        ret = crypto_shash_final(desc, t1);
+        if (ret)
+            goto out;
+        memcpy(okm, t1, okm_len < 32 ? okm_len : 32);
+
+        /* If more than 32 bytes requested, produce another block */
+        if (okm_len > 32) {
+            uint8_t t2[32];
+
+            counter = 2;
+            ret = crypto_shash_init(desc);
+            if (!ret)
+                ret = crypto_shash_update(desc, t1, 32); /* T(1) */
+            if (!ret && info && info_len > 0)
+                ret = crypto_shash_update(desc, info, info_len);
+            if (!ret)
+                ret = crypto_shash_update(desc, &counter, 1);
+            if (!ret)
+                ret = crypto_shash_final(desc, t2);
+            if (!ret)
+                memcpy(okm + 32, t2, okm_len - 32);
+            memzero_explicit(t2, sizeof(t2));
         }
-        ret = crypto_shash_update(desc, &counter, 1);
-        if (ret) return ret;
-        ret = crypto_shash_final(desc, okm + 32);
-        if (ret) return ret;
+        memzero_explicit(t1, sizeof(t1));
     }
 
+out:
+    mutex_unlock(&pool_hmac_lock);
     memzero_explicit(prk, sizeof(prk));
-    return 0;
+    return ret;
+}
+
+/* HKDF-SHA256 with the RFC 5869 default salt (HashLen zero bytes) */
+int pool_crypto_hkdf(const uint8_t *ikm, int ikm_len,
+                     const uint8_t *info, int info_len,
+                     uint8_t *okm, int okm_len)
+{
+    static const uint8_t zero_salt[32];
+
+    return pool_crypto_hkdf_salted(zero_salt, sizeof(zero_salt),
+                                   ikm, ikm_len, info, info_len,
+                                   okm, okm_len);
 }
 
 /* Derive session keys from shared secret */
@@ -1089,74 +1215,179 @@ uint64_t pool_crypto_next_seq(struct pool_crypto_state *cs)
     return cs->local_seq;
 }
 
-/* Generate puzzle seed for stateless handshake */
-void pool_crypto_gen_puzzle(uint8_t *seed, uint64_t server_secret,
-                            const uint8_t client_addr[16])
+/* ---- v2 identity and handshake hooks (common/pool_ident.h, pool_hs2.h) ----
+ *
+ * The frame-layer modules in common/ call these, so the kernel's crypto API
+ * stays the only SHA-256 / HMAC / HKDF / AEAD in the module (RT-X01).
+ */
+
+int pool_ident_sha256(const struct pool_iov *v, int n, uint8_t out[32])
 {
-    SHASH_DESC_ON_STACK(desc, pool_hmac_tfm);
-    uint8_t input[28]; /* 16-byte addr + 8-byte secret + 4-byte timestamp */
-
-    if (!pool_hmac_tfm) {
-        pool_crypto_rng(seed, 32);
-        return;
-    }
-
-    /* seed = HMAC(server_secret, client_addr || timestamp) */
-    memcpy(input, client_addr, 16);
-    memcpy(input + 16, &server_secret, 8);
-    *(uint32_t *)(input + 24) = (uint32_t)(jiffies / HZ);
-
-    crypto_shash_setkey(pool_hmac_tfm, (uint8_t *)&server_secret, 8);
-    desc->tfm = pool_hmac_tfm;
-    crypto_shash_init(desc);
-    crypto_shash_update(desc, input, sizeof(input));
-    crypto_shash_final(desc, seed);
-}
-
-/* Verify puzzle solution: SHA256(seed || solution) has N leading zero bits */
-int pool_crypto_verify_puzzle(const uint8_t *seed, const uint8_t *solution,
-                              uint16_t difficulty)
-{
-    struct crypto_shash *sha256;
-    SHASH_DESC_ON_STACK(desc, NULL);
-    uint8_t hash[32];
+    SHASH_DESC_ON_STACK(desc, pool_sha256_tfm);
     int i, ret;
 
-    sha256 = crypto_alloc_shash("sha256", 0, 0);
-    if (IS_ERR(sha256))
-        return -ENOMEM;
-
-    desc->tfm = sha256;
+    if (!pool_sha256_tfm)
+        return -EINVAL;
+    desc->tfm = pool_sha256_tfm;
     ret = crypto_shash_init(desc);
-    if (ret)
-        goto out;
-    ret = crypto_shash_update(desc, seed, 32);
-    if (ret)
-        goto out;
-    ret = crypto_shash_update(desc, solution, 32);
-    if (ret)
-        goto out;
-    ret = crypto_shash_final(desc, hash);
-    if (ret)
-        goto out;
-
-    /* Check leading zero bits */
-    for (i = 0; i < difficulty / 8; i++) {
-        if (hash[i] != 0) {
-            ret = -EINVAL;
-            goto out;
-        }
-    }
-    if (difficulty % 8) {
-        uint8_t mask = 0xFF << (8 - (difficulty % 8));
-        if (hash[difficulty / 8] & mask) {
-            ret = -EINVAL;
-            goto out;
-        }
-    }
-    ret = 0;
-
-out:
-    crypto_free_shash(sha256);
+    for (i = 0; !ret && i < n; i++)
+        ret = crypto_shash_update(desc, v[i].base, v[i].len);
+    if (!ret)
+        ret = crypto_shash_final(desc, out);
     return ret;
+}
+
+int pool_hs2_hmac(const uint8_t *key, size_t key_len,
+                  const struct pool_iov *v, int n, uint8_t out[32])
+{
+    SHASH_DESC_ON_STACK(desc, pool_hmac_tfm);
+    int i, ret;
+
+    if (!pool_hmac_tfm)
+        return -EINVAL;
+    desc->tfm = pool_hmac_tfm;
+    mutex_lock(&pool_hmac_lock);
+    ret = crypto_shash_setkey(pool_hmac_tfm, key, key_len);
+    if (!ret)
+        ret = crypto_shash_init(desc);
+    for (i = 0; !ret && i < n; i++)
+        ret = crypto_shash_update(desc, v[i].base, v[i].len);
+    if (!ret)
+        ret = crypto_shash_final(desc, out);
+    mutex_unlock(&pool_hmac_lock);
+    return ret;
+}
+
+int pool_hs2_hkdf(const uint8_t salt[32], const uint8_t *ikm, size_t ikm_len,
+                  const char *info, uint8_t out[32])
+{
+    return pool_crypto_hkdf_salted(salt, 32, ikm, (int)ikm_len,
+                                   (const uint8_t *)info, (int)strlen(info),
+                                   out, 32);
+}
+
+/*
+ * One-shot ChaCha20-Poly1305 with a zero nonce. Only for the CHALLENGE
+ * seal, whose key is fresh per (es, th0), so a nonce never repeats under
+ * a key with a different plaintext. Buffer layout as in the BN check:
+ * [ad][data][tag].
+ */
+static int pool_crypto_seal_op(const uint8_t key[POOL_KEY_SIZE],
+                               const uint8_t *ad, int ad_len,
+                               const uint8_t *in, int in_len,
+                               uint8_t *out, int encrypt)
+{
+    static const uint8_t zero_nonce[POOL_NONCE_SIZE];
+    struct crypto_aead *tfm;
+    struct aead_request *req;
+    struct scatterlist sg;
+    uint8_t nonce[POOL_NONCE_SIZE];
+    uint8_t *buf;
+    int buf_len, ret;
+    DECLARE_CRYPTO_WAIT(wait);
+
+    if (ad_len < 0 || in_len < 0 || (!encrypt && in_len < POOL_TAG_SIZE))
+        return -EINVAL;
+    buf_len = ad_len + in_len + (encrypt ? POOL_TAG_SIZE : 0);
+
+    tfm = crypto_alloc_aead("rfc7539(chacha20,poly1305)", 0, 0);
+    if (IS_ERR(tfm))
+        return PTR_ERR(tfm);
+    ret = crypto_aead_setauthsize(tfm, POOL_TAG_SIZE);
+    if (!ret)
+        ret = crypto_aead_setkey(tfm, key, POOL_KEY_SIZE);
+    if (ret)
+        goto out_tfm;
+
+    buf = kzalloc(buf_len, GFP_KERNEL);
+    if (!buf) {
+        ret = -ENOMEM;
+        goto out_tfm;
+    }
+    memcpy(buf, ad, ad_len);
+    memcpy(buf + ad_len, in, in_len);
+
+    req = aead_request_alloc(tfm, GFP_KERNEL);
+    if (!req) {
+        ret = -ENOMEM;
+        goto out_buf;
+    }
+    memcpy(nonce, zero_nonce, sizeof(nonce));
+    sg_init_one(&sg, buf, buf_len);
+    aead_request_set_crypt(req, &sg, &sg, in_len, nonce);
+    aead_request_set_ad(req, ad_len);
+    aead_request_set_callback(req, CRYPTO_TFM_REQ_MAY_BACKLOG,
+                              crypto_req_done, &wait);
+    ret = crypto_wait_req(encrypt ? crypto_aead_encrypt(req)
+                                  : crypto_aead_decrypt(req), &wait);
+    if (!ret)
+        memcpy(out, buf + ad_len,
+               encrypt ? in_len + POOL_TAG_SIZE : in_len - POOL_TAG_SIZE);
+
+    aead_request_free(req);
+out_buf:
+    memzero_explicit(buf, buf_len);
+    kfree(buf);
+out_tfm:
+    crypto_free_aead(tfm);
+    return ret;
+}
+
+int pool_crypto_seal(const uint8_t key[POOL_KEY_SIZE],
+                     const uint8_t *ad, int ad_len,
+                     const uint8_t *pt, int pt_len, uint8_t *out)
+{
+    return pool_crypto_seal_op(key, ad, ad_len, pt, pt_len, out, 1);
+}
+
+int pool_crypto_open(const uint8_t key[POOL_KEY_SIZE],
+                     const uint8_t *ad, int ad_len,
+                     const uint8_t *ct, int ct_len, uint8_t *out)
+{
+    return pool_crypto_seal_op(key, ad, ad_len, ct, ct_len, out, 0);
+}
+
+/*
+ * Solve the v2 puzzle: smallest nonce with SHA-256(seed || nonce_be64)
+ * having at least 'difficulty' leading zero bits. Difficulty is capped at
+ * POOL_HS2_DIFF_MAX by the caller, so 2^24 tries are expected at worst.
+ */
+int pool_crypto_solve_puzzle(const uint8_t seed[32], unsigned int difficulty,
+                             uint64_t *nonce)
+{
+    SHASH_DESC_ON_STACK(desc, pool_sha256_tfm);
+    uint8_t block[40], h[32];
+    uint64_t n;
+    unsigned int i;
+    int ok, ret;
+
+    if (!pool_sha256_tfm || difficulty < POOL_HS2_DIFF_MIN ||
+        difficulty > POOL_HS2_DIFF_MAX)
+        return -EINVAL;
+    desc->tfm = pool_sha256_tfm;
+    memcpy(block, seed, 32);
+
+    for (n = 0; n < (1ULL << 30); n++) {
+        pool_put_be64(block + 32, n);
+        ret = crypto_shash_digest(desc, block, sizeof(block), h);
+        if (ret)
+            return ret;
+        ok = 1;
+        for (i = 0; i < difficulty / 8 && ok; i++)
+            if (h[i])
+                ok = 0;
+        if (ok && (difficulty % 8) &&
+            (h[difficulty / 8] & (uint8_t)(0xFF << (8 - (difficulty % 8)))))
+            ok = 0;
+        if (ok) {
+            *nonce = n;
+            return 0;
+        }
+        if ((n & 0xFFFF) == 0xFFFF) {
+            if (fatal_signal_pending(current))
+                return -EINTR;
+            cond_resched();
+        }
+    }
+    return -ETIMEDOUT;
 }

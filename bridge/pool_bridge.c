@@ -41,7 +41,7 @@
 #define MAX_BRIDGES       256
 
 static volatile int running = 1;
-static uint8_t g_pool_version = 1;  /* POOL protocol version for outbound connections */
+static uint8_t g_pool_version = POOL_VERSION;  /* POOL protocol version for outbound connections */
 
 struct bridge_conn {
     int active;
@@ -448,13 +448,14 @@ static void usage(void)
         "  pool_bridge pool2tcp <pool_port> <tcp_dest> <tcp_port>\n"
         "    Accept POOL on <pool_port>, forward to TCP <tcp_dest>:<tcp_port>\n\n"
         "Options:\n"
-        "  --pool-version N   POOL protocol version for outbound connections (default: 1)\n"
-        "                     1 = v1 (X25519 + ChaCha20-Poly1305)\n"
-        "                     2 = v2 (hybrid X25519 + ML-KEM-768, PQC)\n\n"
+        "  --pool-version N   POOL protocol version for outbound connections (default: 2)\n"
+        "                     2 = v2 (X25519 + ChaCha20-Poly1305, Ed25519 node identity)\n"
+        "                     3 = v3 (hybrid X25519 + ML-KEM-768, PQC; reserved, not built)\n\n"
         "Addresses can be IPv4 (10.4.4.101) or IPv6 (::1, [2001:db8::1])\n\n"
         "Examples:\n"
         "  pool_bridge tcp2pool 8080 10.4.4.101 9253\n"
         "  pool_bridge tcp2pool 8080 ::1 9253 --pool-version 2\n"
+        "Both modes need this node's identity loaded (poolctl identity load).\n"
         "  pool_bridge pool2tcp 9253 127.0.0.1 80\n");
 }
 
@@ -516,16 +517,19 @@ int main(int argc, char **argv)
     for (i = 1; i < argc - 1; i++) {
         if (strcmp(argv[i], "--pool-version") == 0) {
             long v = atol(argv[i + 1]);
-            if (v < 1 || v > 2) {
+            /* One fixed suite per version; the bridge picks, the
+             * endpoints never negotiate. Version 1 is no longer spoken. */
+            if (v < POOL_VERSION || v > POOL_VERSION_PQC) {
                 fprintf(stderr,
-                        "pool_bridge: --pool-version must be 1 or 2\n");
+                        "pool_bridge: --pool-version must be 2 or 3\n");
                 return 1;
             }
             g_pool_version = (uint8_t)v;
-            if (g_pool_version == 2)
+            if (g_pool_version == POOL_VERSION_PQC)
                 fprintf(stderr,
-                        "pool_bridge: using POOL v2 (PQC hybrid) for "
-                        "outbound connections\n");
+                        "pool_bridge: requesting POOL v3 (PQC hybrid) for "
+                        "outbound connections; a module without it refuses "
+                        "the connect\n");
         }
     }
 

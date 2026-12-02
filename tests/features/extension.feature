@@ -1,7 +1,8 @@
 Feature: POOL Browser Extension
   As a user without the pool kernel modules installed
   I want a browser extension that enables POOL for HTTP traffic
-  So that my HTTP traffic gets POOL's mutual authentication and encryption
+  So that my HTTP traffic gets POOL's authentication and encryption
+  And reaches only gateways that prove their POOL address
 
   Background:
     Given the extension source tree is present
@@ -19,7 +20,7 @@ Feature: POOL Browser Extension
   Scenario: Fixed crypto suite with no fallback
     Given the extension crypto module is loaded
     When the crypto suite capability check runs
-    Then only X25519, ChaCha20-Poly1305, HMAC-SHA256 and HKDF-SHA256 are used
+    Then only X25519, Ed25519, ChaCha20-Poly1305, HMAC-SHA256 and HKDF-SHA256 are used
     And no cipher fallback or negotiation code exists
 
   @extension
@@ -43,12 +44,78 @@ Feature: POOL Browser Extension
     Then the nonce is hmac_key[0..3] followed by the big-endian sequence
 
   @extension
+  Scenario: The extension reproduces the shared protocol version 2 vectors
+    Given the extension crypto module is loaded
+    When the extension harness runs "hs2-vectors"
+    Then the harness reports "hs2-vectors" passed
+
+  @extension
   Scenario: Handshake completes against a kernel-faithful mock server
     Given a mock POOL server with kernel-identical handshake behavior
     When the extension client connects and performs the handshake
     Then the client reaches the ESTABLISHED state
     And the client solved the proof-of-work puzzle
-    And the client proof is HMAC of the shared secret over the session id
+    And the client proof is bound to the handshake transcript
+
+  @extension @identity
+  Scenario: A gateway that proves the expected POOL address is accepted
+    Given a mock POOL server with kernel-identical handshake behavior
+    When the extension harness runs "expected-address"
+    Then the harness reports "expected-address" passed
+
+  @extension @identity
+  Scenario: A gateway that is not the expected POOL address is refused before any puzzle work
+    Given a mock POOL server with kernel-identical handshake behavior
+    When the extension harness runs "wrong-address"
+    Then the harness reports "wrong-address" passed
+
+  @extension @identity
+  Scenario: A tampered key event log is refused before any puzzle work
+    Given a mock POOL server with kernel-identical handshake behavior
+    When the extension harness runs "tampered-kel"
+    Then the harness reports "tampered-kel" passed
+
+  @extension @identity
+  Scenario: A puzzle seed not sealed by the certified handshake key is refused before solving
+    Given a mock POOL server with kernel-identical handshake behavior
+    When the extension harness runs "bad-seal"
+    Then the harness reports "bad-seal" passed
+
+  @extension @identity
+  Scenario: A wrong ACK confirmation is refused
+    Given a mock POOL server with kernel-identical handshake behavior
+    When the extension harness runs "bad-confirm"
+    Then the harness reports "bad-confirm" passed
+
+  @extension @identity
+  Scenario: A gateway refusal surfaces its reason
+    Given a mock POOL server with kernel-identical handshake behavior
+    When the extension harness runs "close-reason"
+    Then the harness reports "close-reason" passed
+
+  @extension @identity
+  Scenario: A long key event log arrives in chunks without amplification
+    Given a mock POOL server with kernel-identical handshake behavior
+    When the extension harness runs "kel-chunking"
+    Then the harness reports "kel-chunking" passed
+
+  @extension @identity
+  Scenario: A rotated key keeps the same POOL address
+    Given a mock POOL server with kernel-identical handshake behavior
+    When the extension harness runs "rotation"
+    Then the harness reports "rotation" passed
+
+  @extension @identity
+  Scenario: A key event log rolled back to an older key is refused
+    Given a mock POOL server with kernel-identical handshake behavior
+    When the extension harness runs "stale-kel"
+    Then the harness reports "stale-kel" passed
+
+  @extension @identity
+  Scenario: A gateway URL pinned to one address refuses another identity
+    Given a mock POOL server with kernel-identical handshake behavior
+    When the extension harness runs "pin-mismatch"
+    Then the harness reports "pin-mismatch" passed
 
   @extension
   Scenario: Established session exchanges authenticated encrypted data

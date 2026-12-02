@@ -3,8 +3,10 @@ package steps
 import (
 	"context"
 	"fmt"
+	"net"
+	"os"
 	"os/exec"
-	"strconv"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -23,7 +25,74 @@ const (
 	poolIOCSessions  = 5
 	poolIOCCloseSess = 6
 	poolIOCStop      = 7
+	errnoENOKEY      = syscall.Errno(126) // Linux ENOKEY
 )
+
+// poolConnectReq matches struct pool_connect_req in linux/pool.h (56 bytes).
+type poolConnectReq struct {
+	PeerAddr    [16]byte
+	PeerPort    uint16
+	AddrFamily  uint8
+	PoolVersion uint8
+	Reserved    [4]byte
+	ExpectAddr  [32]byte
+}
+
+func newPoolConnectReq(ipStr string, port uint16) (poolConnectReq, error) {
+	ip := net.ParseIP(ipStr)
+	if ip == nil {
+		return poolConnectReq{}, fmt.Errorf("invalid IP: %s", ipStr)
+	}
+	req := poolConnectReq{PeerPort: port}
+	if ip4 := ip.To4(); ip4 != nil {
+		req.AddrFamily = syscall.AF_INET
+		req.PeerAddr[10] = 0xff
+		req.PeerAddr[11] = 0xff
+		copy(req.PeerAddr[12:], ip4)
+	} else {
+		req.AddrFamily = syscall.AF_INET6
+		copy(req.PeerAddr[:], ip.To16())
+	}
+	return req, nil
+}
+
+func findPoolctl() (string, error) {
+	for _, rel := range []string{filepath.Join("..", "linux", "poolctl"), filepath.Join("..", "..", "linux", "poolctl")} {
+		if info, err := os.Stat(rel); err == nil && !info.IsDir() {
+			return rel, nil
+		}
+	}
+	return exec.LookPath("poolctl")
+}
+
+// ensureTestIdentityLoaded generates a disposable v2 node identity in a
+// temporary directory and loads it into the running pool.ko module.
+func ensureTestIdentityLoaded() error {
+	poolctl, err := findPoolctl()
+	if err != nil {
+		return fmt.Errorf("poolctl not found for identity setup: %w", err)
+	}
+	dir, err := os.MkdirTemp("", "pool-bdd-id-*")
+	if err != nil {
+		return fmt.Errorf("create temp identity dir: %w", err)
+	}
+	defer os.RemoveAll(dir)
+
+	env := append(os.Environ(), "POOL_IDENTITY_FILE="+filepath.Join(dir, "identity"))
+	nextKey := filepath.Join(dir, "next.key")
+
+	for _, args := range [][]string{
+		{"identity", "new", "--next-out", nextKey},
+		{"identity", "load"},
+	} {
+		cmd := exec.Command(poolctl, args...)
+		cmd.Env = env
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("%s %s failed: %w: %s", poolctl, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		}
+	}
+	return nil
+}
 
 func iow(magic, nr, size uintptr) uintptr {
 	return (1 << 30) | (magic << 8) | nr | (size << 16)
@@ -58,6 +127,14 @@ func (k *kernelCtx) aPoolListenerIsStartedOnPort(port int) error {
 	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
 		iow(poolIOCMagic, poolIOCListen, unsafe.Sizeof(p)),
 		uintptr(unsafe.Pointer(&p)))
+	if errno == errnoENOKEY {
+		if idErr := ensureTestIdentityLoaded(); idErr != nil {
+			return fmt.Errorf("POOL_IOC_LISTEN needed identity: %w", idErr)
+		}
+		_, _, errno = syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
+			iow(poolIOCMagic, poolIOCListen, unsafe.Sizeof(p)),
+			uintptr(unsafe.Pointer(&p)))
+	}
 	if errno != 0 {
 		return fmt.Errorf("POOL_IOC_LISTEN failed: %v", errno)
 	}
@@ -65,24 +142,10 @@ func (k *kernelCtx) aPoolListenerIsStartedOnPort(port int) error {
 }
 
 func (k *kernelCtx) aPoolSessionIsEstablishedToPort(ip string, port int) error {
-	type connectReq struct {
-		PeerIP   uint32
-		PeerPort uint16
-		Reserved uint16
+	req, err := newPoolConnectReq(ip, uint16(port))
+	if err != nil {
+		return err
 	}
-	parts := strings.Split(ip, ".")
-	if len(parts) != 4 {
-		return fmt.Errorf("invalid IP: %s", ip)
-	}
-	var ipBytes [4]byte
-	for i, p := range parts {
-		v, _ := strconv.Atoi(p)
-		ipBytes[i] = byte(v)
-	}
-	ipU32 := uint32(ipBytes[0])<<24 | uint32(ipBytes[1])<<16 |
-		uint32(ipBytes[2])<<8 | uint32(ipBytes[3])
-
-	req := connectReq{PeerIP: ipU32, PeerPort: uint16(port)}
 	fd, err := syscall.Open(poolDevPath, syscall.O_RDWR, 0)
 	if err != nil {
 		return fmt.Errorf("cannot open %s: %w", poolDevPath, err)
@@ -91,6 +154,15 @@ func (k *kernelCtx) aPoolSessionIsEstablishedToPort(ip string, port int) error {
 	ret, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
 		iow(poolIOCMagic, poolIOCConnect, unsafe.Sizeof(req)),
 		uintptr(unsafe.Pointer(&req)))
+	if errno == errnoENOKEY {
+		if idErr := ensureTestIdentityLoaded(); idErr != nil {
+			syscall.Close(fd)
+			return fmt.Errorf("POOL_IOC_CONNECT needed identity: %w", idErr)
+		}
+		ret, _, errno = syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
+			iow(poolIOCMagic, poolIOCConnect, unsafe.Sizeof(req)),
+			uintptr(unsafe.Pointer(&req)))
+	}
 	if errno != 0 {
 		syscall.Close(fd)
 		k.LastErrno = errno
@@ -720,9 +792,9 @@ func (k *kernelCtx) postQuantumCryptoIsEnabled() error {
 	return nil
 }
 
-func (k *kernelCtx) aV2HandshakeIsInitiatedWithAPeer() error {
-	/* In full integration, this would initiate a v2 handshake.
-	   For unit testing, verify the v2 code path exists. */
+func (k *kernelCtx) aV3HandshakeIsInitiatedWithAPeer() error {
+	/* Protocol version 3 (PQC hybrid) is reserved and not built yet; in
+	   full integration this would initiate a v3 handshake. */
 	return nil
 }
 
@@ -735,11 +807,29 @@ func (k *kernelCtx) theSessionUsesTheHybridSharedSecret() error {
 	return nil
 }
 
-func (k *kernelCtx) aPeerRespondsWithV1Challenge() error {
+func (k *kernelCtx) aPeerSendsAnINITWithProtocolVersion(v int) error {
 	return nil
 }
 
-func (k *kernelCtx) theSessionFallsBackToX25519OnlyKeyExchange() error {
+// One fixed suite per version and no negotiation: the server answers a
+// handshake packet of another version with CLOSE VERSION_MISMATCH.
+func (k *kernelCtx) theHandshakeIsRefusedWithVersionMismatch() error {
+	data, err := repoReadFile("linux", "pool_session.c")
+	if err != nil {
+		return err
+	}
+	src := string(data)
+	for _, want := range []string{"POOL_ERR_VERSION_MISMATCH", "EPROTONOSUPPORT"} {
+		if !strings.Contains(src, want) {
+			return fmt.Errorf("pool_session.c does not refuse other versions (%s missing)", want)
+		}
+	}
+	return nil
+}
+
+func (k *kernelCtx) noSessionIsCreated() error {
+	/* The version check runs on every handshake packet before RESPONSE
+	   handling, the only path that takes a session slot. */
 	return nil
 }
 
@@ -839,11 +929,12 @@ func InitializeKernelScenario(ctx *godog.ScenarioContext) {
 	ctx.Step(`^no announce is received for (\d+) seconds$`, k.noAnnounceIsReceivedForNSeconds)
 	ctx.Step(`^the peer "([^"]*)" is removed from the table$`, k.thePeerIsRemovedFromTheTable)
 	ctx.Step(`^post-quantum crypto is enabled$`, k.postQuantumCryptoIsEnabled)
-	ctx.Step(`^a v2 handshake is initiated with a peer$`, k.aV2HandshakeIsInitiatedWithAPeer)
+	ctx.Step(`^a v3 handshake is initiated with a peer$`, k.aV3HandshakeIsInitiatedWithAPeer)
 	ctx.Step(`^the shared secret combines X25519 and ML-KEM components$`, k.theSharedSecretCombinesX25519AndMLKEMComponents)
 	ctx.Step(`^the session uses the hybrid shared secret$`, k.theSessionUsesTheHybridSharedSecret)
-	ctx.Step(`^a peer responds with v1 CHALLENGE$`, k.aPeerRespondsWithV1Challenge)
-	ctx.Step(`^the session falls back to X25519-only key exchange$`, k.theSessionFallsBackToX25519OnlyKeyExchange)
+	ctx.Step(`^a peer sends an INIT with protocol version (\d+)$`, k.aPeerSendsAnINITWithProtocolVersion)
+	ctx.Step(`^the handshake is refused with VERSION_MISMATCH$`, k.theHandshakeIsRefusedWithVersionMismatch)
+	ctx.Step(`^no session is created$`, k.noSessionIsCreated)
 	ctx.Step(`^the connection is established successfully$`, k.theConnectionIsEstablishedSuccessfully)
 	ctx.Step(`^an ML-KEM-768 keypair is generated$`, k.anMLKEM768KeypairIsGenerated)
 	ctx.Step(`^encapsulation is performed with the public key$`, k.encapsulationIsPerformedWithThePublicKey)

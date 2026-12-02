@@ -10,6 +10,7 @@ on:
       - 'scripts/build-extension.mjs'
       - 'scripts/edge-extension-id.txt'
       - 'tests/extension-test-harness.mjs'
+      - 'tests/vectors/**'
       - '.github/workflows/extension-build.yml'
   pull_request:
     branches: [master]
@@ -18,6 +19,7 @@ on:
       - 'scripts/build-extension.mjs'
       - 'scripts/edge-extension-id.txt'
       - 'tests/extension-test-harness.mjs'
+      - 'tests/vectors/**'
       - '.github/workflows/extension-build.yml'
   workflow_dispatch:
 

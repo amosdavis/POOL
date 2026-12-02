@@ -108,24 +108,58 @@ All POOL packets share a common header. Multi-byte fields are big-endian (networ
 Unlike TCP's 3-way handshake which allocates server resources on SYN receipt,
 POOL uses a **stateless challenge-response** that allocates ZERO server resources
 until the client proves it can receive replies and solve a computational puzzle.
+Protocol version 2 (the only version spoken; version 3, hybrid post-quantum, is
+reserved) also makes the server prove **who it is** before the client spends any
+work. Byte layouts: `common/pool_hs2.h`; test vectors:
+`tests/vectors/hs2-vectors.json`.
 
 ```
-Client                                Server
-  |                                     |
-  |--- INIT (client ephemeral pubkey) ->|  Server allocates NOTHING
-  |                                     |  Server generates challenge from
-  |                                     |  hash(client_ip, timestamp, secret)
-  |<-- CHALLENGE (puzzle, server key) --|  Still ZERO state on server
-  |                                     |
-  |  Client solves puzzle               |
-  |  Client derives shared secret       |
-  |                                     |
-  |--- RESPONSE (solution, proof) ----->|  Server verifies puzzle solution
-  |                                     |  Server derives shared secret
-  |                                     |  NOW server allocates session state
-  |<-- DATA (first payload) ------------|
-  |                                     |
+Client                                         Server (stateless)
+  |                                              |
+  |--- INIT (E_c, C, addr_C, KEL offset, pad) -->|  allocates NOTHING
+  |                                              |  seed = HMAC(epoch secret,
+  |                                              |    client_ip, ts, INIT fields)
+  |<-- CHALLENGE (S, addr_S, certificate,        |  still ZERO state
+  |      difficulty, epoch, sealed seed,         |
+  |      key event log chunk) -------------------|
+  |  [repeat INIT/CHALLENGE until the whole      |
+  |   key event log has arrived]                 |
+  |                                              |
+  |  Client checks, BEFORE any puzzle work:      |
+  |   - the key event log verifies and its AID   |
+  |     derives addr_S (section 5)               |
+  |   - addr_S is the address it expects         |
+  |   - the log's current key certifies S        |
+  |   - the seed opens with X25519(e_c, S)       |
+  |  then solves the puzzle and proves C         |
+  |                                              |
+  |--- RESPONSE (echoed fields, nonce, proof) -->|  recomputes seed, checks
+  |                                              |  puzzle, replay, proof;
+  |                                              |  NOW allocates the session
+  |<-- ACK (E_s, confirmation; new session id) --|
+  |                                              |
 ```
+
+- **INIT** carries the client's ephemeral key E_c, its static key C, its address
+  addr_C (derived from C for ephemeral clients) and an offset into the server's
+  key event log. Its header timestamp is the client's wall clock (+-30 s, P10).
+  The client pads INIT: a CHALLENGE is never longer than the INIT it answers,
+  so the handshake cannot be used for amplification.
+- **CHALLENGE** carries the server's RAM-only X25519 handshake key S (made at
+  every module load), its address addr_S, a certificate in which the current
+  key of the server's key event log signs S, the puzzle difficulty (16-24 bits,
+  P11) and epoch (300 s, P02), the client IP the server saw, the puzzle seed
+  sealed with ChaCha20-Poly1305 under a key from X25519(e_c, S), and a chunk of
+  the key event log.
+- **RESPONSE** echoes the INIT fields and the epoch, and carries the puzzle
+  nonce (SHA-256(seed || nonce) with the required leading zero bits) and a proof
+  that the client holds C. Node clients also send their own certificate and
+  key event log.
+- **ACK** carries the server's ephemeral key E_s and a confirmation over the
+  whole transcript. The session key comes from all four X25519 results
+  (e_c-S, c-S, e_c-E_s, c-E_s).
+- A refusal is a CLOSE with a one-byte reason (AUTH_FAIL, OVERLOAD,
+  VERSION_MISMATCH). It is not authenticated: a reason, never proof.
 
 **Why this prevents SYN floods:** The server never stores state for unanswered
 connections. The challenge is derived from a keyed hash of the client address and
@@ -135,6 +169,11 @@ willing to spend CPU, deterring volumetric attacks.
 
 **Why this prevents IP spoofing:** The client must receive the CHALLENGE packet
 to proceed. A spoofed source IP means the challenge goes to the wrong host.
+
+**Why a client cannot be made to work for an impostor:** only the holder of the
+certified handshake key can seal a seed the client can open, and the
+certificate is checked against the key event log that proves the address the
+client asked for.
 
 ### 4. Cryptography
 
@@ -166,23 +205,52 @@ to proceed. A spoofed source IP means the challenge goes to the wrong host.
 
 ### 5. Addressing
 
-POOL uses 256-bit self-describing addresses:
+POOL uses 256-bit self-describing addresses (`common/pool_ident.h`):
 
 ```
-[32-bit: address type + version]
+[8-bit type: 1 node, 2 ephemeral][8-bit format: 2][8-bit sec][8-bit zero]
 [64-bit: organization/network ID]
 [64-bit: subnet/segment ID]
-[64-bit: node ID (derived from node's public key hash)]
-[32-bit: checksum]
+[64-bit: node ID]
+[32-bit: checksum (CRC-32 of the first 28 bytes)]
 ```
 
 **Properties:**
 - **No exhaustion**: 2^256 address space
-- **No conflicts**: Node ID derived from cryptographic key = globally unique
-- **Self-authenticating**: Address is bound to the node's identity key
+- **No conflicts**: Node ID derived from the node's identifier = globally unique
+- **Self-authenticating**: anyone can check that a key event log owns an address,
+  with no certificate authority, DNS, blockchain or witness servers
 - **No NAT needed**: Addresses are globally unique, end-to-end reachable
 - **Built-in subnetting**: Organization and segment fields provide hierarchical structure
-- **Checksum**: CRC32 catches typos and misconfiguration in manual entry
+- **Checksum**: CRC32 catches typos and misconfiguration in manual entry (it is not
+  a security check)
+
+#### 5.1 Node identity (key event log)
+
+A node's identity is a key event log in the style of KERI, in POOL's own fixed
+binary format: 212-byte events (148-byte body + Ed25519 signature), at most 64.
+
+- The **inception** event names the first Ed25519 signing key, commits to the
+  next one by digest (pre-rotation), and fixes sec, organization and segment.
+- Each **rotation** event reveals the key the event before it committed to, is
+  signed by that key, and commits to the following key.
+- The **AID** is the digest of the inception event and never changes. The node
+  ID is the first 8 bytes of SHA-256("pool-v2-node-id" || AID). **sec** makes
+  forging cost more: SHA-256("pool-v2-sec" || AID) must have 16 x sec leading
+  zero bits (sec 0-3).
+- The current signing key stays on the node (`/var/lib/pool/identity`, created
+  by `poolctl identity new`); the next key belongs offline with the owner.
+  If the current key is lost or stolen, the owner rotates to the next key and
+  the address stays the same. Software updates do not need the owner.
+- The signing key never encrypts traffic: at every module load the node makes a
+  new RAM-only X25519 handshake key, and the current signing key certifies it
+  (`poolctl identity load`).
+- Peers remember the highest key event they have seen for each AID and refuse
+  an older one, so a rotated-away key cannot be replayed with a truncated log.
+
+**Ephemeral addresses** (type 2) belong to clients without an identity, such as
+the browser extension: the node ID is SHA-256("pool-v2-eph-id" || C)[0:8] of the
+client's per-connection static key C, and organization and segment are zero.
 
 ### 6. MTU Discovery & Fragmentation
 

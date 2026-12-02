@@ -12,6 +12,9 @@
  * The raw transport is connectionless at the IP layer — session state,
  * reliability, and ordering are handled by the POOL protocol itself
  * (sequence numbers, ACKs, retransmission).
+ *
+ * The version 2 handshake does not run here: it needs TCP, so the
+ * listener drops INIT/CHALLENGE/RESPONSE and no raw session is created.
  */
 
 #include <linux/net.h>
@@ -137,43 +140,14 @@ static int pool_raw_listen_thread_fn(void *data)
             uint8_t pkt_type = hdr->ver_type & 0x0F;
             uint32_t src_ip = ntohl(src.sin_addr.s_addr);
 
-            if (pkt_type == POOL_PKT_INIT) {
-                /* New connection — create session via raw transport */
-                struct socket *dummy_sock = NULL;
-
-                /* For raw transport, we create a lightweight "session"
-                   without a per-session TCP socket. The raw_sock is
-                   shared. We use pool_session_alloc + manual setup. */
-                struct pool_session *sess = pool_session_alloc();
-                if (!sess) {
-                    pr_warn("POOL: raw: no session slots\n");
-                    continue;
-                }
-                sess->transport = POOL_TRANSPORT_RAW;
-                pool_ipv4_to_mapped(src_ip, sess->peer_addr);
-                sess->addr_family = AF_INET;
-                sess->peer_port = 0;  /* raw has no port */
-                sess->sock = pool.raw_sock;
-
-                /* Queue the INIT packet for the session's handshake */
-                {
-                    struct pool_rx_entry *item;
-                    item = kmalloc(sizeof(*item), GFP_KERNEL);
-                    if (!item)
-                        continue;
-                    item->data = kmalloc(ret, GFP_KERNEL);
-                    if (!item->data) {
-                        kfree(item);
-                        continue;
-                    }
-                    memcpy(item->data, pkt_buf, ret);
-                    item->len = ret;
-                    item->channel = hdr->channel;
-                    spin_lock(&sess->rx_lock);
-                    list_add_tail(&item->list, &sess->rx_queue);
-                    spin_unlock(&sess->rx_lock);
-                    wake_up(&sess->rx_wait);
-                }
+            /* The version 2 handshake runs over TCP only: its CHALLENGE
+             * is sized against the INIT and both ends need a byte stream.
+             * Handshake packets on raw IP 253 are dropped, and nothing is
+             * allocated for them. */
+            if (pkt_type == POOL_PKT_INIT || pkt_type == POOL_PKT_CHALLENGE ||
+                pkt_type == POOL_PKT_RESPONSE) {
+                pr_warn_ratelimited("POOL: raw: handshake packet from %pI4h dropped (TCP only)\n",
+                                    &src_ip);
                 continue;
             }
 

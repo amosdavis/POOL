@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <signal.h>
+#include <errno.h>
 #include <sys/ioctl.h>
 
 #include "pool.h"
@@ -45,8 +46,13 @@ int main(int argc, char **argv)
     signal(SIGINT, sighandler);
     signal(SIGTERM, sighandler);
 
+    /* The module refuses to listen until a node identity is loaded
+     * (pool-module.service runs 'poolctl identity load'). Fail hard. */
     if (ioctl(pool_fd, POOL_IOC_LISTEN, &port) < 0) {
         perror("POOL_IOC_LISTEN");
+        if (errno == ENOKEY)
+            fprintf(stderr, "poold: no node identity loaded. Run 'poolctl identity load'\n"
+                            "       (create one first with 'poolctl identity new').\n");
         close(pool_fd);
         return 1;
     }

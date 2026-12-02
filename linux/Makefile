@@ -21,8 +21,12 @@ all: tools
 
 tools: poolctl pool_test poold
 
-poolctl: poolctl.c pool.h
-	$(CC) $(CFLAGS) -o poolctl poolctl.c
+# Node identity (key event log + Ed25519): the same frame-layer sources the
+# module links, so the tool and the kernel check identities identically.
+IDENT_SRC := ../common/pool_ed25519.c ../common/pool_ident.c
+
+poolctl: poolctl.c pool.h $(IDENT_SRC) ../common/pool_ident.h ../common/pool_ed25519.h
+	$(CC) $(CFLAGS) -o poolctl poolctl.c $(IDENT_SRC)
 
 pool_test: pool_test.c pool.h
 	$(CC) $(CFLAGS) -o pool_test pool_test.c

@@ -1,8 +1,9 @@
 [Unit]
-Description=Load POOL kernel module
+Description=Load POOL kernel module and this node's identity
 DefaultDependencies=no
 Before=network-pre.target
 Wants=network-pre.target
+RequiresMountsFor=/var/lib/pool
 
 [Service]
 Type=oneshot
@@ -10,6 +11,9 @@ RemainAfterExit=yes
 ExecStart=/sbin/modprobe pool
 ExecStop=/sbin/modprobe -r pool
 ExecStartPost=/bin/sh -c 'mkdir -p /var/lib/pool /var/log/pool'
+# The module will not listen or connect without a node identity. Create one
+# once with 'poolctl identity new --next-out <offline file>'.
+ExecStartPost=/usr/sbin/poolctl identity load
 
 [Install]
 WantedBy=multi-user.target

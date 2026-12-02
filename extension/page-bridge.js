@@ -6,6 +6,9 @@
  * listen for `pool-extension-ready`, and automatically route same-origin
  * fetch() calls over POOL when <meta name="x-pool-gateway" content="...">
  * is present or the user enables POOL in the extension popup.
+ * <meta name="x-pool-address" content="64 hex digits"> names the POOL
+ * address the gateway must prove; it can only narrow what the extension
+ * accepts (the user's pins always apply).
  */
 
 'use strict';
@@ -15,7 +18,7 @@
         return;
     window.__poolPageBridgeInstalled = true;
 
-    const EXT_VERSION = '1.0.1';
+    const EXT_VERSION = '2.0.0';
     const origFetch = window.fetch.bind(window);
     const pending = new Map();
 
@@ -69,6 +72,11 @@
         return meta && meta.content ? meta.content.trim() : '';
     }
 
+    function readMetaAddress() {
+        const meta = document.querySelector('meta[name="x-pool-address"]');
+        return meta && meta.content ? meta.content.trim() : '';
+    }
+
     function dispatchReady() {
         if (document.documentElement)
             document.documentElement.dataset.poolExtension = EXT_VERSION;
@@ -96,6 +104,7 @@
             headers: Array.from(req.headers.entries()),
             body,
             gateway,
+            address: readMetaAddress() || undefined,
         });
         if (!resp || resp.error) {
             throw new TypeError('POOL transport: ' +
@@ -160,6 +169,7 @@
         status: () => sendBridge('pool-status', {}),
         connect: (gw) => sendBridge('pool-connect', {
             url: gw || activeGateway || readMetaGateway(),
+            address: readMetaAddress() || undefined,
         }),
     };
 

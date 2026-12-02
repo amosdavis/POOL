@@ -2,9 +2,10 @@
  * ext-test.js - Node test harness for the POOL browser extension
  *
  * Runs INSIDE Node (not the browser) to exercise the extension's
- * protocol + crypto + client modules against a kernel-faithful mock
- * POOL server (server-side handshake behavior copied from
- * linux/pool_session.c).
+ * protocol + crypto + identity + client modules against a kernel-faithful
+ * mock POOL gateway (protocol version 2, server side of
+ * linux/pool_session.c, written independently with node:crypto) and the
+ * shared vectors in tests/vectors/hs2-vectors.json.
  *
  * Output: JSON result on stdout; human-readable progress on stderr.
  * Exit code 0 = all scenarios passed.
@@ -18,6 +19,7 @@
 
 import net from 'node:net';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -37,9 +39,15 @@ const clientMod = await import(pathToFileURL(
     path.join(REPO, 'extension/src/pool-client.js')));
 const proxyMod = await import(pathToFileURL(
     path.join(REPO, 'extension/src/proxy.js')));
+const identMod = await import(pathToFileURL(
+    path.join(REPO, 'extension/src/pool-identity.js')));
+const hs2Mod = await import(pathToFileURL(
+    path.join(REPO, 'extension/src/pool-hs2.js')));
 
 const P = proto;
 const C = cryptoMod;
+const I = identMod;
+const H2 = hs2Mod;
 
 /* Minimal RFC6455 server/client frames over a raw socket (test-only). */
 class RawWsClient {
@@ -215,11 +223,25 @@ class RawWsClient {
     }
 }
 
-/* ---- kernel-faithful server crypto (pure Node crypto) ---- */
+/* ---- kernel-faithful server crypto (pure Node crypto) ----
+ * Independent of the extension's own code: everything the mock gateway
+ * computes comes from node:crypto, as in tests/vectors/gen-hs2-vectors.mjs.
+ */
 
 const ksha256 = (b) => crypto.createHash('sha256').update(b).digest();
 const khmac = (key, data) =>
     crypto.createHmac('sha256', key).update(data).digest();
+const kH = (...parts) => crypto.createHash('sha256')
+    .update(Buffer.concat(parts.map((p) => Buffer.from(p)))).digest();
+const kHM = (key, ...parts) => crypto.createHmac('sha256', key)
+    .update(Buffer.concat(parts.map((p) => Buffer.from(p)))).digest();
+const kHKDF = (salt, ikm, info) =>
+    Buffer.from(crypto.hkdfSync('sha256', ikm, salt, Buffer.from(info), 32));
+const lat = (s) => Buffer.from(s, 'latin1');
+const kbe16 = (n) => { const b = Buffer.alloc(2); b.writeUInt16BE(n); return b; };
+const kbe32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32BE(n >>> 0); return b; };
+const kbe64 = (n) => { const b = Buffer.alloc(8); b.writeBigUInt64BE(BigInt(n)); return b; };
+const U64 = (1n << 64n) - 1n;
 
 function kernelHkdf(ikm, info, okmLen) {
     const salt = Buffer.alloc(32);
@@ -235,6 +257,7 @@ function kernelHkdf(ikm, info, okmLen) {
 
 const PKCS8_X25519_PREFIX = Buffer.from('302e020100300506032b656e04220420', 'hex');
 const SPKI_X25519_PREFIX = Buffer.from('302a300506032b656e032100', 'hex');
+const PKCS8_ED25519_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
 
 function kernelX25519Keypair() {
     const priv = crypto.randomBytes(32);
@@ -261,14 +284,17 @@ function kernelX25519Shared(priv, peerPub) {
             format: 'der', type: 'pkcs8',
         }),
         publicKey: crypto.createPublicKey({
-            key: Buffer.concat([SPKI_X25519_PREFIX, peerPub]),
+            key: Buffer.concat([SPKI_X25519_PREFIX, Buffer.from(peerPub)]),
             format: 'der', type: 'spki',
         }),
     });
 }
 
-function kernelAEAD(key, nonce, plaintext) {
-    const cipher = crypto.createCipheriv('chacha20-poly1305', key, nonce);
+function kernelAEAD(key, nonce, plaintext, aad) {
+    const cipher = crypto.createCipheriv('chacha20-poly1305', key, nonce,
+                                         { authTagLength: 16 });
+    if (aad)
+        cipher.setAAD(aad, { plaintextLength: plaintext.length });
     const ct = cipher.update(plaintext);
     cipher.final();
     const tag = cipher.getAuthTag();
@@ -278,7 +304,8 @@ function kernelAEAD(key, nonce, plaintext) {
 function kernelAeadOpen(key, nonce, ctAndTag) {
     const tag = ctAndTag.subarray(ctAndTag.length - 16);
     const ct = ctAndTag.subarray(0, ctAndTag.length - 16);
-    const decipher = crypto.createDecipheriv('chacha20-poly1305', key, nonce);
+    const decipher = crypto.createDecipheriv('chacha20-poly1305', key, nonce,
+                                             { authTagLength: 16 });
     decipher.setAuthTag(tag);
     const pt = decipher.update(ct);
     decipher.final();
@@ -291,77 +318,288 @@ function kernelAEADNonce(hmacKey, seq) {
     return Buffer.concat([hmacKey.subarray(0, 4), seqBe]);
 }
 
-/* ---- mock kernel server session (mirrors pool_session_accept) ---- */
+function kcrc32(buf) {
+    let c = 0xffffffff;
+    for (const x of buf) {
+        c ^= x;
+        for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
+    }
+    return (c ^ 0xffffffff) >>> 0;
+}
 
+function kLeadingZeros(h, bits) {
+    for (let i = 0; i < Math.floor(bits / 8); i++) if (h[i]) return false;
+    return bits % 8 === 0 ||
+        (h[Math.floor(bits / 8)] & ((0xff << (8 - (bits % 8))) & 0xff)) === 0;
+}
+
+function kEdKey(seed) {
+    const key = crypto.createPrivateKey({
+        key: Buffer.concat([PKCS8_ED25519_PREFIX, seed]),
+        format: 'der', type: 'pkcs8' });
+    const pk = Buffer.from(crypto.createPublicKey(key)
+        .export({ format: 'der', type: 'spki' }).subarray(-32));
+    return { key, pk };
+}
+const kEdSign = (k, msg) => crypto.sign(null, msg, k.key);
+const kNextDigest = (pk) => kH(lat('pool-v2-next'), pk);
+const kEventDigest = (body) => kH(lat('pool-v2-event'), body);
+const kSecOk = (aid, sec) =>
+    sec === 0 || kLeadingZeros(kH(lat('pool-v2-sec'), aid), 16 * sec);
+
+function kNodeAddr(aid, sec, org, seg) {
+    const a = Buffer.alloc(32);
+    a[0] = 1; a[1] = 2; a[2] = sec;
+    kbe64(org).copy(a, 4); kbe64(seg).copy(a, 12);
+    kH(lat('pool-v2-node-id'), aid).copy(a, 20, 0, 8);
+    a.writeUInt32BE(kcrc32(a.subarray(0, 28)), 28);
+    return a;
+}
+
+function kEphAddr(c) {
+    const a = Buffer.alloc(32);
+    a[0] = 2; a[1] = 2;
+    kH(lat('pool-v2-eph-id'), c).copy(a, 20, 0, 8);
+    a.writeUInt32BE(kcrc32(a.subarray(0, 28)), 28);
+    return a;
+}
+
+const kSignEvent = (body, k) =>
+    Buffer.concat([body, kEdSign(k, Buffer.concat([lat('pool-v2-kel'), body]))]);
+
+/* A gateway identity: inception + (events - 1) rotations. keys[i] signs
+ * event i; keys[events] is the committed next key. The modifier is ground
+ * on the event digest alone, then the event is signed once. */
+function makeIdentity({ events = 1, sec = 1,
+                        org = 0x0102030405060708n,
+                        seg = 0x1112131415161718n } = {}) {
+    const keys = [];
+    for (let i = 0; i <= events; i++)
+        keys.push(kEdKey(crypto.randomBytes(32)));
+    const body0 = Buffer.alloc(148);
+    body0[0] = 1; body0[1] = 1; body0[2] = sec;
+    keys[0].pk.copy(body0, 44); kNextDigest(keys[1].pk).copy(body0, 76);
+    kbe64(org).copy(body0, 108); kbe64(seg).copy(body0, 116);
+    for (let mod = 0n; ; mod++) {
+        body0.writeBigUInt64BE(mod, 132);
+        if (kSecOk(kEventDigest(body0), sec)) break;
+    }
+    const evs = [kSignEvent(body0, keys[0])];
+    const aid = kEventDigest(body0);
+    let tip = aid;
+    for (let i = 1; i < events; i++) {
+        const b = Buffer.alloc(148);
+        b[0] = 2; b[1] = 1; kbe64(i).copy(b, 4); tip.copy(b, 12);
+        keys[i].pk.copy(b, 44); kNextDigest(keys[i + 1].pk).copy(b, 76);
+        evs.push(kSignEvent(b, keys[i]));
+        tip = kEventDigest(b);
+    }
+    return { kel: Buffer.concat(evs), keys, aid, sec, org, seg,
+             addr: kNodeAddr(aid, sec, org, seg) };
+}
+
+/* Plain v2 header, built byte by byte (independent of pool-proto.js) */
+function kHeader({ type, flags = 0, seq = 0n, ack = 0n, sid, ts, plen,
+                   channel = 0 }) {
+    const h = Buffer.alloc(80);
+    h[0] = (2 << 4) | type;
+    h.writeUInt16BE(flags, 2);
+    h.writeBigUInt64BE(BigInt(seq) & U64, 4);
+    h.writeBigUInt64BE(BigInt(ack) & U64, 12);
+    if (sid) Buffer.from(sid).copy(h, 20);
+    h.writeBigUInt64BE(BigInt(ts) & U64, 36);
+    h.writeUInt16BE(plen, 44);
+    h[46] = channel;
+    return h;
+}
+
+const kNowNs = () => BigInt(Date.now()) * 1000000n;
+const PKT = { INIT: 0, CHALLENGE: 1, RESPONSE: 2, DATA: 3, ACK: 4, CLOSE: 7 };
+
+/* ---- mock kernel gateway (mirrors pool_session.c v2 accept) ----
+ *
+ * opts.identity  from makeIdentity(); opts.events = how many of its events
+ *                to present (a shorter prefix = an older, rolled-back KEL)
+ * opts.tamper    'kel' | 'seal' | 'confirm' | 'close'
+ */
 class MockPoolServer {
-    constructor() {
-        this.sessionId = crypto.randomBytes(16);
-        this.kp = kernelX25519Keypair();
-        this.shared = null;
+    constructor(opts = {}) {
+        this.ident = opts.identity || makeIdentity();
+        const count = opts.events || this.ident.kel.length / 212;
+        this.kel = this.ident.kel.subarray(0, count * 212);
+        this.sn = BigInt(count - 1);
+        this.s = kernelX25519Keypair();       /* RAM-only handshake key */
+        this.cert = kEdSign(this.ident.keys[count - 1], Buffer.concat([
+            lat('pool-v2-hscert'), this.ident.aid, kbe64(this.sn), this.s.pub]));
+        this.secret = crypto.randomBytes(32);
+        this.difficulty = 16;
+        this.tamper = opts.tamper || null;
+        this.clientIp = Buffer.from('00000000000000000000ffff7f000001', 'hex');
+        this.initLens = [];
+        this.chalLens = [];
+        this.gotResponse = false;
+        this.puzzleOk = false;
+        this.proofOk = false;
+        this.replaySeen = new Set();
+        this.established = false;
+        this.sessionId = null;
         this.sessionKey = null;
         this.hmacKey = null;
         this.seqKey = null;
         this.localSeq = 0n;
         this.remoteSeq = 0n;
-        this.expectedRemoteSeq = 0;
+        this.expectedRemoteSeq = 0n;
     }
 
-    async makePacket(type, flags, channel, payload, established) {
-        this.localSeq = this.localSeq + 1n;
-        const seq = Number(this.localSeq % 0x10000000000000n);
-        let wirePayload = payload || Buffer.alloc(0);
+    plain(type, payload, sid) {
+        return Buffer.concat([kHeader({ type, sid, ts: kNowNs(),
+                                        plen: payload.length }), payload]);
+    }
+
+    epochNow() {
+        return Math.floor(Date.now() / 1000 / 300);
+    }
+
+    seedFor(ts, eC, c, addrC, difficulty, epoch) {
+        return kHM(this.secret, lat('pool-v2-seed'), this.clientIp, kbe64(ts),
+                   eC, c, addrC, kbe16(difficulty), kbe32(epoch));
+    }
+
+    th0For(ts, eC, c, addrC, difficulty, epoch) {
+        return kH(lat('pool-v2-th0'), eC, c, addrC, kbe64(ts), this.s.pub,
+                  this.ident.addr, kbe64(this.sn), this.cert, kbe16(difficulty),
+                  kbe32(epoch), this.clientIp);
+    }
+
+    onInit(pkt) {
+        const ts = pkt.readBigUInt64BE(36);
+        const now = kNowNs();
+        const win = 30n * 1000000000n;
+        assert(ts <= now + win && ts + win >= now, 'INIT timestamp outside +-30 s');
+        const p = pkt.subarray(80);
+        assert(p.length >= 224, 'INIT shorter than 224 bytes');
+        assert(p.subarray(100).every((b) => b === 0), 'INIT padding not zero');
+        const eC = p.subarray(0, 32), c = p.subarray(32, 64);
+        const addrC = p.subarray(64, 96), off = p.readUInt32BE(96);
+        assert(addrC.equals(kEphAddr(c)), 'client address does not match its key');
+        this.initLens.push(p.length);
+        if (this.tamper === 'close')
+            return this.plain(PKT.CLOSE, Buffer.from([P.POOL_ERR_OVERLOAD]));
+
+        const d = this.difficulty, epoch = this.epochNow();
+        const seed = this.seedFor(ts, eC, c, addrC, d, epoch);
+        const th0 = this.th0For(ts, eC, c, addrC, d, epoch);
+        const es = kernelX25519Shared(this.s.priv, eC);
+        const sealed = kernelAEAD(kHKDF(th0, es, 'pool-v2-seal'),
+                                  Buffer.alloc(12), seed, th0);
+        if (this.tamper === 'seal') sealed[3] ^= 0x01;
+        assert(off <= this.kel.length, 'kel_offset past the KEL');
+        const cap = p.length - 220;
+        let chunk = Buffer.from(this.kel.subarray(off,
+            off + Math.min(cap, this.kel.length - off)));
+        if (this.tamper === 'kel' && off === 0) chunk[170] ^= 0x01;
+        const chal = Buffer.alloc(220 + chunk.length);
+        this.s.pub.copy(chal, 0); this.ident.addr.copy(chal, 32);
+        kbe64(this.sn).copy(chal, 64); this.cert.copy(chal, 72);
+        chal.writeUInt16BE(d, 136); chal.writeUInt32BE(epoch, 140);
+        this.clientIp.copy(chal, 144); sealed.copy(chal, 160);
+        chal.writeUInt32BE(this.kel.length, 208); chal.writeUInt32BE(off, 212);
+        chal.writeUInt16BE(chunk.length, 216); chunk.copy(chal, 220);
+        /* no amplification: a CHALLENGE never exceeds its INIT */
+        assert(chal.length <= p.length, 'CHALLENGE larger than its INIT');
+        this.chalLens.push(chal.length);
+        return this.plain(PKT.CHALLENGE, chal);
+    }
+
+    onResponse(pkt) {
+        this.gotResponse = true;
+        const p = pkt.subarray(80);
+        assert(p.length === 152, 'ephemeral RESPONSE must be 152 bytes');
+        const eC = p.subarray(0, 32), c = p.subarray(32, 64);
+        const addrC = p.subarray(64, 96);
+        const ts = p.readBigUInt64BE(96), epoch = p.readUInt32BE(104);
+        const d = p.readUInt16BE(108), nonce = p.readBigUInt64BE(112);
+        const proof = p.subarray(120, 152);
+        const now = kNowNs();
+        assert(ts + 90n * 1000000000n >= now && ts <= now + 30n * 1000000000n,
+               'RESPONSE timestamp outside the window');
+        const nowEpoch = this.epochNow();
+        assert(epoch <= nowEpoch && nowEpoch - epoch < 3, 'stale epoch');
+        assert(d >= 16 && d <= 24, 'difficulty out of range');
+        assert(addrC.equals(kEphAddr(c)), 'client address does not match its key');
+        const seed = this.seedFor(ts, eC, c, addrC, d, epoch);
+        assert(kLeadingZeros(kH(seed, kbe64(nonce)), d), 'server: puzzle invalid');
+        this.puzzleOk = true;
+        const th0 = this.th0For(ts, eC, c, addrC, d, epoch);
+        const th1 = kH(lat('pool-v2-th1'), th0, seed, kbe64(nonce));
+        const tag = th1.subarray(0, 16).toString('hex');
+        assert(!this.replaySeen.has(tag), 'server: RESPONSE replayed');
+        const es = kernelX25519Shared(this.s.priv, eC);
+        const ss = kernelX25519Shared(this.s.priv, c);
+        const k1 = kHKDF(th1, Buffer.concat([es, ss]), 'pool-v2-client');
+        assert(crypto.timingSafeEqual(kHM(k1, th1), Buffer.from(proof)),
+               'server: proof mismatch');
+        this.proofOk = true;
+        this.replaySeen.add(tag);
+
+        this.sessionId = crypto.randomBytes(16);
+        const eS = kernelX25519Keypair();
+        const th2 = kH(lat('pool-v2-th2'), th1, proof, eS.pub, this.sessionId);
+        const ee = kernelX25519Shared(eS.priv, eC);
+        const se = kernelX25519Shared(eS.priv, c);
+        const master = kHKDF(th2, Buffer.concat([es, ss, ee, se]), 'pool-v2-master');
+        const confirm = kHM(kHKDF(th2, master, 'pool-v2-confirm'), th2);
+        if (this.tamper === 'confirm') confirm[0] ^= 0x01;
+
+        /* install: session keys from the master secret, kernel labels */
+        this.sessionKey = kernelHkdf(master, Buffer.from('pool-session-key'), 32);
+        this.hmacKey = kernelHkdf(master, Buffer.from('pool-hmac-key'), 32);
+        this.seqKey = kernelHkdf(master, Buffer.from('pool-seq-key'), 32);
+        /* the kernel seeds local_seq with 64 random bits */
+        this.localSeq = crypto.randomBytes(8).readBigUInt64BE() | (1n << 62n);
+        this.established = true;
+        return this.plain(PKT.ACK, Buffer.concat([eS.pub, confirm]), this.sessionId);
+    }
+
+    async makePacket(type, flags, channel, payload) {
+        this.localSeq = (this.localSeq + 1n) & U64;
+        const seq = this.localSeq;
+        let wirePayload = payload ? Buffer.from(payload) : Buffer.alloc(0);
         let fl = flags || 0;
-        if (wirePayload.length > 0 && established) {
-            const nonce = kernelAEADNonce(this.hmacKey, seq);
-            wirePayload = kernelAEAD(this.sessionKey, nonce, wirePayload);
+        if (wirePayload.length > 0) {
+            wirePayload = kernelAEAD(this.sessionKey,
+                kernelAEADNonce(this.hmacKey, seq), wirePayload);
             fl |= P.POOL_FLAG_ENCRYPTED;
         }
-        const hdr = {
-            version: P.POOL_VERSION, type, flags: fl,
-            seq, ack: Number(this.remoteSeq),
-            session_id: this.sessionId,
-            timestamp: 12345,
-            payload_len: wirePayload.length,
-            channel: channel || 0,
-            hmac: Buffer.alloc(32),
-        };
-        let wire = Buffer.from(P.encodeHeader(hdr));
-        if (wirePayload.length)
-            wire = Buffer.concat([wire, wirePayload]);
-        if (established) {
-            const mac = khmac(this.hmacKey, wire);
-            wire.set(mac, P.POOL_HEADER_SIZE - 32);
-        }
+        const wire = Buffer.concat([kHeader({
+            type, flags: fl, seq, ack: this.remoteSeq, sid: this.sessionId,
+            ts: process.hrtime.bigint(), plen: wirePayload.length,
+            channel: channel || 0 }), wirePayload]);
+        khmac(this.hmacKey, wire).copy(wire, 48);
         return wire;
     }
 
+    /* every established packet is HMAC-checked: no exemptions */
     processClientPacket(pkt) {
+        const hz = Buffer.from(pkt.subarray(0, 80));
+        hz.fill(0, 48, 80);
+        let payload = pkt.length > 80 ? pkt.subarray(80) : Buffer.alloc(0);
+        const expect = khmac(this.hmacKey, Buffer.concat([hz, payload]));
+        if (!macsEqual(expect, pkt.subarray(48, 80)))
+            return { error: 'HMAC verification failed' };
         const hdr = P.decodeHeader(pkt);
-        let payload = pkt.length > P.POOL_HEADER_SIZE
-            ? pkt.subarray(P.POOL_HEADER_SIZE) : Buffer.alloc(0);
-
-        const established = true;
-        if (established && hdr.type !== P.POOL_PKT_RESPONSE &&
-            hdr.type !== P.POOL_PKT_ACK) {
-            const hzh = P.encodeHeader({ ...hdr, hmac: new Uint8Array(32) });
-            const buf = Buffer.concat([Buffer.from(hzh), payload]);
-            const expect = khmac(this.hmacKey, buf);
-            if (!macsEqual(expect, hdr.hmac)) {
-                return { error: 'HMAC verification failed' };
-            }
-        }
+        const seq = pkt.readBigUInt64BE(4);
         if (payload.length && (hdr.flags & P.POOL_FLAG_ENCRYPTED)) {
             try {
                 payload = kernelAeadOpen(this.sessionKey,
-                    kernelAEADNonce(this.hmacKey, hdr.seq), payload);
+                    kernelAEADNonce(this.hmacKey, seq), payload);
             } catch (e) {
                 return { error: 'decryption failed: ' + e.message };
             }
         }
-        if (hdr.seq >= this.expectedRemoteSeq) {
-            this.expectedRemoteSeq = hdr.seq + 1;
-        }
-        this.remoteSeq = BigInt(hdr.seq);
+        if (seq >= this.expectedRemoteSeq)
+            this.expectedRemoteSeq = seq + 1n;
+        this.remoteSeq = seq;
         return { hdr, payload };
     }
 }
@@ -370,12 +608,26 @@ function macsEqual(a, b) {
     return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
+/* In-memory backend for PinStore */
+function memoryPins(initial = {}) {
+    const m = new Map(Object.entries(initial));
+    return {
+        map: m,
+        get: async (k) => m.get(k) || {},
+        set: async (k, v) => { m.set(k, JSON.parse(JSON.stringify(v))); },
+    };
+}
+
+const VEC = JSON.parse(fs.readFileSync(
+    path.join(REPO, 'tests/vectors/hs2-vectors.json'), 'utf8'));
+const hx = (s) => new Uint8Array(Buffer.from(s, 'hex'));
+const toh = (b) => Buffer.from(b).toString('hex');
+
 /* ---- Scenarios ---- */
 
 const scenarios = {};
 
 scenarios['manifest'] = async () => {
-    const fs = await import('node:fs');
     const m = JSON.parse(fs.readFileSync(
         path.join(REPO, 'extension/manifest.json'), 'utf8'));
     assert(m.manifest_version === 3, 'manifest_version must be 3');
@@ -389,9 +641,8 @@ scenarios['manifest'] = async () => {
 };
 
 scenarios['fixed-suite'] = async () => {
-    const fs = await import('node:fs');
     const files = ['pool-crypto.js', 'pool-proto.js', 'pool-client.js',
-                   'gateway.js', 'proxy.js'];
+                   'gateway.js', 'proxy.js', 'pool-identity.js', 'pool-hs2.js'];
     const bannedAlgos = /\b(AES[-_]?(GCM|CBC|CTR|KW)|RSA[-_]?(OAEP|PSS)?|ECDSA|SHA[-_]1|MD5|Blowfish|3DES|ChaCha20?[-_]?stream)\b/gi;
     for (const f of files) {
         const src = fs.readFileSync(
@@ -405,16 +656,16 @@ scenarios['fixed-suite'] = async () => {
     const src = fs.readFileSync(
         path.join(REPO, 'extension/src/pool-crypto.js'), 'utf8');
     for (const needle of ['X25519', 'ChaCha20-Poly1305', 'HMAC', 'SHA-256',
-                          'HKDF']) {
+                          'HKDF', 'Ed25519']) {
         assert(src.includes(needle), 'missing suite primitive: ' + needle);
     }
     return { suite: ['X25519', 'ChaCha20-Poly1305', 'HMAC-SHA256',
-                     'HKDF-SHA256'] };
+                     'HKDF-SHA256', 'Ed25519 (verify)'] };
 };
 
 scenarios['header-wire-format'] = async () => {
     const hdr = {
-        version: 1, type: P.POOL_PKT_DATA, flags: 0x0101,
+        version: 2, type: P.POOL_PKT_DATA, flags: 0x0101,
         seq: 0x1122334455, ack: 0x99aabbccddee,
         session_id: Buffer.alloc(16, 0xAB),
         timestamp: 0x123456789a,
@@ -423,7 +674,7 @@ scenarios['header-wire-format'] = async () => {
     };
     const wire = Buffer.from(P.encodeHeader(hdr));
     assert(wire.length === 80, 'header must be 80 bytes');
-    assert(wire[0] === 0x13, 'ver_type byte');
+    assert(wire[0] === 0x23, 'ver_type byte');
     assert(wire[1] === 0, 'reserved0');
     assert(wire.readUInt16BE(2) === 0x0101, 'flags at offset 2');
     assert(wire.readBigUInt64BE(4) === 0x1122334455n, 'seq at 4');
@@ -440,6 +691,16 @@ scenarios['header-wire-format'] = async () => {
     assert(rt.type === P.POOL_PKT_DATA, 'roundtrip type');
     assert(rt.seq === 0x1122334455, 'roundtrip seq');
     assert(rt.ack === 0x99aabbccddee, 'roundtrip ack');
+    /* 64-bit fields are exact: the kernel's seq starts at 64 random bits */
+    const big = { ...hdr, seq: 0xfedcba9876543210n, ack: 0x8000000000000001n,
+                  timestamp: 1795000000123456789n };
+    const w2 = Buffer.from(P.encodeHeader(big));
+    assert(w2.readBigUInt64BE(4) === 0xfedcba9876543210n, 'exact seq');
+    assert(w2.readBigUInt64BE(12) === 0x8000000000000001n, 'exact ack');
+    assert(w2.readBigUInt64BE(36) === 1795000000123456789n, 'exact timestamp');
+    const rt2 = P.decodeHeader(w2);
+    assert(rt2.seq_n === 0xfedcba9876543210n && rt2.ack_n === 0x8000000000000001n &&
+           rt2.timestamp_n === 1795000000123456789n, 'exact roundtrip');
     return { bytes: 80 };
 };
 
@@ -462,14 +723,234 @@ scenarios['aead-nonce'] = async () => {
     const exp = Buffer.concat([hmacKey.subarray(0, 4),
         Buffer.from([0, 0, 0, 1, 2, 3, 4, 5])]);
     assert(Buffer.from(nonce).equals(exp), 'nonce mismatch');
+    const n2 = C.aeadNonce(hmacKey, 0xfedcba9876543210n);
+    assert(Buffer.from(n2).subarray(4).equals(
+        Buffer.from('fedcba9876543210', 'hex')), 'exact 64-bit nonce');
     return { nonce: Buffer.from(nonce).toString('hex') };
+};
+
+/* The extension reproduces the shared v2 vectors byte for byte (the C unit
+ * test checks the kernel's frame code against the same file). */
+scenarios['hs2-vectors'] = async () => {
+    const v = VEC, h = v.handshake, id = v.identity;
+    let checks = 0;
+    const eq = (a, b, what) => { assert(toh(a) === b, what + ' mismatch'); checks++; };
+
+    for (const len of [0, 1, 3, 55, 56, 63, 64, 65, 119, 120, 1000]) {
+        const m = crypto.randomBytes(len);
+        eq(C.sha256(m), ksha256(m).toString('hex'), 'sha256 len ' + len);
+    }
+    const parts = [crypto.randomBytes(7), crypto.randomBytes(70), crypto.randomBytes(1)];
+    eq(C.sha256(...parts), ksha256(Buffer.concat(parts)).toString('hex'), 'sha256 parts');
+
+    for (const r of v.ed25519_rfc8032) {
+        assert(await C.ed25519Verify(hx(r.pk), hx(r.sig), hx(r.msg)), 'RFC 8032 verify');
+        const bad = hx(r.sig); bad[10] ^= 1;
+        assert(!(await C.ed25519Verify(hx(r.pk), bad, hx(r.msg))), 'RFC 8032 flipped');
+        checks += 2;
+    }
+
+    const st = await I.verifyKel(hx(id.kel));
+    eq(st.aid, id.aid, 'aid'); eq(st.addr, id.addr, 'node address');
+    eq(st.tip, id.tip, 'tip'); eq(st.next, id.next, 'next commitment');
+    eq(st.key, id.pks.k2, 'current key');
+    assert(st.sn === id.sn && st.sec === id.sec &&
+           st.org === BigInt(id.org) && st.segment === BigInt(id.segment), 'kel fields');
+    const prefix = await I.verifyKel(hx(id.kel).subarray(0, 424));
+    assert(prefix.sn === 1 && toh(prefix.aid) === id.aid, 'KEL prefix');
+    for (const off of [0, 1, 3, 5, 13, 50, 80, 110, 125, 141, 160, 212 + 12,
+                       212 + 44, 212 + 100, 212 + 200, 424 + 76, 424 + 211]) {
+        const k = hx(id.kel); k[off] ^= 0x01;
+        let threw = false;
+        try { await I.verifyKel(k); } catch (_) { threw = true; }
+        assert(threw, 'tampered KEL byte ' + off + ' accepted');
+        checks++;
+    }
+
+    assert(await I.verifyHscert(st, 2n, hx(v.cert.hs_pub), hx(v.cert.sig)), 'hscert');
+    const badSig = hx(v.cert.sig); badSig[0] ^= 1;
+    assert(!(await I.verifyHscert(st, 2n, hx(v.cert.hs_pub), badSig)), 'hscert flipped');
+    assert(!(await I.verifyHscert(st, 1n, hx(v.cert.hs_pub), hx(v.cert.sig))), 'hscert sn');
+    checks += 3;
+
+    eq(I.ephemeralAddress(hx(h.c)), h.addr_c, 'ephemeral address');
+    assert(I.addrCheck(hx(id.addr)) && I.addrCheck(hx(h.addr_c)), 'addrCheck');
+    eq(I.parseAddress(id.addr), id.addr, 'parseAddress');
+    const typo = id.addr.slice(0, 40) + (id.addr[40] === '0' ? '1' : '0') + id.addr.slice(41);
+    let typoThrew = false;
+    try { I.parseAddress(typo); } catch (_) { typoThrew = true; }
+    assert(typoThrew, 'address typo accepted');
+    checks += 2;
+
+    const ts = BigInt(h.ts);
+    eq(P.encodeInitV2({ e_c: hx(h.e_c), c: hx(h.c), addr_c: hx(h.addr_c),
+                        kel_offset: 0 }, 224), h.init, 'INIT payload');
+    const ch = P.decodeChallengeV2(hx(h.challenge));
+    assert(ch.cert_sn === 2n && ch.difficulty === h.difficulty &&
+           ch.epoch === h.epoch && ch.kel_total === hx(id.kel).length &&
+           ch.kel_offset === 0 && ch.chunk_len === 424, 'CHALLENGE fields');
+    eq(P.encodeChallengeV2(ch), h.challenge, 'CHALLENGE roundtrip');
+    eq(P.encodeResponseV2({ e_c: hx(h.e_c), c: hx(h.c), addr_c: hx(h.addr_c),
+        ts, epoch: h.epoch, difficulty: h.difficulty, nonce: BigInt(h.nonce),
+        proof: hx(h.proof) }), h.response, 'RESPONSE payload');
+    const ack = P.decodeAckV2(hx(h.ack));
+    eq(ack.e_s, h.e_s, 'ACK E_s'); eq(ack.confirm, h.confirm, 'ACK confirm');
+
+    eq(await H2.hs2Seed(hx(h.secret), hx(h.client_ip), ts, hx(h.e_c), hx(h.c),
+                        hx(h.addr_c), h.difficulty, h.epoch), h.seed, 'seed');
+    const th0 = H2.hs2Th0(hx(h.e_c), hx(h.c), hx(h.addr_c), ts, hx(v.cert.hs_pub),
+                          hx(id.addr), 2n, hx(v.cert.sig), h.difficulty, h.epoch,
+                          hx(h.client_ip));
+    eq(th0, h.th0, 'th0');
+    const kSeal = await H2.hs2SealKey(th0, hx(h.es));
+    eq(kSeal, h.k_seal, 'k_seal');
+    eq(await C.aeadEncrypt(kSeal, H2.HS2_SEAL_NONCE, hx(h.seed), th0), h.sealed, 'sealed seed');
+    eq(await C.aeadDecrypt(kSeal, H2.HS2_SEAL_NONCE, hx(h.sealed), th0), h.seed, 'opened seed');
+    let aadThrew = false;
+    try { await C.aeadDecrypt(kSeal, H2.HS2_SEAL_NONCE, hx(h.sealed)); } catch (_) { aadThrew = true; }
+    assert(aadThrew, 'seal opened without its AAD');
+
+    assert(C.puzzleOk(hx(h.seed), BigInt(h.nonce), h.difficulty), 'puzzleOk');
+    assert(BigInt(await C.solvePuzzle(hx(h.seed), h.difficulty)) === BigInt(h.nonce),
+           'solvePuzzle finds the first nonce');
+    const th1 = H2.hs2Th1(th0, hx(h.seed), BigInt(h.nonce));
+    eq(th1, h.th1, 'th1');
+    eq(await H2.hs2ClientProof(th1, hx(h.es), hx(h.ss)), h.proof, 'proof');
+    const th2 = H2.hs2Th2(th1, hx(h.proof), hx(h.e_s), hx(h.session_id));
+    eq(th2, h.th2, 'th2');
+    const master = await H2.hs2Master(th2, hx(h.es), hx(h.ss), hx(h.ee), hx(h.se));
+    eq(master, h.master, 'master');
+    eq(await H2.hs2Confirm(th2, master), h.confirm, 'confirm');
+    assert(H2.hs2EpochOf(Number(ts / 1000000000n)) === h.epoch, 'epoch');
+
+    /* the extension's X25519 path (WebCrypto) gives the vector secrets */
+    const imp = async (priv) => ({ privateKey: await crypto.webcrypto.subtle.importKey(
+        'pkcs8', Buffer.concat([PKCS8_X25519_PREFIX, Buffer.from(priv, 'hex')]),
+        { name: 'X25519' }, false, ['deriveBits']) });
+    eq(await C.x25519Shared(await imp(h.e_c_priv), hx(v.cert.hs_pub)), h.es, 'es');
+    eq(await C.x25519Shared(await imp(h.c_priv), hx(v.cert.hs_pub)), h.ss, 'ss');
+    eq(await C.x25519Shared(await imp(h.e_c_priv), hx(h.e_s)), h.ee, 'ee');
+    eq(await C.x25519Shared(await imp(h.c_priv), hx(h.e_s)), h.se, 'se');
+    return { checks };
 };
 
 scenarios['handshake'] = async () => {
     const result = await runFullSession('handshake');
     assert(result.puzzle, 'puzzle must be solved');
     assert(result.proof, 'proof must be verified');
-    return { state: result.state, puzzle: result.puzzle, proof: result.proof };
+    assert(result.peerAddr === result.serverAddr, 'client must report the proven address');
+    return { state: result.state, puzzle: result.puzzle, proof: result.proof,
+             address: result.peerAddr };
+};
+
+scenarios['expected-address'] = async () => {
+    const identity = makeIdentity();
+    const result = await runFullSession('handshake', {
+        server: { identity },
+        client: () => ({ expectAddr: toh(identity.addr) }),
+    });
+    assert(result.state === P.POOL_STATE_ESTABLISHED, 'not established');
+    assert(result.peerAddr === toh(identity.addr), 'wrong address reported');
+    return { address: result.peerAddr };
+};
+
+scenarios['wrong-address'] = async () => {
+    const other = makeIdentity({ sec: 0 });
+    const result = await runFullSession('refusal', {
+        client: () => ({ expectAddr: other.addr }),
+    });
+    assert(result.clientError && /expected/.test(result.clientError),
+           'client must refuse a gateway with another address: ' + result.clientError);
+    assert(!result.gotResponse, 'no puzzle work for the wrong gateway');
+    return { refused: result.clientError };
+};
+
+scenarios['tampered-kel'] = async () => {
+    const result = await runFullSession('refusal', { server: { tamper: 'kel' } });
+    assert(result.clientError && /key event log rejected/.test(result.clientError),
+           'tampered KEL must be refused: ' + result.clientError);
+    assert(!result.gotResponse, 'no RESPONSE after a bad KEL');
+    return { refused: result.clientError };
+};
+
+scenarios['bad-seal'] = async () => {
+    const result = await runFullSession('refusal', { server: { tamper: 'seal' } });
+    assert(result.clientError && /seal/.test(result.clientError),
+           'bad seal must be refused: ' + result.clientError);
+    assert(!result.gotResponse, 'refused before solving the puzzle');
+    return { refused: result.clientError };
+};
+
+scenarios['bad-confirm'] = async () => {
+    const result = await runFullSession('refusal', { server: { tamper: 'confirm' } });
+    assert(result.clientError && /confirmation/.test(result.clientError),
+           'bad ACK confirmation must be refused: ' + result.clientError);
+    assert(result.state !== P.POOL_STATE_ESTABLISHED, 'must not be established');
+    return { refused: result.clientError };
+};
+
+scenarios['close-reason'] = async () => {
+    const result = await runFullSession('refusal', { server: { tamper: 'close' } });
+    assert(result.clientError && /busy/.test(result.clientError),
+           'CLOSE OVERLOAD must surface as busy: ' + result.clientError);
+    return { refused: result.clientError };
+};
+
+scenarios['kel-chunking'] = async () => {
+    const identity = makeIdentity({ events: 10 });
+    const result = await runFullSession('handshake', { server: { identity } });
+    assert(result.state === P.POOL_STATE_ESTABLISHED, 'not established');
+    assert(result.peerSn === 9, 'expected key event 9, got ' + result.peerSn);
+    assert(result.initLens.length >= 2, 'expected more than one INIT round');
+    for (let i = 0; i < result.chalLens.length; i++)
+        assert(result.chalLens[i] <= result.initLens[i], 'CHALLENGE exceeded its INIT');
+    return { rounds: result.initLens.length, kelBytes: identity.kel.length };
+};
+
+scenarios['rotation'] = async () => {
+    const identity = makeIdentity({ events: 3 });
+    const backend = memoryPins({ poolKelFloors: { [toh(identity.aid)]: 0 } });
+    const store = new I.PinStore(backend);
+    const result = await runFullSession('handshake', {
+        server: { identity },
+        client: (url) => ({ verifyPeer: (peer) => store.check(url, peer) }),
+        after: (url, peer) => store.record(url, peer),
+    });
+    assert(result.state === P.POOL_STATE_ESTABLISHED, 'rotated KEL must be accepted');
+    assert(result.peerAddr === toh(identity.addr), 'address survives rotation');
+    assert(backend.map.get('poolKelFloors')[toh(identity.aid)] === 2,
+           'floor must rise to key event 2');
+    return { sn: result.peerSn, address: result.peerAddr };
+};
+
+scenarios['stale-kel'] = async () => {
+    const identity = makeIdentity({ events: 3 });
+    const backend = memoryPins({ poolKelFloors: { [toh(identity.aid)]: 2 } });
+    const store = new I.PinStore(backend);
+    const result = await runFullSession('refusal', {
+        server: { identity, events: 2 },
+        client: (url) => ({ verifyPeer: (peer) => store.check(url, peer) }),
+    });
+    assert(result.clientError && /stale/.test(result.clientError),
+           'rolled-back KEL must be refused: ' + result.clientError);
+    assert(!result.gotResponse, 'no RESPONSE to a rolled-back KEL');
+    return { refused: result.clientError };
+};
+
+scenarios['pin-mismatch'] = async () => {
+    const pinned = makeIdentity({ sec: 0 });
+    let backend;
+    const result = await runFullSession('refusal', {
+        client: (url) => {
+            backend = memoryPins({ poolPins: { [url]: { addr: toh(pinned.addr), user: false } } });
+            const store = new I.PinStore(backend);
+            return { verifyPeer: (peer) => store.check(url, peer) };
+        },
+    });
+    assert(result.clientError && /pinned/.test(result.clientError),
+           'a gateway with a new identity must be refused: ' + result.clientError);
+    assert(!result.gotResponse, 'no RESPONSE to an unpinned identity');
+    return { refused: result.clientError };
 };
 
 scenarios['data-exchange'] = async () => {
@@ -530,92 +1011,75 @@ scenarios['gateway-fail'] = async () => {
     return { failed: true, message };
 };
 
-/* ---- full session runner (mock server + client via loopback WS) ---- */
+/* ---- full session runner (mock gateway + client via loopback WS) ---- */
 
-async function runFullSession(mode) {
-    const server = new MockPoolServer();
+async function readOnePacket(ws, state, timeoutMs) {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+        if (state.pending.length >= 80) {
+            const plen = state.pending.readUInt16BE(44);
+            if (state.pending.length >= 80 + plen) {
+                const pkt = Buffer.from(state.pending.subarray(0, 80 + plen));
+                state.pending = state.pending.subarray(80 + plen);
+                return pkt;
+            }
+        }
+        const rem = deadline - Date.now();
+        if (rem <= 0)
+            throw new Error('timeout waiting for a client packet');
+        const m = await ws.nextMessage(rem);
+        if (!m || m[0] !== 0x01)
+            continue;
+        state.pending = Buffer.concat([state.pending, m.subarray(1)]);
+    }
+}
+
+async function runFullSession(mode, opts = {}) {
+    const server = new MockPoolServer(opts.server || {});
     const outcomes = {
         state: null, puzzle: false, proof: false,
         sent: null, serverGot: null, clientEcho: null,
         clientRejected: false, delivered: false,
         replayRejected: false, bigMsg: null, clientDelivered: null,
         fragCount: 0, httpStatus: null, httpBody: null,
+        clientError: null, gotResponse: false, peerAddr: null, peerSn: null,
+        serverAddr: toh(server.ident.addr), initLens: [], chalLens: [],
     };
 
     let activeWs = null;
     let serverErr = null;
     let resolveServerDone;
     const serverDone = new Promise((r) => { resolveServerDone = r; });
+    const sockets = new Set();
 
     const { port, tcp } = await new Promise((resolve) => {
         const srv = net.createServer((sock) => {
+            sockets.add(sock);
+            sock.on('close', () => sockets.delete(sock));
             const ws = new RawWsClient(sock, { isServer: true });
             activeWs = ws;
             const state = { pending: Buffer.alloc(0) };
 
             const runServer = async () => {
                 try {
-                    const first = await ws.nextMessage(10000);
-                    const pkt0 = extractPkt(first, state);
-                    const hdr0 = P.decodeHeader(pkt0);
-                    assert(hdr0.type === P.POOL_PKT_INIT, 'expected INIT');
-                    const initPl = P.decodeInitPayload(pkt0.subarray(80));
-
-                    server.kp = kernelX25519Keypair();
-                    server.sessionId = crypto.randomBytes(16);
-                    const seed = crypto.randomBytes(32);
-                    const chalPl = P.encodeChallengePayload(
-                        server.kp.pub, seed, P.POOL_PUZZLE_DIFFICULTY,
-                        Buffer.alloc(32));
-
-                    server.shared = kernelX25519Shared(server.kp.priv,
-                        initPl.client_pubkey);
-                    server.sessionKey = kernelHkdf(server.shared,
-                        Buffer.from('pool-session-key'), 32);
-                    server.hmacKey = kernelHkdf(server.shared,
-                        Buffer.from('pool-hmac-key'), 32);
-                    server.seqKey = kernelHkdf(server.shared,
-                        Buffer.from('pool-seq-key'), 32);
-                    server.localSeq = BigInt(crypto.randomBytes(6).readUIntBE(0, 6));
-
-                    const chalPkt = await server.makePacket(
-                        P.POOL_PKT_CHALLENGE, 0, 0, Buffer.from(chalPl),
-                        false);
-                    sendCtrl(ws, chalPkt);
-
-                    const second = await ws.nextMessage(10000);
-                    const pktR = extractPkt(second, state);
-                    const resR = server.processClientPacket(pktR);
-                    assert(!resR.error,
-                        'server RESPONSE decrypt failed: ' + resR.error);
-                    assert(resR.hdr.type === P.POOL_PKT_RESPONSE,
-                        'expected RESPONSE');
-                    const respPl = P.decodeResponsePayload(resR.payload);
-
-                    const hash = ksha256(Buffer.concat([
-                        seed, Buffer.from(respPl.puzzle_solution)]));
-                    let ok = true;
-                    for (let i = 0; i < P.POOL_PUZZLE_DIFFICULTY / 8; i++) {
-                        if (hash[i] !== 0) { ok = false; break; }
+                    for (let n = 0; n < 24 && !server.established; n++) {
+                        const pkt = await readOnePacket(ws, state, 10000);
+                        assert(((pkt[0] >> 4) & 0x0f) === 2, 'expected POOL version 2');
+                        const type = pkt[0] & 0x0f;
+                        if (type === PKT.INIT) {
+                            sendCtrl(ws, server.onInit(pkt));
+                            continue;
+                        }
+                        assert(type === PKT.RESPONSE, 'unexpected handshake packet ' + type);
+                        sendCtrl(ws, server.onResponse(pkt));
                     }
-                    assert(ok, 'server: puzzle invalid');
-                    outcomes.puzzle = true;
-
-                    const expectProof = khmac(server.shared,
-                        server.sessionId);
-                    assert(crypto.timingSafeEqual(expectProof,
-                        Buffer.from(respPl.proof)),
-                        'server: proof mismatch');
-                    outcomes.proof = true;
-
-                    const ack = await server.makePacket(P.POOL_PKT_ACK,
-                        0, 0, null, true);
-                    sendCtrl(ws, ack);
-
+                    outcomes.puzzle = server.puzzleOk;
+                    outcomes.proof = server.proofOk;
                     await establishedPhase(ws, server, state, mode, outcomes);
                 } catch (e) {
                     serverErr = e;
-                    log('server error: ' + e.message);
+                    if (mode !== 'refusal')
+                        log('server error: ' + e.message);
                 } finally {
                     resolveServerDone();
                 }
@@ -627,28 +1091,49 @@ async function runFullSession(mode) {
         });
     });
 
+    const url = `ws://127.0.0.1:${port}/`;
+    const extra = opts.client ? opts.client(url) : {};
+    const finish = () => {
+        outcomes.gotResponse = server.gotResponse;
+        outcomes.initLens = server.initLens;
+        outcomes.chalLens = server.chalLens;
+    };
+
     try {
+        if (mode === 'refusal') {
+            const client = new clientMod.PoolClient({ url, channel: 0, ...extra });
+            try {
+                await client.connect();
+                outcomes.state = client.state;
+                await client.close();
+            } catch (e) {
+                outcomes.clientError = e.message;
+                outcomes.state = client.state;
+            }
+            await Promise.race([serverDone, new Promise((r) => setTimeout(r, 3000))]);
+            finish();
+            return outcomes;
+        }
+
         if (mode === 'http') {
-            const httpSess = new proxyMod.PoolHttpSession({
-                url: `ws://127.0.0.1:${port}/`,
-            });
+            const httpSess = new proxyMod.PoolHttpSession({ url, ...extra });
             await httpSess.connect();
             outcomes.state = httpSess.session.state;
             assert(httpSess.session.state === P.POOL_STATE_ESTABLISHED,
                 'client not ESTABLISHED');
+            assert(httpSess.peer && httpSess.peer.addrHex === outcomes.serverAddr,
+                'HTTP session must expose the proven gateway address');
             const resp = await httpSess.fetch('http://pool.test/pool-test');
             outcomes.httpStatus = resp.status;
             outcomes.httpBody = await resp.text();
             await httpSess.close();
             await serverDone;
             if (serverErr) throw serverErr;
+            finish();
             return outcomes;
         }
 
-        const client = new clientMod.PoolClient({
-            url: `ws://127.0.0.1:${port}/`,
-            channel: 0,
-        });
+        const client = new clientMod.PoolClient({ url, channel: 0, ...extra });
         const delivered = [];
         client.onData = (ch, bytes) => delivered.push(Buffer.from(bytes));
         const errors = [];
@@ -661,11 +1146,16 @@ async function runFullSession(mode) {
         outcomes.state = client.state;
         assert(client.state === P.POOL_STATE_ESTABLISHED,
             'client not ESTABLISHED');
+        outcomes.peerAddr = client.peer && client.peer.addrHex;
+        outcomes.peerSn = client.peer && client.peer.sn;
+        if (opts.after)
+            await opts.after(url, client.peer);
 
         if (mode === 'handshake') {
             await client.close();
             await serverDone;
             if (serverErr) throw serverErr;
+            finish();
             return outcomes;
         }
 
@@ -680,6 +1170,7 @@ async function runFullSession(mode) {
             await waitModeResponse(mode, outcomes, delivered, client);
             await serverDone;
             if (serverErr) throw serverErr;
+            finish();
             return outcomes;
         }
 
@@ -707,12 +1198,18 @@ async function runFullSession(mode) {
             await client.close();
             await serverDone;
             if (serverErr) throw serverErr;
+            finish();
             return outcomes;
         }
 
+        finish();
         return outcomes;
     } finally {
         try { if (activeWs) activeWs.close(); } catch (_) {}
+        /* a client that closed first leaves the socket half open */
+        for (const s of sockets) {
+            try { s.destroy(); } catch (_) {}
+        }
         await new Promise((r) => tcp.close(r));
     }
 }
@@ -783,7 +1280,7 @@ async function sendServerFragmented(ws, server, channel, data) {
 }
 
 async function establishedPhase(ws, server, state, mode, outcomes) {
-    if (mode === 'handshake')
+    if (mode === 'handshake' || mode === 'refusal')
         return;
 
     if (mode === 'frag') {

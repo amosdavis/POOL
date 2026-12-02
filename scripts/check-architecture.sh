@@ -38,6 +38,12 @@ declare -a MAPPING=(
   "common/pool_state.c:frame"
   "common/pool_integrity.h:frame"
   "common/pool_platform.h:frame"
+  "common/pool_ed25519.h:frame"
+  "common/pool_ed25519.c:frame"
+  "common/pool_ident.h:frame"
+  "common/pool_ident.c:frame"
+  "common/pool_hs2.h:frame"
+  "common/pool_hs2.c:frame"
   "linux/pool.h:interface"
   "linux/poolctl.c:interface"
   "linux/poold.c:container"
@@ -60,6 +66,8 @@ declare -A PORTS=(
   [common/pool_crypto_policy.h]=1
   [common/pool_state.h]=1
   [common/pool_proto.h]=1
+  [common/pool_ident.h]=1
+  [common/pool_hs2.h]=1
 )
 
 # Resolve the layer for a repo-relative path.

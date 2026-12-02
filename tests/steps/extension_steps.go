@@ -92,6 +92,8 @@ func (e *extensionCtx) theExtensionSourceTreeIsPresent() error {
 		filepath.Join("..", "extension", "src", "pool-client.js"),
 		filepath.Join("..", "extension", "src", "gateway.js"),
 		filepath.Join("..", "extension", "src", "proxy.js"),
+		filepath.Join("..", "extension", "src", "pool-identity.js"),
+		filepath.Join("..", "extension", "src", "pool-hs2.js"),
 	} {
 		if _, err := os.Stat(p); err != nil {
 			if _, err2 := os.Stat(filepath.Join("..", "..", p)); err2 == nil {
@@ -207,6 +209,10 @@ func (e *extensionCtx) onlyXChaChaHMACAndHKDFAreUsed() error {
 		if strings.Contains(data, b) {
 			return fmt.Errorf("pool-crypto.js references forbidden primitive %s", b)
 		}
+	}
+	/* Ed25519 verifies gateway identities only (POOL_POLICY_SIG_ALG) */
+	if !strings.Contains(data, "Ed25519") {
+		return fmt.Errorf("pool-crypto.js does not implement Ed25519 verification")
 	}
 	return nil
 }
@@ -343,7 +349,9 @@ func (e *extensionCtx) theClientSolvedTheProofOfWorkPuzzle() error {
 	return fmt.Errorf("no handshake detail")
 }
 
-func (e *extensionCtx) theClientProofIsHMACOfTheSharedSecretOverTheSessionID() error {
+// v2: proof = HMAC(HKDF(th1, es || ss, "pool-v2-client"), th1); the mock
+// gateway recomputes it from the transcript and reports whether it matched.
+func (e *extensionCtx) theClientProofIsBoundToTheHandshakeTranscript() error {
 	var hr harnessResult
 	idx := strings.Index(e.harnessOut, "{")
 	if idx == -1 {
@@ -367,6 +375,15 @@ func (e *extensionCtx) theClientProofIsHMACOfTheSharedSecretOverTheSessionID() e
 		}
 	}
 	return fmt.Errorf("no handshake detail")
+}
+
+func (e *extensionCtx) theExtensionHarnessRuns(scenario string) error {
+	return e.runHarness(scenario)
+}
+
+func (e *extensionCtx) theHarnessReportsPassed(scenario string) error {
+	_, err := e.parseResult(scenario)
+	return err
 }
 
 func (e *extensionCtx) theExtensionClientIsConnected() error {
@@ -515,7 +532,7 @@ func InitializeExtensionScenario(ctx *godog.ScenarioContext) {
 		e.theExtensionCryptoModuleIsLoaded)
 	ctx.Step(`^the crypto suite capability check runs$`,
 		e.theCryptoSuiteCapabilityCheckRuns)
-	ctx.Step(`^only X25519, ChaCha20-Poly1305, HMAC-SHA256 and HKDF-SHA256 are used$`,
+	ctx.Step(`^only X25519, Ed25519, ChaCha20-Poly1305, HMAC-SHA256 and HKDF-SHA256 are used$`,
 		e.onlyXChaChaHMACAndHKDFAreUsed)
 	ctx.Step(`^no cipher fallback or negotiation code exists$`,
 		e.noCipherFallbackOrNegotiationCodeExists)
@@ -549,8 +566,10 @@ func InitializeExtensionScenario(ctx *godog.ScenarioContext) {
 		e.theClientReachesTheEstablishedState)
 	ctx.Step(`^the client solved the proof-of-work puzzle$`,
 		e.theClientSolvedTheProofOfWorkPuzzle)
-	ctx.Step(`^the client proof is HMAC of the shared secret over the session id$`,
-		e.theClientProofIsHMACOfTheSharedSecretOverTheSessionID)
+	ctx.Step(`^the client proof is bound to the handshake transcript$`,
+		e.theClientProofIsBoundToTheHandshakeTranscript)
+	ctx.Step(`^the extension harness runs "([^"]*)"$`, e.theExtensionHarnessRuns)
+	ctx.Step(`^the harness reports "([^"]*)" passed$`, e.theHarnessReportsPassed)
 
 	ctx.Step(`^the extension client is connected$`,
 		e.theExtensionClientIsConnected)

@@ -1,8 +1,12 @@
 /*
  * pool.h - POOL Protocol public API header
  *
- * Protected Orchestrated Overlay Link (POOL) v1.0.0
+ * Protected Orchestrated Overlay Link (POOL), protocol version 2
  * Shared between kernel module and userspace tools.
+ *
+ * Version 2 adds node identity: each node's address is derived from a
+ * KERI-style key event log (common/pool_ident.h) and the handshake is the
+ * sealed-puzzle exchange in common/pool_hs2.h. Version 1 is not spoken.
  */
 #ifndef _POOL_H
 #define _POOL_H
@@ -17,8 +21,8 @@
 
 /* ---- Protocol Constants ---- */
 
-#define POOL_VERSION            1
-#define POOL_VERSION_PQC        2   /* hybrid X25519 + ML-KEM-768 */
+#define POOL_VERSION            2   /* X25519 + Ed25519 node identity (pool_hs2.h) */
+#define POOL_VERSION_PQC        3   /* hybrid X25519 + ML-KEM-768: reserved, not implemented */
 #define POOL_HEADER_SIZE        80
 #define POOL_HMAC_SIZE          32  /* SHA-256 */
 #define POOL_SESSION_ID_SIZE    16  /* 128-bit */
@@ -60,7 +64,7 @@ static inline int pool_addr_is_v4mapped(const uint8_t addr[16])
 #define POOL_MAX_SESSIONS       64
 #define POOL_MAX_CHANNELS       256
 #define POOL_LISTEN_PORT        9253  /* default port (253 = experimental IP proto) */
-#define POOL_PUZZLE_DIFFICULTY   8  /* bits of leading zeros (low for QEMU) */
+#define POOL_PUZZLE_DIFFICULTY  16  /* minimum leading zero bits (spec 13.8, P11) */
 #define POOL_MAX_FRAGS          256
 #define POOL_FRAG_TIMEOUT_MS    5000
 #define POOL_IP_PROTO           253  /* IANA experimental protocol number */
@@ -133,34 +137,12 @@ struct pool_telemetry {
     uint64_t journal_head;   /* T7: truncated journal Merkle chain head commitment */
 } __attribute__((packed));
 
-/* ---- Handshake payloads ---- */
-
-struct pool_init_payload {
-    uint8_t  client_pubkey[POOL_KEY_SIZE];
-    uint8_t  client_addr[POOL_ADDR_SIZE];
-} __attribute__((packed));
-
-struct pool_challenge_payload {
-    uint8_t  server_pubkey[POOL_KEY_SIZE];
-    uint8_t  puzzle_seed[32];
-    uint16_t puzzle_difficulty;
-    uint8_t  server_addr[POOL_ADDR_SIZE];
-} __attribute__((packed));
-
-struct pool_response_payload {
-    uint8_t  puzzle_solution[32];
-    uint8_t  proof[POOL_HMAC_SIZE];   /* HMAC(shared_secret, session_id) */
-} __attribute__((packed));
-
-/* ---- POOL 256-bit address ---- */
-
-struct pool_address {
-    uint32_t type_version;      /* address type + version */
-    uint64_t org_id;            /* organization/network ID */
-    uint64_t segment_id;        /* subnet/segment ID */
-    uint64_t node_id;           /* derived from public key hash */
-    uint32_t checksum;          /* CRC32 */
-} __attribute__((packed));
+/* ---- Handshake payloads and the 256-bit address ----
+ *
+ * INIT, CHALLENGE, RESPONSE and ACK payloads are byte layouts defined in
+ * common/pool_hs2.h; the 32-byte address layout (type, format, sec, org,
+ * segment, node id, CRC-32) is defined in common/pool_ident.h.
+ */
 
 /* ---- Journal entry ---- */
 
@@ -203,8 +185,9 @@ struct pool_connect_req {
     uint8_t  peer_addr[16]; /* IPv4: stored as ::ffff:x.x.x.x (IPv4-mapped) */
     uint16_t peer_port;
     uint8_t  addr_family;   /* AF_INET or AF_INET6 */
-    uint8_t  pool_version;  /* 0 or 1 = v1 (X25519), 2 = v2 (PQC hybrid) */
+    uint8_t  pool_version;  /* 0 or 2 = v2; 1 (removed) and 3 (PQC, not built) are refused */
     uint8_t  reserved[4];
+    uint8_t  expect_addr[POOL_ADDR_SIZE]; /* peer's POOL address; all zero = any verified identity */
 };
 
 /* Send data on a session */
@@ -266,6 +249,24 @@ struct pool_session_list {
 #define POOL_IOC_CLOSE_SESS   _IOW(POOL_IOC_MAGIC, 6, uint32_t)
 #define POOL_IOC_STOP         _IO(POOL_IOC_MAGIC, 7)
 #define POOL_IOC_CHANNEL      _IOWR(POOL_IOC_MAGIC, 8, struct pool_channel_req)
+#define POOL_IOC_HSKEY        _IOR(POOL_IOC_MAGIC, 9, struct pool_hskey_req)
+#define POOL_IOC_SET_IDENTITY _IOW(POOL_IOC_MAGIC, 10, struct pool_identity_req)
+
+/* Node identity (common/pool_ident.h). poold reads the handshake key the
+ * module made at load (HSKEY), signs it with the identity's current key,
+ * and hands the module the key event log and that signature
+ * (SET_IDENTITY, CAP_NET_ADMIN). The module verifies both before it will
+ * listen or connect. The signing key itself never enters the kernel. */
+struct pool_hskey_req {
+    uint8_t  pubkey[POOL_KEY_SIZE];
+};
+
+struct pool_identity_req {
+    uint32_t kel_len;       /* bytes: a multiple of 212, at most 64 events */
+    uint32_t reserved;
+    uint64_t kel_ptr;       /* userspace pointer to the key event log */
+    uint8_t  cert_sig[64];  /* Ed25519 over the handshake key (pool_hscert_msg) */
+};
 
 /* Channel management operations */
 #define POOL_CHAN_SUBSCRIBE    1  /* Subscribe to receive on this channel */

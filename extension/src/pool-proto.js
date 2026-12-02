@@ -4,7 +4,8 @@
  * Mirrors common/pool_proto.h and linux/pool.h exactly.
  * All multi-byte fields are big-endian (network order).
  *
- * POOL (Protected Orchestrated Overlay Link) v1
+ * POOL (Protected Orchestrated Overlay Link) protocol version 2.
+ * Handshake payloads mirror common/pool_hs2.h byte for byte.
  * This module has no dependencies and runs in any JS environment
  * (service worker, page, Node for tests).
  */
@@ -13,7 +14,8 @@
 
 /* ---- Protocol Constants ---- */
 
-export const POOL_VERSION = 1;
+export const POOL_VERSION = 2;       /* the only version this client speaks */
+export const POOL_VERSION_PQC = 3;   /* reserved (hybrid PQ), not built */
 export const POOL_KEY_SIZE = 32;
 export const POOL_NONCE_SIZE = 12;
 export const POOL_TAG_SIZE = 16;
@@ -29,7 +31,7 @@ export const POOL_REKEY_PACKETS = 1 << 28;
 export const POOL_REKEY_SEC = 3600;
 export const POOL_MAX_CHANNELS = 256;
 export const POOL_LISTEN_PORT = 9253;
-export const POOL_PUZZLE_DIFFICULTY = 8;
+export const POOL_PUZZLE_DIFFICULTY = 16;
 export const POOL_MAX_FRAGS = 256;
 export const POOL_FRAG_TIMEOUT_MS = 5000;
 export const POOL_IP_PROTO = 253;
@@ -78,13 +80,26 @@ export const POOL_ERR_NONE = 0x00;
 export const POOL_ERR_AUTH_FAIL = 0x01;
 export const POOL_ERR_PROTOCOL = 0x03;
 export const POOL_ERR_TIMEOUT = 0x04;
+/* Handshake refusals (linux/pool.h): CLOSE with a 1-byte code. The CLOSE is
+ * not authenticated, so it is a reason, never proof. */
+export const POOL_ERR_OVERLOAD = 0x09;
+export const POOL_ERR_VERSION_MISMATCH = 0x0a;
 
-/* ---- Payload sizes (packed structs) ---- */
-
-export const POOL_INIT_PAYLOAD_SIZE = POOL_KEY_SIZE + POOL_ADDR_SIZE;          /* 64 */
-export const POOL_CHALLENGE_PAYLOAD_SIZE = POOL_KEY_SIZE + 32 + 2 + POOL_ADDR_SIZE; /* 98 */
-export const POOL_RESPONSE_PAYLOAD_SIZE = 32 + POOL_HMAC_SIZE;                 /* 64 */
 export const POOL_FRAG_HEADER_SIZE = 8;
+
+/* ---- Protocol version 2 handshake (common/pool_hs2.h) ---- */
+
+export const POOL_HS2_DIFF_MIN = 16;        /* spec 13.8 (P11) */
+export const POOL_HS2_DIFF_MAX = 24;
+export const POOL_HS2_EPOCH_SEC = 300;      /* spec 13.2 (P02) */
+export const POOL_HS2_EPOCHS_KEPT = 3;
+export const POOL_HS2_TS_WINDOW_SEC = 30;   /* spec 13.8 (P10) */
+export const POOL_HS2_INIT_MIN = 224;
+export const POOL_HS2_INIT_FIRST = 1200;    /* first INIT: fetches 980 KEL bytes */
+export const POOL_HS2_CHAL_FIXED = 220;
+export const POOL_HS2_RESP_BASE = 152;
+export const POOL_HS2_ACK_LEN = 64;
+export const POOL_HS2_SEALED_LEN = 48;
 
 /* Telemetry struct (packed, 48 bytes): matches linux/pool.h */
 export const POOL_TELEMETRY_SIZE =
@@ -128,6 +143,14 @@ class Reader {
         const lo = this.u32();
         return hi * 0x100000000 + lo;
     }
+    /* exact 64-bit value as a BigInt (wall-clock ns, nonces) */
+    u64n() {
+        if (this.off + 8 > this.buf.length)
+            throw new RangeError('read past end');
+        const v = getBe64(this.buf, this.off);
+        this.off += 8;
+        return v;
+    }
     bytes(n) {
         if (this.off + n > this.buf.length)
             throw new RangeError('read past end');
@@ -161,6 +184,11 @@ class Writer {
         return this;
     }
     u64(v) {
+        if (typeof v === 'bigint') {
+            const b = new Uint8Array(8);
+            putBe64(b, 0, v);
+            return this.bytes(b);
+        }
         const hi = Math.floor(v / 0x100000000);
         const lo = v % 0x100000000;
         return this.u32(hi).u32(lo);
@@ -251,103 +279,199 @@ export function decodeHeader(buf) {
         type: pktType(verType),
         reserved0: r.u8(),
         flags: r.u16(),
-        seq: r.u64(),
-        ack: r.u64(),
+        seq_n: r.u64n(),
+        ack_n: r.u64n(),
         session_id: r.bytes(POOL_SESSION_ID_SIZE),
-        timestamp: r.u64(),
+        timestamp_n: r.u64n(),
         payload_len: r.u16(),
         channel: r.u8(),
         reserved1: r.u8(),
         hmac: r.bytes(POOL_HMAC_SIZE),
     };
+    /* Number views for display; the kernel's seq starts at a random
+     * 64-bit value, so protocol code uses the exact *_n BigInt fields */
+    hdr.seq = Number(hdr.seq_n);
+    hdr.ack = Number(hdr.ack_n);
+    hdr.timestamp = Number(hdr.timestamp_n);
     return hdr;
 }
 
-/* ---- Handshake payloads ---- */
+/* ---- Big-endian field helpers (exact, BigInt for 64-bit) ---- */
 
-/**
- * struct pool_init_payload { u8 client_pubkey[32]; u8 client_addr[32]; }
- */
-export function encodeInitPayload(clientPubkey, clientAddr) {
-    if (clientPubkey.length !== POOL_KEY_SIZE)
-        throw new Error('bad pubkey size');
-    const w = new Writer();
-    w.bytes(clientPubkey);
-    w.bytes(clientAddr && clientAddr.length ? clientAddr :
-            new Uint8Array(POOL_ADDR_SIZE));
-    const out = w.build();
-    if (out.length !== POOL_INIT_PAYLOAD_SIZE)
-        throw new Error('init size mismatch: ' + out.length);
-    return out;
+export function putBe16(p, off, v) {
+    p[off] = (v >>> 8) & 0xff;
+    p[off + 1] = v & 0xff;
 }
 
-export function decodeInitPayload(buf) {
-    if (buf.length < POOL_INIT_PAYLOAD_SIZE)
+export function putBe32(p, off, v) {
+    p[off] = (v >>> 24) & 0xff;
+    p[off + 1] = (v >>> 16) & 0xff;
+    p[off + 2] = (v >>> 8) & 0xff;
+    p[off + 3] = v & 0xff;
+}
+
+export function putBe64(p, off, v) {
+    let x = BigInt.asUintN(64, BigInt(v));
+    for (let i = 7; i >= 0; i--) {
+        p[off + i] = Number(x & 0xffn);
+        x >>= 8n;
+    }
+}
+
+export function getBe16(p, off) {
+    return (p[off] << 8) | p[off + 1];
+}
+
+export function getBe32(p, off) {
+    return ((p[off] << 24) | (p[off + 1] << 16) |
+            (p[off + 2] << 8) | p[off + 3]) >>> 0;
+}
+
+export function getBe64(p, off) {
+    let v = 0n;
+    for (let i = 0; i < 8; i++)
+        v = (v << 8n) | BigInt(p[off + i]);
+    return v;
+}
+
+export function be16(v) { const b = new Uint8Array(2); putBe16(b, 0, v); return b; }
+export function be32(v) { const b = new Uint8Array(4); putBe32(b, 0, v); return b; }
+export function be64(v) { const b = new Uint8Array(8); putBe64(b, 0, v); return b; }
+
+function isZero(p, from, to) {
+    let acc = 0;
+    for (let i = from; i < to; i++)
+        acc |= p[i];
+    return acc === 0;
+}
+
+/* ---- Protocol version 2 handshake payloads (common/pool_hs2.c) ----
+ *
+ * INIT (>= 224 bytes, client pads it to fetch larger KEL chunks):
+ *   [0..31] E_c  [32..63] C  [64..95] addr_C  [96..99] kel_offset
+ *   [100..] zero (reserved and padding)
+ * CHALLENGE (220 + chunk, never longer than its INIT):
+ *   [0..31] S  [32..63] addr_S  [64..71] cert_sn  [72..135] cert_sig
+ *   [136..137] difficulty  [138..139] zero  [140..143] epoch
+ *   [144..159] client_ip  [160..207] sealed(seed)  [208..211] kel_total
+ *   [212..215] kel_offset  [216..217] chunk_len  [218..219] zero  [220..] chunk
+ * RESPONSE (152 bytes for ephemeral clients such as this extension):
+ *   [0..31] E_c  [32..63] C  [64..95] addr_C  [96..103] ts  [104..107] epoch
+ *   [108..109] difficulty  [110..111] zero  [112..119] nonce  [120..151] proof
+ * ACK (64 bytes): E_s || confirm; the header carries the new session id.
+ */
+
+export function encodeInitV2(m, len) {
+    if (!Number.isInteger(len) || len < POOL_HS2_INIT_MIN ||
+        len > POOL_MAX_PAYLOAD)
+        throw new Error('bad INIT length: ' + len);
+    const p = new Uint8Array(len);
+    p.set(m.e_c, 0);
+    p.set(m.c, 32);
+    p.set(m.addr_c, 64);
+    putBe32(p, 96, m.kel_offset >>> 0);
+    return p;
+}
+
+export function decodeInitV2(p) {
+    if (p.length < POOL_HS2_INIT_MIN)
         throw new Error('short INIT payload');
-    const r = new Reader(buf);
+    if (!isZero(p, 100, p.length))
+        throw new Error('INIT reserved bytes and padding must be zero');
     return {
-        client_pubkey: r.bytes(POOL_KEY_SIZE),
-        client_addr: r.bytes(POOL_ADDR_SIZE),
+        e_c: p.slice(0, 32),
+        c: p.slice(32, 64),
+        addr_c: p.slice(64, 96),
+        kel_offset: getBe32(p, 96),
     };
 }
 
-/**
- * struct pool_challenge_payload {
- *     u8  server_pubkey[32];
- *     u8  puzzle_seed[32];
- *     u16 puzzle_difficulty;
- *     u8  server_addr[32];
- * }
- */
-export function encodeChallengePayload(serverPubkey, puzzleSeed,
-                                       difficulty, serverAddr) {
-    const w = new Writer();
-    w.bytes(serverPubkey);
-    w.bytes(puzzleSeed);
-    w.u16(difficulty >>> 0);
-    w.bytes(serverAddr && serverAddr.length ? serverAddr :
-            new Uint8Array(POOL_ADDR_SIZE));
-    const out = w.build();
-    if (out.length !== POOL_CHALLENGE_PAYLOAD_SIZE)
-        throw new Error('challenge size mismatch');
-    return out;
+export function encodeChallengeV2(m) {
+    const chunk = m.chunk || new Uint8Array(0);
+    const p = new Uint8Array(POOL_HS2_CHAL_FIXED + chunk.length);
+    p.set(m.s, 0);
+    p.set(m.addr_s, 32);
+    putBe64(p, 64, m.cert_sn);
+    p.set(m.cert_sig, 72);
+    putBe16(p, 136, m.difficulty);
+    putBe32(p, 140, m.epoch >>> 0);
+    p.set(m.client_ip, 144);
+    p.set(m.sealed, 160);
+    putBe32(p, 208, m.kel_total >>> 0);
+    putBe32(p, 212, m.kel_offset >>> 0);
+    putBe16(p, 216, chunk.length);
+    p.set(chunk, POOL_HS2_CHAL_FIXED);
+    return p;
 }
 
-export function decodeChallengePayload(buf) {
-    if (buf.length < POOL_CHALLENGE_PAYLOAD_SIZE)
+export function decodeChallengeV2(p) {
+    if (p.length < POOL_HS2_CHAL_FIXED)
         throw new Error('short CHALLENGE payload');
-    const r = new Reader(buf);
+    if (p[138] || p[139] || p[218] || p[219])
+        throw new Error('CHALLENGE reserved bytes must be zero');
+    const m = {
+        s: p.slice(0, 32),
+        addr_s: p.slice(32, 64),
+        cert_sn: getBe64(p, 64),
+        cert_sig: p.slice(72, 136),
+        difficulty: getBe16(p, 136),
+        epoch: getBe32(p, 140),
+        client_ip: p.slice(144, 160),
+        sealed: p.slice(160, 160 + POOL_HS2_SEALED_LEN),
+        kel_total: getBe32(p, 208),
+        kel_offset: getBe32(p, 212),
+        chunk_len: getBe16(p, 216),
+    };
+    if (m.chunk_len !== p.length - POOL_HS2_CHAL_FIXED)
+        throw new Error('CHALLENGE chunk length mismatch');
+    if (m.kel_offset + m.chunk_len > m.kel_total)
+        throw new Error('CHALLENGE chunk past the end of the KEL');
+    m.chunk = p.slice(POOL_HS2_CHAL_FIXED);
+    return m;
+}
+
+export function encodeResponseV2(m) {
+    const p = new Uint8Array(POOL_HS2_RESP_BASE);
+    p.set(m.e_c, 0);
+    p.set(m.c, 32);
+    p.set(m.addr_c, 64);
+    putBe64(p, 96, m.ts);
+    putBe32(p, 104, m.epoch >>> 0);
+    putBe16(p, 108, m.difficulty);
+    putBe64(p, 112, m.nonce);
+    p.set(m.proof, 120);
+    return p;
+}
+
+/* Ephemeral-client RESPONSE only (the extension never sends node fields) */
+export function decodeResponseV2(p) {
+    if (p.length !== POOL_HS2_RESP_BASE)
+        throw new Error('RESPONSE must be ' + POOL_HS2_RESP_BASE + ' bytes');
+    if (p[110] || p[111])
+        throw new Error('RESPONSE reserved bytes must be zero');
     return {
-        server_pubkey: r.bytes(POOL_KEY_SIZE),
-        puzzle_seed: r.bytes(32),
-        puzzle_difficulty: r.u16(),
-        server_addr: r.bytes(POOL_ADDR_SIZE),
+        e_c: p.slice(0, 32),
+        c: p.slice(32, 64),
+        addr_c: p.slice(64, 96),
+        ts: getBe64(p, 96),
+        epoch: getBe32(p, 104),
+        difficulty: getBe16(p, 108),
+        nonce: getBe64(p, 112),
+        proof: p.slice(120, 152),
     };
 }
 
-/**
- * struct pool_response_payload {
- *     u8 puzzle_solution[32];
- *     u8 proof[32];   // HMAC(shared_secret, session_id)
- * }
- */
-export function encodeResponsePayload(puzzleSolution, proof) {
-    if (puzzleSolution.length !== 32 || proof.length !== POOL_HMAC_SIZE)
-        throw new Error('bad response payload sizes');
-    const w = new Writer();
-    w.bytes(puzzleSolution);
-    w.bytes(proof);
-    return w.build();
+export function encodeAckV2(eS, confirm) {
+    const p = new Uint8Array(POOL_HS2_ACK_LEN);
+    p.set(eS, 0);
+    p.set(confirm, 32);
+    return p;
 }
 
-export function decodeResponsePayload(buf) {
-    if (buf.length < POOL_RESPONSE_PAYLOAD_SIZE)
-        throw new Error('short RESPONSE payload');
-    const r = new Reader(buf);
-    return {
-        puzzle_solution: r.bytes(32),
-        proof: r.bytes(POOL_HMAC_SIZE),
-    };
+export function decodeAckV2(p) {
+    if (p.length !== POOL_HS2_ACK_LEN)
+        throw new Error('ACK must be ' + POOL_HS2_ACK_LEN + ' bytes');
+    return { e_s: p.slice(0, 32), confirm: p.slice(32, 64) };
 }
 
 /* ---- Fragment header (8 bytes, prefixed to fragmented DATA) ----
