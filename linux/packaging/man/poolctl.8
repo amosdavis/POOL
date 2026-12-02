@@ -13,11 +13,38 @@ Overlay Link) kernel module. It communicates with the kernel module via
 ioctl interface.
 .SH COMMANDS
 .TP
-.B listen \fIport\fR
-Start a POOL listener on the specified port (default: 9253).
+.B identity new \fR[\fB--sec\fR \fIN\fR] [\fB--org\fR \fIX\fR] [\fB--segment\fR \fIY\fR] (\fB--next-pub\fR \fIhex|keyfile\fR | \fB--next-out\fR \fIfile\fR)
+Create this node's identity: a key event log whose first event fixes the
+node's POOL address for good. The current signing key stays on this node;
+the next key is committed to by digest and belongs offline (write it with
+\fB--next-out\fR to removable media, or make it elsewhere with
+\fBidentity keygen\fR and pass its public key with \fB--next-pub\fR).
+\fB--sec\fR (0-3, default 1) makes the address cost 2^(16*sec) hashes to forge.
 .TP
-.B connect \fIip port\fR
-Initiate a POOL session to the given IP address and port.
+.B identity keygen \fIfile\fR
+Write a new key file and print its public key (for the offline next key).
+.TP
+.B identity show
+Print the POOL address, identifier (AID), key event number and keys.
+.TP
+.B identity rotate --next-key \fIfile\fR (\fB--next-pub\fR \fIhex|keyfile\fR | \fB--next-out\fR \fIfile\fR)
+Rotate to the committed next key (if the current key is lost or stolen).
+The address does not change. Peers that saw the new event refuse the old key.
+.TP
+.B identity load
+Load the identity into the module: the current key signs the handshake key
+the module made at load, which never leaves kernel memory.
+.I pool-module.service
+runs this after loading the module.
+.TP
+.B listen \fIport\fR
+Start a POOL listener on the specified port (default: 9253). Needs a loaded
+identity.
+.TP
+.B connect \fIip port\fR [\fIpool-address\fR]
+Initiate a POOL session to the given IP address and port. With
+\fIpool-address\fR (64 hex digits) the peer must prove that address with its
+key event log before any puzzle work, or the connect fails.
 .TP
 .B send \fIsession_idx data\fR
 Send data on an established session.
@@ -58,7 +85,20 @@ Gracefully close a specific session.
 .TP
 .B POOL_IOC_STOP
 Stop the listener and clean up all sessions.
+.TP
+.B POOL_IOC_HSKEY
+Read the module's handshake public key (made at load, RAM only).
+.TP
+.B POOL_IOC_SET_IDENTITY
+Give the module the key event log and the signature over its handshake
+key (CAP_NET_ADMIN). The module verifies both.
 .SH FILES
+.TP
+.I /var/lib/pool/identity
+This node's identity: key event log and current signing key (mode 0600).
+Override with the
+.B POOL_IDENTITY_FILE
+environment variable.
 .TP
 .I /dev/pool
 Character device for ioctl communication.
@@ -73,7 +113,9 @@ Per-session telemetry data.
 Change journal (recent events).
 .SH SECURITY
 All POOL sessions use X25519 key exchange, ChaCha20-Poly1305 AEAD encryption,
-and HMAC-SHA256 authentication. The kernel module runs crypto self-tests on
+and HMAC-SHA256 authentication. Node identities use Ed25519 key event logs;
+a node's POOL address is derived from its log, so peers check the address
+with no certificate authority. The kernel module runs crypto self-tests on
 load and refuses to initialize if any test fails.
 .SH SEE ALSO
 .BR poold (8),

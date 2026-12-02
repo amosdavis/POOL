@@ -153,7 +153,7 @@ static int pool_discover_send_announce(void)
         return -ENOTCONN;
 
     memcpy(ann.pubkey, pool.node_pubkey, POOL_KEY_SIZE);
-    memcpy(ann.addr, &pool.node_addr, POOL_ADDR_SIZE);
+    memcpy(ann.addr, pool.node_addr, POOL_ADDR_SIZE);
     ann.listen_port = cpu_to_be16(pool.listen_port);
     ann.version = POOL_VERSION;
     ann.flags = 0;

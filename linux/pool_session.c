@@ -2,7 +2,8 @@
  * pool_session.c - POOL session management
  *
  * Implements:
- *   - Stateless handshake (INIT/CHALLENGE/RESPONSE)
+ *   - Protocol version 2 handshake (INIT/CHALLENGE/RESPONSE/ACK) with
+ *     node identity from a key event log (common/pool_ident.h)
  *   - Session lifecycle (connect, accept, close)
  *   - Key rotation (REKEY)
  *   - Receiver thread per session
@@ -14,6 +15,12 @@
 #include <linux/random.h>
 #include <linux/in.h>
 #include <linux/in6.h>
+#include <linux/mm.h>
+#include <linux/atomic.h>
+#include <linux/jiffies.h>
+#include <linux/ktime.h>
+#include <linux/timekeeping.h>
+#include <linux/workqueue.h>
 #include <crypto/algapi.h>
 
 #include "pool_internal.h"
@@ -258,6 +265,9 @@ static int pool_rx_thread_fn(void *data)
                                  sess->crypto.remote_pubkey,
                                  sess->crypto.shared_secret);
                 pool_crypto_derive_keys(&sess->crypto);
+                /* T2: derive_keys picked a new random sequence start;
+                 * resync the shadow counter (RT-S02) */
+                sess->shadow_local_seq = sess->crypto.local_seq;
                 /* Set session key on AEAD */
                 if (sess->crypto.aead)
                     crypto_aead_setkey(sess->crypto.aead,
@@ -377,196 +387,1167 @@ static int pool_rx_thread_fn(void *data)
     return 0;
 }
 
-/* ---- Client-initiated handshake (INIT → CHALLENGE → RESPONSE) ---- */
+/* ==================================================================
+ * Protocol version 2 handshake (common/pool_hs2.h)
+ *
+ * A node's identity is its key event log (common/pool_ident.h). Its POOL
+ * address is derived from the log's inception, so a peer checks the
+ * address against the log, the log's current key against the
+ * handshake-key certificate, and the certificate against the handshake
+ * key S, all before it spends anything on the puzzle.
+ *
+ * Server: each accepted socket gets a work item (pool_session_accept).
+ * INIT is answered without keeping state: the CHALLENGE seed is an HMAC
+ * of the INIT under the epoch's secret (spec 13.2, P02), sealed to the
+ * client's ephemeral key. Nothing is stored until a RESPONSE carries a
+ * solved puzzle and a valid proof; only then does the server remember
+ * the RESPONSE (replay) and take a session slot.
+ *
+ * Client: pool_session_connect runs the exchange on its own TCP socket
+ * and takes a session slot after the server's confirm checks out.
+ *
+ * The raw IP 253 transport does not carry this handshake.
+ * ================================================================== */
 
-int pool_session_connect(const uint8_t peer_addr[16], uint8_t addr_family,
-                         uint16_t port)
+#define POOL_HS_NSEC          1000000000ULL
+#define POOL_HS_TS_WINDOW_NS  ((uint64_t)POOL_HS2_TS_WINDOW_SEC * POOL_HS_NSEC)
+
+/* Key material for one handshake, heap-allocated to keep it off the
+ * stack and wiped before it is freed. */
+struct pool_hs_keys {
+    uint8_t secret[32], seed[32], th0[32], th1[32], th2[32];
+    uint8_t es[32], ss[32], ee[32], se[32], k_seal[32];
+    uint8_t proof[32], master[32], confirm[32];
+    uint8_t e_priv[32], e_pub[32];
+};
+
+static void pool_hs_keys_free(struct pool_hs_keys *k)
 {
-    struct pool_session *sess;
-    struct pool_init_payload init_pl;
-    struct pool_challenge_payload chal_pl;
-    struct pool_response_payload resp_pl;
-    struct pool_header hdr;
-    uint8_t payload_buf[256];
-    int plen, ret;
-    int sess_idx;
+    if (!k)
+        return;
+    memzero_explicit(k, sizeof(*k));
+    kfree(k);
+}
 
-    sess = pool_session_alloc();
-    if (!sess)
-        return -ENOSPC;
+/* |a - b| <= w without overflow */
+static int pool_hs_within(uint64_t a, uint64_t b, uint64_t w)
+{
+    return a > b ? a - b <= w : b - a <= w;
+}
 
-    sess_idx = sess - pool.sessions;
+/* X25519 that refuses an all-zero result (low-order peer key) */
+static int pool_hs_dh(const uint8_t priv[32], const uint8_t pub[32],
+                      uint8_t out[32])
+{
+    int ret = pool_crypto_ecdh(priv, pub, out);
+
+    if (!ret && pool_is_zero(out, 32))
+        ret = -EKEYREJECTED;
+    return ret;
+}
+
+/* ---- node identity (POOL_IOC_SET_IDENTITY) ---- */
+
+void pool_ident_init(void)
+{
+    mutex_init(&pool.ident_lock);
+    mutex_init(&pool.hs_lock);
+    mutex_init(&pool.hs_socks_lock);
+    spin_lock_init(&pool.hs_bucket_lock);
+    atomic_set(&pool.hs_inflight, 0);
+    pool.hs_tokens = POOL_HS_CHAL_BURST;
+    pool.hs_refill_jiffies = jiffies;
+    pool.ident_loaded = 0;
+    pool.ident_kel = NULL;
+    pool.ident_kel_len = 0;
+    memset(pool.node_addr, 0, sizeof(pool.node_addr));
+}
+
+void pool_ident_cleanup(void)
+{
+    mutex_lock(&pool.ident_lock);
+    kfree(pool.ident_kel);
+    pool.ident_kel = NULL;
+    pool.ident_kel_len = 0;
+    pool.ident_loaded = 0;
+    mutex_unlock(&pool.ident_lock);
+
+    mutex_lock(&pool.hs_lock);
+    memzero_explicit(pool.hs_secret, sizeof(pool.hs_secret));
+    mutex_unlock(&pool.hs_lock);
+}
+
+/*
+ * Load or update this node's identity. The log must verify, and its
+ * current key must have signed the handshake key this module made at
+ * load (RT-C03: that key never leaves RAM). An update must keep the same
+ * AID and may not go back to an earlier event.
+ */
+int pool_ident_set(const uint8_t *kel, uint32_t kel_len,
+                   const uint8_t cert_sig[64])
+{
+    struct pool_kel_state *st;
+    uint8_t *copy;
+    int ret;
+
+    if (kel_len == 0 || kel_len > POOL_KEL_MAX_LEN ||
+        kel_len % POOL_KEL_EVENT_LEN)
+        return -EINVAL;
+
+    st = kzalloc(sizeof(*st), GFP_KERNEL);
+    if (!st)
+        return -ENOMEM;
+
+    ret = pool_kel_verify(kel, kel_len, st);
+    if (ret) {
+        pr_warn("POOL: identity refused: key event log invalid (%d)\n", ret);
+        ret = -EINVAL;
+        goto out;
+    }
+    if (pool_hscert_verify(st, st->sn, pool.node_pubkey, cert_sig)) {
+        pr_warn("POOL: identity refused: handshake key certificate invalid\n");
+        ret = -EKEYREJECTED;
+        goto out;
+    }
+
+    copy = kmemdup(kel, kel_len, GFP_KERNEL);
+    if (!copy) {
+        ret = -ENOMEM;
+        goto out;
+    }
+
+    mutex_lock(&pool.ident_lock);
+    if (pool.ident_loaded) {
+        if (crypto_memneq(pool.ident.aid, st->aid, 32)) {
+            mutex_unlock(&pool.ident_lock);
+            kfree(copy);
+            pr_warn("POOL: identity refused: a different identity is loaded\n");
+            ret = -EEXIST;
+            goto out;
+        }
+        if (st->sn < pool.ident.sn) {
+            mutex_unlock(&pool.ident_lock);
+            kfree(copy);
+            pr_warn("POOL: identity refused: event %llu is older than %llu\n",
+                    st->sn, pool.ident.sn);
+            ret = -ESTALE;
+            goto out;
+        }
+    }
+    kfree(pool.ident_kel);
+    pool.ident_kel = copy;
+    pool.ident_kel_len = kel_len;
+    pool.ident = *st;
+    memcpy(pool.ident_cert, cert_sig, 64);
+    memcpy(pool.node_addr, st->addr, POOL_ADDR_SIZE);
+    pool.ident_loaded = 1;
+    mutex_unlock(&pool.ident_lock);
+
+    pr_info("POOL: node identity loaded (key event %llu)\n", st->sn);
+    pool_journal_add(POOL_JOURNAL_CONFIG, 0, 0, "identity", 8);
+    ret = 0;
+out:
+    kfree(st);
+    return ret;
+}
+
+int pool_ident_loaded(void)
+{
+    int loaded;
+
+    mutex_lock(&pool.ident_lock);
+    loaded = pool.ident_loaded;
+    mutex_unlock(&pool.ident_lock);
+    return loaded;
+}
+
+void pool_ident_status(int *loaded, uint64_t *sn,
+                       uint8_t addr[POOL_ADDR_SIZE], uint8_t aid[32])
+{
+    mutex_lock(&pool.ident_lock);
+    *loaded = pool.ident_loaded;
+    *sn = pool.ident.sn;
+    memcpy(addr, pool.node_addr, POOL_ADDR_SIZE);
+    memcpy(aid, pool.ident.aid, 32);
+    mutex_unlock(&pool.ident_lock);
+}
+
+/*
+ * Copy what a handshake needs of our identity: address, KEL sn,
+ * certificate, KEL length and up to max KEL bytes from off.
+ */
+static int pool_ident_snapshot(uint8_t addr[POOL_ADDR_SIZE], uint64_t *sn,
+                               uint8_t cert[64], uint32_t *kel_len,
+                               uint8_t *kel_out, uint32_t off,
+                               uint32_t maxlen, uint32_t *copied)
+{
+    uint32_t n = 0;
+    int ret = 0;
+
+    mutex_lock(&pool.ident_lock);
+    if (!pool.ident_loaded) {
+        ret = -ENOKEY;
+        goto out;
+    }
+    memcpy(addr, pool.node_addr, POOL_ADDR_SIZE);
+    *sn = pool.ident.sn;
+    memcpy(cert, pool.ident_cert, 64);
+    *kel_len = pool.ident_kel_len;
+    if (kel_out) {
+        if (off > pool.ident_kel_len) {
+            ret = -EINVAL;
+            goto out;
+        }
+        n = min(maxlen, pool.ident_kel_len - off);
+        memcpy(kel_out, pool.ident_kel + off, n);
+    }
+out:
+    if (copied)
+        *copied = n;
+    mutex_unlock(&pool.ident_lock);
+    return ret;
+}
+
+/* ---- responder tables (pool.hs_lock) ---- */
+
+/* The challenge secret for an epoch. INIT creates the current one;
+ * RESPONSE only looks up current, previous and the one before (P02). */
+static int pool_hs_secret(uint32_t epoch, int create, uint8_t out[32])
+{
+    struct pool_hs_secret *s = &pool.hs_secret[epoch % POOL_HS2_EPOCHS_KEPT];
+    int ret = 0;
+
+    mutex_lock(&pool.hs_lock);
+    if (!s->valid || s->epoch != epoch) {
+        if (!create) {
+            ret = -ESTALE;
+            goto out;
+        }
+        s->valid = 0;
+        ret = pool_crypto_rng(s->key, sizeof(s->key));
+        if (ret)
+            goto out;
+        s->epoch = epoch;
+        s->valid = 1;
+    }
+    memcpy(out, s->key, 32);
+out:
+    mutex_unlock(&pool.hs_lock);
+    return ret;
+}
+
+/*
+ * Replay cache of accepted RESPONSEs. insert == 0: -EALREADY if tag was
+ * seen. insert == 1: record it; -EALREADY if another worker got there
+ * first, -EBUSY if every slot is still live (fail closed).
+ */
+static int pool_hs_replay(const uint8_t tag[16], uint64_t now_sec,
+                          uint64_t expires_sec, int insert)
+{
+    int i, free_slot = -1, ret = 0;
+
+    mutex_lock(&pool.hs_lock);
+    for (i = 0; i < POOL_HS_REPLAY_SLOTS; i++) {
+        struct pool_hs_replay *e = &pool.hs_replay[i];
+
+        if (e->expires_sec <= now_sec) {
+            if (free_slot < 0)
+                free_slot = i;
+            continue;
+        }
+        if (!crypto_memneq(e->tag, tag, 16)) {
+            ret = -EALREADY;
+            goto out;
+        }
+    }
+    if (insert) {
+        if (free_slot < 0) {
+            ret = -EBUSY;
+            goto out;
+        }
+        memcpy(pool.hs_replay[free_slot].tag, tag, 16);
+        pool.hs_replay[free_slot].expires_sec = expires_sec;
+    }
+out:
+    mutex_unlock(&pool.hs_lock);
+    return ret;
+}
+
+/*
+ * Anti-rollback: the highest key event we have verified for an AID. A
+ * peer showing an older event (a log cut before a rotation, signed by a
+ * retired key) is refused. update == 1 raises the floor.
+ */
+static int pool_kel_floor(const uint8_t aid[32], uint64_t sn, int update)
+{
+    int i, slot = -1, ret = 0;
+
+    mutex_lock(&pool.hs_lock);
+    for (i = 0; i < POOL_KEL_FLOORS; i++) {
+        if (pool.kel_floor[i].used &&
+            !crypto_memneq(pool.kel_floor[i].aid, aid, 32)) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot >= 0 && sn < pool.kel_floor[slot].sn) {
+        ret = -ESTALE;
+    } else if (update) {
+        if (slot < 0) {
+            slot = pool.kel_floor_next;
+            pool.kel_floor_next = (slot + 1) % POOL_KEL_FLOORS;
+            memcpy(pool.kel_floor[slot].aid, aid, 32);
+            pool.kel_floor[slot].used = 1;
+            pool.kel_floor[slot].sn = sn;
+        } else if (sn > pool.kel_floor[slot].sn) {
+            pool.kel_floor[slot].sn = sn;
+        }
+    }
+    mutex_unlock(&pool.hs_lock);
+    return ret;
+}
+
+/* CHALLENGE token bucket: X25519 per INIT is the server's cost */
+static int pool_hs_take_token(void)
+{
+    unsigned long now = jiffies;
+    int ok = 0;
+
+    spin_lock(&pool.hs_bucket_lock);
+    if (time_after(now, pool.hs_refill_jiffies)) {
+        uint64_t add = (uint64_t)(now - pool.hs_refill_jiffies) *
+                       POOL_HS_CHAL_RATE / HZ;
+
+        if (add > 0) {
+            pool.hs_tokens = (uint32_t)min_t(uint64_t, POOL_HS_CHAL_BURST,
+                                             pool.hs_tokens + add);
+            pool.hs_refill_jiffies = now;
+        }
+    }
+    if (pool.hs_tokens > 0) {
+        pool.hs_tokens--;
+        ok = 1;
+    }
+    spin_unlock(&pool.hs_bucket_lock);
+    return ok;
+}
+
+/* Spec 13.8 (P11): at least 16 bits; more as handshakes pile up */
+static uint16_t pool_hs_difficulty(void)
+{
+    int busy = atomic_read(&pool.hs_inflight) / 8;
+
+    return POOL_HS2_DIFF_MIN + min(busy, POOL_HS2_DIFF_MAX - POOL_HS2_DIFF_MIN);
+}
+
+/* Handshake refusal: CLOSE with a one-byte error code. It is not
+ * authenticated, so a client treats it as a reason, never as proof. */
+static void pool_hs_send_close(struct socket *sock, uint8_t err)
+{
+    pool_net_send_plain(sock, POOL_PKT_CLOSE, NULL, &err, 1, NULL);
+}
+
+static int pool_hs_close_errno(const uint8_t *p, int plen)
+{
+    if (plen < 1)
+        return -ECONNRESET;
+    switch (p[0]) {
+    case POOL_ERR_OVERLOAD:
+        return -EBUSY;
+    case POOL_ERR_VERSION_MISMATCH:
+        return -EPROTONOSUPPORT;
+    case POOL_ERR_AUTH_FAIL:
+        return -EACCES;
+    default:
+        return -ECONNRESET;
+    }
+}
+
+/* Sockets of in-flight server handshakes, so stopping the listener can
+ * shut them and unblock their workers. */
+static int pool_hs_track(struct socket *sock)
+{
+    int i, ret = -EBUSY;
+
+    mutex_lock(&pool.hs_socks_lock);
+    for (i = 0; i < POOL_HS_MAX_INFLIGHT; i++) {
+        if (!pool.hs_socks[i]) {
+            pool.hs_socks[i] = sock;
+            ret = 0;
+            break;
+        }
+    }
+    mutex_unlock(&pool.hs_socks_lock);
+    return ret;
+}
+
+static void pool_hs_untrack(struct socket *sock)
+{
+    int i;
+
+    mutex_lock(&pool.hs_socks_lock);
+    for (i = 0; i < POOL_HS_MAX_INFLIGHT; i++)
+        if (pool.hs_socks[i] == sock)
+            pool.hs_socks[i] = NULL;
+    mutex_unlock(&pool.hs_socks_lock);
+}
+
+void pool_session_hs_abort_all(void)
+{
+    int i;
+
+    mutex_lock(&pool.hs_socks_lock);
+    for (i = 0; i < POOL_HS_MAX_INFLIGHT; i++)
+        if (pool.hs_socks[i])
+            kernel_sock_shutdown(pool.hs_socks[i], SHUT_RDWR);
+    mutex_unlock(&pool.hs_socks_lock);
+}
+
+/* ---- session install (both sides) ---- */
+
+/*
+ * Turn a finished handshake into an ESTABLISHED session. Takes ownership
+ * of sock: on failure the session is freed and the socket released.
+ */
+static int pool_hs_install(struct pool_session *sess, struct socket *sock,
+                           const uint8_t sid[POOL_SESSION_ID_SIZE],
+                           const struct pool_hs_keys *k,
+                           const uint8_t remote_pub[32],
+                           const uint8_t peer_node_addr[POOL_ADDR_SIZE],
+                           uint64_t peer_kel_sn)
+{
+    int sess_idx = sess - pool.sessions;
+    uint8_t st;
+    int ret;
+
+    sess->sock = sock;
+    sess->transport = POOL_TRANSPORT_TCP;
 
     ret = pool_crypto_init_session(&sess->crypto);
-    if (ret) {
-        pool_session_free(sess);
-        return ret;
-    }
+    if (ret)
+        goto fail;
 
-    /* Generate ephemeral keypair */
-    pool_crypto_gen_keypair(sess->crypto.local_privkey,
-                            sess->crypto.local_pubkey);
+    /* The ephemeral pair stays for REKEY, which runs ECDH on it */
+    memcpy(sess->crypto.local_privkey, k->e_priv, POOL_KEY_SIZE);
+    memcpy(sess->crypto.local_pubkey, k->e_pub, POOL_KEY_SIZE);
+    memcpy(sess->crypto.remote_pubkey, remote_pub, POOL_KEY_SIZE);
+    memcpy(sess->crypto.shared_secret, k->master, POOL_KEY_SIZE);
 
-    /* TCP connect */
-    ret = pool_net_connect(sess, peer_addr, addr_family, port);
-    if (ret) {
-        pool_session_free(sess);
-        return ret;
-    }
-
-    /* Send INIT (plaintext, no encryption yet) */
-    memcpy(init_pl.client_pubkey, sess->crypto.local_pubkey, POOL_KEY_SIZE);
-    memcpy(init_pl.client_addr, &pool.node_addr, POOL_ADDR_SIZE);
-    sess->state = pool_state_transition(sess->state, POOL_PKT_INIT);
-
-    ret = pool_net_send_packet(sess, POOL_PKT_INIT, 0, 0,
-                               &init_pl, sizeof(init_pl));
-    if (ret) {
-        pool_session_free(sess);
-        return ret;
-    }
-
-    /* Receive CHALLENGE (with timeout to avoid blocking forever) */
-    pool_net_set_sock_rcvtimeo(sess->sock, 10);
-    plen = sizeof(payload_buf);
-    ret = pool_net_recv_packet(sess, &hdr, payload_buf, &plen);
-    if (ret || (hdr.ver_type & 0x0F) != POOL_PKT_CHALLENGE) {
-        pr_err("POOL: expected CHALLENGE, got type %d (ret=%d)\n",
-               hdr.ver_type & 0x0F, ret);
-        pool_session_free(sess);
-        return ret ? ret : -EPROTO;
-    }
-
-    if (plen < sizeof(chal_pl)) {
-        pool_session_free(sess);
-        return -EPROTO;
-    }
-    memcpy(&chal_pl, payload_buf, sizeof(chal_pl));
-
-    /* Save session ID from challenge */
-    memcpy(sess->session_id, hdr.session_id, POOL_SESSION_ID_SIZE);
-    sess->state = pool_state_transition(sess->state, POOL_PKT_CHALLENGE);
-
-    /* Perform ECDH key agreement */
-    memcpy(sess->crypto.remote_pubkey, chal_pl.server_pubkey, POOL_KEY_SIZE);
-    ret = pool_crypto_ecdh(sess->crypto.local_privkey,
-                           sess->crypto.remote_pubkey,
-                           sess->crypto.shared_secret);
-    if (ret) {
-        pool_session_free(sess);
-        return ret;
-    }
-
-    /* Derive session keys */
     ret = pool_crypto_derive_keys(&sess->crypto);
-    if (ret) {
-        pool_session_free(sess);
-        return ret;
+    if (ret)
+        goto fail;
+    ret = crypto_aead_setkey(sess->crypto.aead, sess->crypto.session_key,
+                             POOL_KEY_SIZE);
+    if (ret)
+        goto fail;
+    ret = crypto_shash_setkey(sess->crypto.hmac, sess->crypto.hmac_key,
+                              POOL_KEY_SIZE);
+    if (ret)
+        goto fail;
+    /* T2: derive_keys picked a random first sequence number; the shadow
+     * counter starts from the same value (RT-S02). */
+    sess->shadow_local_seq = sess->crypto.local_seq;
+
+    memcpy(sess->session_id, sid, POOL_SESSION_ID_SIZE);
+    memcpy(sess->peer_node_addr, peer_node_addr, POOL_ADDR_SIZE);
+    sess->peer_kel_sn = peer_kel_sn;
+    ret = pool_net_peer_ip(sock, sess->peer_addr, &sess->peer_port,
+                           &sess->addr_family);
+    if (ret)
+        goto fail;
+
+    /* RT-S05: the state machine Entity walks the handshake to ESTABLISHED */
+    st = pool_state_transition(POOL_STATE_IDLE, POOL_PKT_INIT);
+    st = pool_state_transition(st, POOL_PKT_CHALLENGE);
+    st = pool_state_transition(st, POOL_PKT_ACK);
+    if (st != POOL_STATE_ESTABLISHED) {
+        ret = -EPROTO;
+        goto fail;
     }
-
-    /* Set keys on crypto transforms */
-    if (sess->crypto.aead)
-        crypto_aead_setkey(sess->crypto.aead,
-                           sess->crypto.session_key, POOL_KEY_SIZE);
-    if (sess->crypto.hmac)
-        crypto_shash_setkey(sess->crypto.hmac,
-                            sess->crypto.hmac_key, POOL_KEY_SIZE);
-
-    /* Solve puzzle (simplified: find solution where SHA256(seed||solution) has
-       leading zero bits) */
-    {
-        uint8_t solution[32];
-        uint64_t attempt = 0;
-        struct crypto_shash *sha;
-        SHASH_DESC_ON_STACK(desc, NULL);
-        uint8_t hash[32];
-        uint16_t diff;
-        int ok, i;
-        uint8_t mask;
-
-        sha = crypto_alloc_shash("sha256", 0, 0);
-        if (IS_ERR(sha)) {
-            pool_session_free(sess);
-            return PTR_ERR(sha);
-        }
-
-        desc->tfm = sha;
-        memset(solution, 0, 32);
-        diff = be16_to_cpu(chal_pl.puzzle_difficulty);
-
-        while (attempt < 1000000) {
-            memcpy(solution, &attempt, sizeof(attempt));
-            crypto_shash_init(desc);
-            crypto_shash_update(desc, chal_pl.puzzle_seed, 32);
-            crypto_shash_update(desc, solution, 32);
-            crypto_shash_final(desc, hash);
-
-            ok = 1;
-            for (i = 0; i < diff / 8 && ok; i++)
-                if (hash[i] != 0) ok = 0;
-            if (ok && (diff % 8)) {
-                mask = 0xFF << (8 - (diff % 8));
-                if (hash[diff / 8] & mask) ok = 0;
-            }
-            if (ok)
-                break;
-            attempt++;
-        }
-        crypto_free_shash(sha);
-
-        memcpy(resp_pl.puzzle_solution, solution, 32);
-    }
-
-    /* Compute proof = HMAC(shared_secret, session_id) */
-    {
-        SHASH_DESC_ON_STACK(desc, sess->crypto.hmac);
-        if (sess->crypto.hmac) {
-            crypto_shash_setkey(sess->crypto.hmac,
-                                sess->crypto.shared_secret, POOL_KEY_SIZE);
-            desc->tfm = sess->crypto.hmac;
-            crypto_shash_init(desc);
-            crypto_shash_update(desc, sess->session_id, POOL_SESSION_ID_SIZE);
-            crypto_shash_final(desc, resp_pl.proof);
-            /* Reset HMAC key back to hmac_key */
-            crypto_shash_setkey(sess->crypto.hmac,
-                                sess->crypto.hmac_key, POOL_KEY_SIZE);
-        }
-    }
-
-    /* Now we consider ourselves established so RESPONSE will be encrypted+HMAC'd */
-    sess->state = pool_state_transition(sess->state, POOL_PKT_RESPONSE);
+    sess->state = st;
     sess->connect_time = ktime_get_ns();
+    sess->last_heartbeat = sess->connect_time;
     sess->telemetry.mtu_current = POOL_DEFAULT_MTU;
-    /* T3: Extend PCR with session establishment (server side) */
+    /* T3: Extend PCR with session establishment */
     pool_tpm_extend(sess->session_id, POOL_SESSION_ID_SIZE);
 
-    ret = pool_net_send_packet(sess, POOL_PKT_RESPONSE,
-                               POOL_FLAG_ENCRYPTED | POOL_FLAG_REQUIRE_ACK,
-                               0, &resp_pl, sizeof(resp_pl));
-    if (ret) {
-        pool_session_free(sess);
-        return ret;
-    }
-
-    /* Wait for ACK or first DATA (with timeout) */
-    pool_net_set_sock_rcvtimeo(sess->sock, 30);
-    plen = sizeof(payload_buf);
-    ret = pool_net_recv_packet(sess, &hdr, payload_buf, &plen);
-    /* Clear timeout for normal session operation */
-    pool_net_set_sock_rcvtimeo(sess->sock, 0);
-    if (ret) {
-        pr_err("POOL: handshake completion failed: %d\n", ret);
-        pool_session_free(sess);
-        return ret;
-    }
-
-    /* Start receiver thread */
+    pool_net_set_sock_rcvtimeo(sock, 0);
     sess->rx_thread = kthread_run(pool_rx_thread_fn, sess,
                                   "pool_rx_%d", sess_idx);
     if (IS_ERR(sess->rx_thread)) {
         sess->rx_thread = NULL;
         pool_session_free(sess);
         return -ENOMEM;
+    }
+    return sess_idx;
+
+fail:
+    pool_session_free(sess);
+    return ret;
+}
+
+/* ---- server: one accepted socket ---- */
+
+static int pool_hs_on_init(struct socket *sock, const struct pool_header *hdr,
+                           uint8_t *rx, int plen, const uint8_t ip[16],
+                           uint8_t *tx, struct pool_hs_keys *k)
+{
+    struct pool_hs2_init in;
+    struct pool_hs2_chal ch;
+    uint64_t ts = be64_to_cpu(hdr->timestamp);
+    uint64_t now_ns = ktime_get_real_ns();
+    uint32_t kel_len, n, cap;
+    size_t clen;
+    int ret;
+
+    if (pool_hs2_init_parse(rx, plen, &in))
+        return -EPROTO;
+
+    /* Spec 13.8 (P10): INIT carries a nanosecond timestamp, +-30 s */
+    if (!pool_hs_within(ts, now_ns, POOL_HS_TS_WINDOW_NS)) {
+        pr_warn_ratelimited("POOL: INIT timestamp outside +-%d s\n",
+                            POOL_HS2_TS_WINDOW_SEC);
+        return -ETIME;
+    }
+    if (pool_addr_check(in.addr_c))
+        return -EPROTO;
+    if (in.addr_c[0] == POOL_ADDR_TYPE_EPHEMERAL) {
+        uint8_t want[POOL_ADDR_SIZE];
+
+        if (pool_addr_ephemeral(in.c, want) ||
+            crypto_memneq(want, in.addr_c, POOL_ADDR_SIZE))
+            return -EPROTO;
+    }
+
+    if (!pool_hs_take_token()) {
+        pr_warn_ratelimited("POOL: CHALLENGE rate limit reached\n");
+        pool_hs_send_close(sock, POOL_ERR_OVERLOAD);
+        return -EBUSY;
+    }
+
+    /* No amplification: the CHALLENGE is never longer than this INIT.
+     * rx is free now that the INIT is parsed; the chunk goes there. */
+    cap = min_t(uint32_t, (uint32_t)plen - POOL_HS2_CHAL_FIXED, 0xFFFF);
+    memset(&ch, 0, sizeof(ch));
+    ret = pool_ident_snapshot(ch.addr_s, &ch.cert_sn, ch.cert_sig, &kel_len,
+                              rx, in.kel_offset, cap, &n);
+    if (ret)
+        return ret;
+    memcpy(ch.s, pool.node_pubkey, 32);
+    ch.difficulty = pool_hs_difficulty();
+    ch.epoch = pool_hs2_epoch_of(now_ns / POOL_HS_NSEC);
+    memcpy(ch.client_ip, ip, 16);
+    ch.kel_total = kel_len;
+    ch.kel_offset = in.kel_offset;
+    ch.chunk_len = (uint16_t)n;
+    ch.chunk = rx;
+
+    ret = pool_hs_secret(ch.epoch, 1, k->secret);
+    if (!ret)
+        ret = pool_hs2_seed(k->secret, ip, ts, in.e_c, in.c, in.addr_c,
+                            ch.difficulty, ch.epoch, k->seed);
+    if (!ret)
+        ret = pool_hs2_th0(in.e_c, in.c, in.addr_c, ts, ch.s, ch.addr_s,
+                           ch.cert_sn, ch.cert_sig, ch.difficulty, ch.epoch,
+                           ip, k->th0);
+    if (!ret)
+        ret = pool_hs_dh(pool.node_privkey, in.e_c, k->es);
+    if (!ret)
+        ret = pool_hs2_seal_key(k->th0, k->es, k->k_seal);
+    if (!ret)
+        ret = pool_crypto_seal(k->k_seal, k->th0, 32, k->seed, 32,
+                               ch.sealed);
+    if (ret)
+        return ret;
+
+    clen = pool_hs2_chal_build(tx, POOL_HS_BUF_SIZE, &ch);
+    if (clen == 0 || clen > (size_t)plen)
+        return -EPROTO;
+    return pool_net_send_plain(sock, POOL_PKT_CHALLENGE, NULL, tx,
+                               (int)clen, NULL);
+}
+
+static int pool_hs_on_response(struct socket *sock, const uint8_t *rx,
+                               int plen, const uint8_t ip[16],
+                               struct pool_hs_keys *k, int *sock_owned)
+{
+    struct pool_hs2_resp r;
+    struct pool_kel_state *cst = NULL;
+    struct pool_session *sess;
+    uint8_t me_addr[POOL_ADDR_SIZE], me_cert[64], sid[POOL_SESSION_ID_SIZE];
+    uint8_t ack[POOL_HS2_ACK_LEN];
+    uint64_t me_sn, peer_sn = 0;
+    uint64_t now_ns = ktime_get_real_ns(), now_sec = now_ns / POOL_HS_NSEC;
+    uint32_t me_kel_len;
+    int is_node, ret;
+
+    if (pool_hs2_resp_parse(rx, plen, &r))
+        return -EPROTO;
+
+    /* The INIT's timestamp, echoed: P10 window plus solving time. The
+     * epoch must still have its secret (P02: current + 600 s grace). */
+    if (r.ts > now_ns + POOL_HS_TS_WINDOW_NS ||
+        (r.ts < now_ns &&
+         now_ns - r.ts > (uint64_t)POOL_HS_REPLAY_SEC * POOL_HS_NSEC))
+        return -ETIME;
+    if (!pool_hs2_epoch_ok(r.epoch, now_sec))
+        return -ETIME;
+    if (r.difficulty < POOL_HS2_DIFF_MIN || r.difficulty > POOL_HS2_DIFF_MAX)
+        return -EPROTO;
+
+    ret = pool_hs_secret(r.epoch, 0, k->secret);
+    if (ret)
+        return ret;
+    ret = pool_hs2_seed(k->secret, ip, r.ts, r.e_c, r.c, r.addr_c,
+                        r.difficulty, r.epoch, k->seed);
+    if (ret)
+        return ret;
+    if (!pool_hs2_puzzle_ok(k->seed, r.nonce, r.difficulty)) {
+        pr_warn_ratelimited("POOL: puzzle verification failed\n");
+        return -EACCES;
+    }
+
+    ret = pool_ident_snapshot(me_addr, &me_sn, me_cert, &me_kel_len,
+                              NULL, 0, 0, NULL);
+    if (!ret)
+        ret = pool_hs2_th0(r.e_c, r.c, r.addr_c, r.ts, pool.node_pubkey,
+                           me_addr, me_sn, me_cert, r.difficulty, r.epoch,
+                           ip, k->th0);
+    if (!ret)
+        ret = pool_hs2_th1(k->th0, k->seed, r.nonce, k->th1);
+    if (ret)
+        return ret;
+
+    /* Cheap replay check before any X25519 */
+    ret = pool_hs_replay(k->th1, now_sec, 0, 0);
+    if (ret)
+        return ret;
+
+    ret = pool_hs_dh(pool.node_privkey, r.e_c, k->es);
+    if (!ret)
+        ret = pool_hs_dh(pool.node_privkey, r.c, k->ss);
+    if (!ret)
+        ret = pool_hs2_client_proof(k->th1, k->es, k->ss, k->proof);
+    if (ret)
+        return ret;
+    /* P03 / RT-C02: constant-time proof comparison */
+    if (crypto_memneq(k->proof, r.proof, POOL_HMAC_SIZE)) {
+        pr_warn_ratelimited("POOL: proof verification failed\n");
+        pool_hs_send_close(sock, POOL_ERR_AUTH_FAIL);
+        return -EACCES;
+    }
+
+    /* The client's identity: a node proves its address with its KEL and
+     * a certificate for C; an ephemeral client's address is its key. */
+    if (pool_addr_check(r.addr_c))
+        return -EPROTO;
+    is_node = r.addr_c[0] == POOL_ADDR_TYPE_NODE;
+    if (is_node) {
+        cst = kzalloc(sizeof(*cst), GFP_KERNEL);
+        if (!cst)
+            return -ENOMEM;
+        if (pool_kel_verify(r.kel, r.kel_len, cst) ||
+            crypto_memneq(cst->addr, r.addr_c, POOL_ADDR_SIZE) ||
+            r.cert_sn != cst->sn ||
+            pool_hscert_verify(cst, r.cert_sn, r.c, r.cert_sig)) {
+            pr_warn_ratelimited("POOL: client identity does not verify\n");
+            pool_hs_send_close(sock, POOL_ERR_AUTH_FAIL);
+            ret = -EACCES;
+            goto out;
+        }
+        if (pool_kel_floor(cst->aid, cst->sn, 0)) {
+            pr_warn_ratelimited("POOL: client showed an old key event\n");
+            pool_hs_send_close(sock, POOL_ERR_AUTH_FAIL);
+            ret = -ESTALE;
+            goto out;
+        }
+        peer_sn = cst->sn;
+    } else {
+        uint8_t want[POOL_ADDR_SIZE];
+
+        if (pool_addr_ephemeral(r.c, want) ||
+            crypto_memneq(want, r.addr_c, POOL_ADDR_SIZE)) {
+            ret = -EPROTO;
+            goto out;
+        }
+    }
+
+    /* Only now does the server keep anything: the replay tag ... */
+    ret = pool_hs_replay(k->th1, now_sec,
+                         r.ts / POOL_HS_NSEC + POOL_HS_REPLAY_SEC + 1, 1);
+    if (ret == -EBUSY) {
+        pr_warn_ratelimited("POOL: replay cache full, refusing handshake\n");
+        pool_hs_send_close(sock, POOL_ERR_OVERLOAD);
+    }
+    if (ret)
+        goto out;
+    if (is_node)
+        pool_kel_floor(cst->aid, cst->sn, 1);
+
+    /* ... and a session slot */
+    sess = pool_session_alloc();
+    if (!sess) {
+        pool_hs_send_close(sock, POOL_ERR_OVERLOAD);
+        ret = -ENOSPC;
+        goto out;
+    }
+
+    ret = pool_crypto_gen_keypair(k->e_priv, k->e_pub);
+    if (!ret)
+        ret = pool_crypto_rng(sid, sizeof(sid));
+    if (!ret)
+        ret = pool_hs2_th2(k->th1, r.proof, k->e_pub, sid, k->th2);
+    if (!ret)
+        ret = pool_hs_dh(k->e_priv, r.e_c, k->ee);
+    if (!ret)
+        ret = pool_hs_dh(k->e_priv, r.c, k->se);
+    if (!ret)
+        ret = pool_hs2_master(k->th2, k->es, k->ss, k->ee, k->se, k->master);
+    if (!ret)
+        ret = pool_hs2_confirm(k->th2, k->master, k->confirm);
+    if (ret) {
+        pool_session_free(sess);
+        goto out;
+    }
+
+    /* ACK goes out in plaintext before the session is ESTABLISHED */
+    memcpy(ack, k->e_pub, 32);
+    memcpy(ack + 32, k->confirm, 32);
+    ret = pool_net_send_plain(sock, POOL_PKT_ACK, sid, ack, sizeof(ack), NULL);
+    if (ret) {
+        pool_session_free(sess);
+        goto out;
+    }
+
+    /* The socket now belongs to the session: stop tracking it first */
+    pool_hs_untrack(sock);
+    *sock_owned = 1;
+    ret = pool_hs_install(sess, sock, sid, k, r.e_c, r.addr_c, peer_sn);
+out:
+    kfree(cst);
+    return ret;
+}
+
+/*
+ * Server-side handshake on one accepted socket. Reads INITs (each answered
+ * with a CHALLENGE, so a client can fetch a long KEL in pieces) until a
+ * RESPONSE ends it. Returns the session index, or a negative error with
+ * the socket still the caller's unless *sock_owned is set.
+ */
+static int pool_hs_serve(struct socket *sock, int *sock_owned)
+{
+    struct pool_hs_keys *k;
+    struct pool_header hdr;
+    uint8_t *rx, *tx;
+    uint8_t ip[16];
+    unsigned long deadline = jiffies + POOL_HS_TOTAL_SEC * HZ;
+    int npkt, plen, ret;
+
+    *sock_owned = 0;
+    ret = pool_net_peer_ip(sock, ip, NULL, NULL);
+    if (ret)
+        return ret;
+
+    k = kzalloc(sizeof(*k), GFP_KERNEL);
+    rx = kmalloc(POOL_HS_BUF_SIZE, GFP_KERNEL);
+    tx = kmalloc(POOL_HS_BUF_SIZE, GFP_KERNEL);
+    if (!k || !rx || !tx) {
+        ret = -ENOMEM;
+        goto out;
+    }
+
+    ret = -EPROTO;
+    for (npkt = 0; npkt < POOL_HS_MAX_PACKETS; npkt++) {
+        long left = (long)(deadline - jiffies);
+        long wait;
+
+        if (left <= 0) {
+            ret = -ETIMEDOUT;
+            break;
+        }
+        wait = DIV_ROUND_UP(left, HZ);
+        if (npkt == 0 && wait > POOL_HS_INIT_WAIT_SEC)
+            wait = POOL_HS_INIT_WAIT_SEC;
+        pool_net_set_sock_rcvtimeo(sock, (int)wait);
+
+        ret = pool_net_recv_plain(sock, &hdr, rx, POOL_HS_BUF_SIZE, &plen);
+        if (ret)
+            break;
+        if (((hdr.ver_type >> 4) & 0x0F) != POOL_VERSION) {
+            pr_warn_ratelimited("POOL: handshake version %u refused\n",
+                                (hdr.ver_type >> 4) & 0x0F);
+            pool_hs_send_close(sock, POOL_ERR_VERSION_MISMATCH);
+            ret = -EPROTONOSUPPORT;
+            break;
+        }
+
+        switch (hdr.ver_type & 0x0F) {
+        case POOL_PKT_INIT:
+            ret = pool_hs_on_init(sock, &hdr, rx, plen, ip, tx, k);
+            memzero_explicit(k, sizeof(*k));
+            if (ret)
+                goto out;
+            continue;
+        case POOL_PKT_RESPONSE:
+            ret = pool_hs_on_response(sock, rx, plen, ip, k, sock_owned);
+            goto out;
+        default:
+            ret = -EPROTO;
+            goto out;
+        }
+    }
+out:
+    pool_hs_keys_free(k);
+    kfree(rx);
+    kfree(tx);
+    return ret;
+}
+
+struct pool_accept_work {
+    struct work_struct work;
+    struct socket *sock;
+};
+
+/* ---- Server-side accept (INIT/CHALLENGE ... RESPONSE/ACK) ---- */
+
+/* Runs on pool.wq. Owns client_sock: hands it to a session or releases it. */
+int pool_session_accept(struct socket *client_sock)
+{
+    int owned = 0;
+    int ret;
+
+    ret = pool_hs_track(client_sock);
+    if (ret) {
+        sock_release(client_sock);
+        return ret;
+    }
+    ret = pool_hs_serve(client_sock, &owned);
+    if (!owned) {
+        pool_hs_untrack(client_sock);
+        sock_release(client_sock);
+    }
+    if (ret < 0) {
+        pr_debug("POOL: handshake from accepted socket failed: %d\n", ret);
+        return ret;
+    }
+
+    pr_info("POOL: session %d accepted from %pI6c:%d\n",
+            ret, pool.sessions[ret].peer_addr, pool.sessions[ret].peer_port);
+    pool_journal_add(POOL_JOURNAL_CONNECT, 0, 0, "accept", 6);
+    /* Initiate MTU discovery */
+    pool_mtu_send_probe(&pool.sessions[ret]);
+    return ret;
+}
+
+static void pool_accept_work_fn(struct work_struct *work)
+{
+    struct pool_accept_work *w =
+        container_of(work, struct pool_accept_work, work);
+    struct socket *sock = w->sock;
+
+    kfree(w);
+    pool_session_accept(sock);
+    atomic_dec(&pool.hs_inflight);
+}
+
+/*
+ * Called by the listener thread for each accepted socket. The handshake
+ * runs on the workqueue, so one slow or silent client cannot hold up the
+ * listener; at most POOL_HS_MAX_INFLIGHT run at once. On error the
+ * socket is still the caller's.
+ */
+int pool_session_accept_async(struct socket *client_sock)
+{
+    struct pool_accept_work *w;
+
+    if (atomic_inc_return(&pool.hs_inflight) > POOL_HS_MAX_INFLIGHT) {
+        atomic_dec(&pool.hs_inflight);
+        pr_warn_ratelimited("POOL: %d handshakes in flight, refusing connection\n",
+                            POOL_HS_MAX_INFLIGHT);
+        pool_hs_send_close(client_sock, POOL_ERR_OVERLOAD);
+        return -EBUSY;
+    }
+    w = kmalloc(sizeof(*w), GFP_KERNEL);
+    if (!w) {
+        atomic_dec(&pool.hs_inflight);
+        return -ENOMEM;
+    }
+    INIT_WORK(&w->work, pool_accept_work_fn);
+    w->sock = client_sock;
+    queue_work(pool.wq, &w->work);
+    return 0;
+}
+
+/* ---- Client-initiated handshake (INIT/CHALLENGE ... RESPONSE/ACK) ---- */
+
+struct pool_hs_client {
+    struct pool_hs_keys k;
+    struct pool_kel_state st;                /* the server's verified KEL */
+    struct pool_hs2_chal ch;                 /* the CHALLENGE being answered */
+    uint8_t s0[32], addr0[POOL_ADDR_SIZE], cert0[64];
+    uint64_t sn0;
+    uint8_t me_addr[POOL_ADDR_SIZE], me_cert[64];
+    uint64_t me_sn;
+    uint32_t me_kel_len;
+    uint8_t me_kel[POOL_KEL_MAX_LEN];        /* ours, sent in RESPONSE */
+    uint8_t kel[POOL_KEL_MAX_LEN];           /* the server's, in chunks */
+    uint8_t rx[POOL_HS_BUF_SIZE];
+    uint8_t tx[POOL_HS_BUF_SIZE];
+};
+
+/*
+ * Connect to a POOL node and prove both identities. expect_addr, when not
+ * all zero, is the POOL address the caller means to reach: the server
+ * must prove that address with its key event log or the connect fails
+ * before any puzzle work. Returns the session index.
+ */
+int pool_session_connect(const uint8_t peer_addr[16], uint8_t addr_family,
+                         uint16_t port,
+                         const uint8_t expect_addr[POOL_ADDR_SIZE])
+{
+    struct pool_hs_client *c;
+    struct pool_hs2_init in;
+    struct pool_hs2_resp r;
+    struct pool_header hdr;
+    struct pool_session *sess;
+    struct socket *sock = NULL;
+    uint8_t sid[POOL_SESSION_ID_SIZE];
+    uint32_t have = 0, init_len = POOL_HS_INIT_LEN, kel_total = 0;
+    uint64_t init_ts = 0, nonce = 0;
+    size_t len;
+    int plen, ret, round, sess_idx;
+
+    /* The v2 handshake runs over TCP only (raw IP 253 does not carry it) */
+    if (pool.transport_mode == POOL_TRANSPORT_RAW)
+        return -EPROTONOSUPPORT;
+
+    c = kvzalloc(sizeof(*c), GFP_KERNEL);
+    if (!c)
+        return -ENOMEM;
+
+    /* One consistent copy of our identity for the whole handshake */
+    ret = pool_ident_snapshot(c->me_addr, &c->me_sn, c->me_cert,
+                              &c->me_kel_len, c->me_kel, 0,
+                              POOL_KEL_MAX_LEN, NULL);
+    if (ret)
+        goto out;
+
+    ret = pool_crypto_gen_keypair(c->k.e_priv, c->k.e_pub);
+    if (ret)
+        goto out;
+
+    ret = pool_net_tcp_connect(peer_addr, addr_family, port, &sock);
+    if (ret)
+        goto out;
+
+    memset(&in, 0, sizeof(in));
+    memcpy(in.e_c, c->k.e_pub, 32);
+    memcpy(in.c, pool.node_pubkey, 32);
+    memcpy(in.addr_c, c->me_addr, POOL_ADDR_SIZE);
+
+    /* INIT; more INITs, larger each time, until the KEL is all here */
+    for (round = 0; round < POOL_HS_MAX_PACKETS - 1; round++) {
+        in.kel_offset = have;
+        if (pool_hs2_init_build(c->tx, init_len, &in)) {
+            ret = -EINVAL;
+            goto out;
+        }
+        ret = pool_net_send_plain(sock, POOL_PKT_INIT, NULL, c->tx,
+                                  (int)init_len, &init_ts);
+        if (ret)
+            goto out;
+
+        /* Receive CHALLENGE (with timeout to avoid blocking forever) */
+        pool_net_set_sock_rcvtimeo(sock, POOL_HS_INIT_WAIT_SEC);
+        ret = pool_net_recv_plain(sock, &hdr, c->rx, POOL_HS_BUF_SIZE, &plen);
+        if (ret)
+            goto out;
+        if ((hdr.ver_type & 0x0F) == POOL_PKT_CLOSE) {
+            ret = pool_hs_close_errno(c->rx, plen);
+            pr_warn("POOL: server refused the handshake (%d)\n", ret);
+            goto out;
+        }
+        if (((hdr.ver_type >> 4) & 0x0F) != POOL_VERSION ||
+            (hdr.ver_type & 0x0F) != POOL_PKT_CHALLENGE ||
+            pool_hs2_chal_parse(c->rx, plen, &c->ch) ||
+            c->ch.kel_offset != have) {
+            pr_err("POOL: expected CHALLENGE, got type %d\n",
+                   hdr.ver_type & 0x0F);
+            ret = -EPROTO;
+            goto out;
+        }
+
+        if (round == 0) {
+            kel_total = c->ch.kel_total;
+            if (kel_total == 0 || kel_total > POOL_KEL_MAX_LEN ||
+                kel_total % POOL_KEL_EVENT_LEN) {
+                ret = -EPROTO;
+                goto out;
+            }
+            /* The address we were asked to reach, before anything else */
+            if (expect_addr && !pool_is_zero(expect_addr, POOL_ADDR_SIZE) &&
+                crypto_memneq(expect_addr, c->ch.addr_s, POOL_ADDR_SIZE)) {
+                pr_warn("POOL: %pI6c:%d is not the POOL address asked for\n",
+                        peer_addr, port);
+                ret = -EACCES;
+                goto out;
+            }
+            memcpy(c->s0, c->ch.s, 32);
+            memcpy(c->addr0, c->ch.addr_s, POOL_ADDR_SIZE);
+            memcpy(c->cert0, c->ch.cert_sig, 64);
+            c->sn0 = c->ch.cert_sn;
+        } else if (c->ch.kel_total != kel_total ||
+                   c->ch.cert_sn != c->sn0 ||
+                   crypto_memneq(c->ch.s, c->s0, 32) ||
+                   crypto_memneq(c->ch.addr_s, c->addr0, POOL_ADDR_SIZE) ||
+                   crypto_memneq(c->ch.cert_sig, c->cert0, 64)) {
+            pr_warn("POOL: server identity changed between CHALLENGEs\n");
+            ret = -EPROTO;
+            goto out;
+        }
+
+        memcpy(c->kel + have, c->ch.chunk, c->ch.chunk_len);
+        have += c->ch.chunk_len;
+        if (have == kel_total)
+            break;
+        if (c->ch.chunk_len == 0) {
+            ret = -EPROTO;
+            goto out;
+        }
+        /* Ask for the rest at once: a CHALLENGE may be as long as its INIT */
+        init_len = min_t(uint32_t, POOL_HS2_CHAL_FIXED + (kel_total - have),
+                         POOL_HS_BUF_SIZE);
+        init_len = max_t(uint32_t, init_len, POOL_HS2_INIT_MIN);
+    }
+    if (have != kel_total) {
+        ret = -EPROTO;
+        goto out;
+    }
+
+    /* The KEL proves addr_S, and its current key certified S */
+    if (pool_kel_verify(c->kel, have, &c->st) ||
+        crypto_memneq(c->st.addr, c->ch.addr_s, POOL_ADDR_SIZE) ||
+        c->ch.cert_sn != c->st.sn ||
+        pool_hscert_verify(&c->st, c->ch.cert_sn, c->ch.s, c->ch.cert_sig)) {
+        pr_warn("POOL: server identity does not verify\n");
+        ret = -EACCES;
+        goto out;
+    }
+    ret = pool_kel_floor(c->st.aid, c->st.sn, 0);
+    if (ret) {
+        pr_warn("POOL: server showed key event %llu, older than one seen before\n",
+                c->st.sn);
+        goto out;
+    }
+
+    /* The seal opens only for the holder of S: check before solving */
+    ret = pool_hs_dh(c->k.e_priv, c->ch.s, c->k.es);
+    if (!ret)
+        ret = pool_hs2_th0(in.e_c, in.c, in.addr_c, init_ts, c->ch.s,
+                           c->ch.addr_s, c->ch.cert_sn, c->ch.cert_sig,
+                           c->ch.difficulty, c->ch.epoch, c->ch.client_ip,
+                           c->k.th0);
+    if (!ret)
+        ret = pool_hs2_seal_key(c->k.th0, c->k.es, c->k.k_seal);
+    if (ret)
+        goto out;
+    if (pool_crypto_open(c->k.k_seal, c->k.th0, 32, c->ch.sealed,
+                         POOL_HS2_SEALED_LEN, c->k.seed)) {
+        pr_warn("POOL: CHALLENGE seal does not open\n");
+        ret = -EACCES;
+        goto out;
+    }
+
+    /* Spec 13.8 (P11): difficulty 16 or more; 24 caps our work */
+    if (c->ch.difficulty < POOL_HS2_DIFF_MIN ||
+        c->ch.difficulty > POOL_HS2_DIFF_MAX) {
+        ret = -EPROTO;
+        goto out;
+    }
+    ret = pool_crypto_solve_puzzle(c->k.seed, c->ch.difficulty, &nonce);
+    if (!ret)
+        ret = pool_hs_dh(pool.node_privkey, c->ch.s, c->k.ss);
+    if (!ret)
+        ret = pool_hs2_th1(c->k.th0, c->k.seed, nonce, c->k.th1);
+    if (!ret)
+        ret = pool_hs2_client_proof(c->k.th1, c->k.es, c->k.ss, c->k.proof);
+    if (ret)
+        goto out;
+
+    /* RESPONSE, with our KEL and certificate: we are a node */
+    memset(&r, 0, sizeof(r));
+    memcpy(r.e_c, in.e_c, 32);
+    memcpy(r.c, in.c, 32);
+    memcpy(r.addr_c, in.addr_c, POOL_ADDR_SIZE);
+    r.ts = init_ts;
+    r.epoch = c->ch.epoch;
+    r.difficulty = c->ch.difficulty;
+    r.nonce = nonce;
+    memcpy(r.proof, c->k.proof, 32);
+    r.cert_sn = c->me_sn;
+    memcpy(r.cert_sig, c->me_cert, 64);
+    r.kel_len = (uint16_t)c->me_kel_len;
+    r.kel = c->me_kel;
+    len = pool_hs2_resp_build(c->tx, POOL_HS_BUF_SIZE, &r);
+    if (!len) {
+        ret = -EINVAL;
+        goto out;
+    }
+    ret = pool_net_send_plain(sock, POOL_PKT_RESPONSE, NULL, c->tx,
+                              (int)len, NULL);
+    if (ret)
+        goto out;
+
+    /* ACK: E_s and the server's confirm; the header has the session id */
+    pool_net_set_sock_rcvtimeo(sock, POOL_HS_INIT_WAIT_SEC);
+    ret = pool_net_recv_plain(sock, &hdr, c->rx, POOL_HS_BUF_SIZE, &plen);
+    if (ret) {
+        pr_err("POOL: handshake completion failed: %d\n", ret);
+        goto out;
+    }
+    if ((hdr.ver_type & 0x0F) == POOL_PKT_CLOSE) {
+        ret = pool_hs_close_errno(c->rx, plen);
+        pr_warn("POOL: server refused the RESPONSE (%d)\n", ret);
+        goto out;
+    }
+    if ((hdr.ver_type & 0x0F) != POOL_PKT_ACK || plen != POOL_HS2_ACK_LEN) {
+        ret = -EPROTO;
+        goto out;
+    }
+    memcpy(sid, hdr.session_id, POOL_SESSION_ID_SIZE);
+
+    ret = pool_hs2_th2(c->k.th1, c->k.proof, c->rx, sid, c->k.th2);
+    if (!ret)
+        ret = pool_hs_dh(c->k.e_priv, c->rx, c->k.ee);
+    if (!ret)
+        ret = pool_hs_dh(pool.node_privkey, c->rx, c->k.se);
+    if (!ret)
+        ret = pool_hs2_master(c->k.th2, c->k.es, c->k.ss, c->k.ee, c->k.se,
+                              c->k.master);
+    if (!ret)
+        ret = pool_hs2_confirm(c->k.th2, c->k.master, c->k.confirm);
+    if (ret)
+        goto out;
+    /* RT-C02: constant-time comparison of the server's confirm */
+    if (crypto_memneq(c->k.confirm, c->rx + 32, 32)) {
+        pr_warn("POOL: server confirm does not verify\n");
+        ret = -EACCES;
+        goto out;
+    }
+
+    pool_kel_floor(c->st.aid, c->st.sn, 1);
+
+    sess = pool_session_alloc();
+    if (!sess) {
+        ret = -ENOSPC;
+        goto out;
+    }
+    sess_idx = pool_hs_install(sess, sock, sid, &c->k, c->rx,
+                               c->ch.addr_s, c->st.sn);
+    sock = NULL;    /* the session owns it now, even on failure */
+    if (sess_idx < 0) {
+        ret = sess_idx;
+        goto out;
     }
 
     pr_info("POOL: session %d established to %pI6c:%d\n",
@@ -575,222 +1556,14 @@ int pool_session_connect(const uint8_t peer_addr[16], uint8_t addr_family,
 
     /* Initiate MTU discovery */
     pool_mtu_send_probe(sess);
+    ret = sess_idx;
 
-    return sess_idx;
-}
-
-/* ---- Server-side accept (receives INIT, sends CHALLENGE, verifies RESPONSE) ---- */
-
-int pool_session_accept(struct socket *client_sock)
-{
-    struct pool_session *sess;
-    struct pool_init_payload init_pl;
-    struct pool_challenge_payload chal_pl;
-    struct pool_response_payload resp_pl;
-    struct pool_header hdr;
-    uint8_t payload_buf[256];
-    int plen, ret;
-    int sess_idx;
-
-    sess = pool_session_alloc();
-    if (!sess)
-        return -ENOSPC;
-
-    sess_idx = sess - pool.sessions;
-    sess->sock = client_sock;
-
-    ret = pool_crypto_init_session(&sess->crypto);
-    if (ret) {
-        sess->sock = NULL;
-        pool_session_free(sess);
-        return ret;
-    }
-
-    /* Generate ephemeral keypair for this session */
-    pool_crypto_gen_keypair(sess->crypto.local_privkey,
-                            sess->crypto.local_pubkey);
-
-    /* Receive INIT (stateless: we allocate no persistent state until verified) */
-    pool_net_set_sock_rcvtimeo(sess->sock, 10);
-    plen = sizeof(payload_buf);
-    ret = pool_net_recv_packet(sess, &hdr, payload_buf, &plen);
-    if (ret || (hdr.ver_type & 0x0F) != POOL_PKT_INIT) {
-        pr_warn("POOL: expected INIT, got %d\n", hdr.ver_type & 0x0F);
-        sess->sock = NULL;
-        pool_session_free(sess);
-        return -EPROTO;
-    }
-
-    if (plen < sizeof(init_pl)) {
-        sess->sock = NULL;
-        pool_session_free(sess);
-        return -EPROTO;
-    }
-    memcpy(&init_pl, payload_buf, sizeof(init_pl));
-    memcpy(sess->crypto.remote_pubkey, init_pl.client_pubkey, POOL_KEY_SIZE);
-
-    /* Generate session ID (RT-C06: health-tested RNG) */
-    pool_crypto_rng(sess->session_id, POOL_SESSION_ID_SIZE);
-
-    /* Generate puzzle (stateless: derived from client IP + rotating secret) */
-    pool_crypto_rng((uint8_t *)&sess->server_secret,
-                    sizeof(sess->server_secret));
-    pool_crypto_gen_puzzle(chal_pl.puzzle_seed, sess->server_secret,
-                           sess->peer_addr);
-    chal_pl.puzzle_difficulty = cpu_to_be16(POOL_PUZZLE_DIFFICULTY);
-    memcpy(chal_pl.server_pubkey, sess->crypto.local_pubkey, POOL_KEY_SIZE);
-    memcpy(chal_pl.server_addr, &pool.node_addr, POOL_ADDR_SIZE);
-
-    /* Send CHALLENGE */
-    ret = pool_net_send_packet(sess, POOL_PKT_CHALLENGE, 0, 0,
-                               &chal_pl, sizeof(chal_pl));
-    if (ret) {
-        sess->sock = NULL;
-        pool_session_free(sess);
-        return ret;
-    }
-
-    /* Perform ECDH */
-    ret = pool_crypto_ecdh(sess->crypto.local_privkey,
-                           sess->crypto.remote_pubkey,
-                           sess->crypto.shared_secret);
-    if (ret) {
-        sess->sock = NULL;
-        pool_session_free(sess);
-        return ret;
-    }
-
-    /* Derive keys */
-    ret = pool_crypto_derive_keys(&sess->crypto);
-    if (ret) {
-        sess->sock = NULL;
-        pool_session_free(sess);
-        return ret;
-    }
-
-    /* Set keys */
-    if (sess->crypto.aead)
-        crypto_aead_setkey(sess->crypto.aead,
-                           sess->crypto.session_key, POOL_KEY_SIZE);
-    if (sess->crypto.hmac)
-        crypto_shash_setkey(sess->crypto.hmac,
-                            sess->crypto.hmac_key, POOL_KEY_SIZE);
-
-    /* Now mark as established so we can decrypt the RESPONSE */
-    sess->state = pool_state_transition(sess->state, POOL_PKT_ACK);
-    sess->connect_time = ktime_get_ns();
-    sess->telemetry.mtu_current = POOL_DEFAULT_MTU;
-    /* T3: Extend PCR with session establishment (client side) */
-    pool_tpm_extend(sess->session_id, POOL_SESSION_ID_SIZE);
-
-    /* Receive RESPONSE (with timeout for puzzle-solving) */
-    pool_net_set_sock_rcvtimeo(sess->sock, 30);
-    plen = sizeof(payload_buf);
-    ret = pool_net_recv_packet(sess, &hdr, payload_buf, &plen);
-    /* Clear timeout for normal session operation */
-    pool_net_set_sock_rcvtimeo(sess->sock, 0);
-    if (ret || (hdr.ver_type & 0x0F) != POOL_PKT_RESPONSE) {
-        pr_warn("POOL: expected RESPONSE, got %d (ret=%d)\n",
-                hdr.ver_type & 0x0F, ret);
-        sess->sock = NULL;
-        pool_session_free(sess);
-        return -EPROTO;
-    }
-
-    if (plen < sizeof(resp_pl)) {
-        sess->sock = NULL;
-        pool_session_free(sess);
-        return -EPROTO;
-    }
-    memcpy(&resp_pl, payload_buf, sizeof(resp_pl));
-
-    /* Verify puzzle solution */
-    ret = pool_crypto_verify_puzzle(chal_pl.puzzle_seed,
-                                    resp_pl.puzzle_solution,
-                                    POOL_PUZZLE_DIFFICULTY);
-    if (ret) {
-        pr_warn("POOL: puzzle verification failed\n");
-        sess->sock = NULL;
-        pool_session_free(sess);
-        return -EACCES;
-    }
-
-    /* Verify proof = HMAC(shared_secret, session_id) */
-    {
-        uint8_t expected_proof[POOL_HMAC_SIZE];
-        SHASH_DESC_ON_STACK(desc, sess->crypto.hmac);
-        if (sess->crypto.hmac) {
-            crypto_shash_setkey(sess->crypto.hmac,
-                                sess->crypto.shared_secret, POOL_KEY_SIZE);
-            desc->tfm = sess->crypto.hmac;
-            crypto_shash_init(desc);
-            crypto_shash_update(desc, sess->session_id, POOL_SESSION_ID_SIZE);
-            crypto_shash_final(desc, expected_proof);
-            /* Reset key */
-            crypto_shash_setkey(sess->crypto.hmac,
-                                sess->crypto.hmac_key, POOL_KEY_SIZE);
-
-            if (crypto_memneq(expected_proof, resp_pl.proof, POOL_HMAC_SIZE)) {
-                pr_warn("POOL: proof verification failed\n");
-                sess->sock = NULL;
-                pool_session_free(sess);
-                return -EACCES;
-            }
-        }
-    }
-
-    /* Send ACK to complete handshake */
-    ret = pool_net_send_packet(sess, POOL_PKT_ACK, 0, 0, NULL, 0);
-    if (ret) {
-        sess->sock = NULL;
-        pool_session_free(sess);
-        return ret;
-    }
-
-    /* Start receiver thread */
-    sess->rx_thread = kthread_run(pool_rx_thread_fn, sess,
-                                  "pool_rx_%d", sess_idx);
-    if (IS_ERR(sess->rx_thread)) {
-        sess->rx_thread = NULL;
-        sess->sock = NULL;
-        pool_session_free(sess);
-        return -ENOMEM;
-    }
-
-    /* Determine peer address from socket (dual-stack: may be IPv4-mapped) */
-    {
-        struct sockaddr_storage peer_storage;
-        struct sockaddr_in *sin;
-        struct sockaddr_in6 *sin6;
-
-        if (kernel_getpeername(client_sock,
-                               (struct sockaddr *)&peer_storage) == 0) {
-            if (peer_storage.ss_family == AF_INET6) {
-                sin6 = (struct sockaddr_in6 *)&peer_storage;
-                memcpy(sess->peer_addr, &sin6->sin6_addr, 16);
-                sess->peer_port = ntohs(sin6->sin6_port);
-                sess->addr_family = AF_INET6;
-                /* Detect IPv4-mapped and downgrade addr_family */
-                if (pool_addr_is_v4mapped(sess->peer_addr))
-                    sess->addr_family = AF_INET;
-            } else {
-                sin = (struct sockaddr_in *)&peer_storage;
-                pool_ipv4_to_mapped(ntohl(sin->sin_addr.s_addr),
-                                    sess->peer_addr);
-                sess->peer_port = ntohs(sin->sin_port);
-                sess->addr_family = AF_INET;
-            }
-        }
-    }
-
-    pr_info("POOL: session %d accepted from %pI6c:%d\n",
-            sess_idx, sess->peer_addr, sess->peer_port);
-    pool_journal_add(POOL_JOURNAL_CONNECT, 0, 0, "accept", 6);
-
-    /* Initiate MTU discovery */
-    pool_mtu_send_probe(sess);
-
-    return sess_idx;
+out:
+    if (sock)
+        sock_release(sock);
+    memzero_explicit(c, sizeof(*c));
+    kvfree(c);
+    return ret;
 }
 
 /* ---- Close ---- */

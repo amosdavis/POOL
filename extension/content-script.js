@@ -18,7 +18,8 @@
             return;
         const { id, type, payload } = event.data;
         const msg = type === 'pool-connect'
-            ? { type: 'pool-connect', url: payload && payload.url }
+            ? { type: 'pool-connect', url: payload && payload.url,
+                address: payload && payload.address }
             : type === 'pool-status'
                 ? { type: 'pool-status' }
                 : { type: 'pool-fetch', request: payload };

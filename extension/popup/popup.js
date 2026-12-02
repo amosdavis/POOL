@@ -11,6 +11,28 @@ function fmtBytes(n) {
     return n + ' B';
 }
 
+function shortAddr(hex) {
+    return hex ? hex.slice(0, 12) + '…' + hex.slice(-8) : '—';
+}
+
+function showIdentity(r) {
+    const id = r.identity;
+    if (id) {
+        $('peer').textContent = shortAddr(id.addr);
+        $('peer').title = id.addr + '\nAID ' + id.aid;
+        $('peer').className = 'ok';
+        $('sn').textContent = String(id.sn);
+        $('trust').textContent = id.user ? 'matches the address you set'
+            : id.firstUse ? 'pinned now (first use)' : 'matches its pin';
+        return;
+    }
+    $('peer').textContent = r.pin ? 'pinned ' + shortAddr(r.pin.addr) : '—';
+    $('peer').title = r.pin ? r.pin.addr : '';
+    $('peer').className = 'dim';
+    $('sn').textContent = '—';
+    $('trust').textContent = r.pin ? (r.pin.user ? 'set by you' : 'first use') : 'not pinned yet';
+}
+
 function refresh() {
     chrome.runtime.sendMessage({ type: 'pool-status' }, (r) => {
         if (!r) return;
@@ -27,6 +49,7 @@ function refresh() {
             $('bytes').textContent = '—';
             $('rtt').textContent = '—';
         }
+        showIdentity(r);
         if (r.lastError) log('error: ' + r.lastError);
     });
 }
@@ -37,8 +60,14 @@ chrome.storage.local.get(['poolGatewayUrl'], (r) => {
 
 $('save').addEventListener('click', () => {
     const url = $('gateway').value.trim();
-    chrome.runtime.sendMessage({ type: 'pool-gateway-set', url }, () => {
-        log('gateway set: ' + url);
+    const address = $('address').value.trim();
+    chrome.runtime.sendMessage({ type: 'pool-gateway-set', url, address }, (r) => {
+        if (r && r.ok === false) {
+            log('not saved: ' + r.error);
+            return;
+        }
+        log('gateway set: ' + url + (address ? ' (must prove ' + shortAddr(address) + ')' : ''));
+        $('address').value = '';
         setTimeout(refresh, 500);
         setTimeout(refresh, 3000);
     });
@@ -47,6 +76,15 @@ $('save').addEventListener('click', () => {
 $('reset').addEventListener('click', () => {
     chrome.runtime.sendMessage({ type: 'pool-reset' }, () => {
         log('session reset');
+        setTimeout(refresh, 500);
+    });
+});
+
+$('forget').addEventListener('click', () => {
+    const url = $('gateway').value.trim();
+    chrome.runtime.sendMessage({ type: 'pool-pin-forget', url }, (r) => {
+        log(r && r.ok ? 'pin forgotten for ' + url + ': the next connection pins again'
+                      : 'could not forget pin: ' + (r && r.error));
         setTimeout(refresh, 500);
     });
 });

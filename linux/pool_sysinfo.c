@@ -30,6 +30,8 @@ int pool_status_snapshot(struct pool_status_dto *out)
     out->max_sessions = POOL_MAX_SESSIONS;
     out->journal_count = pool.journal_count;
     out->node_pubkey8 = pool.node_pubkey;
+    pool_ident_status(&out->ident_loaded, &out->ident_sn,
+                      out->node_addr, out->aid);
 
     /* Active-session count is read under sessions_lock for consistency. */
     mutex_lock(&pool.sessions_lock);
@@ -111,6 +113,17 @@ static int pool_proc_status_show(struct seq_file *m, void *v)
     for (i = 0; i < 8; i++)
         seq_printf(m, "%02x", st.node_pubkey8[i]);
     seq_printf(m, "...\n");
+    if (st.ident_loaded) {
+        seq_printf(m, "Node address: ");
+        for (i = 0; i < POOL_ADDR_SIZE; i++)
+            seq_printf(m, "%02x", st.node_addr[i]);
+        seq_printf(m, "\nIdentity AID: ");
+        for (i = 0; i < 32; i++)
+            seq_printf(m, "%02x", st.aid[i]);
+        seq_printf(m, "\nIdentity key event: %llu\n", st.ident_sn);
+    } else {
+        seq_printf(m, "Node address: none (no identity loaded)\n");
+    }
     seq_printf(m, "Journal entries: %d\n", st.journal_count);
     return 0;
 }

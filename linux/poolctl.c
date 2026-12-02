@@ -2,8 +2,9 @@
  * poolctl.c - POOL Protocol command-line control tool
  *
  * Usage:
+ *   poolctl identity ...         - Create, show, rotate, load this node's identity
  *   poolctl listen <port>        - Start listening for connections
- *   poolctl connect <ip> <port>  - Connect to a remote POOL node
+ *   poolctl connect <ip> <port> [address] - Connect to a remote POOL node
  *   poolctl sessions             - List active sessions
  *   poolctl send <idx> <data>    - Send data on session
  *   poolctl close <idx>          - Close a session
@@ -13,16 +14,24 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <ctype.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <sys/ioctl.h>
+#include <sys/random.h>
+#include <sys/stat.h>
 
 #include "pool.h"
 #include "../common/pool_integrity.h"
+#include "../common/pool_ident.h"
+#include "../common/pool_ed25519.h"
 
 static int pool_fd = -1;
+
+static int hex_decode(const char *s, uint8_t *out, size_t n);
 
 static int open_pool(void)
 {
@@ -42,10 +51,14 @@ static void cmd_listen(int argc, char **argv)
         return;
     }
     port = (uint16_t)atoi(argv[2]);
-    if (ioctl(pool_fd, POOL_IOC_LISTEN, &port) < 0)
+    if (ioctl(pool_fd, POOL_IOC_LISTEN, &port) < 0) {
         perror("POOL_IOC_LISTEN");
-    else
+        if (errno == ENOKEY)
+            fprintf(stderr, "No identity loaded: run 'poolctl identity load' "
+                            "(or 'poolctl identity new' first)\n");
+    } else {
         printf("Listening on port %d\n", port);
+    }
 }
 
 static void cmd_connect(int argc, char **argv)
@@ -55,7 +68,7 @@ static void cmd_connect(int argc, char **argv)
     int ret;
 
     if (argc < 4) {
-        fprintf(stderr, "Usage: poolctl connect <ip|host> <port>\n");
+        fprintf(stderr, "Usage: poolctl connect <ip|host> <port> [pool-address]\n");
         return;
     }
 
@@ -79,12 +92,23 @@ static void cmd_connect(int argc, char **argv)
     }
     req.peer_port = (uint16_t)atoi(argv[3]);
     freeaddrinfo(res);
+    /* Optional: the POOL address the peer must prove (64 hex digits) */
+    if (argc > 4 && hex_decode(argv[4], req.expect_addr, POOL_ADDR_SIZE) < 0) {
+        fprintf(stderr, "pool-address must be 64 hex digits\n");
+        return;
+    }
 
     ret = ioctl(pool_fd, POOL_IOC_CONNECT, &req);
-    if (ret < 0)
+    if (ret < 0) {
         perror("POOL_IOC_CONNECT");
-    else
+        if (errno == ENOKEY)
+            fprintf(stderr, "No identity loaded: run 'poolctl identity load'\n");
+        else if (errno == EACCES)
+            fprintf(stderr, "The peer did not prove its identity%s\n",
+                    argc > 4 ? " (or is not that address)" : "");
+    } else {
         printf("Connected, session index: %d\n", ret);
+    }
 }
 
 static void cmd_sessions(void)
@@ -169,14 +193,600 @@ static void cmd_stop(void)
         printf("Listener stopped\n");
 }
 
+/* ---- v2 node identity: poolctl identity ... ----
+ *
+ * A node's identity is a key event log (common/pool_ident.h). Its POOL
+ * address is derived from the log's first event and never changes. This
+ * node keeps the current Ed25519 signing key; the next key (committed to
+ * by digest in the log) belongs offline with the owner, who rotates to it
+ * if the current key is lost or stolen. The address stays the same.
+ *
+ * Identity file (mode 0600, directory 0700):
+ *   "POOLID02" | kel_len (u32 BE) | 4 zero bytes | current seed (32) | KEL
+ * Key file (poolctl identity keygen; keep it offline):
+ *   "POOLKEY2" | Ed25519 seed (32)
+ */
+
+#define POOL_IDENT_FILE_DEFAULT "/var/lib/pool/identity"
+#define POOL_IDENT_MAGIC        "POOLID02"
+#define POOL_KEY_MAGIC          "POOLKEY2"
+#define POOL_IDENT_HDR          (8 + 4 + 4 + 32)
+
+/* Platform hook for common/pool_ident.c: SHA-256 from pool_integrity.h */
+int pool_ident_sha256(const struct pool_iov *v, int n, uint8_t out[32])
+{
+    struct pool_sha256_ctx c;
+    int i;
+
+    pool_sha256_init(&c);
+    for (i = 0; i < n; i++)
+        pool_sha256_update(&c, (const uint8_t *)v[i].base, v[i].len);
+    pool_sha256_final(&c, out);
+    return 0;
+}
+
+static const char *ident_path(void)
+{
+    const char *p = getenv("POOL_IDENTITY_FILE");
+
+    return (p && *p) ? p : POOL_IDENT_FILE_DEFAULT;
+}
+
+static int rand_bytes(uint8_t *p, size_t n)
+{
+    while (n > 0) {
+        ssize_t r = getrandom(p, n, 0);
+
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            perror("getrandom");
+            return -1;
+        }
+        p += r;
+        n -= (size_t)r;
+    }
+    return 0;
+}
+
+static void hex_print(const uint8_t *p, size_t n)
+{
+    size_t i;
+
+    for (i = 0; i < n; i++)
+        printf("%02x", p[i]);
+}
+
+static int hex_decode(const char *s, uint8_t *out, size_t n)
+{
+    size_t i;
+
+    if (strlen(s) != 2 * n)
+        return -1;
+    for (i = 0; i < n; i++) {
+        unsigned int b;
+
+        if (!isxdigit((unsigned char)s[2 * i]) ||
+            !isxdigit((unsigned char)s[2 * i + 1]) ||
+            sscanf(s + 2 * i, "%2x", &b) != 1)
+            return -1;
+        out[i] = (uint8_t)b;
+    }
+    return 0;
+}
+
+static void wipe(void *p, size_t n)
+{
+    volatile uint8_t *v = p;
+
+    while (n--)
+        *v++ = 0;
+}
+
+static int read_all(const char *path, uint8_t *buf, size_t cap, size_t *len)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    size_t got = 0;
+
+    if (fd < 0)
+        return -1;
+    for (;;) {
+        ssize_t r = read(fd, buf + got, cap - got);
+
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            close(fd);
+            return -1;
+        }
+        if (r == 0)
+            break;
+        got += (size_t)r;
+        if (got == cap) {
+            uint8_t extra;
+
+            if (read(fd, &extra, 1) > 0) {   /* longer than any valid file */
+                close(fd);
+                errno = EFBIG;
+                return -1;
+            }
+            break;
+        }
+    }
+    close(fd);
+    *len = got;
+    return 0;
+}
+
+/* Write a secret file: mode 0600, fsync, then rename into place unless
+ * exclusive (refuse to replace an existing file). */
+static int write_secret(const char *path, const uint8_t *p, size_t n,
+                        int exclusive)
+{
+    char tmp[4096];
+    const char *target = path;
+    int fd, flags = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC;
+
+    if (!exclusive) {
+        if (snprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp)) {
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        unlink(tmp);
+        target = tmp;
+    }
+    fd = open(target, flags, 0600);
+    if (fd < 0)
+        return -1;
+    while (n > 0) {
+        ssize_t w = write(fd, p, n);
+
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            close(fd);
+            unlink(target);
+            return -1;
+        }
+        p += w;
+        n -= (size_t)w;
+    }
+    if (fsync(fd) < 0 || close(fd) < 0) {
+        unlink(target);
+        return -1;
+    }
+    if (!exclusive && rename(tmp, path) < 0) {
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
+static int ensure_private_dir(const char *file_path)
+{
+    char dir[4096];
+    char *slash;
+
+    if (snprintf(dir, sizeof(dir), "%s", file_path) >= (int)sizeof(dir))
+        return -1;
+    slash = strrchr(dir, '/');
+    if (!slash || slash == dir)
+        return 0;
+    *slash = '\0';
+    if (mkdir(dir, 0700) < 0 && errno != EEXIST)
+        return -1;
+    return 0;
+}
+
+static int key_write(const char *path, const uint8_t seed[32])
+{
+    uint8_t buf[8 + 32];
+    int ret;
+
+    memcpy(buf, POOL_KEY_MAGIC, 8);
+    memcpy(buf + 8, seed, 32);
+    ret = write_secret(path, buf, sizeof(buf), 1);
+    wipe(buf, sizeof(buf));
+    return ret;
+}
+
+static int key_read(const char *path, uint8_t seed[32])
+{
+    uint8_t buf[8 + 32 + 1];
+    size_t len = 0;
+
+    if (read_all(path, buf, sizeof(buf), &len) < 0)
+        return -1;
+    if (len != 40 || memcmp(buf, POOL_KEY_MAGIC, 8) != 0) {
+        wipe(buf, sizeof(buf));
+        errno = EINVAL;
+        return -1;
+    }
+    memcpy(seed, buf + 8, 32);
+    wipe(buf, sizeof(buf));
+    return 0;
+}
+
+struct ident_file {
+    uint8_t seed[32];               /* current signing key (Ed25519 seed) */
+    uint8_t kel[POOL_KEL_MAX_LEN];
+    uint32_t kel_len;
+    struct pool_kel_state st;       /* what the KEL proves */
+};
+
+static int ident_read(const char *path, struct ident_file *id)
+{
+    static uint8_t buf[POOL_IDENT_HDR + POOL_KEL_MAX_LEN + 1];
+    uint8_t pk[32], sk[64];
+    size_t len = 0;
+    int ret = -1;
+
+    if (read_all(path, buf, sizeof(buf), &len) < 0) {
+        fprintf(stderr, "Cannot read identity %s: %s\n", path, strerror(errno));
+        return -1;
+    }
+    if (len < POOL_IDENT_HDR || memcmp(buf, POOL_IDENT_MAGIC, 8) != 0) {
+        fprintf(stderr, "%s is not a POOL identity file\n", path);
+        goto out;
+    }
+    id->kel_len = pool_get_be32(buf + 8);
+    if (id->kel_len == 0 || id->kel_len > POOL_KEL_MAX_LEN ||
+        len != POOL_IDENT_HDR + (size_t)id->kel_len) {
+        fprintf(stderr, "%s: bad key event log length\n", path);
+        goto out;
+    }
+    memcpy(id->seed, buf + 16, 32);
+    memcpy(id->kel, buf + POOL_IDENT_HDR, id->kel_len);
+    if (pool_kel_verify(id->kel, id->kel_len, &id->st) != 0) {
+        fprintf(stderr, "%s: key event log does not verify\n", path);
+        goto out;
+    }
+    /* The stored key must be the one the log says is current */
+    pool_ed25519_keypair(id->seed, pk, sk);
+    if (memcmp(pk, id->st.key, 32) != 0) {
+        fprintf(stderr, "%s: stored key is not the log's current key\n", path);
+        goto out;
+    }
+    ret = 0;
+out:
+    wipe(sk, sizeof(sk));
+    wipe(buf, sizeof(buf));
+    return ret;
+}
+
+static int ident_write(const char *path, const struct ident_file *id)
+{
+    static uint8_t buf[POOL_IDENT_HDR + POOL_KEL_MAX_LEN];
+    size_t n = POOL_IDENT_HDR + id->kel_len;
+    int ret;
+
+    if (ensure_private_dir(path) < 0) {
+        perror("identity directory");
+        return -1;
+    }
+    memset(buf, 0, POOL_IDENT_HDR);
+    memcpy(buf, POOL_IDENT_MAGIC, 8);
+    pool_put_be32(buf + 8, id->kel_len);
+    memcpy(buf + 16, id->seed, 32);
+    memcpy(buf + POOL_IDENT_HDR, id->kel, id->kel_len);
+    ret = write_secret(path, buf, n, 0);
+    if (ret < 0)
+        fprintf(stderr, "Cannot write %s: %s\n", path, strerror(errno));
+    wipe(buf, sizeof(buf));
+    return ret;
+}
+
+static void ident_print(const struct ident_file *id)
+{
+    printf("POOL address: ");
+    hex_print(id->st.addr, POOL_ADDR_SIZE);
+    printf("\nIdentifier (AID): ");
+    hex_print(id->st.aid, 32);
+    printf("\nKey event: %llu\nCurrent key: ", (unsigned long long)id->st.sn);
+    hex_print(id->st.key, 32);
+    printf("\nNext key commitment: ");
+    hex_print(id->st.next, 32);
+    printf("\nsec %u, org 0x%016llx, segment 0x%016llx\n", id->st.sec,
+           (unsigned long long)id->st.org,
+           (unsigned long long)id->st.segment);
+}
+
+/* The next key's public half: 64 hex chars, or a POOLKEY2 file */
+static int next_pub_from_arg(const char *arg, uint8_t pk[32])
+{
+    uint8_t seed[32], sk[64];
+
+    if (hex_decode(arg, pk, 32) == 0)
+        return 0;
+    if (key_read(arg, seed) < 0) {
+        fprintf(stderr, "--next-pub: %s is neither 64 hex digits nor a key file\n",
+                arg);
+        return -1;
+    }
+    pool_ed25519_keypair(seed, pk, sk);
+    wipe(seed, sizeof(seed));
+    wipe(sk, sizeof(sk));
+    return 0;
+}
+
+/* --next-pub X or --next-out FILE (generate here, write FILE) */
+static int next_key_for(const char *next_pub, const char *next_out,
+                        uint8_t pk[32])
+{
+    uint8_t seed[32], sk[64];
+
+    if ((next_pub != NULL) == (next_out != NULL)) {
+        fprintf(stderr, "Give exactly one of --next-pub <hex|keyfile> or "
+                        "--next-out <file>\n");
+        return -1;
+    }
+    if (next_pub)
+        return next_pub_from_arg(next_pub, pk);
+    if (rand_bytes(seed, sizeof(seed)) < 0)
+        return -1;
+    pool_ed25519_keypair(seed, pk, sk);
+    if (key_write(next_out, seed) < 0) {
+        fprintf(stderr, "Cannot write next key %s: %s\n", next_out,
+                strerror(errno));
+        wipe(seed, sizeof(seed));
+        wipe(sk, sizeof(sk));
+        return -1;
+    }
+    wipe(seed, sizeof(seed));
+    wipe(sk, sizeof(sk));
+    printf("Next key written to %s. Move it offline: it is the only way to\n"
+           "recover this address if the current key is lost or stolen.\n",
+           next_out);
+    return 0;
+}
+
+static const char *opt_value(int argc, char **argv, const char *name)
+{
+    int i;
+
+    for (i = 3; i < argc - 1; i++)
+        if (strcmp(argv[i], name) == 0)
+            return argv[i + 1];
+    return NULL;
+}
+
+/* HSKEY -> sign with the current key -> SET_IDENTITY */
+static int ident_load_into_module(const struct ident_file *id)
+{
+    struct pool_hskey_req hk;
+    struct pool_identity_req req;
+    uint8_t pk[32], sk[64];
+    int ret;
+
+    if (pool_fd < 0 && open_pool() < 0)
+        return -1;
+    memset(&hk, 0, sizeof(hk));
+    if (ioctl(pool_fd, POOL_IOC_HSKEY, &hk) < 0) {
+        perror("POOL_IOC_HSKEY");
+        return -1;
+    }
+    memset(&req, 0, sizeof(req));
+    pool_ed25519_keypair(id->seed, pk, sk);
+    ret = pool_hscert_sign(sk, id->st.aid, id->st.sn, hk.pubkey, req.cert_sig);
+    wipe(sk, sizeof(sk));
+    if (ret != 0) {
+        fprintf(stderr, "Signing the handshake key failed\n");
+        return -1;
+    }
+    req.kel_len = id->kel_len;
+    req.kel_ptr = (uint64_t)(uintptr_t)id->kel;
+    if (ioctl(pool_fd, POOL_IOC_SET_IDENTITY, &req) < 0) {
+        perror("POOL_IOC_SET_IDENTITY");
+        return -1;
+    }
+    return 0;
+}
+
+static int cmd_identity(int argc, char **argv)
+{
+    static struct ident_file id;
+    const char *path = ident_path();
+    const char *sub = argc > 2 ? argv[2] : "";
+    uint8_t sk[64], pk[32], next_pk[32];
+    int ret = 1;
+
+    if (strcmp(sub, "keygen") == 0) {
+        uint8_t seed[32];
+
+        if (argc < 4) {
+            fprintf(stderr, "Usage: poolctl identity keygen <file>\n");
+            return 1;
+        }
+        if (rand_bytes(seed, sizeof(seed)) < 0)
+            return 1;
+        pool_ed25519_keypair(seed, pk, sk);
+        if (key_write(argv[3], seed) < 0) {
+            fprintf(stderr, "Cannot write %s: %s\n", argv[3], strerror(errno));
+        } else {
+            printf("Key written to %s (keep it offline)\nPublic key: ", argv[3]);
+            hex_print(pk, 32);
+            printf("\n");
+            ret = 0;
+        }
+        wipe(seed, sizeof(seed));
+        wipe(sk, sizeof(sk));
+        return ret;
+    }
+
+    if (strcmp(sub, "new") == 0) {
+        const char *s_sec = opt_value(argc, argv, "--sec");
+        const char *s_org = opt_value(argc, argv, "--org");
+        const char *s_seg = opt_value(argc, argv, "--segment");
+        unsigned long sec = s_sec ? strtoul(s_sec, NULL, 0) : 1;
+        uint64_t org = s_org ? strtoull(s_org, NULL, 0) : 0;
+        uint64_t seg = s_seg ? strtoull(s_seg, NULL, 0) : 0;
+        uint8_t ev[POOL_KEL_EVENT_LEN], modifier[16], aid[32];
+        unsigned long long tries = 0;
+
+        if (access(path, F_OK) == 0) {
+            fprintf(stderr, "%s already exists; this node has an identity.\n"
+                            "Remove it yourself first if you mean to replace it.\n",
+                    path);
+            return 1;
+        }
+        if (sec > POOL_ADDR_SEC_MAX) {
+            fprintf(stderr, "--sec must be 0..%d\n", POOL_ADDR_SEC_MAX);
+            return 1;
+        }
+        if (sec >= 2)
+            fprintf(stderr, "sec %lu needs about 2^%lu hashes; this may take a long time\n",
+                    sec, 16 * sec);
+        if (next_key_for(opt_value(argc, argv, "--next-pub"),
+                         opt_value(argc, argv, "--next-out"), next_pk) < 0)
+            return 1;
+        if (rand_bytes(id.seed, sizeof(id.seed)) < 0 ||
+            rand_bytes(modifier, sizeof(modifier)) < 0)
+            goto new_out;
+        pool_ed25519_keypair(id.seed, pk, sk);
+
+        /* Grind the modifier until the AID meets sec; sign once at the end */
+        if (pool_kel_make_icp(ev, sk, next_pk, (uint8_t)sec, org, seg,
+                              modifier) != 0)
+            goto new_out;
+        for (;;) {
+            memcpy(ev + 124, modifier, 16);
+            pool_kel_event_digest(ev, aid);
+            if (pool_ident_sec_ok(aid, (uint8_t)sec))
+                break;
+            tries++;
+            {
+                int b;
+                for (b = 0; b < 16 && ++modifier[b] == 0; b++)
+                    ;
+            }
+        }
+        if (pool_kel_make_icp(ev, sk, next_pk, (uint8_t)sec, org, seg,
+                              modifier) != 0)
+            goto new_out;
+        memcpy(id.kel, ev, POOL_KEL_EVENT_LEN);
+        id.kel_len = POOL_KEL_EVENT_LEN;
+        if (pool_kel_verify(id.kel, id.kel_len, &id.st) != 0) {
+            fprintf(stderr, "Internal error: new key event log does not verify\n");
+            goto new_out;
+        }
+        if (ident_write(path, &id) < 0)
+            goto new_out;
+        printf("New identity written to %s (%llu tries)\n", path, tries);
+        ident_print(&id);
+        ret = 0;
+new_out:
+        wipe(sk, sizeof(sk));
+        wipe(&id, sizeof(id));
+        return ret;
+    }
+
+    if (strcmp(sub, "show") == 0) {
+        if (ident_read(path, &id) == 0) {
+            ident_print(&id);
+            ret = 0;
+        }
+        wipe(&id, sizeof(id));
+        return ret;
+    }
+
+    if (strcmp(sub, "rotate") == 0) {
+        const char *next_key = opt_value(argc, argv, "--next-key");
+        uint8_t new_seed[32], ev[POOL_KEL_EVENT_LEN];
+
+        if (!next_key) {
+            fprintf(stderr, "Usage: poolctl identity rotate --next-key <file> "
+                            "(--next-pub <hex|keyfile> | --next-out <file>)\n");
+            return 1;
+        }
+        if (ident_read(path, &id) < 0)
+            return 1;
+        if (id.kel_len + POOL_KEL_EVENT_LEN > POOL_KEL_MAX_LEN) {
+            fprintf(stderr, "The key event log is full (%d events)\n",
+                    POOL_KEL_MAX_EVENTS);
+            goto rot_out;
+        }
+        if (key_read(next_key, new_seed) < 0) {
+            fprintf(stderr, "Cannot read %s as a key file\n", next_key);
+            goto rot_out;
+        }
+        pool_ed25519_keypair(new_seed, pk, sk);
+        {
+            uint8_t commit[32];
+
+            pool_ident_next_digest(pk, commit);
+            if (memcmp(commit, id.st.next, 32) != 0) {
+                fprintf(stderr, "%s is not the key this identity committed to\n",
+                        next_key);
+                goto rot_out;
+            }
+        }
+        if (next_key_for(opt_value(argc, argv, "--next-pub"),
+                         opt_value(argc, argv, "--next-out"), next_pk) < 0)
+            goto rot_out;
+        if (pool_kel_make_rot(ev, &id.st, sk, next_pk) != 0) {
+            fprintf(stderr, "Building the rotation event failed\n");
+            goto rot_out;
+        }
+        memcpy(id.kel + id.kel_len, ev, POOL_KEL_EVENT_LEN);
+        id.kel_len += POOL_KEL_EVENT_LEN;
+        memcpy(id.seed, new_seed, 32);
+        if (pool_kel_verify(id.kel, id.kel_len, &id.st) != 0) {
+            fprintf(stderr, "Internal error: rotated key event log does not verify\n");
+            goto rot_out;
+        }
+        if (ident_write(path, &id) < 0)
+            goto rot_out;
+        printf("Rotated to key event %llu; the address is unchanged.\n",
+               (unsigned long long)id.st.sn);
+        ident_print(&id);
+        if (access("/dev/pool", F_OK) == 0) {
+            if (ident_load_into_module(&id) == 0)
+                printf("Loaded into the running module.\n");
+            else
+                fprintf(stderr, "Run 'poolctl identity load' once the module is up.\n");
+        }
+        ret = 0;
+rot_out:
+        wipe(new_seed, sizeof(new_seed));
+        wipe(sk, sizeof(sk));
+        wipe(&id, sizeof(id));
+        return ret;
+    }
+
+    if (strcmp(sub, "load") == 0) {
+        if (ident_read(path, &id) == 0 && ident_load_into_module(&id) == 0) {
+            printf("Identity loaded: key event %llu, address ",
+                   (unsigned long long)id.st.sn);
+            hex_print(id.st.addr, POOL_ADDR_SIZE);
+            printf("\n");
+            ret = 0;
+        }
+        wipe(&id, sizeof(id));
+        return ret;
+    }
+
+    fprintf(stderr,
+        "Usage: poolctl identity <command>\n"
+        "  keygen <file>                        New key file (for the offline next key)\n"
+        "  new [--sec N] [--org X] [--segment Y] (--next-pub <hex|keyfile> | --next-out <file>)\n"
+        "                                       Create this node's identity\n"
+        "  show                                 Print address, AID and keys\n"
+        "  rotate --next-key <file> (--next-pub <hex|keyfile> | --next-out <file>)\n"
+        "                                       Rotate to the committed next key\n"
+        "  load                                 Load the identity into the module\n"
+        "Identity file: %s (override with POOL_IDENTITY_FILE)\n", path);
+    return 1;
+}
+
 static void usage(void)
 {
     fprintf(stderr,
         "Usage: poolctl <command> [args]\n"
         "\n"
         "Commands:\n"
+        "  identity <command>         Node identity (run 'poolctl identity')\n"
         "  listen <port>              Start listening\n"
-        "  connect <ip> <port>        Connect to peer\n"
+        "  connect <ip> <port> [addr] Connect to peer [that must prove addr]\n"
         "  sessions                   List sessions\n"
         "  send <idx> <data>          Send data\n"
         "  close <idx>                Close session\n"
@@ -192,6 +802,15 @@ int main(int argc, char **argv)
     if (argc < 2) {
         usage();
         return 1;
+    }
+
+    /* Identity commands work on files; only 'load' needs the module */
+    if (strcmp(argv[1], "identity") == 0) {
+        int rc = cmd_identity(argc, argv);
+
+        if (pool_fd >= 0)
+            close(pool_fd);
+        return rc;
     }
 
     if (open_pool() < 0)

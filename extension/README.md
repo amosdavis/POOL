@@ -2,22 +2,43 @@
 
 Routes HTTP `fetch()` traffic over the **POOL** (Protected Orchestrated Overlay Link) secure transport without requiring the `pool.ko` Linux kernel module on the client device.
 
+Version 2.0.0 speaks POOL protocol version 2 only: every gateway must prove its POOL address before a session exists. It cannot connect to version 1 gateways.
+
 ## Architecture
 
 1. **`page-bridge.js` (`world: "MAIN"`)** injects `window.pool` (`version`, `enabled()`, `gateway()`, `enable()`, `disable()`, `fetch()`, `status()`) and marks `document.documentElement.dataset.poolExtension`. On pages declaring `<meta name="x-pool-gateway" content="ws://...">`, it automatically enables POOL for same-origin `fetch()` calls and fires `pool-extension-ready`.
 2. **`content-script.js` (`world: "ISOLATED"`)** relays page messages to the MV3 service worker and syncs popup per-site toggles.
-3. **`service-worker.js`** maintains `PoolHttpSession` connections (`src/proxy.js` → `src/pool-client.js` → `src/gateway.js`) over binary WebSockets to a POOL gateway (`pool_bridge pool2tcp`-compatible endpoint), setting `x-pool-transport: 1` on proxied HTTP requests.
+3. **`service-worker.js`** maintains `PoolHttpSession` connections (`src/proxy.js` → `src/pool-client.js` → `src/gateway.js`) over binary WebSockets to a POOL gateway (`pool_bridge pool2tcp`-compatible endpoint), setting `x-pool-transport: 1` on proxied HTTP requests. It keeps the gateway pins described below.
 
 ## Fixed Crypto Suite
 
-Matches the POOL v1 kernel protocol (`linux/pool_crypto.c`, `linux/pool_session.c`):
+Matches the POOL protocol version 2 kernel code (`common/pool_hs2.c`, `common/pool_ident.c`, `linux/pool_crypto.c`, `linux/pool_session.c`), checked byte for byte against `tests/vectors/hs2-vectors.json`:
 
-- **Key exchange:** X25519 ECDH (`crypto.subtle`)
-- **Key derivation:** HKDF-SHA256 (`pool-session-key`, `pool-hmac-key`, `pool-seq-key`)
-- **AEAD:** ChaCha20-Poly1305 (RFC 8439) with `hmac_key[0..3] || seq_be64` nonces
-- **Authentication & proof-of-work:** HMAC-SHA256 over 80-byte headers + payload, plus SHA-256 challenge puzzle
+- **Key exchange:** X25519 ECDH (`crypto.subtle`), four results per handshake
+- **Key derivation:** HKDF-SHA256 (handshake labels `pool-v2-*`; session labels `pool-session-key`, `pool-hmac-key`, `pool-seq-key`)
+- **AEAD:** ChaCha20-Poly1305 (RFC 8439) with `hmac_key[0..3] || seq_be64` nonces; the puzzle seed is sealed with the transcript hash as associated data
+- **Authentication & proof-of-work:** HMAC-SHA256 over 80-byte headers + payload on every established packet, plus the SHA-256 puzzle (16-24 bits)
+- **Gateway identity:** Ed25519 signature verification only (`crypto.subtle`)
 
-If any primitive fails or a gateway is unreachable, the extension fails hard without falling back to plaintext TCP.
+The browser needs WebCrypto X25519 and Ed25519. If any primitive is missing or fails its self-test, or a gateway is unreachable, the extension fails hard without falling back to plaintext TCP.
+
+## Gateway identity
+
+A POOL gateway's address is derived from its key event log (KERI-style pre-rotation in POOL's own binary format; see `spec/PROTOCOL.md` section 5.1). Before solving any puzzle the extension checks that:
+
+1. the gateway's key event log verifies and derives the address the gateway claims;
+2. that address is the one expected for this gateway (see below);
+3. the log's current key signed the gateway's handshake key;
+4. the puzzle seed opens with that handshake key.
+
+Which address is expected for a gateway URL:
+
+- **Set by you:** enter the gateway's 64-hex-digit POOL address in the popup (`poolctl identity show` prints it on the gateway). The checksum catches typos.
+- **Otherwise, trust on first use:** the first address a gateway URL proves is pinned, and later connections must prove the same one.
+- **Pages can narrow it:** `<meta name="x-pool-address" content="...">` names the address the page's gateway must prove. It never replaces a pin.
+- **No rollback:** for each identity the extension remembers the highest key event it has seen and refuses older ones, so a key the owner rotated away from cannot be used again.
+
+A gateway that rotated its signing key keeps its address, so nothing changes for you. If a gateway really gets a new identity (a new address), click **Forget pin** in the popup after checking the new address with its operator.
 
 ## Download Published Extension
 
@@ -60,7 +81,7 @@ Without the policy, the only way to clear the warning is a listing on Microsoft 
 
 ## Verification
 
-Run the Node extension harness (all 12 scenarios):
+Run the Node extension harness (all 23 scenarios; it includes a mock gateway written independently with `node:crypto`):
 
 ```sh
 node tests/extension-test-harness.mjs all

@@ -44,10 +44,15 @@
 <div class="row"><span>Sent / Recv</span><span id="bytes" class="dim">—</span></div>
 <div class="row"><span>RTT</span><span id="rtt" class="dim">—</span></div>
 <div class="row"><span>Errors</span><span id="errors" class="dim">—</span></div>
+<div class="row"><span>Gateway address</span><span id="peer" class="dim">—</span></div>
+<div class="row"><span>Key event</span><span id="sn" class="dim">—</span></div>
+<div class="row"><span>Trust</span><span id="trust" class="dim">—</span></div>
 
 <input type="text" id="gateway" placeholder="ws://127.0.0.1:9254">
+<input type="text" id="address" placeholder="Gateway POOL address (64 hex, optional)">
 <button id="save">Save &amp; Reconnect</button>
 <button id="reset" class="secondary">Reset</button>
+<button id="forget" class="secondary">Forget pin</button>
 
 <div id="log"></div>
 

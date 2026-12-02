@@ -2,7 +2,9 @@
  * pool_net.c - POOL Protocol network transport layer
  *
  * Dual transport: TCP overlay (default) and raw IP protocol 253.
- * Transport mode is configurable: TCP, RAW, or AUTO (try raw, fall back to TCP).
+ * Transport mode is configurable: TCP, RAW, or AUTO. The version 2
+ * handshake runs over TCP only, so sessions are TCP sessions; the raw
+ * listener drops handshake packets (pool_net_raw.c).
  * Handles listener, raw send/recv, and POOL packet framing.
  */
 
@@ -223,32 +225,32 @@ int pool_net_recv_packet(struct pool_session *sess,
             return ret;
     }
 
-    /* Verify HMAC if session is established and packet is DATA/HEARTBEAT */
+    /* Verify HMAC on every packet of an established session. The v2
+     * handshake (INIT/CHALLENGE/RESPONSE/ACK) finishes before a session
+     * exists (pool_net_send_plain/recv_plain), so no packet type here is
+     * exempt. */
     if (sess->state == POOL_STATE_ESTABLISHED) {
         uint8_t pkt_type = hdr->ver_type & 0x0F;
-        /* Skip HMAC on handshake completion packets (RESPONSE/ACK)
-         * since both sides just derived keys and seq numbers differ */
-        if (pkt_type != POOL_PKT_RESPONSE && pkt_type != POOL_PKT_ACK) {
-            memcpy(saved_hmac, hdr->hmac, POOL_HMAC_SIZE);
-            memset(hdr->hmac, 0, POOL_HMAC_SIZE);
-            hmac_buf_len = sizeof(*hdr) + plen;
-            hmac_buf = kmalloc(hmac_buf_len, GFP_KERNEL);
-            if (!hmac_buf)
-                return -ENOMEM;
-            memcpy(hmac_buf, hdr, sizeof(*hdr));
-            if (plen > 0)
-                memcpy((char *)hmac_buf + sizeof(*hdr), payload, plen);
-            mutex_lock(&sess->crypto_lock);
-            ret = pool_crypto_hmac_verify(&sess->crypto, hmac_buf,
-                                           hmac_buf_len, saved_hmac);
-            mutex_unlock(&sess->crypto_lock);
-            kfree(hmac_buf);
-            if (ret) {
-                pr_warn("POOL: HMAC verification failed (type=%d)\n", pkt_type);
-                return -EBADMSG;
-            }
-            memcpy(hdr->hmac, saved_hmac, POOL_HMAC_SIZE);
+
+        memcpy(saved_hmac, hdr->hmac, POOL_HMAC_SIZE);
+        memset(hdr->hmac, 0, POOL_HMAC_SIZE);
+        hmac_buf_len = sizeof(*hdr) + plen;
+        hmac_buf = kmalloc(hmac_buf_len, GFP_KERNEL);
+        if (!hmac_buf)
+            return -ENOMEM;
+        memcpy(hmac_buf, hdr, sizeof(*hdr));
+        if (plen > 0)
+            memcpy((char *)hmac_buf + sizeof(*hdr), payload, plen);
+        mutex_lock(&sess->crypto_lock);
+        ret = pool_crypto_hmac_verify(&sess->crypto, hmac_buf,
+                                       hmac_buf_len, saved_hmac);
+        mutex_unlock(&sess->crypto_lock);
+        kfree(hmac_buf);
+        if (ret) {
+            pr_warn("POOL: HMAC verification failed (type=%d)\n", pkt_type);
+            return -EBADMSG;
         }
+        memcpy(hdr->hmac, saved_hmac, POOL_HMAC_SIZE);
     }
 
     /* Decrypt if encrypted */
@@ -329,10 +331,11 @@ static int pool_listen_thread_fn(void *data)
             continue;
         }
 
-        pr_info("POOL: accepted incoming connection\n");
-        ret = pool_session_accept(new_sock);
+        pr_debug("POOL: accepted incoming connection\n");
+        /* The handshake runs on the workqueue (pool_session_accept) */
+        ret = pool_session_accept_async(new_sock);
         if (ret < 0) {
-            pr_warn("POOL: failed to accept session: %d\n", ret);
+            pr_warn_ratelimited("POOL: failed to accept session: %d\n", ret);
             sock_release(new_sock);
         }
     }
@@ -431,6 +434,8 @@ void pool_net_stop_listen(void)
         kthread_stop(pool.listen_thread);
         pool.listen_thread = NULL;
     }
+    /* No new handshakes now; unblock the ones still on the workqueue */
+    pool_session_hs_abort_all();
     if (pool.listen_sock) {
         kernel_sock_shutdown(pool.listen_sock, SHUT_RDWR);
         sock_release(pool.listen_sock);
@@ -439,42 +444,32 @@ void pool_net_stop_listen(void)
     pool.listening = 0;
 }
 
-/* Connect to a peer — uses raw IP 253 or TCP depending on transport mode */
-int pool_net_connect(struct pool_session *sess, const uint8_t addr[16],
-                     uint8_t addr_family, uint16_t port)
+/*
+ * Open a TCP connection to a peer. The v2 handshake runs over TCP only:
+ * the raw IP 253 transport does not carry it (see pool_session_connect).
+ */
+int pool_net_tcp_connect(const uint8_t addr[16], uint8_t addr_family,
+                         uint16_t port, struct socket **out)
 {
     struct sockaddr_storage saddr;
+    struct socket *sock;
     int ret, family;
     int slen;
 
-    /* Try raw transport first if mode allows (IPv4 only for raw) */
-    if (addr_family == AF_INET &&
-        (pool.transport_mode == POOL_TRANSPORT_RAW ||
-         pool.transport_mode == POOL_TRANSPORT_AUTO)) {
-        uint32_t ip4 = pool_mapped_to_ipv4(addr);
-        ret = pool_net_raw_connect(sess, ip4);
-        if (ret == 0)
-            return 0;
-        if (pool.transport_mode == POOL_TRANSPORT_RAW)
-            return ret;
-        pr_info("POOL: raw connect failed (%d), falling back to TCP\n", ret);
-    }
-
-    /* TCP transport */
-    sess->transport = POOL_TRANSPORT_TCP;
+    *out = NULL;
 
     /* Determine socket family */
     family = (addr_family == AF_INET6 && !pool_addr_is_v4mapped(addr))
              ? AF_INET6 : AF_INET;
 
     ret = sock_create_kern(&init_net, family, SOCK_STREAM,
-                           IPPROTO_TCP, &sess->sock);
+                           IPPROTO_TCP, &sock);
     if (ret) {
         pr_err("POOL: failed to create socket: %d\n", ret);
         return ret;
     }
 
-    pool_net_set_keepalive(sess->sock);
+    pool_net_set_keepalive(sock);
 
     memset(&saddr, 0, sizeof(saddr));
     if (family == AF_INET6) {
@@ -498,21 +493,116 @@ int pool_net_connect(struct pool_session *sess, const uint8_t addr[16],
         tv.tv_sec = 10;
         tv.tv_usec = 0;
         optval = KERNEL_SOCKPTR(&tv);
-        sock_setsockopt(sess->sock, SOL_SOCKET,
+        sock_setsockopt(sock, SOL_SOCKET,
                         SO_SNDTIMEO_NEW, optval, sizeof(tv));
     }
 
-    ret = kernel_connect(sess->sock, pool_sockaddr(&saddr), slen, 0);
+    ret = kernel_connect(sock, pool_sockaddr(&saddr), slen, 0);
     if (ret) {
         pr_err("POOL: connect to %pI6c:%d failed: %d\n", addr, port, ret);
-        sock_release(sess->sock);
-        sess->sock = NULL;
+        sock_release(sock);
         return ret;
     }
 
-    memcpy(sess->peer_addr, addr, 16);
-    sess->peer_port = port;
-    sess->addr_family = addr_family;
+    *out = sock;
+    return 0;
+}
+
+/* The peer's IP as 16 bytes (IPv4 as ::ffff:a.b.c.d), port and family */
+int pool_net_peer_ip(struct socket *sock, uint8_t ip16[16], uint16_t *port,
+                     uint8_t *family)
+{
+    struct sockaddr_storage ss;
+    int ret;
+
+    memset(&ss, 0, sizeof(ss));
+    /* Returns the address length (or 0 on older kernels) on success */
+    ret = kernel_getpeername(sock, (struct sockaddr *)&ss);
+    if (ret < 0)
+        return ret;
+
+    if (ss.ss_family == AF_INET6) {
+        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&ss;
+
+        memcpy(ip16, &sin6->sin6_addr, 16);
+        if (port)
+            *port = ntohs(sin6->sin6_port);
+        if (family)
+            *family = pool_addr_is_v4mapped(ip16) ? AF_INET : AF_INET6;
+    } else if (ss.ss_family == AF_INET) {
+        struct sockaddr_in *sin = (struct sockaddr_in *)&ss;
+
+        pool_ipv4_to_mapped(ntohl(sin->sin_addr.s_addr), ip16);
+        if (port)
+            *port = ntohs(sin->sin_port);
+        if (family)
+            *family = AF_INET;
+    } else {
+        return -EAFNOSUPPORT;
+    }
+    return 0;
+}
+
+/*
+ * Handshake packets (v2): sent before a session exists, so no
+ * encryption, a zero HMAC field and zero seq/ack. The header timestamp is
+ * the sender's wall clock in nanoseconds: the server checks an INIT's
+ * against its own (spec 13.8, P10). ts_out returns the value sent.
+ */
+int pool_net_send_plain(struct socket *sock, uint8_t type,
+                        const uint8_t session_id[POOL_SESSION_ID_SIZE],
+                        const void *payload, int payload_len,
+                        uint64_t *ts_out)
+{
+    struct pool_header *hdr;
+    uint8_t *buf;
+    uint64_t ts;
+    int ret;
+
+    if (!sock || payload_len < 0 || payload_len > POOL_MAX_PAYLOAD)
+        return -EINVAL;
+
+    /* Header and payload in one write: one segment, no Nagle delay */
+    buf = kzalloc(sizeof(*hdr) + payload_len, GFP_KERNEL);
+    if (!buf)
+        return -ENOMEM;
+    hdr = (struct pool_header *)buf;
+    hdr->ver_type = (POOL_VERSION << 4) | (type & 0x0F);
+    if (session_id)
+        memcpy(hdr->session_id, session_id, POOL_SESSION_ID_SIZE);
+    ts = ktime_get_real_ns();
+    hdr->timestamp = cpu_to_be64(ts);
+    hdr->payload_len = cpu_to_be16(payload_len);
+    if (payload_len > 0)
+        memcpy(buf + sizeof(*hdr), payload, payload_len);
+
+    ret = pool_net_send_raw(sock, buf, sizeof(*hdr) + payload_len);
+    kfree(buf);
+    if (ret < 0)
+        return ret;
+    if (ts_out)
+        *ts_out = ts;
+    return 0;
+}
+
+/* Receive one handshake packet; payloads longer than cap are refused */
+int pool_net_recv_plain(struct socket *sock, struct pool_header *hdr,
+                        uint8_t *buf, int cap, int *payload_len)
+{
+    int ret, plen;
+
+    ret = pool_net_recv_raw(sock, hdr, sizeof(*hdr));
+    if (ret < 0)
+        return ret;
+    plen = be16_to_cpu(hdr->payload_len);
+    if (plen > cap)
+        return -EMSGSIZE;
+    if (plen > 0) {
+        ret = pool_net_recv_raw(sock, buf, plen);
+        if (ret < 0)
+            return ret;
+    }
+    *payload_len = plen;
     return 0;
 }
 

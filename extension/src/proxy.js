@@ -202,15 +202,19 @@ function concatAll(parts) {
  * PoolHttpSession — one POOL session dedicated to HTTP proxying.
  *
  * Exposes a fetch()-like interface:
- *   const session = new PoolHttpSession({ url });
+ *   const session = new PoolHttpSession({ url, expectAddr, verifyPeer });
  *   await session.connect();
  *   const resp = await session.fetch(input, init);
+ * expectAddr / verifyPeer are passed to PoolClient: the gateway must prove
+ * its POOL address before the session exists.
  */
 export class PoolHttpSession {
     constructor(opts) {
         if (!opts || !opts.url)
             throw new Error('gateway url required');
         this.gatewayUrl = opts.url;
+        this.expectAddr = opts.expectAddr || null;
+        this.verifyPeer = opts.verifyPeer || null;
         this.session = null;
         this.rxQueue = [];
         this.rxWaiters = [];
@@ -220,6 +224,8 @@ export class PoolHttpSession {
         const session = new PoolClient({
             url: this.gatewayUrl,
             channel: HTTP_CHANNEL,
+            expectAddr: this.expectAddr,
+            verifyPeer: this.verifyPeer,
         });
         session.onData = (channel, bytes) => this._onData(bytes);
         await session.connect();
@@ -282,6 +288,11 @@ export class PoolHttpSession {
 
     get stats() {
         return this.session ? this.session.stats : null;
+    }
+
+    /* The gateway's verified identity: { addr, aid, sn, addrHex, aidHex } */
+    get peer() {
+        return this.session ? this.session.peer : null;
     }
 }
 

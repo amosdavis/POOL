@@ -1,7 +1,7 @@
 /*
  * pool_main.c - POOL Protocol kernel module core
  *
- * Protected Orchestrated Overlay Link (POOL) v1.0
+ * Protected Orchestrated Overlay Link (POOL), protocol version 2
  * Character device, ioctl dispatch, module init/exit.
  */
 
@@ -14,6 +14,7 @@
 #include <linux/slab.h>
 #include <linux/version.h>
 #include <linux/crc32.h>
+#include <linux/capability.h>
 
 #include "pool_internal.h"
 
@@ -52,6 +53,10 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         if (copy_from_user(&port, (void __user *)arg, sizeof(port))) {
             ret = -EFAULT; goto out_put;
         }
+        /* v2: a node listens only with a verified identity loaded */
+        if (!pool_ident_loaded()) {
+            ret = -ENOKEY; goto out_put;
+        }
         ret = pool_net_listen(port);
         if (ret == 0)
             pool_discover_start();
@@ -62,16 +67,24 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         if (copy_from_user(&req, (void __user *)arg, sizeof(req))) {
             ret = -EFAULT; goto out_put;
         }
-        /* D: Validate protocol version. 0 and 1 map to v1; 2 requests PQC v2. */
-        if (req.pool_version > 2) {
+        /* D: Validate protocol version. One fixed suite per version, no
+         * negotiation: 0 means the default (2). Version 1 is no longer
+         * spoken; 3 (PQC hybrid) is reserved and not built. */
+        if (req.pool_version > POOL_VERSION_PQC) {
             pr_warn("POOL: connect: unsupported version %u\n",
                     req.pool_version);
             ret = -EINVAL; goto out_put;
         }
-        if (req.pool_version == 2)
-            pr_info("POOL: connect: PQC v2 requested (hybrid X25519+ML-KEM)\n");
+        if (req.pool_version != 0 && req.pool_version != POOL_VERSION) {
+            pr_warn("POOL: connect: version %u is not available (this module speaks %d)\n",
+                    req.pool_version, POOL_VERSION);
+            ret = -EPROTONOSUPPORT; goto out_put;
+        }
+        if (!pool_ident_loaded()) {
+            ret = -ENOKEY; goto out_put;
+        }
         ret = pool_session_connect(req.peer_addr, req.addr_family,
-                                   req.peer_port);
+                                   req.peer_port, req.expect_addr);
         break;
     }
     case POOL_IOC_SEND: {
@@ -194,6 +207,41 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
     case POOL_IOC_STOP:
         pool_net_stop_listen();
         break;
+    case POOL_IOC_HSKEY: {
+        /* The RAM-only handshake key made at load, for poold to certify */
+        struct pool_hskey_req hreq;
+        memcpy(hreq.pubkey, pool.node_pubkey, POOL_KEY_SIZE);
+        if (copy_to_user((void __user *)arg, &hreq, sizeof(hreq))) {
+            ret = -EFAULT; goto out_put;
+        }
+        break;
+    }
+    case POOL_IOC_SET_IDENTITY: {
+        struct pool_identity_req ireq;
+        uint8_t *kel;
+        if (!capable(CAP_NET_ADMIN)) {
+            ret = -EPERM; goto out_put;
+        }
+        if (copy_from_user(&ireq, (void __user *)arg, sizeof(ireq))) {
+            ret = -EFAULT; goto out_put;
+        }
+        if (ireq.kel_len == 0 || ireq.kel_len > POOL_KEL_MAX_LEN ||
+            ireq.kel_len % POOL_KEL_EVENT_LEN || ireq.reserved) {
+            ret = -EINVAL; goto out_put;
+        }
+        kel = kmalloc(ireq.kel_len, GFP_KERNEL);
+        if (!kel) {
+            ret = -ENOMEM; goto out_put;
+        }
+        if (copy_from_user(kel, (void __user *)(uintptr_t)ireq.kel_ptr,
+                           ireq.kel_len)) {
+            kfree(kel);
+            ret = -EFAULT; goto out_put;
+        }
+        ret = pool_ident_set(kel, ireq.kel_len, ireq.cert_sig);
+        kfree(kel);
+        break;
+    }
     case POOL_IOC_CHANNEL: {
         struct pool_channel_req creq;
         struct pool_session *s;
@@ -260,6 +308,7 @@ static int __init pool_init(void)
 
     memset(&pool, 0, sizeof(pool));
     mutex_init(&pool.sessions_lock);
+    pool_ident_init();   /* v2 identity + handshake tables (no identity yet) */
     pool.transport_mode = POOL_TRANSPORT_AUTO;  /* try raw, fall back to TCP */
 
     /* Register char device */
@@ -309,7 +358,9 @@ static int __init pool_init(void)
     }
 #endif
 
-    /* Generate node identity keypair */
+    /* Generate the handshake keypair (RT-C03: RAM only, new at every
+     * load). The node identity's signing key certifies it when poold
+     * loads the identity (POOL_IOC_SET_IDENTITY). */
     ret = pool_crypto_gen_keypair(pool.node_privkey, pool.node_pubkey);
     if (ret) {
         pr_err("POOL: failed to generate node keypair\n");
@@ -402,6 +453,8 @@ static void __exit pool_exit(void)
     if (pool.wq)
         destroy_workqueue(pool.wq);
 
+    pool_ident_cleanup();
+    memzero_explicit(pool.node_privkey, sizeof(pool.node_privkey));
     pool_crypto_cleanup();
 
     device_destroy(pool.dev_class, MKDEV(pool.major, 0));

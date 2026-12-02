@@ -27,6 +27,7 @@ install_binaries() {
     fi
 
     mkdir -p /var/lib/pool /var/log/pool
+    chmod 700 /var/lib/pool   # holds the node identity's signing key
 }
 
 install_systemd() {
@@ -37,7 +38,10 @@ install_systemd() {
     install -D -m 644 packaging/pool-bridge.service "${SYSTEMD_UNIT_DIR}/pool-bridge.service"
 
     systemctl daemon-reload
-    echo "Systemd units installed. Enable with:"
+    echo "Systemd units installed. Create this node's identity once (the next"
+    echo "key file is your recovery key: keep it offline, not on this node):"
+    echo "  poolctl identity new --next-out /path/to/offline/pool-next.key"
+    echo "Then enable with:"
     echo "  systemctl enable --now pool-module"
     echo "  systemctl enable --now poold"
 }

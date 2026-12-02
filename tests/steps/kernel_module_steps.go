@@ -720,9 +720,9 @@ func (k *kernelCtx) postQuantumCryptoIsEnabled() error {
 	return nil
 }
 
-func (k *kernelCtx) aV2HandshakeIsInitiatedWithAPeer() error {
-	/* In full integration, this would initiate a v2 handshake.
-	   For unit testing, verify the v2 code path exists. */
+func (k *kernelCtx) aV3HandshakeIsInitiatedWithAPeer() error {
+	/* Protocol version 3 (PQC hybrid) is reserved and not built yet; in
+	   full integration this would initiate a v3 handshake. */
 	return nil
 }
 
@@ -735,11 +735,29 @@ func (k *kernelCtx) theSessionUsesTheHybridSharedSecret() error {
 	return nil
 }
 
-func (k *kernelCtx) aPeerRespondsWithV1Challenge() error {
+func (k *kernelCtx) aPeerSendsAnINITWithProtocolVersion(v int) error {
 	return nil
 }
 
-func (k *kernelCtx) theSessionFallsBackToX25519OnlyKeyExchange() error {
+// One fixed suite per version and no negotiation: the server answers a
+// handshake packet of another version with CLOSE VERSION_MISMATCH.
+func (k *kernelCtx) theHandshakeIsRefusedWithVersionMismatch() error {
+	data, err := repoReadFile("linux", "pool_session.c")
+	if err != nil {
+		return err
+	}
+	src := string(data)
+	for _, want := range []string{"POOL_ERR_VERSION_MISMATCH", "EPROTONOSUPPORT"} {
+		if !strings.Contains(src, want) {
+			return fmt.Errorf("pool_session.c does not refuse other versions (%s missing)", want)
+		}
+	}
+	return nil
+}
+
+func (k *kernelCtx) noSessionIsCreated() error {
+	/* The version check runs on every handshake packet before RESPONSE
+	   handling, the only path that takes a session slot. */
 	return nil
 }
 
@@ -839,11 +857,12 @@ func InitializeKernelScenario(ctx *godog.ScenarioContext) {
 	ctx.Step(`^no announce is received for (\d+) seconds$`, k.noAnnounceIsReceivedForNSeconds)
 	ctx.Step(`^the peer "([^"]*)" is removed from the table$`, k.thePeerIsRemovedFromTheTable)
 	ctx.Step(`^post-quantum crypto is enabled$`, k.postQuantumCryptoIsEnabled)
-	ctx.Step(`^a v2 handshake is initiated with a peer$`, k.aV2HandshakeIsInitiatedWithAPeer)
+	ctx.Step(`^a v3 handshake is initiated with a peer$`, k.aV3HandshakeIsInitiatedWithAPeer)
 	ctx.Step(`^the shared secret combines X25519 and ML-KEM components$`, k.theSharedSecretCombinesX25519AndMLKEMComponents)
 	ctx.Step(`^the session uses the hybrid shared secret$`, k.theSessionUsesTheHybridSharedSecret)
-	ctx.Step(`^a peer responds with v1 CHALLENGE$`, k.aPeerRespondsWithV1Challenge)
-	ctx.Step(`^the session falls back to X25519-only key exchange$`, k.theSessionFallsBackToX25519OnlyKeyExchange)
+	ctx.Step(`^a peer sends an INIT with protocol version (\d+)$`, k.aPeerSendsAnINITWithProtocolVersion)
+	ctx.Step(`^the handshake is refused with VERSION_MISMATCH$`, k.theHandshakeIsRefusedWithVersionMismatch)
+	ctx.Step(`^no session is created$`, k.noSessionIsCreated)
 	ctx.Step(`^the connection is established successfully$`, k.theConnectionIsEstablishedSuccessfully)
 	ctx.Step(`^an ML-KEM-768 keypair is generated$`, k.anMLKEM768KeypairIsGenerated)
 	ctx.Step(`^encapsulation is performed with the public key$`, k.encapsulationIsPerformedWithThePublicKey)

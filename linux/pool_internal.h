@@ -22,6 +22,8 @@
 
 #include "pool.h"
 #include "../common/pool_state.h"  /* Entity: session state machine */
+#include "../common/pool_ident.h"  /* v2 node identity (key event log) */
+#include "../common/pool_hs2.h"    /* v2 handshake layouts and key schedule */
 
 /*
  * T1: locate the module's .text section across kernel API changes.
@@ -102,9 +104,9 @@ struct pool_session {
 
     struct pool_crypto_state crypto;
 
-    /* Handshake state */
-    uint8_t  puzzle_seed[32];
-    uint64_t server_secret;    /* rotating secret for stateless challenges */
+    /* Peer identity proven by the v2 handshake */
+    uint8_t  peer_node_addr[POOL_ADDR_SIZE]; /* verified POOL address */
+    uint64_t peer_kel_sn;                    /* node peers: KEL sn at handshake */
 
     /* Telemetry */
     struct pool_telemetry telemetry;
@@ -161,6 +163,37 @@ struct pool_session {
     uint8_t  channel_subs[32]; /* 256 bits = 32 bytes */
 };
 
+/* ---- v2 handshake responder tables ---- */
+
+#define POOL_HS_REPLAY_SLOTS   1024  /* accepted RESPONSEs remembered */
+#define POOL_HS_REPLAY_SEC     90    /* RESPONSE ts may be this old: 30 s skew + 60 s */
+#define POOL_HS_MAX_INFLIGHT   64    /* accepted sockets handshaking at once */
+#define POOL_HS_CHAL_RATE      256   /* CHALLENGEs per second, sustained */
+#define POOL_HS_CHAL_BURST     512
+#define POOL_HS_MAX_PACKETS    24    /* packets read from one socket before RESPONSE */
+#define POOL_HS_INIT_WAIT_SEC  10    /* first INIT must arrive within this (N01) */
+#define POOL_HS_TOTAL_SEC      30    /* whole server-side handshake, puzzle included */
+#define POOL_HS_BUF_SIZE       (POOL_HS2_RESP_ID_FIXED + POOL_KEL_MAX_LEN)
+#define POOL_HS_INIT_LEN       1200  /* our first INIT: room for 4 KEL events */
+#define POOL_KEL_FLOORS        256   /* AIDs whose highest KEL sn we remember */
+
+struct pool_hs_secret {              /* challenge secret for one epoch (P02) */
+    uint32_t epoch;
+    int      valid;
+    uint8_t  key[32];
+};
+
+struct pool_hs_replay {              /* one accepted RESPONSE (tag = th1[0:16]) */
+    uint8_t  tag[16];
+    uint64_t expires_sec;            /* real time; 0 = free slot */
+};
+
+struct pool_kel_floor {              /* anti-rollback: highest verified sn */
+    uint8_t  aid[32];
+    uint64_t sn;
+    int      used;
+};
+
 /* ---- Global module state ---- */
 
 struct pool_state {
@@ -198,10 +231,32 @@ struct pool_state {
     int journal_max;
     struct mutex journal_lock;
 
-    /* Module identity */
+    /* Handshake key: X25519, made at every module load, RAM only (RT-C03).
+     * The node identity's current signing key certifies it. */
     uint8_t  node_privkey[POOL_KEY_SIZE];
     uint8_t  node_pubkey[POOL_KEY_SIZE];
-    struct pool_address node_addr;
+    uint8_t  node_addr[POOL_ADDR_SIZE];    /* zero until an identity loads */
+
+    /* Node identity (POOL_IOC_SET_IDENTITY): verified key event log */
+    struct mutex ident_lock;
+    int ident_loaded;
+    uint8_t *ident_kel;
+    uint32_t ident_kel_len;
+    struct pool_kel_state ident;
+    uint8_t ident_cert[64];
+
+    /* v2 handshake responder state (pool_session.c) */
+    struct mutex hs_lock;            /* secrets, replay cache, KEL floors */
+    struct pool_hs_secret hs_secret[POOL_HS2_EPOCHS_KEPT];
+    struct pool_hs_replay hs_replay[POOL_HS_REPLAY_SLOTS];
+    struct pool_kel_floor kel_floor[POOL_KEL_FLOORS];
+    int kel_floor_next;
+    atomic_t hs_inflight;            /* accepted sockets still handshaking */
+    struct mutex hs_socks_lock;      /* sockets of in-flight handshakes */
+    struct socket *hs_socks[POOL_HS_MAX_INFLIGHT];
+    spinlock_t hs_bucket_lock;       /* CHALLENGE token bucket */
+    uint32_t hs_tokens;
+    unsigned long hs_refill_jiffies;
 
     /* Heartbeat */
     struct task_struct *heartbeat_thread;
@@ -239,6 +294,10 @@ struct pool_status_dto {
     int      max_sessions;
     int      journal_count;
     const uint8_t *node_pubkey8;  /* first 8 bytes of node pubkey */
+    int      ident_loaded;        /* v2 identity: value copies */
+    uint64_t ident_sn;
+    uint8_t  node_addr[POOL_ADDR_SIZE];
+    uint8_t  aid[32];
 };
 
 struct pool_session_dto {
@@ -306,19 +365,37 @@ int pool_crypto_spot_check(void);
 int pool_crypto_bn_digest_check(void);
 int pool_crypto_rng(void *buf, size_t len);          /* RT-C06: health-tested RNG */
 uint32_t pool_crypto_rng_failures(void);
-void pool_crypto_gen_puzzle(uint8_t *seed, uint64_t server_secret,
-                            const uint8_t client_addr[16]);
-int pool_crypto_verify_puzzle(const uint8_t *seed, const uint8_t *solution,
-                              uint16_t difficulty);
 uint64_t pool_crypto_next_seq(struct pool_crypto_state *cs);
+int pool_crypto_hkdf_salted(const uint8_t *salt, int salt_len,
+                            const uint8_t *ikm, int ikm_len,
+                            const uint8_t *info, int info_len,
+                            uint8_t *okm, int okm_len);
+/* ChaCha20-Poly1305 under a one-time key with a zero nonce (handshake seal) */
+int pool_crypto_seal(const uint8_t key[POOL_KEY_SIZE],
+                     const uint8_t *ad, int ad_len,
+                     const uint8_t *pt, int pt_len, uint8_t *out);
+int pool_crypto_open(const uint8_t key[POOL_KEY_SIZE],
+                     const uint8_t *ad, int ad_len,
+                     const uint8_t *ct, int ct_len, uint8_t *out);
+int pool_crypto_solve_puzzle(const uint8_t seed[32], unsigned int difficulty,
+                             uint64_t *nonce);
 
 /* pool_net.c */
 int pool_net_init(void);
 void pool_net_cleanup(void);
 int pool_net_listen(uint16_t port);
 void pool_net_stop_listen(void);
-int pool_net_connect(struct pool_session *sess, const uint8_t addr[16],
-                     uint8_t addr_family, uint16_t port);
+int pool_net_tcp_connect(const uint8_t addr[16], uint8_t addr_family,
+                         uint16_t port, struct socket **out);
+int pool_net_peer_ip(struct socket *sock, uint8_t ip16[16], uint16_t *port,
+                     uint8_t *family);
+/* Handshake packets: no session, no encryption, zero HMAC field */
+int pool_net_send_plain(struct socket *sock, uint8_t type,
+                        const uint8_t session_id[POOL_SESSION_ID_SIZE],
+                        const void *payload, int payload_len,
+                        uint64_t *ts_out);
+int pool_net_recv_plain(struct socket *sock, struct pool_header *hdr,
+                        uint8_t *buf, int cap, int *payload_len);
 void pool_net_set_sock_rcvtimeo(struct socket *sock, int seconds);
 int pool_net_send_raw(struct socket *sock, void *buf, int len);
 int pool_net_recv_raw(struct socket *sock, void *buf, int len);
@@ -344,8 +421,18 @@ void pool_session_cleanup(void);
 struct pool_session *pool_session_alloc(void);
 void pool_session_free(struct pool_session *sess);
 int pool_session_connect(const uint8_t peer_addr[16], uint8_t addr_family,
-                         uint16_t port);
+                         uint16_t port,
+                         const uint8_t expect_addr[POOL_ADDR_SIZE]);
 int pool_session_accept(struct socket *client_sock);
+int pool_session_accept_async(struct socket *client_sock);
+void pool_session_hs_abort_all(void);
+void pool_ident_init(void);
+void pool_ident_cleanup(void);
+int pool_ident_set(const uint8_t *kel, uint32_t kel_len,
+                   const uint8_t cert_sig[64]);
+int pool_ident_loaded(void);
+void pool_ident_status(int *loaded, uint64_t *sn,
+                       uint8_t addr[POOL_ADDR_SIZE], uint8_t aid[32]);
 void pool_session_close(struct pool_session *sess);
 int pool_session_rekey(struct pool_session *sess);
 

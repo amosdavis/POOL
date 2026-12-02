@@ -2,7 +2,7 @@
  * pool_crypto_policy.h - POOL Crypto Suite Policy (Entity layer)
  *
  * Clean Architecture: this header is the innermost Entity — the stable,
- * enterprise-wide business rule that names POOL v1's fixed cipher suite
+ * enterprise-wide business rule that names POOL's fixed cipher suite
  * and the no-negotiation / fail-hard contract. It depends on nothing
  * outside the common/ layer. The kernel implementation in
  * linux/pool_crypto.c is an *adapter* that satisfies this policy by
@@ -33,12 +33,16 @@
 #ifndef POOL_CRYPTO_POLICY_H
 #define POOL_CRYPTO_POLICY_H
 
-/* ---- Fixed cipher suite (v1) ---- */
+/* ---- Fixed cipher suite (protocol version 2) ---- */
 
 #define POOL_POLICY_KEX_ALG      "X25519"            /* Key exchange: ECDH only */
 #define POOL_POLICY_AEAD_ALG     "ChaCha20-Poly1305" /* AEAD only */
 #define POOL_POLICY_AUTH_ALG     "HMAC-SHA256"       /* Packet auth only */
 #define POOL_POLICY_KDF_ALG      "HKDF-SHA256"       /* Key derivation only */
+/* Version 2 adds node identity. Ed25519 (KERI's default) signs key event
+ * log entries and handshake-key certificates, and nothing else. One
+ * implementation: common/pool_ed25519.c. */
+#define POOL_POLICY_SIG_ALG      "Ed25519"           /* Identity signatures only */
 
 /* ---- Policy contract (asserted by BDD, not negotiated at runtime) ---- */
 

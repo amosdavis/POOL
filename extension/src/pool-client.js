@@ -1,21 +1,33 @@
 /*
  * pool-client.js - POOL client engine for the browser extension
  *
- * Implements the full POOL v1 client protocol over a PoolGateway
- * transport: INIT → CHALLENGE → RESPONSE → ACK handshake, then
+ * Implements the POOL protocol version 2 client (common/pool_hs2.h) over a
+ * PoolGateway transport: INIT -> CHALLENGE (repeated while the gateway's
+ * key event log arrives in chunks) -> RESPONSE -> ACK, then
  * established-session DATA send/recv with per-packet HMAC + AEAD,
  * anti-replay window, heartbeat, rekey handling, and CLOSE teardown.
  *
+ * Before any puzzle work the client establishes who it is talking to:
+ *   - the gateway's key event log (KEL) verifies and proves addr_S,
+ *   - addr_S is the address the caller expects (setting, page or pin),
+ *   - the KEL's current key certifies the gateway's handshake key S,
+ *   - the sealed puzzle seed opens with es = X25519(e_c, S), so only the
+ *     holder of the certified key could have issued the puzzle.
+ * The extension is an ephemeral client: its static key C is made per
+ * connection and addr_C is derived from it.
+ *
  * Every byte on the wire matches the kernel implementation
  * (linux/pool_session.c + pool_net.c + pool_crypto.c):
- *   - HMAC over header (zeroed HMAC field) + wire payload, computed
- *     only in ESTABLISHED state
- *   - HMAC verification skipped on RESPONSE/ACK (handshake completion)
+ *   - handshake packets are plaintext with zero seq/ack/HMAC; INIT carries
+ *     the wall-clock time in ns (spec 13.8, P10: +-30 s)
+ *   - session keys: HKDF(master) with the kernel labels
+ *   - HMAC over header (zeroed HMAC field) + wire payload on every
+ *     established packet, with no exemptions
  *   - AEAD nonce = hmac_key[0..3] || seq_be64 (C01)
  *   - local_seq: RNG-initialized at key derivation, +1 per packet
  *   - ack field carries the last received peer sequence
  *   - REKEY payload = 32-byte new ephemeral pubkey; receiver re-derives
- *     via ECDH(local_priv, new_pub) — kernel pool_session.c RX path
+ *     via ECDH(local ephemeral e_c, new_pub) — kernel pool_session.c RX path
  */
 
 'use strict';
@@ -25,16 +37,52 @@ import { PoolGateway } from './gateway.js';
 import {
     deriveKeys, generateX25519KeyPair, x25519Shared,
     aeadEncrypt, aeadDecrypt, aeadNonce,
-    hmacSha256, hmacVerify, computeProof, solvePuzzle, zeroize,
+    hmacSha256, hmacVerify, solvePuzzle, ctEqual, zeroize,
 } from './pool-crypto.js';
+import {
+    verifyKel, verifyHscert, ephemeralAddress, parseAddress,
+    POOL_KEL_EVENT_LEN, POOL_KEL_MAX_LEN,
+} from './pool-identity.js';
+import {
+    hs2Th0, hs2SealKey, hs2Th1, hs2ClientProof, hs2Th2, hs2Master,
+    hs2Confirm, HS2_SEAL_NONCE,
+} from './pool-hs2.js';
 
 const REPLAY_WINDOW = 64; /* N02: anti-replay window (kernel) */
 const HEARTBEAT_INTERVAL_MS = P.POOL_HEARTBEAT_SEC * 1000;
-const HANDSHAKE_TIMEOUT_MS = 30000;
+const HANDSHAKE_TIMEOUT_MS = 30000;  /* the gateway allows 30 s in total */
+const HS_MAX_ROUNDS = 8;             /* INIT rounds to fetch a KEL */
+const HS_MAX_QUEUED = 256;
 const MAX_SAFE_U64 = 0x10000000000000; /* 2^52: keep seq in Number range */
 
 function nowNs() {
     return Math.floor(performance.now() * 1e6);
+}
+
+/* INIT timestamp: Unix time in ns, exact (the gateway checks +-30 s) */
+function wallClockNs() {
+    return BigInt(Date.now()) * 1000000n;
+}
+
+function closeError(payload) {
+    const code = payload.length ? payload[0] : -1;
+    const why = code === P.POOL_ERR_OVERLOAD
+        ? 'gateway is busy, try again later'
+        : code === P.POOL_ERR_VERSION_MISMATCH
+            ? 'gateway refused protocol version ' + P.POOL_VERSION
+            : code === P.POOL_ERR_AUTH_FAIL
+                ? 'gateway refused the handshake (authentication failed)'
+                : 'gateway reset the handshake';
+    /* An unauthenticated CLOSE is a reason, never proof */
+    const err = new Error(why);
+    err.poolCloseCode = code;
+    return err;
+}
+
+function sameIdentity(a, b) {
+    return ctEqual(a.s, b.s) && ctEqual(a.addr_s, b.addr_s) &&
+           a.cert_sn === b.cert_sn && ctEqual(a.cert_sig, b.cert_sig) &&
+           a.kel_total === b.kel_total;
 }
 
 function randomSeq() {
@@ -51,17 +99,25 @@ function randomSeq() {
  * PoolClient — one POOL session to one gateway.
  *
  * Options:
- *   url       gateway WebSocket URL (ws:// or wss://)
- *   channel   POOL channel for application data (default 0)
- *   onEvent   fn(kind, detail) — 'state' | 'data' | 'telemetry' |
- *             'error' | 'close'
- *   onData    fn(channel, bytes) — application data delivery
+ *   url        gateway WebSocket URL (ws:// or wss://)
+ *   expectAddr POOL address (32 bytes or 64 hex digits) the gateway must
+ *              prove; checked before fetching the rest of its KEL
+ *   verifyPeer async fn({ addr, aid, sn, addrHex, aidHex }) called once the
+ *              KEL and certificate verify and before any puzzle work;
+ *              throw to refuse (pins, rollback floors)
+ *   channel    POOL channel for application data (default 0)
+ *   onEvent    fn(kind, detail) — 'state' | 'data' | 'telemetry' |
+ *              'error' | 'close'
+ *   onData     fn(channel, bytes) — application data delivery
  */
 export class PoolClient {
     constructor(opts) {
         if (!opts || !opts.url)
             throw new Error('gateway url required');
         this.url = opts.url;
+        this.expectAddr = opts.expectAddr ? parseAddress(opts.expectAddr) : null;
+        this.verifyPeer = opts.verifyPeer || null;
+        this.peer = null;           /* verified gateway identity */
         this.channel = opts.channel || 0;
         this.onEvent = opts.onEvent || null;
         this.onData = opts.onData || null;
@@ -70,7 +126,7 @@ export class PoolClient {
         this.state = P.POOL_STATE_IDLE;
 
         /* crypto material */
-        this.keyPair = null;        /* { publicKey, keyPair } */
+        this.keyPair = null;        /* e_c: { publicKey, keyPair } */
         this.sharedSecret = null;
         this.sessionKey = null;
         this.hmacKey = null;
@@ -79,8 +135,8 @@ export class PoolClient {
         /* session */
         this.sessionId = new Uint8Array(P.POOL_SESSION_ID_SIZE);
         this.localSeq = 0;
-        this.remoteSeq = 0;
-        this.expectedRemoteSeq = 0;
+        this.remoteSeq = 0n;          /* peer seq: exact 64-bit (BigInt) */
+        this.expectedRemoteSeq = 0n;
         this.packetsSinceRekey = 0;
         this.rekeyCount = 0;
 
@@ -104,14 +160,14 @@ export class PoolClient {
         this._heartbeatTimer = null;
         this._destroyed = false;
         this._queue = Promise.resolve(); /* serial RX processing */
-        this._handshakeDone = null;
+        this._hs = null;            /* handshake inbox while connecting */
     }
 
     /* ---- lifecycle ---- */
 
     /**
-     * Connect to the gateway and run the POOL handshake.
-     * Resolves when ESTABLISHED (RESPONSE sent and ACK received).
+     * Connect to the gateway and run the POOL v2 handshake.
+     * Resolves when ESTABLISHED (ACK received and its confirmation checked).
      */
     async connect() {
         if (this.state !== P.POOL_STATE_IDLE)
@@ -119,59 +175,261 @@ export class PoolClient {
         this._destroyed = false;
 
         /* Fixed suite: fail hard if any primitive is unavailable */
-        this.keyPair = await generateX25519KeyPair();
+        this.keyPair = await generateX25519KeyPair();       /* e_c */
+        const cKey = await generateX25519KeyPair();         /* C */
 
         const gateway = new PoolGateway(this.url);
         gateway.onPktBytes = (b) => this._enqueuePkt(b);
         gateway.onClose = (why) => this._onGatewayClosed(why);
         gateway.onError = (e) => this._emit('error', e);
         this._gateway = gateway;
-        await gateway.connect(HANDSHAKE_TIMEOUT_MS);
-
-        /* send INIT (plaintext, pre-establishment) */
-        this.state = P.stateTransition(this.state, P.POOL_PKT_INIT);
-        this._emit('state', this.state);
-
-        const initPl = P.encodeInitPayload(
-            this.keyPair.publicKey, new Uint8Array(P.POOL_ADDR_SIZE));
-        await this._sendPacket(P.POOL_PKT_INIT, 0, 0, initPl);
-
-        /* await CHALLENGE → RESPONSE → ACK */
-        await new Promise((resolve, reject) => {
-            this._handshakeDone = { resolve, reject };
-            this._handshakeTimer = setTimeout(() => {
-                this._failHandshake(new Error('handshake timeout'));
-            }, HANDSHAKE_TIMEOUT_MS);
-        });
+        this._hs = { queue: [], waiter: null, failed: null,
+                     deadline: Date.now() + HANDSHAKE_TIMEOUT_MS };
+        try {
+            await gateway.connect(HANDSHAKE_TIMEOUT_MS);
+            await this._handshake(cKey);
+        } catch (e) {
+            this._hsFail(e);
+            this._hs = null;
+            this._teardown('handshake failed');
+            throw e;
+        }
         return this;
     }
 
-    _finishHandshake() {
-        if (this._handshakeDone) {
-            const done = this._handshakeDone;
-            this._handshakeDone = null;
-            clearTimeout(this._handshakeTimer);
-            done.resolve();
+    /* ---- v2 handshake (mirrors pool_session_connect) ---- */
+
+    async _handshake(cKey) {
+        const eC = this.keyPair.publicKey;
+        const c = cKey.publicKey;
+        const addrC = ephemeralAddress(c);
+
+        this.state = P.stateTransition(this.state, P.POOL_PKT_INIT);
+        this._emit('state', this.state);
+
+        /* INIT rounds: the first asks for 980 KEL bytes; later ones are
+         * padded to fetch the rest (a CHALLENGE never exceeds its INIT). */
+        let first = null, chal = null, kel = null, got = 0, initTs = 0n;
+        let initLen = P.POOL_HS2_INIT_FIRST;
+        for (let round = 0; ; round++) {
+            if (round >= HS_MAX_ROUNDS)
+                throw new Error('handshake: too many rounds fetching the key event log');
+            initTs = wallClockNs();
+            const init = P.encodeInitV2({ e_c: eC, c, addr_c: addrC,
+                                          kel_offset: got }, initLen);
+            this._sendPlain(P.POOL_PKT_INIT, init, initTs);
+            const { payload } = await this._hsRecv(P.POOL_PKT_CHALLENGE);
+            chal = P.decodeChallengeV2(payload);
+            if (chal.kel_offset !== got)
+                throw new Error('handshake: CHALLENGE answers the wrong key event log offset');
+            if (!first) {
+                if (chal.kel_total === 0 ||
+                    chal.kel_total % POOL_KEL_EVENT_LEN ||
+                    chal.kel_total > POOL_KEL_MAX_LEN)
+                    throw new Error('handshake: bad key event log size ' + chal.kel_total);
+                if (this.expectAddr && !ctEqual(this.expectAddr, chal.addr_s))
+                    throw new Error('gateway claims POOL address ' +
+                                    P.toHex(chal.addr_s) + ', not the expected ' +
+                                    P.toHex(this.expectAddr));
+                first = chal;
+                kel = new Uint8Array(chal.kel_total);
+            } else if (!sameIdentity(first, chal)) {
+                throw new Error('handshake: gateway changed identity between rounds');
+            }
+            kel.set(chal.chunk, got);
+            got += chal.chunk.length;
+            if (got >= chal.kel_total)
+                break;
+            if (chal.chunk.length === 0)
+                throw new Error('handshake: gateway sent no key event log bytes');
+            initLen = Math.max(P.POOL_HS2_INIT_MIN,
+                               P.POOL_HS2_CHAL_FIXED + (chal.kel_total - got));
+        }
+        this.state = P.stateTransition(this.state, P.POOL_PKT_CHALLENGE);
+        this._emit('state', this.state);
+
+        /* Who is this? The KEL proves the address; its current key
+         * certifies the handshake key. All before any puzzle work. */
+        let st;
+        try {
+            st = await verifyKel(kel);
+        } catch (e) {
+            throw new Error('gateway key event log rejected: ' + e.message);
+        }
+        if (!ctEqual(st.addr, chal.addr_s))
+            throw new Error('gateway key event log does not prove its address');
+        if (chal.cert_sn !== BigInt(st.sn))
+            throw new Error('gateway certificate is not for its current key event');
+        if (!(await verifyHscert(st, chal.cert_sn, chal.s, chal.cert_sig)))
+            throw new Error('gateway handshake key is not certified by its identity');
+        const peer = {
+            addr: st.addr, aid: st.aid, sn: st.sn,
+            addrHex: P.toHex(st.addr), aidHex: P.toHex(st.aid),
+        };
+        if (this.verifyPeer)
+            await this.verifyPeer(peer);
+
+        /* Only the holder of S can have sealed the puzzle seed */
+        const es = await x25519Shared(this.keyPair.keyPair, chal.s);
+        const th0 = hs2Th0(eC, c, addrC, initTs, chal.s, chal.addr_s,
+                           chal.cert_sn, chal.cert_sig, chal.difficulty,
+                           chal.epoch, chal.client_ip);
+        const kSeal = await hs2SealKey(th0, es);
+        let seed;
+        try {
+            seed = await aeadDecrypt(kSeal, HS2_SEAL_NONCE, chal.sealed, th0);
+        } catch (_) {
+            zeroize(es, kSeal);
+            throw new Error('gateway puzzle seal does not open: not the certified handshake key');
+        }
+        zeroize(kSeal);
+        if (chal.difficulty < P.POOL_HS2_DIFF_MIN ||
+            chal.difficulty > P.POOL_HS2_DIFF_MAX) {
+            zeroize(es, seed);
+            throw new Error('gateway puzzle difficulty out of range: ' + chal.difficulty);
+        }
+
+        const nonce = await solvePuzzle(seed, chal.difficulty, {
+            shouldStop: () => this._destroyed || !this._hs || !!this._hs.failed,
+        });
+        const ss = await x25519Shared(cKey.keyPair, chal.s);
+        const th1 = hs2Th1(th0, seed, nonce);
+        const proof = await hs2ClientProof(th1, es, ss);
+        zeroize(seed);
+        this._sendPlain(P.POOL_PKT_RESPONSE, P.encodeResponseV2({
+            e_c: eC, c, addr_c: addrC, ts: initTs, epoch: chal.epoch,
+            difficulty: chal.difficulty, nonce, proof,
+        }), wallClockNs());
+
+        const { hdr: ackHdr, payload: ackPl } = await this._hsRecv(P.POOL_PKT_ACK);
+        const ack = P.decodeAckV2(ackPl);
+        const sid = new Uint8Array(ackHdr.session_id);
+        const th2 = hs2Th2(th1, proof, ack.e_s, sid);
+        const ee = await x25519Shared(this.keyPair.keyPair, ack.e_s);
+        const se = await x25519Shared(cKey.keyPair, ack.e_s);
+        const master = await hs2Master(th2, es, ss, ee, se);
+        zeroize(es, ss, ee, se);
+        const confirm = await hs2Confirm(th2, master);
+        if (!ctEqual(confirm, ack.confirm)) {
+            zeroize(master);
+            throw new Error('gateway confirmation failed: handshake was tampered with');
+        }
+
+        /* install (pool_hs_install): session keys from the master secret */
+        const keys = await deriveKeys(master);
+        this.sharedSecret = master;
+        this.sessionKey = keys.session_key;
+        this.hmacKey = keys.hmac_key;
+        this.seqKey = keys.seq_key;
+        this.localSeq = randomSeq();
+        this.sessionId = sid;
+        this.peer = peer;
+        this.state = P.stateTransition(this.state, P.POOL_PKT_ACK);
+        this.establishedAt = Date.now();
+
+        /* packets that arrived right behind the ACK go through the
+         * established path, in order */
+        const leftover = this._hs.queue;
+        this._hs = null;
+        for (const pkt of leftover)
+            this._enqueuePkt(pkt);
+        this._emit('state', this.state);
+        this._startHeartbeat();
+    }
+
+    /* Handshake packets are plaintext: zero seq/ack/HMAC (pool_net_send_plain) */
+    _sendPlain(type, payload, ts) {
+        if (this._destroyed || !this._gateway)
+            throw new Error('client destroyed');
+        const wire = P.concatBytes(P.encodeHeader({
+            version: P.POOL_VERSION, type, flags: 0, seq: 0, ack: 0,
+            session_id: new Uint8Array(P.POOL_SESSION_ID_SIZE),
+            timestamp: ts, payload_len: payload.length, channel: 0,
+            hmac: new Uint8Array(P.POOL_HMAC_SIZE),
+        }), payload);
+        this.packetsSent++;
+        this.bytesSent += wire.length;
+        this._gateway.sendPktBytes(wire);
+    }
+
+    async _hsRecv(type) {
+        const pkt = await this._hsNext();
+        const hdr = P.decodeHeader(pkt);
+        if (hdr.version !== P.POOL_VERSION)
+            throw new Error('gateway speaks POOL version ' + hdr.version +
+                            ', this client only ' + P.POOL_VERSION);
+        const payload = new Uint8Array(pkt.subarray(P.POOL_HEADER_SIZE));
+        if (hdr.payload_len !== payload.length)
+            throw new Error('handshake: payload length mismatch');
+        if (hdr.type === P.POOL_PKT_CLOSE)
+            throw closeError(payload);
+        if (hdr.type !== type)
+            throw new Error('handshake: expected packet type ' + type +
+                            ', got ' + hdr.type);
+        this.packetsRecv++;
+        this.bytesRecv += pkt.length;
+        return { hdr, payload };
+    }
+
+    _hsNext() {
+        const hs = this._hs;
+        if (!hs)
+            return Promise.reject(new Error('no handshake in progress'));
+        if (hs.failed)
+            return Promise.reject(hs.failed);
+        if (hs.queue.length)
+            return Promise.resolve(hs.queue.shift());
+        return new Promise((resolve, reject) => {
+            const left = hs.deadline - Date.now();
+            if (left <= 0) {
+                reject(new Error('handshake timeout'));
+                return;
+            }
+            const timer = setTimeout(() => {
+                hs.waiter = null;
+                reject(new Error('handshake timeout'));
+            }, left);
+            hs.waiter = {
+                resolve: (p) => { clearTimeout(timer); resolve(p); },
+                reject: (e) => { clearTimeout(timer); reject(e); },
+            };
+        });
+    }
+
+    _hsDeliver(pkt) {
+        const hs = this._hs;
+        if (hs.waiter) {
+            const w = hs.waiter;
+            hs.waiter = null;
+            w.resolve(pkt);
+        } else if (hs.queue.length < HS_MAX_QUEUED) {
+            hs.queue.push(pkt);
+        } else {
+            this._hsFail(new Error('handshake: gateway flooded the client'));
         }
     }
 
-    _failHandshake(err) {
-        if (this._handshakeDone) {
-            const done = this._handshakeDone;
-            this._handshakeDone = null;
-            clearTimeout(this._handshakeTimer);
-            done.reject(err);
+    _hsFail(err) {
+        const hs = this._hs;
+        if (!hs || hs.failed)
+            return;
+        hs.failed = err;
+        if (hs.waiter) {
+            const w = hs.waiter;
+            hs.waiter = null;
+            w.reject(err);
         }
-        this._teardown('handshake failed');
     }
 
     _onGatewayClosed(why) {
+        if (this._hs) {
+            /* connect() reports it and tears down */
+            this._hsFail(new Error('gateway closed: ' + why));
+            return;
+        }
         if (this.state === P.POOL_STATE_ESTABLISHED) {
             this._emit('error', new Error('gateway closed: ' + why));
             this._emit('close', why);
-        } else if (this._handshakeDone) {
-            this._failHandshake(new Error('gateway closed: ' + why));
-            return;
         }
         this._teardown('gateway closed');
     }
@@ -192,15 +450,17 @@ export class PoolClient {
     async _sendPacket(type, flags, channel, payload) {
         if (this._destroyed)
             throw new Error('client destroyed');
+        /* never an unauthenticated packet once past the handshake */
+        if (this.state !== P.POOL_STATE_ESTABLISHED)
+            throw new Error('session not established');
 
         const seq = ++this.localSeq;
         this.packetsSinceRekey++;
 
-        const established = this.state === P.POOL_STATE_ESTABLISHED;
         let wirePayload = payload || new Uint8Array(0);
         let wireFlags = flags >>> 0;
 
-        if (wirePayload.length > 0 && established) {
+        if (wirePayload.length > 0) {
             const nonce = aeadNonce(this.hmacKey, seq);
             wirePayload = await aeadEncrypt(this.sessionKey, nonce,
                                             wirePayload);
@@ -224,10 +484,8 @@ export class PoolClient {
         if (wirePayload.length > 0)
             wire = P.concatBytes(wire, wirePayload);
 
-        if (established) {
-            const mac = await hmacSha256(this.hmacKey, wire);
-            wire.set(mac, P.POOL_HEADER_SIZE - P.POOL_HMAC_SIZE);
-        }
+        const mac = await hmacSha256(this.hmacKey, wire);
+        wire.set(mac, P.POOL_HEADER_SIZE - P.POOL_HMAC_SIZE);
 
         this.lastSendTs = hdr.timestamp;
         this.packetsSent++;
@@ -240,6 +498,12 @@ export class PoolClient {
 
     async _processIncoming(pkt) {
         if (this._destroyed)
+            return;
+        if (this._hs) {
+            this._hsDeliver(pkt);
+            return;
+        }
+        if (this.state !== P.POOL_STATE_ESTABLISHED)
             return;
         const hdr = P.decodeHeader(pkt);
         if (hdr.version !== P.POOL_VERSION) {
@@ -263,13 +527,12 @@ export class PoolClient {
             return;
         }
 
-        const established = this.state === P.POOL_STATE_ESTABLISHED;
-
-        /* HMAC check — skip RESPONSE/ACK during handshake completion */
-        if (established && hdr.type !== P.POOL_PKT_RESPONSE &&
-            hdr.type !== P.POOL_PKT_ACK) {
-            const hzh = P.encodeHeader({ ...hdr,
-                hmac: new Uint8Array(P.POOL_HMAC_SIZE) });
+        /* HMAC check on every established packet: the kernel has no
+         * exemptions, so an unauthenticated ACK or RESPONSE is dropped.
+         * MAC input = the received header with its HMAC field zeroed. */
+        {
+            const hzh = new Uint8Array(pkt.subarray(0, P.POOL_HEADER_SIZE));
+            hzh.fill(0, P.POOL_HEADER_SIZE - P.POOL_HMAC_SIZE);
             const ok = await hmacVerify(this.hmacKey,
                 P.concatBytes(hzh, payload), hdr.hmac);
             if (!ok) {
@@ -284,7 +547,7 @@ export class PoolClient {
         if (payload.length > 0 && (hdr.flags & P.POOL_FLAG_ENCRYPTED)) {
             try {
                 payload = await aeadDecrypt(
-                    this.sessionKey, aeadNonce(this.hmacKey, hdr.seq),
+                    this.sessionKey, aeadNonce(this.hmacKey, hdr.seq_n),
                     payload);
             } catch (e) {
                 this.errors++;
@@ -295,15 +558,13 @@ export class PoolClient {
         }
 
         /* anti-replay + loss accounting (N02) */
-        if (established && !this._trackRemoteSeq(hdr.seq))
+        if (!this._trackRemoteSeq(hdr.seq_n))
             return;
 
         this.packetsRecv++;
         this.bytesRecv += P.POOL_HEADER_SIZE + payload.length;
 
         switch (hdr.type) {
-        case P.POOL_PKT_CHALLENGE:
-            return this._handleChallenge(hdr, payload);
         case P.POOL_PKT_ACK:
             return this._handleAck(hdr);
         case P.POOL_PKT_DATA:
@@ -322,22 +583,25 @@ export class PoolClient {
     }
 
     _trackRemoteSeq(seq) {
+        const win = BigInt(REPLAY_WINDOW);
         if (this.rxSeenSeqs.has(seq) ||
             (seq < this.expectedRemoteSeq &&
-             this.expectedRemoteSeq - seq > REPLAY_WINDOW)) {
+             this.expectedRemoteSeq - seq > win)) {
             this.errors++;
             this._emit('error', new Error('replay-window violation ' +
                 '(seq=' + seq + ' expected=' + this.expectedRemoteSeq + ')'));
             return false;
         }
         this.rxSeenSeqs.add(seq);
-        if (this.expectedRemoteSeq > 0 && seq > this.expectedRemoteSeq)
-            this.packetsLost += seq - this.expectedRemoteSeq;
+        if (this.expectedRemoteSeq > 0n && seq > this.expectedRemoteSeq) {
+            const gap = seq - this.expectedRemoteSeq;
+            this.packetsLost += gap > 0xffffffffn ? 0xffffffff : Number(gap);
+        }
         if (seq >= this.expectedRemoteSeq)
-            this.expectedRemoteSeq = seq + 1;
+            this.expectedRemoteSeq = seq + 1n;
         this.remoteSeq = seq;
         if (this.rxSeenSeqs.size > REPLAY_WINDOW * 2) {
-            const floor = this.expectedRemoteSeq - REPLAY_WINDOW;
+            const floor = this.expectedRemoteSeq - win;
             for (const seen of this.rxSeenSeqs) {
                 if (seen < floor)
                     this.rxSeenSeqs.delete(seen);
@@ -346,57 +610,9 @@ export class PoolClient {
         return true;
     }
 
-    /* ---- handshake handlers ---- */
-
-    async _handleChallenge(hdr, payload) {
-        if (this.state !== P.POOL_STATE_INIT_SENT)
-            return;
-        const chal = P.decodeChallengePayload(payload);
-
-        /* Save session ID from challenge header */
-        this.sessionId = new Uint8Array(hdr.session_id);
-        this.state = P.stateTransition(this.state, P.POOL_PKT_CHALLENGE);
-        this._emit('state', this.state);
-
-        /* ECDH → shared secret */
-        this.sharedSecret = await x25519Shared(this.keyPair.keyPair,
-                                               chal.server_pubkey);
-
-        /* HKDF → session keys */
-        const keys = await deriveKeys(this.sharedSecret);
-        this.sessionKey = keys.session_key;
-        this.hmacKey = keys.hmac_key;
-        this.seqKey = keys.seq_key;
-
-        /* Re-seed local_seq from CSPRNG (kernel derive_keys) */
-        this.localSeq = randomSeq();
-
-        /* solve proof-of-work puzzle */
-        const solution = await solvePuzzle(chal.puzzle_seed,
-                                           chal.puzzle_difficulty);
-
-        /* proof = HMAC(shared_secret, session_id) */
-        const proof = await computeProof(this.sharedSecret, this.sessionId);
-
-        /* transition to ESTABLISHED before sending RESPONSE so it is
-         * encrypted+HMAC'd (kernel does exactly this) */
-        this.state = P.stateTransition(this.state, P.POOL_PKT_RESPONSE);
-        this._emit('state', this.state);
-        this.establishedAt = Date.now();
-
-        const respPl = P.encodeResponsePayload(solution, proof);
-        await this._sendPacket(P.POOL_PKT_RESPONSE,
-                               P.POOL_FLAG_ENCRYPTED | P.POOL_FLAG_REQUIRE_ACK,
-                               0, respPl);
-    }
-
     _handleAck(hdr) {
-        if (this._handshakeDone && this.state === P.POOL_STATE_ESTABLISHED) {
-            this._startHeartbeat();
-            this._finishHandshake();
-        }
         /* RTT from matching ack (kernel pool_net.c) */
-        if (this.lastSendTs && hdr.ack === this.localSeq)
+        if (this.lastSendTs && hdr.ack_n === BigInt(this.localSeq))
             this.rttNs = Math.max(0, nowNs() - this.lastSendTs);
     }
 
@@ -547,8 +763,7 @@ export class PoolClient {
         this.sessionKey = null;
         this.hmacKey = null;
         this.seqKey = null;
-        if (this._handshakeDone)
-            this._failHandshake(new Error('session torn down: ' + why));
+        this._hsFail(new Error('session torn down: ' + why));
     }
 
     _startHeartbeat() {
@@ -595,6 +810,11 @@ export class PoolClient {
             packetsLost: this.packetsLost,
             rttNs: this.rttNs,
             errors: this.errors,
+            peer: this.peer ? {
+                addr: this.peer.addrHex,
+                aid: this.peer.aidHex,
+                sn: this.peer.sn,
+            } : null,
         };
     }
 }

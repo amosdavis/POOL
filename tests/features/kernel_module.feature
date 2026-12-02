@@ -137,22 +137,21 @@ Feature: POOL Kernel Module Robustness
     And no announce is received for 120 seconds
     Then the peer "192.168.1.20" is removed from the table
 
-  # 1.12 MEDIUM — Post-quantum hybrid key exchange
+  # 1.12 MEDIUM — Post-quantum hybrid key exchange (protocol version 3, reserved)
   @medium
   Scenario: Hybrid X25519 + ML-KEM-768 key exchange
     Given the POOL kernel module is loaded
     And post-quantum crypto is enabled
-    When a v2 handshake is initiated with a peer
+    When a v3 handshake is initiated with a peer
     Then the shared secret combines X25519 and ML-KEM components
     And the session uses the hybrid shared secret
 
   @medium
-  Scenario: Version negotiation falls back to v1
+  Scenario: A peer on another protocol version is refused, not negotiated
     Given the POOL kernel module is loaded
-    And post-quantum crypto is enabled
-    When a peer responds with v1 CHALLENGE
-    Then the session falls back to X25519-only key exchange
-    And the connection is established successfully
+    When a peer sends an INIT with protocol version 1
+    Then the handshake is refused with VERSION_MISMATCH
+    And no session is created
 
   @medium
   Scenario: ML-KEM-768 encaps/decaps round-trip

@@ -42,7 +42,7 @@ Feature: Full Native IPv6 Support
     When a client connects to "::1" port 9253
     And a proof-of-work puzzle is generated
     Then the puzzle input contains the full 16-byte client address
-    And the puzzle input buffer is 28 bytes
+    And the CHALLENGE carries the 16-byte client address it was made for
 
   @kernel @medium
   Scenario: Session info reports IPv6 addresses via ioctl

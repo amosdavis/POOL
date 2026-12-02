@@ -23,8 +23,8 @@
 
 /* ---- Protocol Constants ---- */
 
-#define POOL_VERSION            1
-#define POOL_VERSION_PQC        2   /* hybrid X25519 + ML-KEM-768 */
+#define POOL_VERSION            2   /* X25519 + Ed25519 node identity (pool_hs2.h) */
+#define POOL_VERSION_PQC        3   /* hybrid X25519 + ML-KEM-768: reserved, not implemented */
 #define POOL_KEY_SIZE           32  /* X25519 / ChaCha20 key */
 #define POOL_NONCE_SIZE         12  /* ChaCha20-Poly1305 */
 #define POOL_TAG_SIZE           16  /* Poly1305 */
@@ -41,7 +41,7 @@
 #define POOL_MAX_SESSIONS       64
 #define POOL_MAX_CHANNELS       256
 #define POOL_LISTEN_PORT        9253
-#define POOL_PUZZLE_DIFFICULTY   8
+#define POOL_PUZZLE_DIFFICULTY  16  /* minimum, spec 13.8 (P11) */
 #define POOL_MAX_FRAGS          256
 #define POOL_FRAG_TIMEOUT_MS    5000
 #define POOL_IP_PROTO           253  /* IANA experimental protocol number */
@@ -133,24 +133,8 @@ struct pool_telemetry {
     uint64_t journal_head;       /* T7: truncated journal Merkle chain head commitment */
 };
 
-/* ---- Handshake Payloads ---- */
-
-struct pool_init_payload {
-    uint8_t  client_pubkey[POOL_KEY_SIZE];
-    uint8_t  client_addr[POOL_ADDR_SIZE];
-};
-
-struct pool_challenge_payload {
-    uint8_t  server_pubkey[POOL_KEY_SIZE];
-    uint8_t  puzzle_seed[POOL_KEY_SIZE];
-    uint8_t  difficulty;
-    uint8_t  reserved[3];
-};
-
-struct pool_response_payload {
-    uint64_t puzzle_nonce;
-    uint8_t  puzzle_hash[POOL_HMAC_SIZE];
-};
+/* ---- Handshake Payloads ----
+ * Version 2 payloads are byte layouts in pool_hs2.h (not packed structs). */
 
 /* ---- Fragment Header (8 bytes, prefixed to fragmented DATA) ---- */
 

@@ -32,6 +32,12 @@ frame      = { rank = 4, description = "Foundational primitives: state machine, 
 "common/pool_state.h"      = "frame"
 "common/pool_integrity.h"  = "frame"
 "common/pool_platform.h"   = "frame"
+"common/pool_ed25519.h"    = "frame"   # Ed25519, the one implementation (identity signatures)
+"common/pool_ed25519.c"    = "frame"
+"common/pool_ident.h"      = "frame"   # v2 node identity: key event log, address, certificate
+"common/pool_ident.c"      = "frame"
+"common/pool_hs2.h"        = "frame"   # v2 handshake layouts and key schedule
+"common/pool_hs2.c"        = "frame"
 "linux/pool.h"             = "interface"
 "linux/poolctl.c"          = "interface"
 "linux/poold.c"            = "container"
@@ -82,3 +88,9 @@ frame      = { rank = 4, description = "Foundational primitives: state machine, 
 "common/pool_crypto_policy.h" = { provided_by = "framework", consumed_by = "frame" }
 "common/pool_state.h"         = { provided_by = "framework", consumed_by = "frame" }
 "common/pool_proto.h"         = { provided_by = "framework", consumed_by = "interface" }
+# v2 identity and handshake: the frame code calls SHA-256 / HMAC / HKDF hooks
+# (pool_ident_sha256, pool_hs2_hmac, pool_hs2_hkdf) that each platform
+# provides from its own crypto (kernel: linux/pool_crypto.c), so there is no
+# second hash or MAC implementation in the module.
+"common/pool_ident.h"         = { provided_by = "framework", consumed_by = "frame" }
+"common/pool_hs2.h"           = { provided_by = "framework", consumed_by = "frame" }
