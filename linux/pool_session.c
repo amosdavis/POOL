@@ -10,6 +10,7 @@
  */
 
 #include <linux/kthread.h>
+#include <linux/sched/task.h>
 #include <linux/slab.h>
 #include <linux/delay.h>
 #include <linux/random.h>
@@ -91,6 +92,7 @@ void pool_session_free(struct pool_session *sess)
 
     if (sess->rx_thread) {
         kthread_stop(sess->rx_thread);
+        put_task_struct(sess->rx_thread);
         sess->rx_thread = NULL;
     }
 
@@ -124,6 +126,7 @@ void pool_session_free(struct pool_session *sess)
 
     sess->active = 0;
     sess->state = POOL_STATE_IDLE;
+    wake_up_interruptible(&sess->rx_wait);
     sess->transport = POOL_TRANSPORT_TCP;  /* default, overridden for raw */
     sess->bytes_sent = 0;
     sess->bytes_recv = 0;
@@ -383,6 +386,8 @@ static int pool_rx_thread_fn(void *data)
         pool_config_check_deadline(sess);
     }
 
+    sess->state = POOL_STATE_CLOSING;
+    wake_up_interruptible(&sess->rx_wait);
     kfree(payload);
     return 0;
 }
@@ -872,12 +877,18 @@ static int pool_hs_install(struct pool_session *sess, struct socket *sock,
     pool_tpm_extend(sess->session_id, POOL_SESSION_ID_SIZE);
 
     pool_net_set_sock_rcvtimeo(sock, 0);
-    sess->rx_thread = kthread_run(pool_rx_thread_fn, sess,
-                                  "pool_rx_%d", sess_idx);
-    if (IS_ERR(sess->rx_thread)) {
-        sess->rx_thread = NULL;
-        pool_session_free(sess);
-        return -ENOMEM;
+    {
+        struct task_struct *rx_task;
+
+        rx_task = kthread_create(pool_rx_thread_fn, sess,
+                                 "pool_rx_%d", sess_idx);
+        if (IS_ERR(rx_task)) {
+            pool_session_free(sess);
+            return -ENOMEM;
+        }
+        get_task_struct(rx_task);
+        sess->rx_thread = rx_task;
+        wake_up_process(rx_task);
     }
     return sess_idx;
 
