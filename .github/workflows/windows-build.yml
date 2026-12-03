@@ -107,9 +107,11 @@ jobs:
           $ErrorActionPreference = 'Stop'
 
           $helpOut = cmd /c 'artifacts\pool_service.exe --help 2>&1'
-          Write-Host "Help output (exit $LASTEXITCODE): $helpOut"
-          if ($LASTEXITCODE -ne 1 -or "$helpOut" -notmatch 'Usage:') {
-            throw "Unexpected pool_service.exe --help output: $helpOut (exit $LASTEXITCODE)"
+          $helpExit = $LASTEXITCODE
+          $global:LASTEXITCODE = 0
+          Write-Host "Help output (exit $helpExit): $helpOut"
+          if ($helpExit -ne 1 -or "$helpOut" -notmatch 'Usage:') {
+            throw "Unexpected pool_service.exe --help output: $helpOut (exit $helpExit)"
           }
 
           $msiPath = (Resolve-Path 'artifacts\pool-windows-amd64.msi').Path
@@ -147,6 +149,7 @@ jobs:
             }
           }
           Write-Host 'Windows MSI and ZIP verification passed.'
+          exit 0
 
   publish-windows:
     needs: [build-windows, verify-windows]
