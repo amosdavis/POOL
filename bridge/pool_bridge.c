@@ -37,14 +37,15 @@
 #include "../linux/pool.h"
 #include "../common/pool_integrity.h"
 
-#define BRIDGE_BUF_SIZE   65536
+#define BRIDGE_BUF_SIZE   POOL_MAX_PAYLOAD
 #define MAX_BRIDGES       256
 
 static volatile int running = 1;
 static uint8_t g_pool_version = POOL_VERSION;  /* POOL protocol version for outbound connections */
 
 struct bridge_conn {
-    int active;
+    volatile int active;
+    volatile int closing;
     int tcp_fd;        /* TCP side socket */
     int pool_fd;       /* /dev/pool fd */
     int session_idx;   /* POOL session index */
@@ -63,39 +64,58 @@ static void sighandler(int sig)
     running = 0;
 }
 
-/* Forward TCP data → POOL session */
-static void *tcp_to_pool_thread(void *arg)
+static int write_all(int fd, const char *buf, size_t len)
+{
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, buf + off, len - off);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR)
+                continue;
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    return 0;
+}
+
+/* POOL → TCP thread (full-duplex companion to bidir_thread) */
+static void *pool_to_tcp_thread(void *arg)
 {
     struct bridge_conn *bc = (struct bridge_conn *)arg;
-    char buf[BRIDGE_BUF_SIZE];
-    ssize_t n;
-    struct pool_send_req sreq;
+    const int session_idx = bc->session_idx;
+    char *pool_buf = malloc(BRIDGE_BUF_SIZE);
     struct pool_recv_req rreq;
 
-    while (running && bc->active) {
-        struct pollfd pfd = { .fd = bc->tcp_fd, .events = POLLIN };
-        int ret = poll(&pfd, 1, 1000);
-        if (ret <= 0) continue;
-
-        /* TCP → POOL */
-        n = read(bc->tcp_fd, buf, sizeof(buf));
-        if (n <= 0) break;
-
-        memset(&sreq, 0, sizeof(sreq));
-        sreq.session_idx = bc->session_idx;
-        sreq.channel = 0;
-        sreq.len = (uint32_t)n;
-        sreq.data_ptr = (uint64_t)(unsigned long)buf;
-        if (ioctl(bc->pool_fd, POOL_IOC_SEND, &sreq) < 0) break;
-
-        bc->bytes_forwarded += n;
+    if (!pool_buf) {
+        bc->closing = 1;
+        if (bc->tcp_fd >= 0)
+            shutdown(bc->tcp_fd, SHUT_RDWR);
+        return NULL;
     }
 
-    /* Also need a POOL → TCP direction */
-    /* In practice this needs two threads or poll on both */
-    bc->active = 0;
-    close(bc->tcp_fd);
-    bc->tcp_fd = -1;
+    while (running && bc->active && !bc->closing) {
+        memset(&rreq, 0, sizeof(rreq));
+        rreq.session_idx = session_idx;
+        rreq.channel = 0;
+        rreq.len = BRIDGE_BUF_SIZE;
+        rreq.data_ptr = (uint64_t)(unsigned long)pool_buf;
+        if (ioctl(bc->pool_fd, POOL_IOC_RECV, &rreq) < 0) {
+            if (errno == ETIMEDOUT || errno == EAGAIN || errno == EINTR)
+                continue;
+            break;
+        }
+        if (rreq.len > 0) {
+            if (write_all(bc->tcp_fd, pool_buf, rreq.len) < 0)
+                break;
+            bc->bytes_forwarded += rreq.len;
+        }
+    }
+
+    free(pool_buf);
+    bc->closing = 1;
+    if (bc->tcp_fd >= 0)
+        shutdown(bc->tcp_fd, SHUT_RDWR);
     return NULL;
 }
 
@@ -103,54 +123,68 @@ static void *tcp_to_pool_thread(void *arg)
 static void *bidir_thread(void *arg)
 {
     struct bridge_conn *bc = (struct bridge_conn *)arg;
-    char tcp_buf[BRIDGE_BUF_SIZE];
-    char pool_buf[BRIDGE_BUF_SIZE];
+    char *tcp_buf = malloc(BRIDGE_BUF_SIZE);
+    pthread_t rx_tid;
+    int rx_started = 0;
     struct pool_send_req sreq;
-    struct pool_recv_req rreq;
 
-    while (running && bc->active) {
+    if (tcp_buf && pthread_create(&rx_tid, NULL, pool_to_tcp_thread, bc) == 0)
+        rx_started = 1;
+    else
+        bc->closing = 1;
+
+    while (running && bc->active && !bc->closing && tcp_buf) {
         struct pollfd pfd = { .fd = bc->tcp_fd, .events = POLLIN };
-        int ret;
-        ssize_t n;
-
-        /* Check TCP → POOL (non-blocking) */
-        ret = poll(&pfd, 1, 100);
-        if (ret > 0 && (pfd.revents & POLLIN)) {
-            n = read(bc->tcp_fd, tcp_buf, sizeof(tcp_buf));
-            if (n <= 0) break;
+        int ret = poll(&pfd, 1, 200);
+        if (ret < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (ret == 0)
+            continue;
+        if (pfd.revents & (POLLIN | POLLHUP | POLLERR)) {
+            ssize_t n = read(bc->tcp_fd, tcp_buf, BRIDGE_BUF_SIZE);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0)
+                break;
 
             memset(&sreq, 0, sizeof(sreq));
             sreq.session_idx = bc->session_idx;
             sreq.channel = 0;
             sreq.len = (uint32_t)n;
             sreq.data_ptr = (uint64_t)(unsigned long)tcp_buf;
-            if (ioctl(bc->pool_fd, POOL_IOC_SEND, &sreq) < 0) break;
-            bc->bytes_forwarded += n;
-        }
-
-        /* Check POOL → TCP (non-blocking via short timeout) */
-        memset(&rreq, 0, sizeof(rreq));
-        rreq.session_idx = bc->session_idx;
-        rreq.channel = 0;
-        rreq.len = sizeof(pool_buf);
-        rreq.data_ptr = (uint64_t)(unsigned long)pool_buf;
-        if (ioctl(bc->pool_fd, POOL_IOC_RECV, &rreq) >= 0 && rreq.len > 0) {
-            n = write(bc->tcp_fd, pool_buf, rreq.len);
-            if (n <= 0) break;
-            bc->bytes_forwarded += rreq.len;
+            if (ioctl(bc->pool_fd, POOL_IOC_SEND, &sreq) < 0)
+                break;
+            bc->bytes_forwarded += (uint64_t)n;
         }
     }
 
-    bc->active = 0;
+    free(tcp_buf);
+    bc->closing = 1;
+    if (bc->session_idx >= 0) {
+        uint32_t idx = bc->session_idx;
+        bc->session_idx = -1;
+        ioctl(bc->pool_fd, POOL_IOC_CLOSE_SESS, &idx);
+    }
+    if (bc->tcp_fd >= 0)
+        shutdown(bc->tcp_fd, SHUT_RDWR);
+    if (rx_started)
+        pthread_join(rx_tid, NULL);
+
     if (bc->tcp_fd >= 0) {
         close(bc->tcp_fd);
         bc->tcp_fd = -1;
     }
-    if (bc->session_idx >= 0) {
-        uint32_t idx = bc->session_idx;
-        ioctl(bc->pool_fd, POOL_IOC_CLOSE_SESS, &idx);
-        bc->session_idx = -1;
+    if (bc->pool_fd >= 0 && bc->pool_fd != pool_fd_global) {
+        close(bc->pool_fd);
+        bc->pool_fd = -1;
     }
+
+    pthread_mutex_lock(&bridge_lock);
+    bc->active = 0;
+    pthread_mutex_unlock(&bridge_lock);
     return NULL;
 }
 
