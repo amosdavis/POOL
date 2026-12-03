@@ -10,13 +10,15 @@
 #   make install DESTDIR=/mnt/node1
 
 KDIR ?= /lib/modules/$(shell uname -r)/build
-PWD := $(shell pwd)
+PWD := $(CURDIR)
 CC ?= gcc
 CFLAGS ?= -Wall -O2 -fstack-protector-strong -Wformat -Wformat-security -D_FORTIFY_SOURCE=2
 
-.PHONY: all clean install tools
+.PHONY: all clean install tools modules
 
-all: tools
+all: tools modules
+
+modules:
 	$(MAKE) -C $(KDIR) M=$(PWD) modules
 
 tools: poolctl pool_test poold

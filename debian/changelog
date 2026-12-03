@@ -1,3 +1,11 @@
+pool (2.0.1-1) unstable; urgency=medium
+
+  * Fix DKMS module build target and systemd install behavior.
+  * Fix pool-exporter systemd service ExecStart path.
+  * Align package version with POOL v2.0.1 release.
+
+ -- POOL Protocol Maintainers <pool-dev@example.com>  Thu, 03 Dec 2026 23:45:00 +0000
+
 pool (1.0.0-1) unstable; urgency=medium
 
   * Initial release.

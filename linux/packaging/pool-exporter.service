@@ -6,7 +6,7 @@ Wants=pool-module.service
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 /usr/lib/pool/pool_exporter.py --port 9254
+ExecStart=/usr/bin/python3 /usr/sbin/pool_exporter --port 9254
 Restart=on-failure
 RestartSec=5
 ProtectSystem=strict
