@@ -31,6 +31,20 @@ The tools use the kernel driver `\\.\POOL` when `POOLDriver` is running and fall
 - **Replay and tampering:** duplicate and out-of-window packets are dropped; a packet that fails authentication ends the session.
 - **STOP** stops listening only: established sessions stay up and the service keeps running. Stop the service itself with `net stop POOLProtocol`.
 
+### POOL on ordinary connections (`pool.sys` only)
+
+With the kernel driver loaded, outbound TCP connections to a POOL port (9253 by default) carry POOL whatever program made them: no proxy, no HTTP bridge, no change to the program. This is the draft's socket interposition (section 13.2), done in the kernel with Windows Filtering Platform stream callouts (`driver/pool_km_wfp.c`, `driver/pool_km_flow.c`):
+
+- The driver runs the POOL handshake on the connection itself, then sends what the program writes as POOL DATA on channel 0 and hands it what the peer sends there. The program's own bytes never reach the network.
+- The client is the node's identity when one is loaded, and otherwise an ephemeral client (spec section 5), as the browser extension is.
+- A program that already speaks POOL (its first bytes are a POOL INIT, as `pool_service.exe` and the driver's own connections do) is left alone.
+- A program that waits for the server to speak first gets the handshake after 250 ms.
+- Fail closed: if the handshake fails (for example the server is not a POOL node), the connection is reset and nothing the program sent goes out. Each such failure is counted and adds an error entry (`intercept: <reason>`) to the driver's journal.
+- A clean close on either side ends the POOL session with CLOSE and the connection with FIN. POOL has no half-close, so a program's FIN ends the session once its data has gone.
+- Limits: the stack cannot hold back a program's sends, so up to 8 MiB not yet sent as POOL are queued per connection (64 MiB across all) and a connection that goes past that is reset. At most 64 intercepted connections at once, sharing the engine's 64 sessions. Connections already open when the driver loads are not touched.
+- `IOCTL_POOL_INTERCEPT` (`pool_win_ipc.h`) reads the state and counters, turns interception off, or sets up to 16 ports until the next load. Changing it resets the connections that carry POOL at that moment. There is no `poolctl` command for it yet.
+- The user-mode service cannot do this: it needs the kernel driver.
+
 ## Installation
 
 ### MSI Installer (`pool-windows-amd64.msi`)

@@ -89,6 +89,35 @@ struct pool_win_channel_req {
     uint16_t reserved;
 };
 
+/*
+ * IOCTL_POOL_INTERCEPT (pool.sys only; the user-mode service cannot do it):
+ * outbound TCP connections to these remote ports carry POOL, made by the
+ * driver on the connection itself (WFP stream callouts, pool_km_wfp.c).
+ * GET fills the rest; SET takes enabled, port_count and ports, then fills
+ * the rest as GET does.
+ */
+#define POOL_INTERCEPT_GET       0
+#define POOL_INTERCEPT_SET       1
+#define POOL_INTERCEPT_MAX_PORTS 16
+
+/* wfp_state */
+#define POOL_WFP_OFF             0   /* not started */
+#define POOL_WFP_WAIT_BFE        1   /* waiting for the filtering engine */
+#define POOL_WFP_ACTIVE          2   /* filters in place */
+#define POOL_WFP_FAILED          3   /* could not register; see result */
+
+struct pool_win_intercept {
+    uint32_t op;            /* POOL_INTERCEPT_GET or POOL_INTERCEPT_SET */
+    uint32_t enabled;       /* 0 = connections go out as plain TCP */
+    uint32_t port_count;    /* 1..POOL_INTERCEPT_MAX_PORTS */
+    uint16_t ports[POOL_INTERCEPT_MAX_PORTS];
+    int32_t  result;        /* 0, or a negative POOL_WIN_ERR_* */
+    uint32_t wfp_state;     /* POOL_WFP_* */
+    uint32_t flows_active;  /* connections carrying POOL now */
+    uint64_t flows_total;   /* connections handed to POOL since load */
+    uint64_t flows_failed;  /* of those, reset (handshake or later) */
+};
+
 struct pool_win_data_hdr {
     uint32_t session_idx;
     uint8_t  channel;

@@ -206,6 +206,17 @@ static NTSTATUS PoolDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         break;
     }
 
+    case IOCTL_POOL_INTERCEPT: {
+        struct pool_win_intercept *ir = (struct pool_win_intercept *)buf;
+        if (inLen < sizeof(*ir) || outLen < sizeof(*ir) || !buf) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        pool_km_wfp_intercept(ir);
+        info = sizeof(*ir);
+        break;
+    }
+
     default:
         status = STATUS_INVALID_DEVICE_REQUEST;
         break;
@@ -223,6 +234,8 @@ static VOID PoolDriverUnload(PDRIVER_OBJECT DriverObject)
     UNICODE_STRING symName = RTL_CONSTANT_STRING(POOL_SYMLINK_NAME_NT);
     UNREFERENCED_PARAMETER(DriverObject);
 
+    /* intercepted connections first: they use sessions and the device */
+    pool_km_wfp_cleanup();
     pool_km_sessions_cleanup();
 
     if (g_pool.symlink_created) {
@@ -308,6 +321,13 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     }
     g_pool.symlink_created = TRUE;
     g_pool.device_obj->Flags &= ~DO_DEVICE_INITIALIZING;
+
+    /* POOL on outbound TCP connections to POOL ports (WFP). The driver
+     * still loads without it; IOCTL_POOL_INTERCEPT and the journal say why. */
+    (void)pool_km_flows_init();
+    st = pool_km_wfp_init(DriverObject, g_pool.device_obj);
+    if (!NT_SUCCESS(st))
+        KdPrint(("POOL: interception unavailable: 0x%08X\n", st));
 
     KdPrint(("POOL: pool.sys loaded (\\Device\\POOL ready)\n"));
     return STATUS_SUCCESS;
