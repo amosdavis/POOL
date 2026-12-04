@@ -233,6 +233,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     UNREFERENCED_PARAMETER(RegistryPath);
 
     RtlZeroMemory(&g_pool, sizeof(g_pool));
+    g_pool.image_base = DriverObject->DriverStart;   /* T1 code hash */
 
     DriverObject->DriverUnload = PoolDriverUnload;
     DriverObject->MajorFunction[IRP_MJ_CREATE] = PoolCreateClose;

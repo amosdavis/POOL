@@ -1,425 +1,102 @@
 /*
- * pool_km_crypto.c - Windows Kernel CNG + X25519 cryptography for pool.sys
+ * pool_km_crypto.c - session crypto for the POOL engine: pool.sys, and
+ * pool_service.exe when built with POOL_KM_USERMODE
  *
- * Implements:
- *   - Windows CNG (bcrypt.h / ksecdd.sys) SHA-256, HMAC-SHA256, HKDF-SHA256,
- *     ChaCha20-Poly1305 AEAD, and CSPRNG
- *   - Constant-time RFC 7748 X25519 (GF(2^255-19) Montgomery ladder)
- *   - Hooks required by common/pool_ident.c and common/pool_hs2.c
- *   - Mandatory known-answer startup self-tests (RFC 4231, RFC 7748,
- *     RFC 8032 Ed25519, RFC 8439 ChaCha20-Poly1305)
+ * Every primitive comes from the Windows crypto port, ../pool_win_platform.c
+ * (CNG: X25519, ChaCha20-Poly1305, HMAC-SHA256, HKDF-SHA256, SHA-256 and
+ * the RNG). This file has no crypto of its own (RT-X01). It holds what POOL
+ * builds on those primitives:
+ *   - the hooks common/pool_ident.c and common/pool_hs2.c call
+ *   - session key derivation, the packet nonce, packet seal/open and MAC
+ *   - the handshake puzzle solver
+ *   - known-answer self-tests (RFC 4231, RFC 5869, RFC 7748, RFC 8032,
+ *     RFC 8439, FIPS 180-2) run at start, where a failure stops the engine
+ *     from starting, and again every minute while it runs (T1, T2)
  */
 
 #include "pool_km_internal.h"
+#include "../pool_win_crypto.h"
 
-#ifndef BCRYPT_OBJECT_LENGTH
-#define BCRYPT_OBJECT_LENGTH L"ObjectLength"
-#endif
-#ifndef BCRYPT_HASH_REUSABLE_FLAG
-#define BCRYPT_HASH_REUSABLE_FLAG 0x00000020
-#endif
-
-static BCRYPT_ALG_HANDLE g_sha256_alg = NULL;
-static BCRYPT_ALG_HANDLE g_hmac_alg = NULL;
-static BCRYPT_ALG_HANDLE g_aead_alg = NULL;
-
-/* ---- Constant-time RFC 7748 X25519 (16-limb radix 2^16) ---- */
-
-typedef int64_t km_gf[16];
-
-static const km_gf km_gf_121665 = { 0xDB41, 1 };
-
-static void km_car25519(km_gf o)
-{
-    int i;
-    int64_t c;
-    for (i = 0; i < 16; ++i) {
-        o[i] += (1LL << 16);
-        c = o[i] >> 16;
-        o[(i + 1) * (i < 15)] += c - 1 + 37 * (c - 1) * (i == 15);
-        o[i] -= c << 16;
-    }
-}
-
-static void km_sel25519(km_gf p, km_gf q, int b)
-{
-    int64_t t, c = ~(b - 1);
-    int i;
-    for (i = 0; i < 16; ++i) {
-        t = c & (p[i] ^ q[i]);
-        p[i] ^= t;
-        q[i] ^= t;
-    }
-}
-
-static void km_pack25519(uint8_t *o, const km_gf n)
-{
-    int i, j, b;
-    km_gf m, t;
-    for (i = 0; i < 16; ++i)
-        t[i] = n[i];
-    km_car25519(t);
-    km_car25519(t);
-    km_car25519(t);
-    for (j = 0; j < 2; ++j) {
-        m[0] = t[0] - 0xffed;
-        for (i = 1; i < 15; ++i) {
-            m[i] = t[i] - 0xffff - ((m[i - 1] >> 16) & 1);
-            m[i - 1] &= 0xffff;
-        }
-        m[15] = t[15] - 0x7fff - ((m[14] >> 16) & 1);
-        b = (int)((m[15] >> 16) & 1);
-        m[14] &= 0xffff;
-        km_sel25519(t, m, 1 - b);
-    }
-    for (i = 0; i < 16; ++i) {
-        o[2 * i] = (uint8_t)(t[i] & 0xff);
-        o[2 * i + 1] = (uint8_t)(t[i] >> 8);
-    }
-    RtlSecureZeroMemory(m, sizeof(m));
-    RtlSecureZeroMemory(t, sizeof(t));
-}
-
-static void km_unpack25519(km_gf o, const uint8_t *n)
-{
-    int i;
-    for (i = 0; i < 16; ++i)
-        o[i] = n[2 * i] + ((int64_t)n[2 * i + 1] << 8);
-    o[15] &= 0x7fff;
-}
-
-static void km_A(km_gf o, const km_gf a, const km_gf b)
-{
-    int i;
-    for (i = 0; i < 16; ++i)
-        o[i] = a[i] + b[i];
-}
-
-static void km_Z(km_gf o, const km_gf a, const km_gf b)
-{
-    int i;
-    for (i = 0; i < 16; ++i)
-        o[i] = a[i] - b[i];
-}
-
-static void km_M(km_gf o, const km_gf a, const km_gf b)
-{
-    int i, j;
-    int64_t t[31];
-    for (i = 0; i < 31; ++i)
-        t[i] = 0;
-    for (i = 0; i < 16; ++i) {
-        for (j = 0; j < 16; ++j)
-            t[i + j] += a[i] * b[j];
-    }
-    for (i = 0; i < 15; ++i)
-        t[i] += 38 * t[i + 16];
-    for (i = 0; i < 16; ++i)
-        o[i] = t[i];
-    km_car25519(o);
-    km_car25519(o);
-    RtlSecureZeroMemory(t, sizeof(t));
-}
-
-static void km_S(km_gf o, const km_gf a)
-{
-    km_M(o, a, a);
-}
-
-static void km_inv25519(km_gf o, const km_gf in)
-{
-    km_gf c;
-    int a;
-    for (a = 0; a < 16; ++a)
-        c[a] = in[a];
-    for (a = 253; a >= 0; --a) {
-        km_S(c, c);
-        if (a != 2 && a != 4)
-            km_M(c, c, in);
-    }
-    for (a = 0; a < 16; ++a)
-        o[a] = c[a];
-    RtlSecureZeroMemory(c, sizeof(c));
-}
-
-static void km_x25519_scalarmult(uint8_t q[32], const uint8_t n[32],
-                                 const uint8_t p[32])
-{
-    uint8_t z[32];
-    km_gf x, a, b, c, d, e, f;
-    int i, r;
-
-    for (i = 0; i < 32; ++i)
-        z[i] = n[i];
-    z[31] = (uint8_t)((n[31] & 127) | 64);
-    z[0] &= 248;
-
-    km_unpack25519(x, p);
-    for (i = 0; i < 16; ++i) {
-        b[i] = x[i];
-        d[i] = a[i] = c[i] = 0;
-    }
-    a[0] = d[0] = 1;
-
-    for (i = 254; i >= 0; --i) {
-        r = (z[i >> 3] >> (i & 7)) & 1;
-        km_sel25519(a, b, r);
-        km_sel25519(c, d, r);
-        km_A(e, a, c);
-        km_Z(a, a, c);
-        km_A(c, b, d);
-        km_Z(b, b, d);
-        km_S(d, e);
-        km_S(f, a);
-        km_M(a, c, a);
-        km_M(c, b, e);
-        km_A(e, a, c);
-        km_Z(a, a, c);
-        km_S(b, a);
-        km_Z(c, d, f);
-        km_M(a, c, km_gf_121665);
-        km_A(a, a, d);
-        km_M(c, c, a);
-        km_M(a, d, f);
-        km_M(d, b, x);
-        km_S(b, e);
-        km_sel25519(a, b, r);
-        km_sel25519(c, d, r);
-    }
-
-    km_inv25519(c, c);
-    km_M(a, a, c);
-    km_pack25519(q, a);
-
-    RtlSecureZeroMemory(z, sizeof(z));
-    RtlSecureZeroMemory(x, sizeof(x));
-    RtlSecureZeroMemory(a, sizeof(a));
-    RtlSecureZeroMemory(b, sizeof(b));
-    RtlSecureZeroMemory(c, sizeof(c));
-    RtlSecureZeroMemory(d, sizeof(d));
-    RtlSecureZeroMemory(e, sizeof(e));
-    RtlSecureZeroMemory(f, sizeof(f));
-}
-
-/* ---- CNG Initialization & Cleanup ---- */
+/* ---- Set-up ---- */
 
 NTSTATUS pool_km_crypto_init(void)
 {
-    NTSTATUS st;
-
-    st = BCryptOpenAlgorithmProvider(&g_sha256_alg, BCRYPT_SHA256_ALGORITHM,
-                                     NULL, 0);
-    if (!NT_SUCCESS(st))
-        goto fail;
-
-    st = BCryptOpenAlgorithmProvider(&g_hmac_alg, BCRYPT_SHA256_ALGORITHM,
-                                     NULL, BCRYPT_ALG_HANDLE_HMAC_FLAG);
-    if (!NT_SUCCESS(st))
-        goto fail;
-
-    st = BCryptOpenAlgorithmProvider(&g_aead_alg,
-                                     BCRYPT_CHACHA20_POLY1305_ALGORITHM,
-                                     NULL, 0);
-    if (!NT_SUCCESS(st))
-        goto fail;
-
+    if (pool_win_crypto_init() != 0) {
+        pool_km_alert("CNG lacks SHA-256, ChaCha20-Poly1305 or curve25519; "
+                      "POOL needs Windows 10 1903 or later (no fallback)");
+        return STATUS_UNSUCCESSFUL;
+    }
     return STATUS_SUCCESS;
-
-fail:
-    pool_km_crypto_cleanup();
-    return st;
 }
 
 void pool_km_crypto_cleanup(void)
 {
-    if (g_aead_alg) {
-        BCryptCloseAlgorithmProvider(g_aead_alg, 0);
-        g_aead_alg = NULL;
-    }
-    if (g_hmac_alg) {
-        BCryptCloseAlgorithmProvider(g_hmac_alg, 0);
-        g_hmac_alg = NULL;
-    }
-    if (g_sha256_alg) {
-        BCryptCloseAlgorithmProvider(g_sha256_alg, 0);
-        g_sha256_alg = NULL;
-    }
+    pool_win_crypto_cleanup();
+}
+
+/* RT-C06: an output the RNG health tests reject marks the engine
+ * compromised (T8) as well as failing the caller */
+static void pool_km_rng_check(void)
+{
+    if (pool_win_crypto_rng_failures() != 0)
+        pool_km_integrity_fail("RNG health test failed (RT-C06)");
 }
 
 int pool_km_random(uint8_t *buf, size_t len)
 {
-    NTSTATUS st;
-    if (!buf && len > 0)
-        return -1;
     if (len == 0)
         return 0;
-    st = BCryptGenRandom(NULL, (PUCHAR)buf, (ULONG)len,
-                         BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-    return NT_SUCCESS(st) ? 0 : -1;
+    if (!buf)
+        return -1;
+    if (pool_crypto_random(buf, len) != 0) {
+        pool_km_rng_check();
+        return -1;
+    }
+    return 0;
 }
 
 int pool_km_x25519_keypair(uint8_t priv[32], uint8_t pub[32])
 {
-    static const uint8_t base[32] = { 9 };
-    if (pool_km_random(priv, 32) != 0)
+    if (pool_crypto_x25519_keypair(pub, priv) != 0) {
+        pool_km_rng_check();
         return -1;
-    priv[0] &= 248;
-    priv[31] &= 127;
-    priv[31] |= 64;
-    km_x25519_scalarmult(pub, priv, base);
+    }
     return 0;
 }
 
 int pool_km_x25519_shared(const uint8_t priv[32], const uint8_t pub[32],
                           uint8_t out[32])
 {
-    km_x25519_scalarmult(out, priv, pub);
-    if (pool_is_zero(out, 32)) {
-        RtlSecureZeroMemory(out, 32);
-        return -1;
-    }
-    return 0;
+    return pool_crypto_x25519_shared(out, priv, pub);
 }
 
 /* ---- Hooks required by common/pool_ident.c & common/pool_hs2.c ---- */
 
 int pool_ident_sha256(const struct pool_iov *v, int n, uint8_t out[32])
 {
-    BCRYPT_HASH_HANDLE hash = NULL;
-    NTSTATUS st;
-    int i;
-
-    if (!g_sha256_alg)
-        return -1;
-
-    st = BCryptCreateHash(g_sha256_alg, &hash, NULL, 0, NULL, 0, 0);
-    if (!NT_SUCCESS(st))
-        return -1;
-
-    for (i = 0; i < n; i++) {
-        if (v[i].len > 0) {
-            st = BCryptHashData(hash, (PUCHAR)v[i].base, (ULONG)v[i].len, 0);
-            if (!NT_SUCCESS(st)) {
-                BCryptDestroyHash(hash);
-                return -1;
-            }
-        }
-    }
-
-    st = BCryptFinishHash(hash, out, 32, 0);
-    BCryptDestroyHash(hash);
-    return NT_SUCCESS(st) ? 0 : -1;
+    return pool_win_sha256_iov(v, n, out);
 }
 
 int pool_hs2_hmac(const uint8_t *key, size_t key_len,
                   const struct pool_iov *v, int n, uint8_t out[32])
 {
-    BCRYPT_HASH_HANDLE hash = NULL;
-    NTSTATUS st;
-    int i;
-
-    if (!g_hmac_alg)
-        return -1;
-
-    st = BCryptCreateHash(g_hmac_alg, &hash, NULL, 0,
-                          (PUCHAR)key, (ULONG)key_len, 0);
-    if (!NT_SUCCESS(st))
-        return -1;
-
-    for (i = 0; i < n; i++) {
-        if (v[i].len > 0) {
-            st = BCryptHashData(hash, (PUCHAR)v[i].base, (ULONG)v[i].len, 0);
-            if (!NT_SUCCESS(st)) {
-                BCryptDestroyHash(hash);
-                return -1;
-            }
-        }
-    }
-
-    st = BCryptFinishHash(hash, out, 32, 0);
-    BCryptDestroyHash(hash);
-    return NT_SUCCESS(st) ? 0 : -1;
-}
-
-static int pool_km_hkdf_raw(const uint8_t *salt, size_t salt_len,
-                            const uint8_t *ikm, size_t ikm_len,
-                            const uint8_t *info, size_t info_len,
-                            uint8_t *okm, size_t okm_len)
-{
-    uint8_t zero_salt[32];
-    uint8_t prk[32];
-    uint8_t t_block[32];
-    struct pool_iov v[3];
-    uint8_t counter;
-    size_t offset = 0;
-    int ret = -1;
-
-    if (okm_len == 0 || okm_len > 255 * 32)
-        return -1;
-
-    if (!salt || salt_len == 0) {
-        RtlZeroMemory(zero_salt, sizeof(zero_salt));
-        salt = zero_salt;
-        salt_len = sizeof(zero_salt);
-    }
-
-    v[0].base = ikm;
-    v[0].len = ikm_len;
-    if (pool_hs2_hmac(salt, salt_len, v, 1, prk) != 0)
-        return -1;
-
-    counter = 1;
-    while (offset < okm_len) {
-        int n = 0;
-        size_t copy_len;
-
-        if (counter > 1) {
-            v[n].base = t_block;
-            v[n].len = sizeof(t_block);
-            n++;
-        }
-        if (info && info_len > 0) {
-            v[n].base = info;
-            v[n].len = info_len;
-            n++;
-        }
-        v[n].base = &counter;
-        v[n].len = 1;
-        n++;
-
-        if (pool_hs2_hmac(prk, sizeof(prk), v, n, t_block) != 0)
-            goto out;
-
-        copy_len = okm_len - offset;
-        if (copy_len > sizeof(t_block))
-            copy_len = sizeof(t_block);
-        memcpy(okm + offset, t_block, copy_len);
-        offset += copy_len;
-        counter++;
-    }
-    ret = 0;
-
-out:
-    RtlSecureZeroMemory(prk, sizeof(prk));
-    RtlSecureZeroMemory(t_block, sizeof(t_block));
-    return ret;
+    return pool_win_hmac_sha256_iov(key, key_len, v, n, out);
 }
 
 int pool_hs2_hkdf(const uint8_t salt[32], const uint8_t *ikm, size_t ikm_len,
                   const char *info, uint8_t out[32])
 {
-    return pool_km_hkdf_raw(salt, 32, ikm, ikm_len,
-                            (const uint8_t *)info,
-                            info ? strlen(info) : 0,
-                            out, 32);
+    return pool_crypto_hkdf_sha256(ikm, ikm_len, salt, 32,
+                                   (const uint8_t *)info,
+                                   info ? strlen(info) : 0, out, 32);
 }
 
 int pool_km_hkdf_zero(const uint8_t *ikm, size_t ikm_len,
                       const uint8_t *info, size_t info_len,
                       uint8_t *okm, size_t okm_len)
 {
-    return pool_km_hkdf_raw(NULL, 0, ikm, ikm_len, info, info_len,
-                            okm, okm_len);
+    return pool_crypto_hkdf_sha256(ikm, ikm_len, NULL, 0, info, info_len,
+                                   okm, okm_len);
 }
 
 /* ---- Session Key Derivation ---- */
@@ -465,7 +142,7 @@ int pool_km_derive_keys(POOL_KM_CRYPTO *cs)
     return 0;
 }
 
-/* ---- ChaCha20-Poly1305 AEAD ---- */
+/* ---- ChaCha20-Poly1305 AEAD (tag after the ciphertext) ---- */
 
 int pool_km_aead_encrypt(const uint8_t key[POOL_KEY_SIZE],
                          const uint8_t nonce[POOL_NONCE_SIZE],
@@ -473,38 +150,8 @@ int pool_km_aead_encrypt(const uint8_t key[POOL_KEY_SIZE],
                          const uint8_t *plain, size_t plain_len,
                          uint8_t *cipher_and_tag)
 {
-    static uint8_t empty_buf[1] = { 0 };
-    BCRYPT_KEY_HANDLE bkey = NULL;
-    BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO auth;
-    NTSTATUS st;
-    ULONG ct_len = 0;
-    uint8_t *out_ct = plain_len > 0 ? cipher_and_tag : empty_buf;
-    uint8_t *out_tag = cipher_and_tag + plain_len;
-
-    if (!g_aead_alg)
-        return -1;
-
-    st = BCryptGenerateSymmetricKey(g_aead_alg, &bkey, NULL, 0,
-                                    (PUCHAR)key, POOL_KEY_SIZE, 0);
-    if (!NT_SUCCESS(st))
-        return -1;
-
-    BCRYPT_INIT_AUTH_MODE_INFO(auth);
-    auth.pbNonce = (PUCHAR)nonce;
-    auth.cbNonce = POOL_NONCE_SIZE;
-    auth.pbAuthData = (PUCHAR)(aad_len > 0 ? aad : NULL);
-    auth.cbAuthData = (ULONG)aad_len;
-    auth.pbTag = out_tag;
-    auth.cbTag = POOL_TAG_SIZE;
-
-    st = BCryptEncrypt(bkey,
-                       (PUCHAR)(plain_len > 0 ? plain : empty_buf),
-                       (ULONG)plain_len,
-                       &auth, NULL, 0,
-                       out_ct, (ULONG)plain_len, &ct_len, 0);
-
-    BCryptDestroyKey(bkey);
-    return NT_SUCCESS(st) ? 0 : -1;
+    return pool_crypto_aead_encrypt(key, nonce, aad, aad_len, plain, plain_len,
+                                    cipher_and_tag, cipher_and_tag + plain_len);
 }
 
 int pool_km_aead_decrypt(const uint8_t key[POOL_KEY_SIZE],
@@ -513,40 +160,13 @@ int pool_km_aead_decrypt(const uint8_t key[POOL_KEY_SIZE],
                          const uint8_t *cipher_and_tag, size_t cipher_tag_len,
                          uint8_t *plain)
 {
-    static uint8_t empty_buf[1] = { 0 };
-    BCRYPT_KEY_HANDLE bkey = NULL;
-    BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO auth;
-    NTSTATUS st;
-    ULONG pt_len = 0;
     size_t ct_len;
 
-    if (!g_aead_alg || cipher_tag_len < POOL_TAG_SIZE)
+    if (cipher_tag_len < POOL_TAG_SIZE)
         return -1;
-
     ct_len = cipher_tag_len - POOL_TAG_SIZE;
-
-    st = BCryptGenerateSymmetricKey(g_aead_alg, &bkey, NULL, 0,
-                                    (PUCHAR)key, POOL_KEY_SIZE, 0);
-    if (!NT_SUCCESS(st))
-        return -1;
-
-    BCRYPT_INIT_AUTH_MODE_INFO(auth);
-    auth.pbNonce = (PUCHAR)nonce;
-    auth.cbNonce = POOL_NONCE_SIZE;
-    auth.pbAuthData = (PUCHAR)(aad_len > 0 ? aad : NULL);
-    auth.cbAuthData = (ULONG)aad_len;
-    auth.pbTag = (PUCHAR)(cipher_and_tag + ct_len);
-    auth.cbTag = POOL_TAG_SIZE;
-
-    st = BCryptDecrypt(bkey,
-                       (PUCHAR)(ct_len > 0 ? cipher_and_tag : empty_buf),
-                       (ULONG)ct_len,
-                       &auth, NULL, 0,
-                       (PUCHAR)(ct_len > 0 && plain ? plain : empty_buf),
-                       (ULONG)ct_len, &pt_len, 0);
-
-    BCryptDestroyKey(bkey);
-    return NT_SUCCESS(st) ? 0 : -1;
+    return pool_crypto_aead_decrypt(key, nonce, aad, aad_len, cipher_and_tag,
+                                    ct_len, cipher_and_tag + ct_len, plain);
 }
 
 int pool_km_seal(const uint8_t key[POOL_KEY_SIZE],
@@ -635,99 +255,30 @@ int pool_km_packet_hmac_verify(const POOL_KM_CRYPTO *cs,
 
 /* ---- Handshake Proof-of-Work Puzzle Solver ---- */
 
+/* every 65536 tries: give up when unloading, else let other threads run */
+static int pool_km_puzzle_keep_going(void)
+{
+    LARGE_INTEGER zero;
+
+    if (InterlockedCompareExchange(&g_pool.unloading, 0, 0) != 0)
+        return 0;
+    zero.QuadPart = 0;
+    KeDelayExecutionThread(KernelMode, FALSE, &zero);
+    return 1;
+}
+
 int pool_km_solve_puzzle(const uint8_t seed[32], unsigned int difficulty,
                          uint64_t *nonce)
 {
-    BCRYPT_HASH_HANDLE hash = NULL;
-    ULONG obj_len = 0, cb_res = 0;
-    uint8_t *hash_obj = NULL;
-    uint8_t block[40], h[32];
-    uint64_t n;
-    NTSTATUS st;
-    int reusable = 0;
-
-    if (!g_sha256_alg || difficulty < POOL_HS2_DIFF_MIN ||
-        difficulty > POOL_HS2_DIFF_MAX)
+    if (difficulty < POOL_HS2_DIFF_MIN || difficulty > POOL_HS2_DIFF_MAX)
         return -1;
-
-    st = BCryptGetProperty(g_sha256_alg, BCRYPT_OBJECT_LENGTH,
-                           (PUCHAR)&obj_len, sizeof(obj_len), &cb_res, 0);
-    if (NT_SUCCESS(st) && obj_len > 0)
-        hash_obj = (uint8_t *)pool_km_alloc(obj_len);
-
-    if (hash_obj) {
-        st = BCryptCreateHash(g_sha256_alg, &hash, hash_obj, obj_len,
-                              NULL, 0, BCRYPT_HASH_REUSABLE_FLAG);
-        if (NT_SUCCESS(st))
-            reusable = 1;
-        else
-            hash = NULL;
-    }
-
-    memcpy(block, seed, 32);
-
-    for (n = 0; n < (1ULL << 30); n++) {
-        unsigned int i;
-        int ok = 1;
-
-        pool_put_be64(block + 32, n);
-
-        if (reusable) {
-            st = BCryptHashData(hash, block, sizeof(block), 0);
-            if (NT_SUCCESS(st))
-                st = BCryptFinishHash(hash, h, sizeof(h), 0);
-            if (!NT_SUCCESS(st))
-                break;
-        } else {
-            BCRYPT_HASH_HANDLE h1 = NULL;
-            st = BCryptCreateHash(g_sha256_alg, &h1, hash_obj, hash_obj ? obj_len : 0,
-                                  NULL, 0, 0);
-            if (!NT_SUCCESS(st))
-                break;
-            st = BCryptHashData(h1, block, sizeof(block), 0);
-            if (NT_SUCCESS(st))
-                st = BCryptFinishHash(h1, h, sizeof(h), 0);
-            BCryptDestroyHash(h1);
-            if (!NT_SUCCESS(st))
-                break;
-        }
-
-        for (i = 0; i < difficulty / 8 && ok; i++) {
-            if (h[i])
-                ok = 0;
-        }
-        if (ok && (difficulty % 8) &&
-            (h[difficulty / 8] & (uint8_t)(0xFF << (8 - (difficulty % 8)))))
-            ok = 0;
-
-        if (ok) {
-            *nonce = n;
-            if (hash)
-                BCryptDestroyHash(hash);
-            if (hash_obj)
-                pool_km_free(hash_obj);
-            return 0;
-        }
-
-        if ((n & 0xFFFF) == 0xFFFF) {
-            LARGE_INTEGER zero;
-            if (InterlockedCompareExchange(&g_pool.unloading, 0, 0) != 0)
-                break;
-            zero.QuadPart = 0;
-            KeDelayExecutionThread(KernelMode, FALSE, &zero);
-        }
-    }
-
-    if (hash)
-        BCryptDestroyHash(hash);
-    if (hash_obj)
-        pool_km_free(hash_obj);
-    return -1;
+    return pool_win_sha256_search(seed, difficulty, 1ULL << 30,
+                                  pool_km_puzzle_keep_going, nonce);
 }
 
-/* ---- Mandatory Startup Self-Tests ---- */
+/* ---- Known-answer self-tests ---- */
 
-int pool_km_crypto_selftest(void)
+static int pool_km_kat_all(void)
 {
     /* 1. RFC 4231 Test Case 2: HMAC-SHA256("Jefe", "what do ya want for nothing?") */
     {
@@ -746,7 +297,7 @@ int pool_km_crypto_selftest(void)
         v[0].len = 28;
         if (pool_hs2_hmac(key, 4, v, 1, out) != 0 ||
             !pool_ct_eq(out, expected, 32)) {
-            KdPrint(("POOL: RFC 4231 HMAC-SHA256 self-test FAILED\n"));
+            pool_km_alert("RFC 4231 HMAC-SHA256 self-test FAILED");
             return -1;
         }
     }
@@ -769,17 +320,17 @@ int pool_km_crypto_selftest(void)
 
         if (pool_km_aead_encrypt(key, nonce, NULL, 0, plain, plen, buf) != 0 ||
             memcmp(buf, plain, plen) == 0) {
-            KdPrint(("POOL: ChaCha20-Poly1305 encrypt self-test FAILED\n"));
+            pool_km_alert("ChaCha20-Poly1305 encrypt self-test FAILED");
             return -1;
         }
         if (pool_km_aead_decrypt(key, nonce, NULL, 0, buf, plen + POOL_TAG_SIZE, dec) != 0 ||
             !pool_ct_eq(dec, plain, plen)) {
-            KdPrint(("POOL: ChaCha20-Poly1305 decrypt self-test FAILED\n"));
+            pool_km_alert("ChaCha20-Poly1305 decrypt self-test FAILED");
             return -1;
         }
         buf[plen] ^= 0x01;
         if (pool_km_aead_decrypt(key, nonce, NULL, 0, buf, plen + POOL_TAG_SIZE, dec) == 0) {
-            KdPrint(("POOL: ChaCha20-Poly1305 tamper rejection FAILED\n"));
+            pool_km_alert("ChaCha20-Poly1305 tamper rejection FAILED");
             return -1;
         }
     }
@@ -816,19 +367,20 @@ int pool_km_crypto_selftest(void)
             !pool_ct_eq(sig, sig_ref, 64) ||
             pool_ed25519_verify(pk, NULL, 0, sig) != 0) {
             RtlSecureZeroMemory(sk, sizeof(sk));
-            KdPrint(("POOL: RFC 8032 Ed25519 self-test FAILED\n"));
+            pool_km_alert("RFC 8032 Ed25519 self-test FAILED");
             return -1;
         }
         sig[0] ^= 1;
         if (pool_ed25519_verify(pk, NULL, 0, sig) == 0) {
             RtlSecureZeroMemory(sk, sizeof(sk));
-            KdPrint(("POOL: Ed25519 bad signature check FAILED\n"));
+            pool_km_alert("Ed25519 bad signature check FAILED");
             return -1;
         }
         RtlSecureZeroMemory(sk, sizeof(sk));
     }
 
-    /* 4. RFC 7748 section 6.1 X25519 vector */
+    /* 4. RFC 7748 section 6.1 X25519: keys from the base point, then the
+     *    shared secret both ways; fresh key pairs agree; u = 0 refused */
     {
         static const uint8_t base[32] = { 9 };
         static const uint8_t a_priv[32] = {
@@ -861,24 +413,192 @@ int pool_km_crypto_selftest(void)
             0xe0, 0x7e, 0x21, 0xc9, 0x47, 0xd1, 0x9e, 0x33,
             0x76, 0xf0, 0x9b, 0x3c, 0x1e, 0x16, 0x17, 0x42
         };
+        static const uint8_t low_order[32] = { 0 };
         uint8_t a_pub[32], b_pub[32], ss1[32], ss2[32];
+        uint8_t p1[32], k1[32], p2[32], k2[32];
+        int ok;
 
-        km_x25519_scalarmult(a_pub, a_priv, base);
-        km_x25519_scalarmult(b_pub, b_priv, base);
-        if (!pool_ct_eq(a_pub, a_pub_ref, 32) ||
+        if (pool_crypto_x25519_shared(a_pub, a_priv, base) != 0 ||
+            pool_crypto_x25519_shared(b_pub, b_priv, base) != 0 ||
+            !pool_ct_eq(a_pub, a_pub_ref, 32) ||
             !pool_ct_eq(b_pub, b_pub_ref, 32)) {
-            KdPrint(("POOL: RFC 7748 X25519 keygen self-test FAILED\n"));
+            pool_km_alert("RFC 7748 X25519 keygen self-test FAILED");
             return -1;
         }
-        if (pool_km_x25519_shared(a_priv, b_pub, ss1) != 0 ||
-            pool_km_x25519_shared(b_priv, a_pub, ss2) != 0 ||
+        if (pool_crypto_x25519_shared(ss1, a_priv, b_pub) != 0 ||
+            pool_crypto_x25519_shared(ss2, b_priv, a_pub) != 0 ||
             !pool_ct_eq(ss1, ss_ref, 32) ||
             !pool_ct_eq(ss2, ss_ref, 32)) {
-            KdPrint(("POOL: RFC 7748 X25519 DH self-test FAILED\n"));
+            pool_km_alert("RFC 7748 X25519 DH self-test FAILED");
+            return -1;
+        }
+        ok = pool_crypto_x25519_keypair(p1, k1) == 0 &&
+             pool_crypto_x25519_keypair(p2, k2) == 0 &&
+             pool_crypto_x25519_shared(ss1, k1, p2) == 0 &&
+             pool_crypto_x25519_shared(ss2, k2, p1) == 0 &&
+             pool_ct_eq(ss1, ss2, 32) && !pool_ct_eq(p1, p2, 32);
+        RtlSecureZeroMemory(k1, sizeof(k1));
+        RtlSecureZeroMemory(k2, sizeof(k2));
+        RtlSecureZeroMemory(ss1, sizeof(ss1));
+        RtlSecureZeroMemory(ss2, sizeof(ss2));
+        if (!ok) {
+            pool_km_alert("X25519 key generation self-test FAILED");
+            return -1;
+        }
+        if (pool_crypto_x25519_shared(ss1, a_priv, low_order) == 0) {
+            pool_km_alert("X25519 low-order key check FAILED");
             return -1;
         }
     }
 
-    KdPrint(("POOL: kernel crypto self-tests passed\n"));
+    /* 5. FIPS 180-2 SHA-256("abc") and RFC 5869 test case 1 HKDF-SHA256 */
+    {
+        static const uint8_t abc_ref[32] = {
+            0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea,
+            0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+            0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c,
+            0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad
+        };
+        static const uint8_t ikm[22] = {
+            0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b,
+            0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b
+        };
+        static const uint8_t salt[13] = {
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+            0x08, 0x09, 0x0a, 0x0b, 0x0c
+        };
+        static const uint8_t info[10] = {
+            0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9
+        };
+        static const uint8_t okm_ref[42] = {
+            0x3c, 0xb2, 0x5f, 0x25, 0xfa, 0xac, 0xd5, 0x7a,
+            0x90, 0x43, 0x4f, 0x64, 0xd0, 0x36, 0x2f, 0x2a,
+            0x2d, 0x2d, 0x0a, 0x90, 0xcf, 0x1a, 0x5a, 0x4c,
+            0x5d, 0xb0, 0x2d, 0x56, 0xec, 0xc4, 0xc5, 0xbf,
+            0x34, 0x00, 0x72, 0x08, 0xd5, 0xb8, 0x87, 0x18,
+            0x58, 0x65
+        };
+        struct pool_iov v[1];
+        uint8_t out[42];
+
+        v[0].base = "abc";
+        v[0].len = 3;
+        if (pool_ident_sha256(v, 1, out) != 0 || !pool_ct_eq(out, abc_ref, 32)) {
+            pool_km_alert("SHA-256 self-test FAILED");
+            return -1;
+        }
+        if (pool_crypto_hkdf_sha256(ikm, sizeof(ikm), salt, sizeof(salt),
+                                    info, sizeof(info), out, sizeof(out)) != 0 ||
+            !pool_ct_eq(out, okm_ref, sizeof(okm_ref))) {
+            pool_km_alert("RFC 5869 HKDF-SHA256 self-test FAILED");
+            return -1;
+        }
+    }
+
+    return 0;
+}
+
+/*
+ * T2 behavioral check, the Linux spot check (linux/pool_crypto.c) with
+ * the same reference digests (spec/BEHAVIORAL_NUMBERS.md): SHA-256 of the
+ * RFC 4231 test case 2 HMAC output and of the RFC 8439 section 2.8.2
+ * ciphertext and tag. These differ from the vectors above, so an overlay
+ * that only fakes the self-test answers is caught here.
+ */
+static int pool_km_bn_check(void)
+{
+    static const uint8_t hmac_ref[32] = {
+        0x86, 0xea, 0x81, 0x6b, 0xe8, 0x59, 0xea, 0x16,
+        0x76, 0x4f, 0x63, 0x71, 0xc1, 0xb0, 0xe0, 0xb5,
+        0x57, 0x7e, 0xfb, 0x5e, 0x6e, 0x72, 0xb2, 0x0e,
+        0xd5, 0xf6, 0x83, 0xc5, 0x03, 0xf8, 0xe8, 0x0f
+    };
+    static const uint8_t aead_ref[32] = {
+        0x4e, 0x54, 0x42, 0x7e, 0x46, 0x2f, 0x3b, 0xeb,
+        0x69, 0x67, 0x7d, 0x39, 0x86, 0x5c, 0x5d, 0xa8,
+        0xd5, 0x7f, 0x60, 0x3a, 0x85, 0xf7, 0xbf, 0x71,
+        0x36, 0x8d, 0xce, 0x8e, 0xc9, 0xb9, 0x93, 0x3c
+    };
+    static const uint8_t key[32] = {
+        0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+        0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f,
+        0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97,
+        0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f
+    };
+    static const uint8_t nonce[12] = {
+        0x07, 0x00, 0x00, 0x00, 0x40, 0x41, 0x42, 0x43,
+        0x44, 0x45, 0x46, 0x47
+    };
+    static const uint8_t aad[12] = {
+        0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3,
+        0xc4, 0xc5, 0xc6, 0xc7
+    };
+    static const char plain[] =
+        "Ladies and Gentlemen of the class of '99: "
+        "If I could offer you only one tip for the future, "
+        "sunscreen would be it.";
+    static const uint8_t spot_key[32] = {
+        0x1c, 0x92, 0x40, 0xa5, 0xeb, 0x55, 0xd3, 0x8a,
+        0xf3, 0x33, 0x88, 0x86, 0x04, 0xf6, 0xb5, 0xf0,
+        0x47, 0x39, 0x17, 0xc1, 0x40, 0x2b, 0x80, 0x09,
+        0x9d, 0xca, 0x5c, 0xbc, 0x20, 0x70, 0x75, 0xc0
+    };
+    static const uint8_t spot_nonce[12] = {
+        0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04,
+        0x05, 0x06, 0x07, 0x08
+    };
+    static const uint8_t spot_plain[16] = "POOL spot-check!";
+    uint8_t ct[114 + POOL_TAG_SIZE], d[32], mac[32];
+    uint8_t sc[16 + POOL_TAG_SIZE], sp[16];
+    struct pool_iov v[1];
+
+    v[0].base = "what do ya want for nothing?";
+    v[0].len = 28;
+    if (pool_hs2_hmac((const uint8_t *)"Jefe", 4, v, 1, mac) != 0)
+        return -1;
+    v[0].base = mac;
+    v[0].len = sizeof(mac);
+    if (pool_ident_sha256(v, 1, d) != 0 || !pool_ct_eq(d, hmac_ref, 32))
+        return -1;
+
+    if (sizeof(plain) - 1 != 114 ||
+        pool_km_aead_encrypt(key, nonce, aad, sizeof(aad),
+                             (const uint8_t *)plain, 114, ct) != 0)
+        return -1;
+    v[0].base = ct;
+    v[0].len = sizeof(ct);
+    if (pool_ident_sha256(v, 1, d) != 0 || !pool_ct_eq(d, aead_ref, 32))
+        return -1;
+
+    if (pool_km_aead_encrypt(spot_key, spot_nonce, NULL, 0, spot_plain, 16,
+                             sc) != 0 ||
+        pool_km_aead_decrypt(spot_key, spot_nonce, NULL, 0, sc, sizeof(sc),
+                             sp) != 0 ||
+        !pool_ct_eq(sp, spot_plain, 16))
+        return -1;
+    return 0;
+}
+
+int pool_km_crypto_selftest(void)
+{
+    if (pool_km_kat_all() != 0)
+        return -1;
+    if (pool_km_bn_check() != 0) {
+        pool_km_alert("behavioral-number crypto check FAILED");
+        return -1;
+    }
+    KdPrint(("POOL: crypto self-tests passed\n"));
+    return 0;
+}
+
+/* T1/T2: the same tests on the running engine (heartbeat thread) */
+int pool_km_crypto_runtime_check(void)
+{
+    if (pool_km_kat_all() != 0)
+        return -1;
+    if (pool_km_bn_check() != 0) {
+        pool_km_alert("RUNTIME behavioral-number crypto check FAILED");
+        return -1;
+    }
     return 0;
 }

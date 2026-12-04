@@ -22,7 +22,7 @@ ENGINE_SRCS = driver/pool_km_session.c driver/pool_km_crypto.c driver/pool_km_um
               ../common/pool_ed25519.c ../common/pool_ident.c ../common/pool_hs2.c \
               ../common/pool_state.c
 ENGINE_HDRS = driver/pool_km_internal.h driver/pool_km_um.h driver/pool_ioctl.h \
-              pool_win_ipc.h ../common/pool_proto.h ../common/pool_hs2.h \
+              pool_win_ipc.h pool_win_crypto.h ../common/pool_proto.h ../common/pool_hs2.h \
               ../common/pool_ident.h ../common/pool_state.h
 ENGINE_CFLAGS = -DPOOL_KM_USERMODE -D_WIN32_WINNT=0x0A00 -Idriver
 

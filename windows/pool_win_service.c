@@ -32,6 +32,7 @@
 #include <stdlib.h>
 
 #include "../common/pool_platform.h"   /* pool_log_* */
+#include "../common/pool_integrity.h"  /* RT-U01 self-check */
 
 #ifdef POOL_SVC_TEST_PIPE
 /* Test builds only (make test-service), never shipped: the test runner is
@@ -589,6 +590,11 @@ static int run_console(void)
 int wmain(int argc, wchar_t *argv[])
 {
     SERVICE_TABLE_ENTRYW dispatch[2];
+
+    /* RT-U01: hash this binary; one that differs from a pinned
+     * POOL_EXPECTED_SHA256 does not run */
+    if (pool_integrity_selfcheck("pool_service") < 0)
+        return 1;
 
     if (argc > 1) {
         if (wcscmp(argv[1], L"--install") == 0)

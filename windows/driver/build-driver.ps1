@@ -156,6 +156,7 @@ $sources = @(
     'windows\driver\pool_km_crypto.c',
     'windows\driver\pool_km_wsk.c',
     'windows\driver\pool_km_session.c',
+    'windows\pool_win_platform.c',
     'common\pool_ed25519.c',
     'common\pool_ident.c',
     'common\pool_hs2.c',

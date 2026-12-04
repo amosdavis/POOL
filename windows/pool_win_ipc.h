@@ -43,6 +43,8 @@
 /* message larger than the buffer (recv: the message stays queued and the
  * required size is returned) or larger than POOL_MAX_PAYLOAD (send) */
 #define POOL_WIN_ERR_MSGSIZE   (-1007)
+/* no free session slot (connect on a full table) */
+#define POOL_WIN_ERR_NOSPC     (-1008)
 
 #pragma pack(push, 1)
 
