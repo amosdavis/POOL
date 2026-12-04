@@ -1,3 +1,16 @@
+pool (2.0.5-1) unstable; urgency=medium
+
+  * Windows kernel driver: carry POOL on ordinary outbound TCP connections
+    to POOL ports with WFP stream callouts (section 13.2 socket
+    interposition, no HTTP bridge), with an ephemeral client when no
+    identity is loaded. Fails closed: a failed handshake resets the
+    connection and nothing the application sent goes out.
+  * Windows engine: a locally closed session no longer resets the
+    connection before its CLOSE is sent.
+  * Align Linux, Windows, macOS, and Browser Extension on POOL v2.0.5.
+
+ -- POOL Protocol Maintainers <pool-dev@example.com>  Fri, 04 Dec 2026 23:47:00 +0000
+
 pool (2.0.4-1) unstable; urgency=medium
 
   * Windows engine: unify kernel/user-mode CNG crypto with RNG health tests,
