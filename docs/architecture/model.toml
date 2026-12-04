@@ -38,6 +38,8 @@ frame      = { rank = 4, description = "Foundational primitives: state machine, 
 "common/pool_ident.c"      = "frame"
 "common/pool_hs2.h"        = "frame"   # v2 handshake layouts and key schedule
 "common/pool_hs2.c"        = "frame"
+"common/pool_credit.h"     = "frame"   # receive credit (flow control) bookkeeping, spec 14
+"common/pool_credit.c"     = "frame"
 "linux/pool.h"             = "interface"
 "linux/poolctl.c"          = "interface"
 "linux/poold.c"            = "container"

@@ -40,7 +40,11 @@ int pool_session_init(void)
         spin_lock_init(&s->rx_lock);
         init_waitqueue_head(&s->rx_wait);
         INIT_LIST_HEAD(&s->rx_queue);
+        init_waitqueue_head(&s->credit_wait);
     }
+    spin_lock_init(&pool.credit_lock);
+    pool.credit_held_bytes = 0;
+    pool.credit_sessions = 0;
     pool.sessions_ready = 1;
     return 0;
 }
@@ -101,6 +105,9 @@ void pool_session_free(struct pool_session *sess)
         sess->sock = NULL;
     }
 
+    /* Spec 14: the session's credit goes; senders waiting for it return */
+    pool_credit_close(sess);
+
     pool_crypto_cleanup_session(&sess->crypto);
 
     /* Drain RX queue */
@@ -136,11 +143,22 @@ void pool_session_free(struct pool_session *sess)
     sess->packets_lost = 0;
     memset(&sess->telemetry, 0, sizeof(sess->telemetry));
     pool_mtu_init_session(sess);
-    memset(sess->channel_subs, 0, sizeof(sess->channel_subs));
-    sess->channel_subs[0] = 0x01;  /* subscribe to channel 0 by default */
 }
 
 /* ---- Receiver thread ---- */
+
+/* Spec 14.5: DATA past its channel's credit, or no memory for DATA within
+ * it, is never dropped quietly: the session ends with CLOSE OVERLOAD. */
+static void pool_rx_fatal(struct pool_session *sess, const char *why)
+{
+    uint8_t code = POOL_ERR_OVERLOAD;
+
+    pr_warn_ratelimited("POOL: session %d: %s, closing it\n",
+                        (int)(sess - pool.sessions), why);
+    pool_journal_add(POOL_JOURNAL_ERROR, 0, 0, why, strlen(why));
+    pool_net_send_packet(sess, POOL_PKT_CLOSE, 0, 0, &code, 1);
+    sess->state = POOL_STATE_CLOSING;
+}
 
 static int pool_rx_thread_fn(void *data)
 {
@@ -200,6 +218,7 @@ static int pool_rx_thread_fn(void *data)
                     entry = kmalloc(sizeof(*entry), GFP_KERNEL);
                     if (!entry) {
                         kfree(assembled_data);
+                        pool_rx_fatal(sess, "rx-no-memory");
                         break;
                     }
                     entry->data = assembled_data;
@@ -212,19 +231,32 @@ static int pool_rx_thread_fn(void *data)
                     wake_up_interruptible(&sess->rx_wait);
 
                     pool_telemetry_record_recv(sess, assembled_len);
+                } else if (fret == -EDQUOT) {
+                    pool_rx_fatal(sess, "credit-overrun");
+                } else if (fret == -ENOMEM) {
+                    pool_rx_fatal(sess, "rx-no-memory");
                 } else if (fret < 0) {
                     pr_warn("POOL: fragment handling error %d\n", fret);
                 }
                 /* fret == 0 means more fragments needed, nothing to queue */
             } else {
-                /* Non-fragmented packet — queue directly */
+                /* Non-fragmented packet — counted against the channel's
+                 * credit (spec 14.1), then queued */
                 struct pool_rx_entry *entry;
-                entry = kmalloc(sizeof(*entry), GFP_KERNEL);
-                if (!entry)
+
+                if (pool_credit_take(sess, hdr.channel, plen) != 0) {
+                    pool_rx_fatal(sess, "credit-overrun");
                     break;
+                }
+                entry = kmalloc(sizeof(*entry), GFP_KERNEL);
+                if (!entry) {
+                    pool_rx_fatal(sess, "rx-no-memory");
+                    break;
+                }
                 entry->data = kmalloc(plen, GFP_KERNEL);
                 if (!entry->data) {
                     kfree(entry);
+                    pool_rx_fatal(sess, "rx-no-memory");
                     break;
                 }
                 memcpy(entry->data, payload, plen);
@@ -243,6 +275,16 @@ static int pool_rx_thread_fn(void *data)
             break;
 
         case POOL_PKT_HEARTBEAT: {
+            /* Spec 14.4: the peer's credit block follows its telemetry. A
+             * HEARTBEAT of the wrong length is a protocol error and is
+             * otherwise ignored: no telemetry, no ACK. */
+            if (pool_credit_rx_heartbeat(sess, payload, plen) == -EPROTO) {
+                pr_warn_ratelimited("POOL: malformed HEARTBEAT (%d bytes) on session %d\n",
+                                    plen, (int)(sess - pool.sessions));
+                pool_journal_add(POOL_JOURNAL_ERROR, 0, 0,
+                                 "malformed-heartbeat", 19);
+                break;
+            }
             /* Update peer telemetry */
             if (plen >= sizeof(struct pool_telemetry)) {
                 struct pool_telemetry *t = (struct pool_telemetry *)payload;
@@ -365,11 +407,16 @@ static int pool_rx_thread_fn(void *data)
                 if (fb->data && !fb->complete &&
                     time_after(jiffies,
                                fb->start_jiffies + msecs_to_jiffies(5000))) {
+                    uint8_t fch = fb->channel;
+                    uint32_t ftot = fb->total_len;
+
                     pr_warn("POOL: fragment timeout msg_id=%u slot=%d "
                             "(received %u/%u bytes)\n",
                             fb->msg_id, fi, fb->received, fb->total_len);
                     kfree(fb->data);
                     memset(fb, 0, sizeof(*fb));
+                    /* spec 14.1: a dropped message's credit comes back */
+                    pool_credit_used(sess, fch, ftot);
                 }
             }
         }
@@ -388,6 +435,7 @@ static int pool_rx_thread_fn(void *data)
 
     sess->state = POOL_STATE_CLOSING;
     wake_up_interruptible(&sess->rx_wait);
+    pool_credit_wake(sess);
     kfree(payload);
     return 0;
 }
@@ -869,6 +917,10 @@ static int pool_hs_install(struct pool_session *sess, struct socket *sock,
         ret = -EPROTO;
         goto fail;
     }
+    /* Spec 14.2: the starting credit, in place before anything arrives */
+    ret = pool_credit_open(sess);
+    if (ret)
+        goto fail;
     sess->state = st;
     sess->connect_time = ktime_get_ns();
     sess->last_heartbeat = sess->connect_time;
@@ -890,6 +942,8 @@ static int pool_hs_install(struct pool_session *sess, struct socket *sock,
         sess->rx_thread = rx_task;
         wake_up_process(rx_task);
     }
+    /* Spec 14.2: this end's limits, as soon as the session is established */
+    pool_credit_heartbeat(sess);
     return sess_idx;
 
 fail:

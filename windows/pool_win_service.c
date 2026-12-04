@@ -181,6 +181,21 @@ static void handle_pipe_command(const struct pool_pipe_cmd *cmd,
         break;
     }
 
+    case POOL_CMD_CHANNEL: {
+        struct pool_win_channel_req creq;
+        if (cmd->len != sizeof(creq)) {
+            resp->result = POOL_WIN_ERR_INVAL;
+            break;
+        }
+        memcpy(&creq, cmd->data, sizeof(creq));
+        resp->result = pool_km_channel(creq.session_idx, creq.channel,
+                                       creq.operation, resp->data);
+        /* LIST: the 32-byte map of subscribed channels */
+        if (creq.operation == POOL_WIN_CHAN_LIST && resp->result >= 0)
+            resp->len = 32;
+        break;
+    }
+
     case POOL_CMD_SESSIONS: {
         uint32_t n = pool_km_list_sessions(
             (struct pool_win_session_info *)resp->data,

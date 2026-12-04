@@ -84,6 +84,8 @@ struct pool_shim_fd {
     int fallback_tcp;       /* 1 if we fell back to real TCP */
     int nonblocking;        /* 1 if O_NONBLOCK is set */
     uint64_t last_validate; /* timestamp of last session validation */
+    uint64_t send_retry_ms; /* after a send got EAGAIN (no credit), poll()
+                               reports POLLOUT again from this time */
 };
 
 static struct pool_shim_fd shim_fds[POOL_SHIM_MAX_FDS];
@@ -553,6 +555,22 @@ int accept4(int fd, struct sockaddr *addr, socklen_t *addrlen, int flags)
     return real_accept4(fd, addr, addrlen, flags);
 }
 
+static uint64_t shim_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+
+/* POLLOUT for a POOL fd. The module does not say how much credit the peer
+ * has given (spec 14), so after a send got EAGAIN poll() waits one 10 ms
+ * step before it calls the fd writable again, rather than let the caller
+ * spin on EAGAIN. */
+static int shim_send_ready(const struct pool_shim_fd *sf)
+{
+    return shim_now_ms() >= sf->send_retry_ms;
+}
+
 ssize_t send(int fd, const void *buf, size_t len, int flags)
 {
     struct pool_shim_fd *sf;
@@ -567,17 +585,28 @@ ssize_t send(int fd, const void *buf, size_t len, int flags)
     if (!validate_session(sf))
         return real_send(fd, buf, len, flags);
 
-    if (sf->nonblocking) {
-        /* Non-blocking: POOL send is effectively non-blocking (queues internally) */
-    }
-
     memset(&req, 0, sizeof(req));
     req.session_idx = sf->session_idx;
     req.channel = 0;
+    /* Spec 14.1: a send waits for the peer's credit. A non-blocking
+     * socket gets EAGAIN instead, as from a full TCP send buffer. */
+    if (sf->nonblocking || (flags & MSG_DONTWAIT))
+        req.flags = POOL_SEND_NONBLOCK;
     req.len = (uint32_t)len;
     req.data_ptr = (uint64_t)(unsigned long)buf;
 
-    if (ioctl(sf->pool_fd, POOL_IOC_SEND, &req) < 0) {
+    while (ioctl(sf->pool_fd, POOL_IOC_SEND, &req) < 0) {
+        /* No credit from the peer yet is not a POOL failure, so it never
+         * falls back to TCP. A blocking send goes on waiting, as a TCP
+         * send does while the peer reads nothing. */
+        if (errno == ETIMEDOUT && !req.flags)
+            continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            sf->send_retry_ms = shim_now_ms() + 10;
+            return -1;
+        }
+        if (errno == EINTR)
+            return -1;
         if (shim_fallback && !sf->fallback_tcp) {
             SHIM_LOG("POOL send failed, falling back to TCP for fd=%d", fd);
             sf->fallback_tcp = 1;
@@ -873,8 +902,7 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout)
                     ready++;
                 }
             }
-            if (fds[i].events & POLLOUT) {
-                /* POOL send is always ready (kernel queues internally) */
+            if ((fds[i].events & POLLOUT) && shim_send_ready(sf)) {
                 fds[i].revents |= POLLOUT;
                 ready++;
             }
@@ -913,7 +941,7 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout)
                             ready++;
                         }
                     }
-                    if (fds[i].events & POLLOUT) {
+                    if ((fds[i].events & POLLOUT) && shim_send_ready(sf)) {
                         fds[i].revents |= POLLOUT;
                         ready++;
                     }

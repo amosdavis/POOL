@@ -73,7 +73,8 @@ LD_PRELOAD=/usr/lib/libpool_shim.so curl https://example.com
 #include "pool.h"
 int fd = open("/dev/pool", O_RDWR);
 ioctl(fd, POOL_IOC_CONNECT, &req);
-ioctl(fd, POOL_IOC_SEND, &send_req);
+ioctl(fd, POOL_IOC_CHANNEL, &sub_req);  /* to receive on a channel other than 0 */
+ioctl(fd, POOL_IOC_SEND, &send_req);    /* waits for the peer's credit (§14) */
 ioctl(fd, POOL_IOC_RECV, &recv_req);
 ```
 

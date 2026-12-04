@@ -149,6 +149,18 @@ static int open_pool(void)
     return 0;
 }
 
+/* Spec 14.3: a peer may send on channel 1 only once this end has
+ * subscribed it on the session. Subscribing again changes nothing. */
+static int pool_subscribe(int session_idx)
+{
+    struct pool_channel_req creq;
+    memset(&creq, 0, sizeof(creq));
+    creq.session_idx = session_idx;
+    creq.channel = 1;
+    creq.operation = POOL_CHAN_SUBSCRIBE;
+    return pool_dev_ioctl(pool_fd, POOL_IOC_CHANNEL, &creq);
+}
+
 static int pool_connect(const char *host_str)
 {
     struct pool_connect_req req;
@@ -183,6 +195,16 @@ static int pool_connect(const char *host_str)
         return -1;
     }
 
+    /* Spec 14.3: the server can answer on channel 1 only once this end
+     * has subscribed it on the session */
+    if (pool_subscribe(ret) < 0) {
+        uint32_t idx = (uint32_t)ret;
+        fprintf(stderr, "Cannot subscribe POOL channel 1 on session %d: %s\n",
+                ret, strerror(errno));
+        pool_dev_ioctl(pool_fd, POOL_IOC_CLOSE_SESS, &idx);
+        return -1;
+    }
+
     printf("Connected to %s (POOL session %d)\n", host_str, ret);
     printf("  ✓ Mutual authentication (X25519)\n");
     printf("  ✓ Encrypted channel (ChaCha20-Poly1305)\n");
@@ -193,12 +215,19 @@ static int pool_connect(const char *host_str)
 static int pool_send(int session_idx, const void *data, uint32_t len)
 {
     struct pool_send_req req;
+    int ret, tries = 0;
     memset(&req, 0, sizeof(req));
     req.session_idx = session_idx;
     req.channel = 1; /* vault uses channel 1 */
     req.len = len;
     req.data_ptr = (uint64_t)(uintptr_t)data;
-    return pool_dev_ioctl(pool_fd, POOL_IOC_SEND, &req);
+    /* Spec 14.1: a send waits for the peer's credit on channel 1. A
+     * server busy with other sessions may take longer than one wait to
+     * subscribe this one, so wait up to 6 times before giving up. */
+    do {
+        ret = pool_dev_ioctl(pool_fd, POOL_IOC_SEND, &req);
+    } while (ret < 0 && errno == ETIMEDOUT && ++tries < 6);
+    return ret;
 }
 
 static int pool_recv(int session_idx, void *buf, uint32_t *len)
@@ -421,6 +450,7 @@ static int cmd_serve(const char *directory)
     while (running) {
         char buf[VAULT_BUF_SIZE];
         uint32_t len, i;
+        int sub_ok[POOL_MAX_SESSIONS];
 
         /* Poll for sessions with data */
         memset(&list, 0, sizeof(list));
@@ -428,11 +458,18 @@ static int cmd_serve(const char *directory)
         list.info_ptr = (uint64_t)(uintptr_t)infos;
         pool_dev_ioctl(pool_fd, POOL_IOC_SESSIONS, &list);
 
+        /* Spec 14.3: a client can send its command only once this end
+         * subscribes channel 1 on its session. Every session first, so a
+         * new client does not wait for the receives below. */
+        for (i = 0; i < list.count; i++)
+            sub_ok[i] = infos[i].state == POOL_STATE_ESTABLISHED &&
+                        pool_subscribe(infos[i].index) == 0;
+
         for (i = 0; i < list.count; i++) {
             struct vault_msg msg;
             char path[VAULT_MAX_PATH];
 
-            if (infos[i].state != POOL_STATE_ESTABLISHED)
+            if (infos[i].state != POOL_STATE_ESTABLISHED || !sub_ok[i])
                 continue;
 
             /* Try to receive a command */

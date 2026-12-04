@@ -20,10 +20,10 @@ TOOLS = poolctl.exe pool_bridge.exe pool_migrate.exe pool_vault.exe pool_relay.e
 # (POOL_KM_USERMODE: Winsock in place of WSK, Win32 in place of the kernel)
 ENGINE_SRCS = driver/pool_km_session.c driver/pool_km_crypto.c driver/pool_km_umsock.c \
               ../common/pool_ed25519.c ../common/pool_ident.c ../common/pool_hs2.c \
-              ../common/pool_state.c
+              ../common/pool_state.c ../common/pool_credit.c
 ENGINE_HDRS = driver/pool_km_internal.h driver/pool_km_um.h driver/pool_ioctl.h \
               pool_win_ipc.h pool_win_crypto.h ../common/pool_proto.h ../common/pool_hs2.h \
-              ../common/pool_ident.h ../common/pool_state.h
+              ../common/pool_ident.h ../common/pool_state.h ../common/pool_credit.h
 ENGINE_CFLAGS = -DPOOL_KM_USERMODE -D_WIN32_WINNT=0x0A00 -Idriver
 
 .PHONY: all tools clean test-service

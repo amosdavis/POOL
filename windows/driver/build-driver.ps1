@@ -160,7 +160,8 @@ $sources = @(
     'common\pool_ed25519.c',
     'common\pool_ident.c',
     'common\pool_hs2.c',
-    'common\pool_state.c'
+    'common\pool_state.c',
+    'common\pool_credit.c'
 )
 
 $objs = @()

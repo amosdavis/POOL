@@ -3,9 +3,9 @@
  *
  * Runs INSIDE Node (not the browser) to exercise the extension's
  * protocol + crypto + identity + client modules against a kernel-faithful
- * mock POOL gateway (protocol version 2, server side of
- * linux/pool_session.c, written independently with node:crypto) and the
- * shared vectors in tests/vectors/hs2-vectors.json.
+ * mock POOL gateway (protocol version 4: the v2 handshake, server side of
+ * linux/pool_session.c, and receive credit, spec 14; written independently
+ * with node:crypto) and the shared vectors in tests/vectors/hs2-vectors.json.
  *
  * Output: JSON result on stdout; human-readable progress on stderr.
  * Exit code 0 = all scenarios passed.
@@ -398,11 +398,14 @@ function makeIdentity({ events = 1, sec = 1,
              addr: kNodeAddr(aid, sec, org, seg) };
 }
 
-/* Plain v2 header, built byte by byte (independent of pool-proto.js) */
+/* POOL 4 = the v2 handshake + receive credit (spec 14) */
+const KVER = 4;
+
+/* Plain header, built byte by byte (independent of pool-proto.js) */
 function kHeader({ type, flags = 0, seq = 0n, ack = 0n, sid, ts, plen,
                    channel = 0 }) {
     const h = Buffer.alloc(80);
-    h[0] = (2 << 4) | type;
+    h[0] = (KVER << 4) | type;
     h.writeUInt16BE(flags, 2);
     h.writeBigUInt64BE(BigInt(seq) & U64, 4);
     h.writeBigUInt64BE(BigInt(ack) & U64, 12);
@@ -414,13 +417,16 @@ function kHeader({ type, flags = 0, seq = 0n, ack = 0n, sid, ts, plen,
 }
 
 const kNowNs = () => BigInt(Date.now()) * 1000000n;
-const PKT = { INIT: 0, CHALLENGE: 1, RESPONSE: 2, DATA: 3, ACK: 4, CLOSE: 7 };
+const PKT = { INIT: 0, CHALLENGE: 1, RESPONSE: 2, DATA: 3, ACK: 4,
+              HEARTBEAT: 5, CLOSE: 7 };
 
 /* ---- mock kernel gateway (mirrors pool_session.c v2 accept) ----
  *
  * opts.identity  from makeIdentity(); opts.events = how many of its events
  *                to present (a shorter prefix = an older, rolled-back KEL)
  * opts.tamper    'kel' | 'seal' | 'confirm' | 'close'
+ * opts.grants    [[channel, max_msgs, max_bytes], ...]: the credit the
+ *                mock gives the client when the session is established
  */
 class MockPoolServer {
     constructor(opts = {}) {
@@ -449,6 +455,65 @@ class MockPoolServer {
         this.localSeq = 0n;
         this.remoteSeq = 0n;
         this.expectedRemoteSeq = 0n;
+
+        /* receive credit (spec 14): what the mock grants, what the client
+         * granted it (the starting credit until the client says more),
+         * and what it has sent against that */
+        this.grants = opts.grants || [[0, 1000, 16 << 20], [1, 1000, 16 << 20]];
+        this.toClient = new Map([[0, { m: 1, b: 65535 }]]);
+        this.sentToClient = new Map();
+        this.clientHbs = [];          /* credit entries of each client HEARTBEAT */
+        this.badHbs = 0;
+        this.inbox = [];              /* client DATA read while waiting for credit */
+        this.closes = [];             /* payloads of the client's CLOSEs */
+        this.longestWait = 0;
+    }
+
+    /* HEARTBEAT: 56 telemetry bytes, then the credit block (spec 14.4) */
+    async heartbeat(grants, extra = 0) {
+        const block = Buffer.alloc(2 + 17 * grants.length + extra);
+        block.writeUInt16BE(grants.length, 0);
+        grants.forEach(([ch, m, b], i) => {
+            block[2 + 17 * i] = ch;
+            block.writeBigUInt64BE(BigInt(m), 3 + 17 * i);
+            block.writeBigUInt64BE(BigInt(b), 11 + 17 * i);
+        });
+        return this.makePacket(PKT.HEARTBEAT, 0x40, 0,
+                               Buffer.concat([Buffer.alloc(56), block]));
+    }
+
+    /* A client HEARTBEAT must be exactly 56 + 2 + 17 x count bytes. Limits
+     * only grow (14.1): keep the highest, whatever order they arrive in. */
+    takeHeartbeat(p) {
+        const n = p.length >= 58 ? p.readUInt16BE(56) : -1;
+        if (n < 0 || n > 64 || p.length !== 58 + 17 * n) {
+            this.badHbs++;
+            return;
+        }
+        const entries = [];
+        for (let i = 0; i < n; i++) {
+            const off = 58 + 17 * i;
+            const e = { ch: p[off], m: Number(p.readBigUInt64BE(off + 1)),
+                        b: Number(p.readBigUInt64BE(off + 9)) };
+            const cur = this.toClient.get(e.ch) || { m: 0, b: 0 };
+            this.toClient.set(e.ch, { m: Math.max(cur.m, e.m),
+                                      b: Math.max(cur.b, e.b) });
+            entries.push(e);
+        }
+        this.clientHbs.push(entries);
+    }
+
+    canSend(ch, len) {
+        const lim = this.toClient.get(ch) || { m: 0, b: 0 };
+        const s = this.sentToClient.get(ch) || { m: 0, b: 0 };
+        return s.m + 1 <= lim.m && s.b + len <= lim.b;
+    }
+
+    charge(ch, len) {
+        assert(this.canSend(ch, len),
+               'mock would send past the client credit on channel ' + ch);
+        const s = this.sentToClient.get(ch) || { m: 0, b: 0 };
+        this.sentToClient.set(ch, { m: s.m + 1, b: s.b + len });
     }
 
     plain(type, payload, sid) {
@@ -600,6 +665,10 @@ class MockPoolServer {
         if (seq >= this.expectedRemoteSeq)
             this.expectedRemoteSeq = seq + 1n;
         this.remoteSeq = seq;
+        if (hdr.type === PKT.HEARTBEAT)
+            this.takeHeartbeat(payload);
+        else if (hdr.type === PKT.CLOSE)
+            this.closes.push(Buffer.from(payload));
         return { hdr, payload };
     }
 }
@@ -1001,6 +1070,123 @@ scenarios['keepalive'] = async () => {
     return { requests: result.keepaliveCount, serverCloseHandled: true };
 };
 
+/* ---- receive credit (spec 14) ---- */
+
+scenarios['credit-block'] = async () => {
+    const entries = [{ channel: 0, max_msgs: 1, max_bytes: 65535 },
+                     { channel: 255, max_msgs: 2 ** 53 - 1, max_bytes: 7 }];
+    const enc = Buffer.from(P.encodeCreditBlock(entries));
+    const want = Buffer.alloc(2 + 17 * 2);
+    want.writeUInt16BE(2, 0);
+    want[2] = 0;
+    want.writeBigUInt64BE(1n, 3);
+    want.writeBigUInt64BE(65535n, 11);
+    want[19] = 255;
+    want.writeBigUInt64BE(2n ** 53n - 1n, 20);
+    want.writeBigUInt64BE(7n, 28);
+    assert(enc.equals(want), 'credit block bytes');
+    assert(JSON.stringify(P.decodeCreditBlock(enc)) === JSON.stringify(entries),
+           'credit block round trip');
+    assert(P.decodeCreditBlock(enc.subarray(0, enc.length - 1)) === null,
+           'a block one byte short must be refused');
+    assert(P.decodeCreditBlock(Buffer.concat([enc, Buffer.alloc(1)])) === null,
+           'a block one byte long must be refused');
+    const n65 = Buffer.alloc(2 + 17 * 65);
+    n65.writeUInt16BE(65, 0);
+    assert(P.decodeCreditBlock(n65) === null, 'more than 64 entries must be refused');
+    assert(P.decodeCreditBlock(Buffer.from([0, 0])).length === 0, 'an empty block');
+    let threw = false;
+    try {
+        P.encodeCreditBlock(new Array(65).fill(entries[0]));
+    } catch (_) {
+        threw = true;
+    }
+    assert(threw, 'encoding 65 entries must fail');
+    return { bytes: enc.length };
+};
+
+scenarios['credit-wait'] = async () => {
+    const r = await runFullSession('credit-wait',
+                                   { server: { grants: [[0, 1000, 1 << 20]] } });
+    const first = r.firstHb || [];
+    const ch0 = first.find((e) => e.ch === 0);
+    const ch1 = first.find((e) => e.ch === 1);
+    assert(ch0 && ch1 && first.length === 2,
+           'first HEARTBEAT must carry channels 0 and 1: ' + JSON.stringify(first));
+    for (const e of [ch0, ch1])
+        assert(e.m >= 1 && e.b >= 65535,
+               'a grant below one maximum message: ' + JSON.stringify(e));
+    assert(r.badHbs === 0, 'client sent a malformed HEARTBEAT');
+    assert(r.waitedMs >= 600, 'send did not wait for credit (' + r.waitedMs + ' ms)');
+    assert(r.serverGot && r.serverGot.toString() === 'waited-for-credit' &&
+           r.gotChannel === 1, 'DATA on channel 1 once granted');
+    assert(/channel 0/.test(r.unsub0 || ''), 'channel 0 must refuse unsubscribe');
+    assert(JSON.stringify(r.channels) === '[0,1,7]',
+           'subscribed channels ' + JSON.stringify(r.channels));
+    assert(r.sub7 && r.sub7.m >= 1 && r.sub7.b >= 65535,
+           'channel 7 limits must be told at once');
+    return { firstHeartbeat: first, waitedMs: r.waitedMs, channel7: r.sub7 };
+};
+
+scenarios['credit-timeout'] = async () => {
+    const r = await runFullSession('credit-timeout', {
+        server: { grants: [[0, 1000, 1 << 20]] },
+        client: () => ({ creditWaitMs: 400 }),
+    });
+    assert(/no credit/.test(r.clientError || ''),
+           'send without credit must fail: ' + r.clientError);
+    assert(r.stillUp, 'the session must survive a credit timeout');
+    assert(r.serverGot && r.serverGot.toString() === 'channel-0-flows' &&
+           r.gotChannel === 0, 'channel 0 must flow while channel 1 waits');
+    return { error: r.clientError };
+};
+
+scenarios['credit-overrun'] = async () => {
+    const r = await runFullSession('credit-overrun');
+    assert(r.closeCode === 0x09, 'client must close with OVERLOAD, got ' + r.closeCode);
+    assert(r.closeWhy === 'credit overrun', 'close reason ' + r.closeWhy);
+    assert(r.delivered === 0, 'DATA past credit must not be delivered');
+    assert(r.errors.some((e) => /credit/.test(e)), 'the overrun must be reported');
+    return { closeCode: r.closeCode };
+};
+
+scenarios['credit-peer-overload'] = async () => {
+    const r = await runFullSession('credit-peer-overload');
+    assert(r.delivered === 20, 'DATA that arrived before the drop must be ' +
+           'delivered: ' + r.delivered + ' of 20');
+    assert(r.closeWhy === 'peer closed (code 0x09)',
+           'a CLOSE right before the connection drops must still be read: ' +
+           r.closeWhy + (r.errors.length ? ' [' + r.errors.join('; ') + ']' : ''));
+    return { closeWhy: r.closeWhy, delivered: r.delivered };
+};
+
+scenarios['credit-malformed'] = async () => {
+    const r = await runFullSession('credit-malformed', {
+        server: { grants: [[0, 1000, 1 << 20]] },
+        client: () => ({ creditWaitMs: 300 }),
+    });
+    assert(r.errors.some((e) => /malformed HEARTBEAT/.test(e)),
+           'a malformed HEARTBEAT must be reported');
+    assert(/no credit/.test(r.clientError || ''),
+           'the grant in a malformed HEARTBEAT must be ignored');
+    assert(r.stillUp, 'a malformed HEARTBEAT does not end the session');
+    return { ignored: true };
+};
+
+scenarios['credit-flow'] = async () => {
+    const r = await runFullSession('credit-flow');
+    assert(r.clientDelivered && r.clientDelivered.equals(r.bigMsg),
+           '3 MiB must arrive intact');
+    assert(r.badHbs === 0, 'client sent a malformed HEARTBEAT');
+    assert(r.longestWait < 2500, 'the sender waited ' + r.longestWait +
+           ' ms for credit (rule 2 should tell at once)');
+    assert(r.clientHbCount >= 3,
+           'expected immediate credit HEARTBEATs, got ' + r.clientHbCount);
+    assert(!r.errors.length, 'client errors: ' + r.errors.join('; '));
+    return { bytes: r.bigMsg.length, ms: r.flowMs, longestWaitMs: r.longestWait,
+             heartbeats: r.clientHbCount };
+};
+
 scenarios['gateway-fail'] = async () => {
     let failed = false;
     let message = '';
@@ -1070,7 +1256,7 @@ async function runFullSession(mode, opts = {}) {
                 try {
                     for (let n = 0; n < 24 && !server.established; n++) {
                         const pkt = await readOnePacket(ws, state, 10000);
-                        assert(((pkt[0] >> 4) & 0x0f) === 2, 'expected POOL version 2');
+                        assert(((pkt[0] >> 4) & 0x0f) === KVER, 'expected POOL version ' + KVER);
                         const type = pkt[0] & 0x0f;
                         if (type === PKT.INIT) {
                             sendCtrl(ws, server.onInit(pkt));
@@ -1081,6 +1267,9 @@ async function runFullSession(mode, opts = {}) {
                     }
                     outcomes.puzzle = server.puzzleOk;
                     outcomes.proof = server.proofOk;
+                    /* spec 14.2: limits as soon as the session is established */
+                    if (server.established)
+                        sendCtrl(ws, await server.heartbeat(server.grants));
                     await establishedPhase(ws, server, state, mode, outcomes);
                 } catch (e) {
                     serverErr = e;
@@ -1172,13 +1361,16 @@ async function runFullSession(mode, opts = {}) {
             return outcomes;
         }
 
-        const client = new clientMod.PoolClient({ url, channel: 0, ...extra });
+        const client = new clientMod.PoolClient({ url, channel: 1, ...extra });
         const delivered = [];
         client.onData = (ch, bytes) => delivered.push(Buffer.from(bytes));
         const errors = [];
+        const closes = [];
         client.onEvent = (kind, detail) => {
             if (kind === 'error')
                 errors.push(String((detail && detail.message) || detail));
+            if (kind === 'close')
+                closes.push(String(detail));
         };
 
         await client.connect();
@@ -1208,6 +1400,16 @@ async function runFullSession(mode, opts = {}) {
             await client.send(payload, 1);
             await waitModeResponse(mode, outcomes, delivered, client);
             await serverDone;
+            if (serverErr) throw serverErr;
+            finish();
+            return outcomes;
+        }
+
+        if (mode.startsWith('credit-')) {
+            await creditClient(mode, client, outcomes, delivered, errors, closes);
+            await serverDone;
+            if (client.established)
+                await client.close();
             if (serverErr) throw serverErr;
             finish();
             return outcomes;
@@ -1289,7 +1491,51 @@ async function readPackets(ws, state, count, timeoutMs = 8000) {
     return pkts;
 }
 
-async function sendServerFragmented(ws, server, channel, data) {
+/* Next client packet, processed (HEARTBEATs and CLOSEs are recorded) */
+async function nextClientPacket(ws, server, state, timeoutMs = 8000) {
+    const r = server.processClientPacket(
+        await readOnePacket(ws, state, Math.max(1, timeoutMs)));
+    if (r.error)
+        throw new Error('server rejected client packet: ' + r.error);
+    return r;
+}
+
+/* Next client DATA; other packets are taken as they come */
+async function nextClientData(ws, server, state, timeoutMs = 8000) {
+    if (server.inbox.length)
+        return server.inbox.shift();
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+        const r = await nextClientPacket(ws, server, state,
+                                         deadline - Date.now());
+        if (r.hdr.type === PKT.DATA)
+            return r;
+    }
+}
+
+/* A sender that keeps to its peer's credit (spec 14.1): reads client
+ * packets until ch has room for one more message of len bytes, then
+ * counts the message */
+async function awaitClientCredit(ws, server, state, ch, len, timeoutMs = 8000) {
+    const t0 = Date.now();
+    while (!server.canSend(ch, len)) {
+        const rem = t0 + timeoutMs - Date.now();
+        if (rem <= 0)
+            throw new Error('no credit from the client on channel ' + ch);
+        const r = await nextClientPacket(ws, server, state, rem);
+        if (r.hdr.type === PKT.DATA)
+            server.inbox.push(r);
+    }
+    server.longestWait = Math.max(server.longestWait, Date.now() - t0);
+    server.charge(ch, len);
+}
+
+async function sendServerData(ws, server, state, ch, payload) {
+    await awaitClientCredit(ws, server, state, ch, payload.length);
+    sendCtrl(ws, await server.makePacket(P.POOL_PKT_DATA, 0, ch, payload));
+}
+
+async function sendServerFragmented(ws, server, state, channel, data) {
     const mtu = P.POOL_DEFAULT_MTU - P.POOL_HEADER_SIZE -
                 P.POOL_TAG_SIZE - P.POOL_FRAG_HEADER_SIZE;
     const MAX_FRAG_MSG = 60000;
@@ -1297,6 +1543,8 @@ async function sendServerFragmented(ws, server, channel, data) {
     for (let msgOff = 0; msgOff < data.length; msgOff += MAX_FRAG_MSG) {
         const seg = data.subarray(msgOff,
             Math.min(msgOff + MAX_FRAG_MSG, data.length));
+        /* the whole message is charged before its first fragment */
+        await awaitClientCredit(ws, server, state, channel, seg.length);
         if (seg.length <= mtu) {
             const pkt = await server.makePacket(P.POOL_PKT_DATA, 0,
                 channel, seg, true);
@@ -1366,22 +1614,17 @@ async function establishedPhase(ws, server, state, mode, outcomes) {
         }
         outcomes.fragCount = count;
         outcomes.serverGot = Buffer.concat(completed);
-        await sendServerFragmented(ws, server, 1, outcomes.serverGot);
+        await sendServerFragmented(ws, server, state, 1, outcomes.serverGot);
         return;
     }
+
+    if (mode.startsWith('credit-'))
+        return creditServer(mode, ws, server, state, outcomes);
 
     if (mode === 'keepalive') {
         const expectedPaths = ['/chunked', '/k1', '/k2'];
         for (const p of expectedPaths) {
-            let res;
-            for (;;) {
-                const rpkts = await readPackets(ws, state, 1);
-                res = server.processClientPacket(rpkts[0]);
-                if (res.error)
-                    throw new Error('server rejected keepalive packet: ' + res.error);
-                if (res.hdr.type === PKT.DATA)
-                    break;
-            }
+            const res = await nextClientData(ws, server, state);
             const reqText = res.payload.toString('utf8');
             assert(reqText.startsWith(`GET ${p} HTTP/1.1\r\n`),
                 'bad keepalive request path: ' + reqText.split('\r\n')[0]);
@@ -1402,9 +1645,7 @@ async function establishedPhase(ws, server, state, mode, outcomes) {
                     'connection: keep-alive\r\n' +
                     'content-length: ' + body.length + '\r\n\r\n' + body;
             }
-            const replyPkt = await server.makePacket(
-                P.POOL_PKT_DATA, 0, 1, Buffer.from(httpResp));
-            sendCtrl(ws, replyPkt);
+            await sendServerData(ws, server, state, 1, Buffer.from(httpResp));
         }
         const closePkt = await server.makePacket(
             P.POOL_PKT_CLOSE, 0, 0, Buffer.alloc(0));
@@ -1412,16 +1653,11 @@ async function establishedPhase(ws, server, state, mode, outcomes) {
         return;
     }
 
-    const pkts = await readPackets(ws, state, 1);
-    const result0 = server.processClientPacket(pkts[0]);
-    if (result0.error)
-        throw new Error('server rejected client packet: ' + result0.error);
+    const result0 = await nextClientData(ws, server, state);
 
     if (mode === 'data') {
         outcomes.serverGot = Buffer.from(result0.payload);
-        const echo = await server.makePacket(P.POOL_PKT_DATA, 0, 1,
-            outcomes.serverGot, true);
-        sendCtrl(ws, echo);
+        await sendServerData(ws, server, state, 1, outcomes.serverGot);
         return;
     }
 
@@ -1437,13 +1673,12 @@ async function establishedPhase(ws, server, state, mode, outcomes) {
         const httpResp = 'HTTP/1.1 200 OK\r\n' +
             'content-type: text/plain\r\n' +
             'content-length: ' + body.length + '\r\n\r\n' + body;
-        const echo = await server.makePacket(P.POOL_PKT_DATA, 0, 1,
-            Buffer.from(httpResp), true);
-        sendCtrl(ws, echo);
+        await sendServerData(ws, server, state, 1, Buffer.from(httpResp));
         return;
     }
 
     if (mode === 'tamper') {
+        await awaitClientCredit(ws, server, state, 1, 12);
         const pkt = await server.makePacket(P.POOL_PKT_DATA, 0, 1,
             Buffer.from('ping-payload'), true);
         const tampered = Buffer.from(pkt);
@@ -1453,6 +1688,7 @@ async function establishedPhase(ws, server, state, mode, outcomes) {
     }
 
     if (mode === 'replay') {
+        await awaitClientCredit(ws, server, state, 1, 12);
         const pkt = await server.makePacket(P.POOL_PKT_DATA, 0, 1,
             Buffer.from('ping-payload'), true);
         sendCtrl(ws, pkt);
@@ -1477,6 +1713,150 @@ async function waitModeResponse(mode, outcomes, delivered, client) {
         outcomes.clientDelivered = Buffer.concat(delivered);
         await client.close();
     }
+}
+
+/* ---- receive credit (spec 14): the mock gateway's side ---- */
+
+async function creditServer(mode, ws, server, state, outcomes) {
+    if (mode === 'credit-wait') {
+        /* the client's limits arrive as soon as it is established (14.2) */
+        while (server.clientHbs.length === 0) {
+            const r = await nextClientPacket(ws, server, state);
+            if (r.hdr.type === PKT.DATA)
+                server.inbox.push(r);
+        }
+        outcomes.firstHb = server.clientHbs[0];
+        /* nothing on channel 1 while the client has no credit there */
+        let early = null;
+        try {
+            early = await nextClientData(ws, server, state, 800);
+        } catch (_) { /* nothing came, as it should */ }
+        assert(!early, 'client sent DATA on channel ' +
+               (early && early.hdr.channel) + ' without credit');
+        sendCtrl(ws, await server.heartbeat([[1, 1, 65535]]));
+        const d = await nextClientData(ws, server, state, 5000);
+        outcomes.serverGot = Buffer.from(d.payload);
+        outcomes.gotChannel = d.hdr.channel;
+        /* a channel subscribed later is told at once */
+        const t0 = Date.now();
+        while (!server.clientHbs.some((es) => es.some((e) => e.ch === 7)))
+            await nextClientPacket(ws, server, state, t0 + 5000 - Date.now());
+        outcomes.sub7 = server.clientHbs.flat().find((e) => e.ch === 7);
+        outcomes.badHbs = server.badHbs;
+        return;
+    }
+    if (mode === 'credit-timeout') {
+        const d = await nextClientData(ws, server, state, 5000);
+        outcomes.serverGot = Buffer.from(d.payload);
+        outcomes.gotChannel = d.hdr.channel;
+        return;
+    }
+    if (mode === 'credit-overrun') {
+        /* DATA on a channel the client never subscribed: no credit there */
+        sendCtrl(ws, await server.makePacket(P.POOL_PKT_DATA, 0, 5,
+                                             Buffer.from('uninvited')));
+        const t0 = Date.now();
+        while (server.closes.length === 0)
+            await nextClientPacket(ws, server, state, t0 + 5000 - Date.now());
+        outcomes.closeCode = server.closes[0].length ? server.closes[0][0] : null;
+        return;
+    }
+    if (mode === 'credit-peer-overload') {
+        /* as an engine does after an overrun (spec 14.5): CLOSE OVERLOAD,
+         * and the connection goes right behind it */
+        for (let i = 0; i < 20; i++)
+            await sendServerData(ws, server, state, 1, Buffer.alloc(1000, i));
+        sendCtrl(ws, await server.makePacket(PKT.CLOSE, 0, 0, Buffer.from([0x09])));
+        ws.sock.end();      /* no WebSocket close frame: code 1006 */
+        return;
+    }
+    if (mode === 'credit-malformed') {
+        /* a grant for channel 1 with a stray byte after the block */
+        sendCtrl(ws, await server.heartbeat([[1, 1000, 1 << 20]], 1));
+        return;
+    }
+    if (mode === 'credit-flow') {
+        const data = crypto.randomBytes(3 * 1024 * 1024);
+        outcomes.bigMsg = data;
+        const t0 = Date.now();
+        await sendServerFragmented(ws, server, state, 1, data);
+        outcomes.flowMs = Date.now() - t0;
+        outcomes.longestWait = server.longestWait;
+        outcomes.clientHbCount = server.clientHbs.length;
+        outcomes.badHbs = server.badHbs;
+        return;
+    }
+    throw new Error('unknown credit mode ' + mode);
+}
+
+/* ---- receive credit (spec 14): the extension client's side ---- */
+
+async function creditClient(mode, client, outcomes, delivered, errors, closes) {
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    if (mode === 'credit-wait') {
+        const t0 = Date.now();
+        await client.send(Buffer.from('waited-for-credit'), 1);
+        outcomes.waitedMs = Date.now() - t0;
+        try {
+            client.unsubscribe(0);
+        } catch (e) {
+            outcomes.unsub0 = e.message;
+        }
+        client.subscribe(7);
+        outcomes.channels = client.channels;
+        return;
+    }
+    if (mode === 'credit-timeout') {
+        try {
+            await client.send(Buffer.from('no-credit'), 1);
+        } catch (e) {
+            outcomes.clientError = e.message;
+        }
+        outcomes.stillUp = client.established;
+        await client.send(Buffer.from('channel-0-flows'), 0);
+        return;
+    }
+    if (mode === 'credit-overrun') {
+        for (let i = 0; i < 100 && closes.length === 0; i++)
+            await sleep(50);
+        outcomes.closeWhy = closes[0] || null;
+        outcomes.delivered = delivered.length;
+        outcomes.errors = errors.slice();
+        return;
+    }
+    if (mode === 'credit-peer-overload') {
+        for (let i = 0; i < 100 && closes.length === 0; i++)
+            await sleep(50);
+        outcomes.closeWhy = closes[0] || null;
+        outcomes.errors = errors.slice();
+        outcomes.delivered = delivered.length;
+        return;
+    }
+    if (mode === 'credit-malformed') {
+        for (let i = 0; i < 50 &&
+             !errors.some((e) => /malformed HEARTBEAT/.test(e)); i++)
+            await sleep(50);
+        outcomes.errors = errors.slice();
+        try {
+            await client.send(Buffer.from('x'), 1);
+        } catch (e) {
+            outcomes.clientError = e.message;
+        }
+        outcomes.stillUp = client.established;
+        return;
+    }
+    if (mode === 'credit-flow') {
+        const want = 3 * 1024 * 1024;
+        for (let i = 0; i < 300; i++) {
+            if (delivered.reduce((n, b) => n + b.length, 0) >= want)
+                break;
+            await sleep(50);
+        }
+        outcomes.clientDelivered = Buffer.concat(delivered);
+        outcomes.errors = errors.slice();
+        return;
+    }
+    throw new Error('unknown credit mode ' + mode);
 }
 
 /* ---- assert helper ---- */

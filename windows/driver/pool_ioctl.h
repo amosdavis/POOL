@@ -43,8 +43,16 @@
     CTL_CODE(FILE_DEVICE_NETWORK, 0x809, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_POOL_SET_IDENTITY \
     CTL_CODE(FILE_DEVICE_NETWORK, 0x80A, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_POOL_CHANNEL \
+    CTL_CODE(FILE_DEVICE_NETWORK, 0x80B, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 #pragma pack(push, 1)
+
+/* IOCTL_POOL_CHANNEL: in pool_win_channel_req, out this */
+struct pool_km_channel_out {
+    int32_t  result;
+    uint8_t  subs[32];      /* POOL_WIN_CHAN_LIST: one bit per channel */
+};
 
 struct pool_km_recv_out {
     int32_t  result;

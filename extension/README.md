@@ -2,7 +2,7 @@
 
 Routes HTTP `fetch()` traffic over the **POOL** (Protected Orchestrated Overlay Link) secure transport without requiring the `pool.ko` Linux kernel module on the client device.
 
-Version 2.0.x speaks POOL protocol version 2 only: every gateway must prove its POOL address before a session exists. It cannot connect to version 1 gateways.
+This version speaks POOL protocol version 4 only: the version 2 handshake, in which every gateway must prove its POOL address before a session exists, plus mandatory flow control (`spec/PROTOCOL.md` section 14). It cannot connect to gateways that speak an older version.
 
 ## Architecture
 
@@ -12,7 +12,7 @@ Version 2.0.x speaks POOL protocol version 2 only: every gateway must prove its 
 
 ## Fixed Crypto Suite
 
-Matches the POOL protocol version 2 kernel code (`common/pool_hs2.c`, `common/pool_ident.c`, `linux/pool_crypto.c`, `linux/pool_session.c`), checked byte for byte against `tests/vectors/hs2-vectors.json`:
+Matches the POOL kernel code for the version 2 handshake, which version 4 keeps unchanged (`common/pool_hs2.c`, `common/pool_ident.c`, `linux/pool_crypto.c`, `linux/pool_session.c`), checked byte for byte against `tests/vectors/hs2-vectors.json`:
 
 - **Key exchange:** X25519 ECDH (`crypto.subtle`), four results per handshake
 - **Key derivation:** HKDF-SHA256 (handshake labels `pool-v2-*`; session labels `pool-session-key`, `pool-hmac-key`, `pool-seq-key`)
@@ -21,6 +21,15 @@ Matches the POOL protocol version 2 kernel code (`common/pool_hs2.c`, `common/po
 - **Gateway identity:** Ed25519 signature verification only (`crypto.subtle`)
 
 The browser needs WebCrypto X25519 and Ed25519. If any primitive is missing or fails its self-test, or a gateway is unreachable, the extension fails hard without falling back to plaintext TCP.
+
+## Flow control
+
+Protocol version 4 makes receive credit mandatory (`spec/PROTOCOL.md` section 14). Each end tells the other in its HEARTBEATs how many messages and bytes it may send on each channel. There are no new packet types, flags or error codes.
+
+- When the session is established, the client subscribes to channel 0 and to its `channel` option (1, HTTP, for `src/proxy.js`). `subscribe(ch)` and `unsubscribe(ch)` add or drop other channels; `channels` lists them. Channel 0 always stays subscribed.
+- `send()` waits for the gateway's credit. After `creditWaitMs` (10 s by default) it rejects; it never drops a message.
+- DATA beyond the credit the client granted ends the session with CLOSE OVERLOAD (0x09).
+- The gateway has to subscribe to channel 1 on each session. Otherwise the extension's requests wait and then fail.
 
 ## Gateway identity
 

@@ -121,6 +121,22 @@ static NTSTATUS PoolDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         break;
     }
 
+    case IOCTL_POOL_CHANNEL: {
+        struct pool_win_channel_req creq;
+        struct pool_km_channel_out cout;
+        if (inLen < sizeof(creq) || outLen < sizeof(cout) || !buf) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        memcpy(&creq, buf, sizeof(creq));
+        RtlZeroMemory(&cout, sizeof(cout));
+        cout.result = pool_km_channel(creq.session_idx, creq.channel,
+                                      creq.operation, cout.subs);
+        memcpy(buf, &cout, sizeof(cout));
+        info = sizeof(cout);
+        break;
+    }
+
     case IOCTL_POOL_SESSIONS: {
         uint32_t max_cnt, n;
         if (outLen == 0) {

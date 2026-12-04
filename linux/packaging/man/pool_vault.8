@@ -27,6 +27,13 @@ Show vault daemon status and recent transfer history.
 Vault uses POOL channel 1 for all file transfers. Files are split into
 chunks matching the session MTU, encrypted end-to-end, and reassembled
 on the receiver using POOL's fragment reassembly mechanism.
+.PP
+Both ends subscribe to channel 1 on the session, because POOL's flow
+control (protocol version 4) lets a peer send only on subscribed
+channels.
+.B serve
+subscribes every session it serves. A send waits for the peer's credit,
+up to six 10-second waits, then fails.
 .SH FILES
 .TP
 .I /var/lib/pool/vault/

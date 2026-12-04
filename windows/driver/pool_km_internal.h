@@ -27,6 +27,7 @@
 #include "../../common/pool_hs2.h"
 #include "../../common/pool_ed25519.h"
 #include "../../common/pool_state.h"
+#include "../../common/pool_credit.h"
 #include "pool_ioctl.h"
 
 #ifndef BCRYPT_SHA256_ALGORITHM
@@ -72,6 +73,14 @@
  * against the engine-wide limit too. */
 #define POOL_RX_SESS_MAX_BYTES (4u * 1024u * 1024u)
 #define POOL_RX_MEM_MAX_BYTES  (32LL * 1024 * 1024)
+
+/* Spec 14: receive credit. A session's subscribed channels share
+ * POOL_RX_SESS_MAX_BYTES and POOL_RX_QUEUE_MAX messages of grants; all
+ * sessions share POOL_RX_MEM_MAX_BYTES, in which every session slot keeps
+ * channel 0's floor, so no session's grants can keep another from
+ * starting. Grants never exceed these, so a peer within its credit never
+ * reaches the queue bounds above. A send waits this long for credit. */
+#define POOL_KM_CREDIT_WAIT_MS 10000
 
 /* Fragmentation (pool_data.c): data MTU is the default path MTU less the
  * header and the AEAD tag; a fragment carries an 8-byte header. */
@@ -370,6 +379,16 @@ struct pool_km_replay {
     uint64_t bitmap;  /* bit i: sequence (top - i) accepted */
 };
 
+/* ---- Spec 14: one session's receive credit (g_pool.credit_lock) ---- */
+
+struct pool_km_credit {
+    struct pool_credit_tx tx[POOL_CREDIT_CHANNELS];   /* what we may send */
+    struct pool_credit_rx rx[POOL_CREDIT_CHANNELS];   /* what we granted */
+    uint64_t held_msgs;     /* sum of pool_credit_rx_held_*() over rx[] */
+    uint64_t held_bytes;
+    uint32_t subscribed;    /* channels with rx[].subscribed */
+};
+
 /* ---- Per-session state ---- */
 
 typedef struct _POOL_KM_SESSION {
@@ -452,6 +471,13 @@ typedef struct _POOL_KM_SESSION {
 
     /* ROB-05: authenticated packets that could not be used */
     volatile LONG64 proto_errors;
+
+    /* Spec 14: receive credit (g_pool.credit_lock), made when the session
+     * is established and freed by close_session, and the senders waiting
+     * for credit (woken when the peer grants more and when the session
+     * ends) */
+    struct pool_km_credit *credit;
+    LIST_ENTRY credit_waiters;
 
     POOL_KM_MUTEX send_lock;
     POOL_KM_MUTEX crypto_lock;
@@ -566,6 +592,12 @@ typedef struct _POOL_KM_GLOBAL {
     /* ROB-05: all sessions, and when it was last logged */
     volatile LONG64 proto_errors;
     volatile LONG64 proto_err_log_ns;
+
+    /* Spec 14: every session's credit, the bytes all of them hold, and how
+     * many sessions have credit state */
+    KSPIN_LOCK credit_lock;
+    uint64_t credit_held_bytes;
+    uint32_t credit_sessions;
 } POOL_KM_GLOBAL;
 
 extern POOL_KM_GLOBAL g_pool;
@@ -651,6 +683,8 @@ int32_t  pool_km_send(uint32_t idx, uint8_t channel, uint8_t flags,
                       const uint8_t *data, uint32_t len);
 int32_t  pool_km_recv(uint32_t idx, uint8_t channel, uint8_t *out,
                       uint32_t max_len, uint32_t *out_len);
+int32_t  pool_km_channel(uint32_t idx, uint8_t channel, uint8_t op,
+                         uint8_t subs[32]);
 uint32_t pool_km_list_sessions(struct pool_win_session_info *out,
                                uint32_t max_count);
 int32_t  pool_km_close_session(uint32_t idx);

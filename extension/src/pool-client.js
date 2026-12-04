@@ -1,11 +1,12 @@
 /*
  * pool-client.js - POOL client engine for the browser extension
  *
- * Implements the POOL protocol version 2 client (common/pool_hs2.h) over a
- * PoolGateway transport: INIT -> CHALLENGE (repeated while the gateway's
- * key event log arrives in chunks) -> RESPONSE -> ACK, then
- * established-session DATA send/recv with per-packet HMAC + AEAD,
- * anti-replay window, heartbeat, rekey handling, and CLOSE teardown.
+ * Implements the POOL protocol version 4 client (v2 handshake,
+ * common/pool_hs2.h, plus receive credit, spec 14) over a PoolGateway
+ * transport: INIT -> CHALLENGE (repeated while the gateway's key event log
+ * arrives in chunks) -> RESPONSE -> ACK, then established-session DATA
+ * send/recv with per-packet HMAC + AEAD, anti-replay window, per-channel
+ * credit carried in HEARTBEAT, rekey handling, and CLOSE teardown.
  *
  * Before any puzzle work the client establishes who it is talking to:
  *   - the gateway's key event log (KEL) verifies and proves addr_S,
@@ -54,6 +55,13 @@ const HANDSHAKE_TIMEOUT_MS = 30000;  /* the gateway allows 30 s in total */
 const HS_MAX_ROUNDS = 8;             /* INIT rounds to fetch a KEL */
 const HS_MAX_QUEUED = 256;
 const MAX_SAFE_U64 = 0x10000000000000; /* 2^52: keep seq in Number range */
+/* Receive budget per session (spec 14.3), the same as the C engines'
+ * POOL_RX_QUEUE_MAX and POOL_RX_SESS_MAX_BYTES */
+const RX_BUDGET_MSGS = 512;
+const RX_BUDGET_BYTES = 4 * 1024 * 1024;
+/* send() waits this long for credit, then fails (spec 14.1: the message
+ * is not sent; the Windows engine's POOL_KM_CREDIT_WAIT_MS) */
+const CREDIT_WAIT_MS = 10000;
 
 function nowNs() {
     return Math.floor(performance.now() * 1e6);
@@ -77,6 +85,11 @@ function closeError(payload) {
     const err = new Error(why);
     err.poolCloseCode = code;
     return err;
+}
+
+function checkChannel(ch) {
+    if (!Number.isInteger(ch) || ch < 0 || ch >= P.POOL_MAX_CHANNELS)
+        throw new RangeError('channel must be 0..' + (P.POOL_MAX_CHANNELS - 1));
 }
 
 function sameIdentity(a, b) {
@@ -105,7 +118,9 @@ function randomSeq() {
  *   verifyPeer async fn({ addr, aid, sn, addrHex, aidHex }) called once the
  *              KEL and certificate verify and before any puzzle work;
  *              throw to refuse (pins, rollback floors)
- *   channel    POOL channel for application data (default 0)
+ *   channel    POOL channel for application data (default 0); the client
+ *              subscribes to it, so the gateway gets credit to send on it
+ *   creditWaitMs how long send() waits for the gateway's credit (10 s)
  *   onEvent    fn(kind, detail) — 'state' | 'data' | 'telemetry' |
  *              'error' | 'close'
  *   onData     fn(channel, bytes) — application data delivery
@@ -119,6 +134,7 @@ export class PoolClient {
         this.verifyPeer = opts.verifyPeer || null;
         this.peer = null;           /* verified gateway identity */
         this.channel = opts.channel || 0;
+        checkChannel(this.channel);
         this.onEvent = opts.onEvent || null;
         this.onData = opts.onData || null;
 
@@ -161,6 +177,13 @@ export class PoolClient {
         this._destroyed = false;
         this._queue = Promise.resolve(); /* serial RX processing */
         this._hs = null;            /* handshake inbox while connecting */
+
+        /* receive credit (spec 14): channels to subscribe, the per-session
+         * bookkeeping once established, senders waiting per channel */
+        this.creditWaitMs = opts.creditWaitMs || CREDIT_WAIT_MS;
+        this._wantChannels = new Set([0, this.channel]);
+        this._credit = null;
+        this._txWait = new Map();
     }
 
     /* ---- lifecycle ---- */
@@ -327,6 +350,10 @@ export class PoolClient {
         this.state = P.stateTransition(this.state, P.POOL_PKT_ACK);
         this.establishedAt = Date.now();
 
+        /* spec 14.2: starting credit, then this end's limits at once */
+        this._creditOpen();
+        this._creditHeartbeat();
+
         /* packets that arrived right behind the ACK go through the
          * established path, in order */
         const leftover = this._hs.queue;
@@ -427,11 +454,16 @@ export class PoolClient {
             this._hsFail(new Error('gateway closed: ' + why));
             return;
         }
-        if (this.state === P.POOL_STATE_ESTABLISHED) {
-            this._emit('error', new Error('gateway closed: ' + why));
-            this._emit('close', why);
-        }
-        this._teardown('gateway closed');
+        /* Packets that arrived before the transport closed are processed
+         * first: DATA is delivered, and a CLOSE gives its reason (an
+         * engine sends CLOSE and drops the connection at once). */
+        this._queue = this._queue.then(() => {
+            if (this.state === P.POOL_STATE_ESTABLISHED) {
+                this._emit('error', new Error('gateway closed: ' + why));
+                this._emit('close', why);
+            }
+            this._teardown('gateway closed');
+        }).catch((e) => this._emit('error', e));
     }
 
     /* ---- serial RX queue ---- */
@@ -574,7 +606,7 @@ export class PoolClient {
         case P.POOL_PKT_REKEY:
             return this._handleRekey(hdr, payload);
         case P.POOL_PKT_CLOSE:
-            return this._handleClose(hdr);
+            return this._handleClose(hdr, payload);
         default:
             /* CONFIG/ROLLBACK/DISCOVER/JOURNAL/INTEGRITY: the browser
              * client takes no action (kernel logs pr_debug and moves on) */
@@ -619,7 +651,9 @@ export class PoolClient {
     /* ---- established data ---- */
 
     /**
-     * Send application data with automatic fragmentation above MTU.
+     * Send application data with automatic fragmentation above MTU. Each
+     * message (up to 60000 bytes of data) waits for the gateway's credit
+     * on the channel (spec 14.1) and fails after creditWaitMs without it.
      */
     async send(data, channel) {
         if (this.state !== P.POOL_STATE_ESTABLISHED)
@@ -627,10 +661,12 @@ export class PoolClient {
         if (!(data instanceof Uint8Array))
             data = new TextEncoder().encode(data);
         const ch = channel === undefined ? this.channel : channel;
+        checkChannel(ch);
 
         const mtu = P.POOL_DEFAULT_MTU - P.POOL_HEADER_SIZE -
                     P.POOL_TAG_SIZE - P.POOL_FRAG_HEADER_SIZE;
         if (data.length <= mtu) {
+            await this._creditCharge(ch, data.length);
             await this._sendPacket(P.POOL_PKT_DATA, 0, ch, data);
             return;
         }
@@ -639,6 +675,8 @@ export class PoolClient {
         for (let msgOff = 0; msgOff < data.length; msgOff += MAX_FRAG_MSG) {
             const segment = data.subarray(msgOff,
                 Math.min(msgOff + MAX_FRAG_MSG, data.length));
+            /* the whole message is charged before its first packet */
+            await this._creditCharge(ch, segment.length);
             if (segment.length <= mtu) {
                 await this._sendPacket(P.POOL_PKT_DATA, 0, ch, segment);
                 continue;
@@ -660,57 +698,109 @@ export class PoolClient {
     }
 
     _handleData(hdr, payload) {
-        if (hdr.flags & P.POOL_FLAG_FRAGMENT) {
-            this._handleFragment(hdr, payload);
-        } else {
+        if (hdr.flags & P.POOL_FLAG_FRAGMENT)
+            return this._handleFragment(hdr, payload);
+        if (!this._creditTake(hdr.channel, payload.length))
+            return this._creditOverrun(hdr.channel);
+        this._deliver(hdr.channel, payload);
+    }
+
+    /* Hands a counted message to the application, then returns its credit
+     * (spec 14.3), even if the application throws */
+    _deliver(ch, bytes) {
+        try {
             if (this.onData)
-                this.onData(hdr.channel, payload);
-            this._emit('data', { channel: hdr.channel, bytes: payload });
+                this.onData(ch, bytes);
+            this._emit('data', { channel: ch, bytes });
+        } finally {
+            this._creditUsed(ch, bytes.length);
         }
     }
 
+    /* Reassembly as in the kernel (pool_data.c): fragments arrive in order;
+     * a new message counts in full against credit at its first fragment
+     * (spec 14.1), and a message dropped unfinished gives it back. */
     _handleFragment(hdr, payload) {
-        if (payload.length < P.POOL_FRAG_HEADER_SIZE)
+        if (payload.length <= P.POOL_FRAG_HEADER_SIZE)
             return;
         const fh = P.decodeFragHeader(payload);
         const body = payload.subarray(P.POOL_FRAG_HEADER_SIZE);
         const last = (hdr.flags & P.POOL_FLAG_LAST_FRAG) !== 0;
+        const ch = hdr.channel;
+        if (fh.total_len === 0 || fh.frag_offset + body.length > fh.total_len)
+            return;
 
+        const now = Date.now();
+        for (const [id, e] of this.rxReassembly) {
+            if (now > e.deadline)
+                this._fragDrop(id, e);
+        }
         let entry = this.rxReassembly.get(fh.msg_id);
         if (!entry) {
-            entry = { received: 0, buf: null,
-                      deadline: Date.now() + P.POOL_FRAG_TIMEOUT_MS };
+            if (fh.frag_offset !== 0)
+                return;
+            if (this.rxReassembly.size >= P.POOL_MAX_FRAGS) {
+                const [oldId, old] = this.rxReassembly.entries().next().value;
+                this._fragDrop(oldId, old);
+            }
+            if (!this._creditTake(ch, fh.total_len))
+                return this._creditOverrun(ch);
+            entry = { buf: new Uint8Array(fh.total_len), received: 0,
+                      total: fh.total_len, channel: ch,
+                      deadline: now + P.POOL_FRAG_TIMEOUT_MS };
             this.rxReassembly.set(fh.msg_id, entry);
         }
-        if (entry.buf === null)
-            entry.buf = new Uint8Array(fh.total_len || body.length);
-        if (fh.frag_offset + body.length > entry.buf.length) {
-            const grown = new Uint8Array(fh.frag_offset + body.length);
-            grown.set(entry.buf);
-            entry.buf = grown;
+        if (entry.total !== fh.total_len || entry.channel !== ch ||
+            fh.frag_offset !== entry.received) {
+            this._fragDrop(fh.msg_id, entry);
+            return;
         }
         entry.buf.set(body, fh.frag_offset);
         entry.received += body.length;
 
-        /* expire stale partial messages */
-        if (this.rxReassembly.size > P.POOL_MAX_FRAGS) {
-            const now = Date.now();
-            for (const [id, e] of this.rxReassembly) {
-                if (now > e.deadline) this.rxReassembly.delete(id);
+        if (entry.received === entry.total) {
+            if (!last) {
+                this._fragDrop(fh.msg_id, entry);
+                return;
             }
-        }
-
-        if (last && entry.received >= entry.buf.length) {
             this.rxReassembly.delete(fh.msg_id);
-            if (this.onData)
-                this.onData(hdr.channel, entry.buf);
-            this._emit('data', { channel: hdr.channel, bytes: entry.buf });
+            this._deliver(ch, entry.buf);
+        } else if (last) {
+            this._fragDrop(fh.msg_id, entry);
         }
     }
 
+    _fragDrop(id, entry) {
+        this.rxReassembly.delete(id);
+        this._creditUsed(entry.channel, entry.total);
+    }
+
+    /* Telemetry (spec 7) and the peer's credit block (spec 14.4). A payload
+     * that is not exactly 56 + 2 + 17 x count bytes is a protocol error
+     * and is otherwise ignored. */
     _handleHeartbeat(hdr, payload) {
-        if (payload.length >= P.POOL_TELEMETRY_SIZE)
-            this._emit('telemetry', P.decodeTelemetry(payload));
+        const entries = payload.length >= P.POOL_TELEMETRY_SIZE
+            ? P.decodeCreditBlock(payload.subarray(P.POOL_TELEMETRY_SIZE))
+            : null;
+        if (!entries) {
+            this.errors++;
+            this._emit('error', new Error('malformed HEARTBEAT (' +
+                payload.length + ' bytes; spec 14.4)'));
+            return;
+        }
+        this._emit('telemetry', P.decodeTelemetry(payload));
+        if (this._credit) {
+            let raised = false;
+            for (const e of entries) {
+                if (P.creditTxRaise(this._credit.tx[e.channel], e.max_msgs,
+                                    e.max_bytes))
+                    raised = true;
+            }
+            if (raised) {
+                for (const ch of [...this._txWait.keys()])
+                    this._creditPump(ch);
+            }
+        }
         /* kernel replies to HEARTBEAT with an ACK */
         this._sendPacket(P.POOL_PKT_ACK, 0, 0, null).catch(() => {});
     }
@@ -732,12 +822,263 @@ export class PoolClient {
         this._emit('state', this.state);
     }
 
-    _handleClose() {
+    _handleClose(hdr, payload) {
         if (this.state === P.POOL_STATE_CLOSING)
             return;
+        const why = payload && payload.length
+            ? 'peer closed (code 0x' + payload[0].toString(16).padStart(2, '0') + ')'
+            : 'peer closed';
         this.state = P.POOL_STATE_CLOSING;
-        this._emit('close', 'peer closed');
-        this._teardown('peer closed');
+        this._emit('close', why);
+        this._teardown(why);
+    }
+
+    /* ---- receive credit (spec 14) ---- */
+
+    /**
+     * Receive on channel ch: the gateway gets credit to send on it. Before
+     * connect() this takes effect when the session is established. Throws
+     * when the session's receive budget has no room for the channel.
+     */
+    subscribe(ch) {
+        checkChannel(ch);
+        this._wantChannels.add(ch);
+        if (!this._credit || this.state !== P.POOL_STATE_ESTABLISHED)
+            return;
+        this._creditSubscribe(ch);
+        const e = this._creditGrant(ch, false);
+        if (e)
+            this._sendHeartbeat([e]);
+    }
+
+    /** Stop granting credit on ch (DATA within credit already granted is
+     *  still accepted). Channel 0 stays subscribed. */
+    unsubscribe(ch) {
+        checkChannel(ch);
+        if (ch === 0)
+            throw new Error('channel 0 is always subscribed (spec 14.3)');
+        this._wantChannels.delete(ch);
+        const cr = this._credit;
+        if (!cr || !cr.rx[ch].subscribed)
+            return;
+        const c = cr.rx[ch];
+        const hm0 = P.creditRxHeldMsgs(c), hb0 = P.creditRxHeldBytes(c);
+        c.subscribed = false;
+        cr.subscribed--;
+        this._creditReheld(c, hm0, hb0);
+    }
+
+    /** Subscribed channels, in order */
+    get channels() {
+        if (!this._credit)
+            return [...this._wantChannels].sort((a, b) => a - b);
+        const out = [];
+        this._credit.rx.forEach((c, ch) => { if (c.subscribed) out.push(ch); });
+        return out;
+    }
+
+    _creditOpen() {
+        const rx = P.creditRxInit();
+        this._credit = {
+            tx: P.creditTxInit(), rx, subscribed: 1,
+            heldMsgs: P.creditRxHeldMsgs(rx[0]),
+            heldBytes: P.creditRxHeldBytes(rx[0]),
+        };
+        for (const ch of this._wantChannels) {
+            if (ch === 0)
+                continue;
+            try {
+                this._creditSubscribe(ch);
+            } catch (e) {
+                this._emit('error', e);
+            }
+        }
+    }
+
+    /* Sets aside one maximum message for ch, or throws (spec 14.3) */
+    _creditSubscribe(ch) {
+        const cr = this._credit;
+        const c = cr.rx[ch];
+        if (c.subscribed)
+            return;
+        const hm0 = P.creditRxHeldMsgs(c), hb0 = P.creditRxHeldBytes(c);
+        const [sm, sb] = this._creditSpare();
+        if (P.POOL_CREDIT_FLOOR_MSGS - hm0 > sm ||
+            P.POOL_CREDIT_FLOOR_BYTES - hb0 > sb)
+            throw new Error('no receive budget left to subscribe channel ' + ch);
+        c.subscribed = true;
+        cr.subscribed++;
+        this._creditReheld(c, hm0, hb0);
+    }
+
+    _creditReheld(c, hm0, hb0) {
+        this._credit.heldMsgs += P.creditRxHeldMsgs(c) - hm0;
+        this._credit.heldBytes += P.creditRxHeldBytes(c) - hb0;
+    }
+
+    _creditSpare() {
+        const cr = this._credit;
+        return [Math.max(RX_BUDGET_MSGS - cr.heldMsgs, 0),
+                Math.max(RX_BUDGET_BYTES - cr.heldBytes, 0)];
+    }
+
+    /* The budget split over the subscribed channels and one more, so a
+     * channel subscribed later still finds room */
+    _creditWindow(c) {
+        const parts = this._credit.subscribed + 1;
+        return P.creditRxWindow(c, Math.floor(RX_BUDGET_MSGS / parts),
+                                Math.floor(RX_BUDGET_BYTES / parts));
+    }
+
+    /* Grants ch what its window and the budget allow; returns the entry to
+     * send when the gateway should hear it: with every, always (spec 14.4
+     * rule 1), else when rule 2 says so */
+    _creditGrant(ch, every) {
+        const c = this._credit.rx[ch];
+        if (!c.subscribed)
+            return null;
+        const [wm, wb] = this._creditWindow(c);
+        const [sm, sb] = this._creditSpare();
+        const hm0 = P.creditRxHeldMsgs(c), hb0 = P.creditRxHeldBytes(c);
+        P.creditRxGrant(c, wm, wb, sm, sb);
+        this._creditReheld(c, hm0, hb0);
+        if (!every && !P.creditRxShouldTell(c, wm, wb,
+                                            c.got_msgs === c.used_msgs))
+            return null;
+        return P.creditRxTell(c, ch);
+    }
+
+    /* Rule 1: every subscribed channel's limits, at most 64 per HEARTBEAT */
+    _creditHeartbeat() {
+        if (!this._credit)
+            return;
+        let ch = 0;
+        do {
+            const entries = [];
+            for (; ch < P.POOL_MAX_CHANNELS &&
+                   entries.length < P.POOL_CREDIT_MAX_ENTRIES; ch++) {
+                const e = this._creditGrant(ch, true);
+                if (e)
+                    entries.push(e);
+            }
+            this._sendHeartbeat(entries);
+        } while (ch < P.POOL_MAX_CHANNELS);
+    }
+
+    _creditTake(ch, len) {
+        return Boolean(this._credit) &&
+               P.creditRxTake(this._credit.rx[ch], len);
+    }
+
+    /* A counted message was delivered or discarded: grant its room again
+     * and tell the gateway at once when rule 2 says so */
+    _creditUsed(ch, len) {
+        const cr = this._credit;
+        if (!cr)
+            return;
+        const c = cr.rx[ch];
+        const hm0 = P.creditRxHeldMsgs(c), hb0 = P.creditRxHeldBytes(c);
+        P.creditRxUsed(c, len);
+        this._creditReheld(c, hm0, hb0);
+        const e = this._creditGrant(ch, false);
+        if (e)
+            this._sendHeartbeat([e]);
+    }
+
+    /* Spec 14.5: DATA past its channel's credit is not delivered; the
+     * session ends with CLOSE OVERLOAD */
+    async _creditOverrun(ch) {
+        this.errors++;
+        this._emit('error', new Error("DATA past channel " + ch +
+                                      "'s credit (spec 14.5)"));
+        let sent = null;
+        try {
+            sent = this._sendPacket(P.POOL_PKT_CLOSE, 0, 0,
+                                    new Uint8Array([P.POOL_ERR_OVERLOAD]));
+        } catch (_) { /* already closing */ }
+        this.state = P.POOL_STATE_CLOSING;
+        if (sent)
+            await sent.catch(() => {});
+        this._emit('close', 'credit overrun');
+        this._teardown('credit overrun');
+    }
+
+    /* Waits until ch has credit for one more message of len bytes and
+     * counts it (spec 14.1). Senders on one channel go in call order. */
+    _creditCharge(ch, len) {
+        const cr = this._credit;
+        if (!cr || this._destroyed)
+            return Promise.reject(new Error('session not established'));
+        let q = this._txWait.get(ch);
+        if (!q && P.creditTxFits(cr.tx[ch], len)) {
+            P.creditTxCharge(cr.tx[ch], len);
+            return Promise.resolve();
+        }
+        if (!q) {
+            q = [];
+            this._txWait.set(ch, q);
+        }
+        return new Promise((resolve, reject) => {
+            const w = { len, resolve, reject, timer: null };
+            w.timer = setTimeout(() => {
+                const i = q.indexOf(w);
+                if (i >= 0)
+                    q.splice(i, 1);
+                if (q.length === 0 && this._txWait.get(ch) === q)
+                    this._txWait.delete(ch);
+                reject(new Error('no credit from the gateway on channel ' +
+                                 ch + ' in ' + this.creditWaitMs + ' ms'));
+                this._creditPump(ch);
+            }, this.creditWaitMs);
+            q.push(w);
+        });
+    }
+
+    _creditPump(ch) {
+        const q = this._txWait.get(ch);
+        const cr = this._credit;
+        if (!q || !cr)
+            return;
+        while (q.length > 0 && P.creditTxFits(cr.tx[ch], q[0].len)) {
+            const w = q.shift();
+            clearTimeout(w.timer);
+            P.creditTxCharge(cr.tx[ch], w.len);
+            w.resolve();
+        }
+        if (q.length === 0)
+            this._txWait.delete(ch);
+    }
+
+    _creditFailAll(why) {
+        for (const q of this._txWait.values()) {
+            for (const w of q) {
+                clearTimeout(w.timer);
+                w.reject(new Error(why));
+            }
+        }
+        this._txWait.clear();
+    }
+
+    _telemetry() {
+        return P.encodeTelemetry({
+            rtt_ns: this.rttNs,
+            jitter_ns: 0,
+            loss_rate_ppm: Math.floor(
+                this.packetsLost * 1e6 / Math.max(1, this.packetsRecv)),
+            throughput_bps: 0,
+            mtu_current: P.POOL_DEFAULT_MTU,
+            queue_depth: 0,
+            uptime_ns: (Date.now() - this.establishedAt) * 1e6,
+            rekey_count: this.rekeyCount,
+        });
+    }
+
+    /* HEARTBEAT: telemetry (spec 7), then the credit block (spec 14.4) */
+    _sendHeartbeat(entries) {
+        const payload = P.concatBytes(this._telemetry(),
+                                      P.encodeCreditBlock(entries));
+        this._sendPacket(P.POOL_PKT_HEARTBEAT, P.POOL_FLAG_TELEMETRY, 0,
+                         payload).catch((e) => this._emit('error', e));
     }
 
     /* ---- teardown ---- */
@@ -773,6 +1114,8 @@ export class PoolClient {
         this.sessionKey = null;
         this.hmacKey = null;
         this.seqKey = null;
+        this._creditFailAll('session torn down: ' + why);
+        this._credit = null;
         this._hsFail(new Error('session torn down: ' + why));
     }
 
@@ -782,20 +1125,7 @@ export class PoolClient {
         this._heartbeatTimer = setInterval(() => {
             if (this.state !== P.POOL_STATE_ESTABLISHED || this._destroyed)
                 return;
-            const uptimeNs = (Date.now() - this.establishedAt) * 1e6;
-            const tel = P.encodeTelemetry({
-                rtt_ns: this.rttNs,
-                jitter_ns: 0,
-                loss_rate_ppm: Math.floor(
-                    this.packetsLost * 1e6 / Math.max(1, this.packetsRecv)),
-                throughput_bps: 0,
-                mtu_current: P.POOL_DEFAULT_MTU,
-                queue_depth: 0,
-                uptime_ns: uptimeNs,
-                rekey_count: this.rekeyCount,
-            });
-            this._sendPacket(P.POOL_PKT_HEARTBEAT, P.POOL_FLAG_TELEMETRY, 0,
-                             tel).catch((e) => this._emit('error', e));
+            this._creditHeartbeat();    /* spec 14.4 rule 1 */
         }, HEARTBEAT_INTERVAL_MS);
     }
 

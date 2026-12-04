@@ -23,7 +23,7 @@
 
 /* ---- Protocol Constants ---- */
 
-#define POOL_VERSION            2   /* X25519 + Ed25519 node identity (pool_hs2.h) */
+#define POOL_VERSION            4   /* v2 identity and handshake (pool_hs2.h) + receive credit (spec 14) */
 #define POOL_VERSION_PQC        3   /* hybrid X25519 + ML-KEM-768: reserved, not implemented */
 #define POOL_HEADER_SIZE        80
 #define POOL_HMAC_SIZE          32  /* SHA-256 */
@@ -206,10 +206,14 @@ struct pool_connect_req {
     uint8_t  peer_addr[16]; /* IPv4: stored as ::ffff:x.x.x.x (IPv4-mapped) */
     uint16_t peer_port;
     uint8_t  addr_family;   /* AF_INET or AF_INET6 */
-    uint8_t  pool_version;  /* 0 or 2 = v2; 1 (removed) and 3 (PQC, not built) are refused */
+    uint8_t  pool_version;  /* 0 or 4 = v4; 1 and 2 (no flow control) and 3 (PQC, not built) are refused */
     uint8_t  reserved[4];
     uint8_t  expect_addr[POOL_ADDR_SIZE]; /* peer's POOL address; all zero = any verified identity */
 };
+
+/* pool_send_req.flags: with no credit from the peer (spec 14), fail with
+ * EAGAIN instead of waiting for it */
+#define POOL_SEND_NONBLOCK  0x01
 
 /* Send data on a session */
 struct pool_send_req {
