@@ -31,6 +31,17 @@
 #define POOL_CMD_STOP         7
 #define POOL_CMD_HSKEY        9
 #define POOL_CMD_SET_IDENTITY 10
+#define POOL_CMD_CHANNEL      11
+
+/* POOL_CMD_CHANNEL / IOCTL_POOL_CHANNEL operations (POOL_CHAN_* on Linux):
+ * only subscribed channels get receive credit (spec 14.3) */
+#define POOL_WIN_CHAN_SUBSCRIBE    1
+#define POOL_WIN_CHAN_UNSUBSCRIBE  2
+#define POOL_WIN_CHAN_LIST         3   /* reply: 32-byte map of 256 channels */
+
+/* pool_win_data_hdr.flags on SEND (POOL_SEND_NONBLOCK on Linux): with no
+ * credit (spec 14), fail with POOL_WIN_ERR_AGAIN instead of waiting */
+#define POOL_WIN_SEND_NONBLOCK     0x01
 
 /* Wire error codes mapped to host errno by pool_win_compat.h */
 #define POOL_WIN_ERR_GENERIC   (-1000)
@@ -43,6 +54,10 @@
 /* message larger than the buffer (recv: the message stays queued and the
  * required size is returned) or larger than POOL_MAX_PAYLOAD (send) */
 #define POOL_WIN_ERR_MSGSIZE   (-1007)
+/* no free session slot (connect on a full table) */
+#define POOL_WIN_ERR_NOSPC     (-1008)
+/* no credit from the peer yet and the caller asked not to wait (spec 14) */
+#define POOL_WIN_ERR_AGAIN     (-1009)
 
 #pragma pack(push, 1)
 
@@ -65,6 +80,13 @@ struct pool_win_connect_req {
     uint8_t  pool_version;
     uint8_t  reserved[4];
     uint8_t  expect_addr[32];
+};
+
+struct pool_win_channel_req {
+    uint32_t session_idx;
+    uint8_t  channel;
+    uint8_t  operation;     /* POOL_WIN_CHAN_* */
+    uint16_t reserved;
 };
 
 struct pool_win_data_hdr {

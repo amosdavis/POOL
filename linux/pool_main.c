@@ -68,9 +68,10 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
             ret = -EFAULT; goto out_put;
         }
         /* D: Validate protocol version. One fixed suite per version, no
-         * negotiation: 0 means the default (2). Version 1 is no longer
-         * spoken; 3 (PQC hybrid) is reserved and not built. */
-        if (req.pool_version > POOL_VERSION_PQC) {
+         * negotiation: 0 means the default (4). Versions 1 and 2 are no
+         * longer spoken (2 has no flow control, spec 14); 3 (PQC hybrid)
+         * is reserved and not built. */
+        if (req.pool_version > POOL_VERSION) {
             pr_warn("POOL: connect: unsupported version %u\n",
                     req.pool_version);
             ret = -EINVAL; goto out_put;
@@ -108,7 +109,7 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
             ret = -EFAULT; goto out_put;
         }
         ret = pool_data_send(&pool.sessions[req.session_idx],
-                             req.channel, kdata, req.len);
+                             req.channel, kdata, req.len, req.flags);
         kvfree(kdata);
         break;
     }
@@ -245,6 +246,8 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
     case POOL_IOC_CHANNEL: {
         struct pool_channel_req creq;
         struct pool_session *s;
+        uint8_t subs[32];
+        int cr;
         if (copy_from_user(&creq, (void __user *)arg, sizeof(creq))) {
             ret = -EFAULT; goto out_put;
         }
@@ -259,16 +262,21 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         if (!s->active) {
             ret = -ENOENT; goto out_put;
         }
+        /* Spec 14.3: subscribing grants the peer credit on the channel
+         * (ENOSPC when the receive budget has no room); channel 0 stays
+         * subscribed (EINVAL); ENOTCONN before ESTABLISHED */
         switch (creq.operation) {
         case POOL_CHAN_SUBSCRIBE:
-            s->channel_subs[creq.channel / 8] |= (1 << (creq.channel % 8));
-            break;
         case POOL_CHAN_UNSUBSCRIBE:
-            s->channel_subs[creq.channel / 8] &= ~(1 << (creq.channel % 8));
+            ret = pool_credit_channel(s, creq.channel, creq.operation, NULL);
             break;
         case POOL_CHAN_LIST:
+            cr = pool_credit_channel(s, 0, POOL_CHAN_LIST, subs);
+            if (cr < 0) {
+                ret = cr; goto out_put;
+            }
             if (copy_to_user((void __user *)creq.data_ptr,
-                             s->channel_subs, sizeof(s->channel_subs))) {
+                             subs, sizeof(subs))) {
                 ret = -EFAULT; goto out_put;
             }
             creq.result = POOL_MAX_CHANNELS;

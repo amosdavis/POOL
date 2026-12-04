@@ -14,7 +14,7 @@
 
 /* ---- Protocol Constants ---- */
 
-export const POOL_VERSION = 2;       /* the only version this client speaks */
+export const POOL_VERSION = 4;       /* the only version spoken: v2 handshake + receive credit (spec 14) */
 export const POOL_VERSION_PQC = 3;   /* reserved (hybrid PQ), not built */
 export const POOL_KEY_SIZE = 32;
 export const POOL_NONCE_SIZE = 12;
@@ -101,7 +101,7 @@ export const POOL_HS2_RESP_BASE = 152;
 export const POOL_HS2_ACK_LEN = 64;
 export const POOL_HS2_SEALED_LEN = 48;
 
-/* Telemetry struct (packed, 48 bytes): matches linux/pool.h */
+/* Telemetry struct (packed, 56 bytes): matches linux/pool.h */
 export const POOL_TELEMETRY_SIZE =
     8 + 8 + 4 + 4 + 2 + 2 + 8 + 4 + 4 + 4 + 8;
 
@@ -541,6 +541,167 @@ export function decodeTelemetry(buf) {
         state_digest: r.u32(),
         journal_head: r.u64(),
     };
+}
+
+/* ---- Receive credit (spec 14; mirrors common/pool_credit.c) ----
+ *
+ * Per channel and per direction: running totals of the DATA messages and
+ * payload bytes sent, and the limits the receiver granted on them. Totals
+ * are Numbers (exact below 2^53, far past any browser session); limits a
+ * peer sends are 64-bit and only ever compared, so rounding cannot matter.
+ */
+
+export const POOL_CREDIT_START_MSGS = 1;      /* 14.2: one message ... */
+export const POOL_CREDIT_START_BYTES = 65535; /* ... of up to 65,535 bytes, channel 0 */
+export const POOL_CREDIT_FLOOR_MSGS = 1;      /* 14.3: a drained subscribed channel */
+export const POOL_CREDIT_FLOOR_BYTES = 65535; /*   always allows one more such message */
+export const POOL_CREDIT_MAX_ENTRIES = 64;    /* 14.4 */
+export const POOL_CREDIT_ENTRY_LEN = 17;      /* u8 channel, be64 max_msgs, be64 max_bytes */
+
+/* What this end may send, per channel; channel 0 holds the starting credit */
+export function creditTxInit() {
+    const tx = [];
+    for (let i = 0; i < POOL_MAX_CHANNELS; i++)
+        tx.push({ sent_msgs: 0, sent_bytes: 0, max_msgs: 0, max_bytes: 0 });
+    tx[0].max_msgs = POOL_CREDIT_START_MSGS;
+    tx[0].max_bytes = POOL_CREDIT_START_BYTES;
+    return tx;
+}
+
+/* What this end has granted, per channel; channel 0 is subscribed and has
+ * granted (and, by the spec, told) the starting credit */
+export function creditRxInit() {
+    const rx = [];
+    for (let i = 0; i < POOL_MAX_CHANNELS; i++)
+        rx.push({ max_msgs: 0, max_bytes: 0, got_msgs: 0, got_bytes: 0,
+                  used_msgs: 0, used_bytes: 0, told_msgs: 0, told_bytes: 0,
+                  subscribed: false });
+    const c = rx[0];
+    c.subscribed = true;
+    c.max_msgs = c.told_msgs = POOL_CREDIT_START_MSGS;
+    c.max_bytes = c.told_bytes = POOL_CREDIT_START_BYTES;
+    return rx;
+}
+
+export function creditTxFits(c, len) {
+    return c.sent_msgs + 1 <= c.max_msgs && c.sent_bytes + len <= c.max_bytes;
+}
+
+export function creditTxCharge(c, len) {
+    c.sent_msgs += 1;
+    c.sent_bytes += len;
+}
+
+/* Keeps the higher of each limit (14.1); true if either rose */
+export function creditTxRaise(c, maxMsgs, maxBytes) {
+    let raised = false;
+    if (maxMsgs > c.max_msgs) { c.max_msgs = maxMsgs; raised = true; }
+    if (maxBytes > c.max_bytes) { c.max_bytes = maxBytes; raised = true; }
+    return raised;
+}
+
+/* Counts an arriving message; false (nothing counted) past the limits */
+export function creditRxTake(c, len) {
+    if (c.got_msgs + 1 > c.max_msgs || c.got_bytes + len > c.max_bytes)
+        return false;
+    c.got_msgs += 1;
+    c.got_bytes += len;
+    return true;
+}
+
+/* A counted message was delivered to the application or discarded */
+export function creditRxUsed(c, len) {
+    c.used_msgs += 1;
+    c.used_bytes += len;
+}
+
+export function creditRxHeldMsgs(c) {
+    const out = Math.max(c.max_msgs - c.used_msgs, 0);
+    return c.subscribed ? Math.max(out, POOL_CREDIT_FLOOR_MSGS) : out;
+}
+
+export function creditRxHeldBytes(c) {
+    const out = Math.max(c.max_bytes - c.used_bytes, 0);
+    return c.subscribed ? Math.max(out, POOL_CREDIT_FLOOR_BYTES) : out;
+}
+
+/* A quarter of the share to start with, then twice what the application
+ * has taken, never more than the share nor less than the floor */
+export function creditRxWindow(c, shareMsgs, shareBytes) {
+    const win = (used, share, floor) =>
+        Math.max(Math.min(Math.max(2 * used, Math.floor(share / 4)), share), floor);
+    return [win(c.used_msgs, shareMsgs, POOL_CREDIT_FLOOR_MSGS),
+            win(c.used_bytes, shareBytes, POOL_CREDIT_FLOOR_BYTES)];
+}
+
+/* Raises a subscribed channel's limits toward its window, using at most
+ * spare more than it holds now; never lowers a limit */
+export function creditRxGrant(c, winMsgs, winBytes, spareMsgs, spareBytes) {
+    if (!c.subscribed)
+        return;
+    let t = Math.min(Math.max(winMsgs, POOL_CREDIT_FLOOR_MSGS),
+                     creditRxHeldMsgs(c) + spareMsgs);
+    if (c.used_msgs + t > c.max_msgs)
+        c.max_msgs = c.used_msgs + t;
+    t = Math.min(Math.max(winBytes, POOL_CREDIT_FLOOR_BYTES),
+                 creditRxHeldBytes(c) + spareBytes);
+    if (c.used_bytes + t > c.max_bytes)
+        c.max_bytes = c.used_bytes + t;
+}
+
+/* 14.4 rule 2: the limits grew by half a window since last told, or
+ * everything has been delivered and the peer is near what it was told */
+export function creditRxShouldTell(c, winMsgs, winBytes, drained) {
+    const grewM = Math.max(c.max_msgs - c.told_msgs, 0);
+    const grewB = Math.max(c.max_bytes - c.told_bytes, 0);
+    if (grewM === 0 && grewB === 0)
+        return false;
+    if (grewM >= Math.max(Math.floor(winMsgs / 2), 1) ||
+        grewB >= Math.max(Math.floor(winBytes / 2), 1))
+        return true;
+    return Boolean(drained) &&
+        (Math.max(c.told_msgs - c.got_msgs, 0) <
+             Math.max(Math.floor(winMsgs / 2), POOL_CREDIT_FLOOR_MSGS) ||
+         Math.max(c.told_bytes - c.got_bytes, 0) <
+             Math.max(Math.floor(winBytes / 2), POOL_CREDIT_FLOOR_BYTES));
+}
+
+/* The entry to send for channel ch; marks its limits told */
+export function creditRxTell(c, ch) {
+    c.told_msgs = c.max_msgs;
+    c.told_bytes = c.max_bytes;
+    return { channel: ch, max_msgs: c.max_msgs, max_bytes: c.max_bytes };
+}
+
+/* Credit block (14.4): be16 count, then count x (u8, be64, be64) */
+export function encodeCreditBlock(entries) {
+    if (entries.length > POOL_CREDIT_MAX_ENTRIES)
+        throw new RangeError('more than ' + POOL_CREDIT_MAX_ENTRIES + ' credit entries');
+    const out = new Uint8Array(2 + entries.length * POOL_CREDIT_ENTRY_LEN);
+    putBe16(out, 0, entries.length);
+    let off = 2;
+    for (const e of entries) {
+        out[off] = e.channel & 0xff;
+        putBe64(out, off + 1, e.max_msgs);
+        putBe64(out, off + 9, e.max_bytes);
+        off += POOL_CREDIT_ENTRY_LEN;
+    }
+    return out;
+}
+
+/* Entries, or null when the block is not exactly 2 + 17 x count bytes */
+export function decodeCreditBlock(buf) {
+    if (buf.length < 2)
+        return null;
+    const n = getBe16(buf, 0);
+    if (n > POOL_CREDIT_MAX_ENTRIES || buf.length !== 2 + n * POOL_CREDIT_ENTRY_LEN)
+        return null;
+    const out = [];
+    for (let i = 0, off = 2; i < n; i++, off += POOL_CREDIT_ENTRY_LEN)
+        out.push({ channel: buf[off],
+                   max_msgs: Number(getBe64(buf, off + 1)),
+                   max_bytes: Number(getBe64(buf, off + 9)) });
+    return out;
 }
 
 /* ---- State machine (mirrors common/pool_state.c) ---- */

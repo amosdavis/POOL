@@ -267,9 +267,13 @@ jobs:
           done
 
           for target in \
-            "dist/libpool_shim.so" \
+            "dist/pool-dkms_${VERSION}-1_all.deb" \
+            "dist/pool-tools_${VERSION}-1_amd64.deb" \
+            "dist/pool-dkms.deb" \
             "dist/pool-tools-amd64.deb" \
-            "dist/pool-linux-amd64.tar.gz"; do
+            "dist/pool-${VERSION}-linux-amd64.tar.gz" \
+            "dist/pool-linux-amd64.tar.gz" \
+            "dist/libpool_shim.so"; do
             cosign attest-blob \
               --yes \
               --type cyclonedx \

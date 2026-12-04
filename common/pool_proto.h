@@ -23,7 +23,7 @@
 
 /* ---- Protocol Constants ---- */
 
-#define POOL_VERSION            2   /* X25519 + Ed25519 node identity (pool_hs2.h) */
+#define POOL_VERSION            4   /* v2 identity and handshake (pool_hs2.h) + receive credit (spec 14) */
 #define POOL_VERSION_PQC        3   /* hybrid X25519 + ML-KEM-768: reserved, not implemented */
 #define POOL_KEY_SIZE           32  /* X25519 / ChaCha20 key */
 #define POOL_NONCE_SIZE         12  /* ChaCha20-Poly1305 */

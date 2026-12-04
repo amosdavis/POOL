@@ -348,6 +348,12 @@ static int pool_win_set_errno(int32_t code)
     case POOL_WIN_ERR_MSGSIZE:
         errno = EMSGSIZE;
         break;
+    case POOL_WIN_ERR_NOSPC:
+        errno = ENOSPC;
+        break;
+    case POOL_WIN_ERR_AGAIN:
+        errno = EAGAIN;
+        break;
     case POOL_WIN_ERR_IO:
     case POOL_WIN_ERR_GENERIC:
     default:
@@ -690,6 +696,35 @@ static int pool_win_km_ioctl(HANDLE h, unsigned long req, va_list ap)
         }
     }
 
+    if (req == (unsigned long)POOL_IOC_CHANNEL) {
+        struct pool_channel_req *creq = va_arg(ap, struct pool_channel_req *);
+        struct pool_win_channel_req wreq;
+        struct pool_km_channel_out cout;
+        if (creq->operation == POOL_CHAN_LIST && !creq->data_ptr) {
+            errno = EFAULT;
+            return -1;
+        }
+        memset(&wreq, 0, sizeof(wreq));
+        wreq.session_idx = creq->session_idx;
+        wreq.channel = creq->channel;
+        wreq.operation = creq->operation;
+        if (!DeviceIoControl(h, IOCTL_POOL_CHANNEL, &wreq, sizeof(wreq),
+                             &cout, sizeof(cout), &ret_bytes, NULL) ||
+            ret_bytes < sizeof(cout)) {
+            errno = EIO;
+            return -1;
+        }
+        if (cout.result < 0)
+            return pool_win_set_errno(cout.result);
+        if (creq->operation == POOL_CHAN_LIST) {
+            /* as on Linux: the map, and result = channels it covers */
+            memcpy((void *)(uintptr_t)creq->data_ptr, cout.subs,
+                   sizeof(cout.subs));
+            creq->result = POOL_MAX_CHANNELS;
+        }
+        return 0;
+    }
+
     if (req == (unsigned long)POOL_IOC_SESSIONS) {
         struct pool_session_list *slist = va_arg(ap, struct pool_session_list *);
         uint32_t cap_cnt = slist->max_sessions ? slist->max_sessions : POOL_MAX_SESSIONS;
@@ -905,6 +940,35 @@ static inline int pool_dev_ioctl(int fd, unsigned long req, ...)
                 memcpy((void *)(uintptr_t)rreq->data_ptr, resp->data, copy_len);
             rreq->len = copy_len;
             rc = resp->result;
+        }
+    } else if (req == (unsigned long)POOL_IOC_CHANNEL) {
+        struct pool_channel_req *creq = va_arg(ap, struct pool_channel_req *);
+        struct pool_win_channel_req wreq;
+        if (creq->operation == POOL_CHAN_LIST && !creq->data_ptr) {
+            errno = EFAULT;
+            rc = -1;
+            goto out;
+        }
+        memset(&wreq, 0, sizeof(wreq));
+        wreq.session_idx = creq->session_idx;
+        wreq.channel = creq->channel;
+        wreq.operation = creq->operation;
+        cmd->cmd = POOL_CMD_CHANNEL;
+        cmd->len = sizeof(wreq);
+        memcpy(cmd->data, &wreq, sizeof(wreq));
+        if (pool_win_pipe_transact(cmd, resp) < 0) {
+            rc = -1;
+        } else if (resp->result < 0) {
+            rc = pool_win_set_errno(resp->result);
+        } else {
+            if (creq->operation == POOL_CHAN_LIST) {
+                /* as on Linux: the map, and result = channels it covers */
+                memset((void *)(uintptr_t)creq->data_ptr, 0, 32);
+                memcpy((void *)(uintptr_t)creq->data_ptr, resp->data,
+                       resp->len < 32 ? resp->len : 32);
+                creq->result = POOL_MAX_CHANNELS;
+            }
+            rc = 0;
         }
     } else if (req == (unsigned long)POOL_IOC_SESSIONS) {
         struct pool_session_list *slist = va_arg(ap, struct pool_session_list *);

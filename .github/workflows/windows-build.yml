@@ -70,12 +70,15 @@ jobs:
             test -s "windows/${exe}"
           done
           file windows/*.exe
+          python3 scripts/generate-sbom.py mingw-libs --verify --out windows/mingw-libs.json
 
       - name: Upload Windows C binaries artifact
         uses: actions/upload-artifact@v4
         with:
           name: pool-windows-c-bins
-          path: windows/*.exe
+          path: |
+            windows/*.exe
+            windows/mingw-libs.json
           if-no-files-found: error
 
   package-and-verify-windows:
@@ -191,7 +194,7 @@ jobs:
           Copy-Item $verZip $aliasZip -Force
           Remove-Item -Recurse -Force 'dist\stage'
 
-          python scripts\generate-sbom.py windows --version "$ver" --out 'dist\sbom-windows.cdx.json'
+          python scripts\generate-sbom.py windows --version "$ver" --require-bundled-libs --out 'dist\sbom-windows.cdx.json'
           if ($LASTEXITCODE -ne 0) { throw "generate-sbom.py windows exited with code $LASTEXITCODE" }
 
           $filesToHash = @(
@@ -444,12 +447,19 @@ jobs:
           done
 
           for target in \
+            "dist/pool-${VERSION}-windows-amd64.msi" \
             "dist/pool-windows-amd64.msi" \
+            "dist/pool-${VERSION}-windows-amd64.zip" \
             "dist/pool-windows-amd64.zip" \
             "dist/pool.sys" \
+            "dist/pool_service.exe" \
             "dist/poolctl.exe" \
             "dist/pool_bridge.exe" \
-            "dist/pool_service.exe"; do
+            "dist/pool_migrate.exe" \
+            "dist/pool_vault.exe" \
+            "dist/pool_relay.exe" \
+            "dist/pool_test.exe" \
+            "dist/pool_behavioral_number.exe"; do
             cosign attest-blob \
               --yes \
               --type cyclonedx \

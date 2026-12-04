@@ -44,6 +44,8 @@ declare -a MAPPING=(
   "common/pool_ident.c:frame"
   "common/pool_hs2.h:frame"
   "common/pool_hs2.c:frame"
+  "common/pool_credit.h:frame"
+  "common/pool_credit.c:frame"
   "linux/pool.h:interface"
   "linux/poolctl.c:interface"
   "linux/poold.c:container"

@@ -32,6 +32,7 @@
 #include <stdlib.h>
 
 #include "../common/pool_platform.h"   /* pool_log_* */
+#include "../common/pool_integrity.h"  /* RT-U01 self-check */
 
 #ifdef POOL_SVC_TEST_PIPE
 /* Test builds only (make test-service), never shipped: the test runner is
@@ -177,6 +178,21 @@ static void handle_pipe_command(const struct pool_pipe_cmd *cmd,
             memcpy(resp->data, &got, sizeof(got));
             resp->len = sizeof(got);
         }
+        break;
+    }
+
+    case POOL_CMD_CHANNEL: {
+        struct pool_win_channel_req creq;
+        if (cmd->len != sizeof(creq)) {
+            resp->result = POOL_WIN_ERR_INVAL;
+            break;
+        }
+        memcpy(&creq, cmd->data, sizeof(creq));
+        resp->result = pool_km_channel(creq.session_idx, creq.channel,
+                                       creq.operation, resp->data);
+        /* LIST: the 32-byte map of subscribed channels */
+        if (creq.operation == POOL_WIN_CHAN_LIST && resp->result >= 0)
+            resp->len = 32;
         break;
     }
 
@@ -589,6 +605,11 @@ static int run_console(void)
 int wmain(int argc, wchar_t *argv[])
 {
     SERVICE_TABLE_ENTRYW dispatch[2];
+
+    /* RT-U01: hash this binary; one that differs from a pinned
+     * POOL_EXPECTED_SHA256 does not run */
+    if (pool_integrity_selfcheck("pool_service") < 0)
+        return 1;
 
     if (argc > 1) {
         if (wcscmp(argv[1], L"--install") == 0)

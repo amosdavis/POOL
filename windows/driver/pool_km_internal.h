@@ -27,6 +27,7 @@
 #include "../../common/pool_hs2.h"
 #include "../../common/pool_ed25519.h"
 #include "../../common/pool_state.h"
+#include "../../common/pool_credit.h"
 #include "pool_ioctl.h"
 
 #ifndef BCRYPT_SHA256_ALGORITHM
@@ -51,9 +52,12 @@
 
 #define POOL_KM_TAG 'LOOP'
 
-#define POOL_HS_REPLAY_SLOTS   256
+/* Handshake responder limits, as on Linux (linux/pool_internal.h) */
+#define POOL_HS_REPLAY_SLOTS   1024  /* accepted RESPONSEs remembered */
 #define POOL_HS_REPLAY_SEC     90
-#define POOL_HS_MAX_INFLIGHT   32
+#define POOL_HS_MAX_INFLIGHT   64    /* accepted sockets handshaking at once */
+#define POOL_HS_CHAL_RATE      256   /* CHALLENGEs per second, sustained */
+#define POOL_HS_CHAL_BURST     512
 #define POOL_HS_MAX_PACKETS    24
 #define POOL_HS_INIT_WAIT_SEC  10
 #define POOL_HS_TOTAL_SEC      30
@@ -69,6 +73,14 @@
  * against the engine-wide limit too. */
 #define POOL_RX_SESS_MAX_BYTES (4u * 1024u * 1024u)
 #define POOL_RX_MEM_MAX_BYTES  (32LL * 1024 * 1024)
+
+/* Spec 14: receive credit. A session's subscribed channels share
+ * POOL_RX_SESS_MAX_BYTES and POOL_RX_QUEUE_MAX messages of grants; all
+ * sessions share POOL_RX_MEM_MAX_BYTES, in which every session slot keeps
+ * channel 0's floor, so no session's grants can keep another from
+ * starting. Grants never exceed these, so a peer within its credit never
+ * reaches the queue bounds above. A send waits this long for credit. */
+#define POOL_KM_CREDIT_WAIT_MS 10000
 
 /* Fragmentation (pool_data.c): data MTU is the default path MTU less the
  * header and the AEAD tag; a fragment carries an 8-byte header. */
@@ -87,12 +99,14 @@
 #define POOL_KM_SEQ_INIT_MASK  ((1ULL << 62) - 1)
 #define POOL_KM_SEQ_LIMIT      ((1ULL << 63) - 1)
 
-/* Rekey triggers (spec 4.4, RT-S03). The handshake client rotates first,
- * before the 1 h / POOL_REKEY_PACKETS points where Linux peers start their
- * own; the server only starts one when the client never does. Different
- * deadlines keep the two ends from starting at the same moment (P06). */
+/* Rekey triggers (spec 4.4 and 5.4, RT-S03). No key outlives the spec's
+ * 1 hour or POOL_REKEY_PACKETS. The handshake client rotates first, before
+ * the points where Linux peers start their own; the server starts one only
+ * when its client has not (a browser client never does), still within the
+ * hour. Different deadlines keep the two ends from starting at the same
+ * moment (P06). */
 #define POOL_KM_REKEY_CLIENT_SEC  3300
-#define POOL_KM_REKEY_SERVER_SEC  3720
+#define POOL_KM_REKEY_SERVER_SEC  3540
 #define POOL_KM_REKEY_CLIENT_PKTS ((uint64_t)POOL_REKEY_PACKETS / 2)
 #define POOL_KM_REKEY_SERVER_PKTS ((uint64_t)POOL_REKEY_PACKETS / 2 + POOL_REKEY_PACKETS / 8)
 #define POOL_KM_REKEY_PAYLOAD     (POOL_KEY_SIZE + 4) /* new key + be32 epoch */
@@ -104,6 +118,30 @@
  * ACK; a session that hears nothing for this long is treated as dead
  * (dead peers found within ~90 s, as on Linux). */
 #define POOL_KM_DEAD_PEER_SEC  90
+
+/* After a rekey the previous keys stay usable until the peer sends under
+ * the new ones, but never longer than this (spec 5.4: old keys are wiped) */
+#define POOL_KM_REKEY_OLD_SEC  30
+
+/* P05: DISCOVER (MTU probe) answers per session: a burst, then 1 a second */
+#define POOL_KM_DISCOVER_BURST 8
+
+/* A gap in the peer's sequence numbers counts as loss, at most this much */
+#define POOL_KM_LOSS_GAP_MAX   POOL_KM_REPLAY_WINDOW
+
+/* Runtime integrity checks every this many heartbeats (~1 min, as Linux) */
+#define POOL_KM_INTEGRITY_BEATS 12
+
+/* Change journal entries kept (POOL_JOURNAL_MAX in linux/pool_journal.c) */
+#define POOL_KM_JOURNAL_MAX    1024
+
+#ifndef POOL_JOURNAL_CONNECT
+#define POOL_JOURNAL_CONNECT     1
+#define POOL_JOURNAL_DISCONNECT  2
+#define POOL_JOURNAL_CONFIG      3
+#define POOL_JOURNAL_REKEY       4
+#define POOL_JOURNAL_ERROR       5
+#endif
 
 #ifdef POOL_KM_USERMODE
 
@@ -341,6 +379,16 @@ struct pool_km_replay {
     uint64_t bitmap;  /* bit i: sequence (top - i) accepted */
 };
 
+/* ---- Spec 14: one session's receive credit (g_pool.credit_lock) ---- */
+
+struct pool_km_credit {
+    struct pool_credit_tx tx[POOL_CREDIT_CHANNELS];   /* what we may send */
+    struct pool_credit_rx rx[POOL_CREDIT_CHANNELS];   /* what we granted */
+    uint64_t held_msgs;     /* sum of pool_credit_rx_held_*() over rx[] */
+    uint64_t held_bytes;
+    uint32_t subscribed;    /* channels with rx[].subscribed */
+};
+
 /* ---- Per-session state ---- */
 
 typedef struct _POOL_KM_SESSION {
@@ -405,8 +453,34 @@ typedef struct _POOL_KM_SESSION {
     uint64_t pkts_since_rekey;   /* sent + received */
     uint32_t rekey_epoch_tx;
     uint32_t rekey_epoch_rx;
+    uint64_t rk_since_ns;        /* when rk_old/rk_alt/rk_pending began */
+
+    /* T2 (RT-S02): a second copy of crypto.local_seq (send_lock) */
+    uint64_t shadow_local_seq;
+
+    /* Telemetry: .telemetry holds this end's own measurements */
+    uint64_t packets_lost;       /* gaps in the peer's sequence (rx thread) */
+    uint64_t tput_ns;            /* start of the throughput interval */
+    uint64_t tput_bytes;         /* bytes_sent at that start */
+    uint64_t peer_journal_head;  /* T7: from the peer's heartbeats */
+    uint64_t peer_journal_logged;
+
+    /* P05: DISCOVER answers (rx thread) */
+    uint32_t disc_tokens;
+    uint64_t disc_refill_ns;
+
+    /* ROB-05: authenticated packets that could not be used */
+    volatile LONG64 proto_errors;
+
+    /* Spec 14: receive credit (g_pool.credit_lock), made when the session
+     * is established and freed by close_session, and the senders waiting
+     * for credit (woken when the peer grants more and when the session
+     * ends) */
+    struct pool_km_credit *credit;
+    LIST_ENTRY credit_waiters;
 
     POOL_KM_MUTEX send_lock;
+    POOL_KM_MUTEX frag_send_lock; /* serializes fragmented sends */
     POOL_KM_MUTEX crypto_lock;
     POOL_KM_MUTEX state_lock;
     POOL_KM_MUTEX close_lock;    /* serializes pool_km_close_session */
@@ -429,6 +503,15 @@ struct pool_km_kel_floor {
     uint8_t  aid[32];
     uint64_t sn;
     int      used;
+};
+
+/* ---- Change journal entry (linux/pool_journal.c) ---- */
+
+struct pool_km_journal_entry {
+    uint64_t timestamp;          /* Unix time, ns */
+    uint16_t change_type;        /* POOL_JOURNAL_* */
+    uint16_t detail_length;
+    uint8_t  change_hash[32];    /* chains to the entry before */
 };
 
 /* ---- Global driver state ---- */
@@ -484,6 +567,38 @@ typedef struct _POOL_KM_GLOBAL {
     /* rekey deadlines (defaults from POOL_KM_REKEY_*; tests shorten them) */
     uint64_t rekey_client_ns;
     uint64_t rekey_server_ns;
+
+    /* handshake load: sockets handshaking now (puzzle difficulty) and the
+     * CHALLENGE token bucket (hs_lock) */
+    volatile LONG hs_inflight;
+    uint32_t hs_tokens;
+    uint64_t hs_refill_ns;
+
+    /* runtime integrity (T1, T2, T8) */
+    volatile LONG integrity_compromised;
+    const char *integrity_reason;
+    uint32_t hb_count;
+    PVOID    image_base;         /* pool.sys DriverStart, or the .exe */
+    int      text_hash_valid;
+    uint8_t  text_hash[32];
+
+    /* change journal (T5, T7) */
+    POOL_KM_MUTEX journal_lock;
+    struct pool_km_journal_entry *journal;
+    uint32_t journal_next;
+    uint32_t journal_count;
+    uint64_t journal_total;
+    uint8_t  journal_head[32];
+
+    /* ROB-05: all sessions, and when it was last logged */
+    volatile LONG64 proto_errors;
+    volatile LONG64 proto_err_log_ns;
+
+    /* Spec 14: every session's credit, the bytes all of them hold, and how
+     * many sessions have credit state */
+    KSPIN_LOCK credit_lock;
+    uint64_t credit_held_bytes;
+    uint32_t credit_sessions;
 } POOL_KM_GLOBAL;
 
 extern POOL_KM_GLOBAL g_pool;
@@ -492,6 +607,7 @@ extern POOL_KM_GLOBAL g_pool;
 NTSTATUS pool_km_crypto_init(void);
 void     pool_km_crypto_cleanup(void);
 int      pool_km_crypto_selftest(void);
+int      pool_km_crypto_runtime_check(void);
 int      pool_km_random(uint8_t *buf, size_t len);
 int      pool_km_x25519_keypair(uint8_t priv[32], uint8_t pub[32]);
 int      pool_km_x25519_shared(const uint8_t priv[32], const uint8_t pub[32],
@@ -551,6 +667,7 @@ int      pool_wsk_send_all(POOL_KM_SOCKET *sock, const void *buf, uint32_t len,
 int      pool_wsk_recv_all(POOL_KM_SOCKET *sock, void *buf, uint32_t len,
                            uint32_t timeout_ms);
 void     pool_wsk_abort(POOL_KM_SOCKET *sock);
+void     pool_wsk_shutdown(POOL_KM_SOCKET *sock);
 void     pool_wsk_close(POOL_KM_SOCKET *sock);
 /* frees a socket already passed to pool_wsk_abort, once no thread uses it */
 void     pool_wsk_release(POOL_KM_SOCKET *sock);
@@ -568,9 +685,15 @@ int32_t  pool_km_send(uint32_t idx, uint8_t channel, uint8_t flags,
                       const uint8_t *data, uint32_t len);
 int32_t  pool_km_recv(uint32_t idx, uint8_t channel, uint8_t *out,
                       uint32_t max_len, uint32_t *out_len);
+int32_t  pool_km_channel(uint32_t idx, uint8_t channel, uint8_t op,
+                         uint8_t subs[32]);
 uint32_t pool_km_list_sessions(struct pool_win_session_info *out,
                                uint32_t max_count);
 int32_t  pool_km_close_session(uint32_t idx);
+void     pool_km_alert(const char *msg);
+void     pool_km_integrity_fail(const char *reason);
+int      pool_km_integrity_ok(void);
+void     pool_km_journal_add(uint16_t change_type, const char *detail);
 
 #ifdef POOL_KM_USERMODE
 /* tests: shorten the timers (0 keeps a default) */

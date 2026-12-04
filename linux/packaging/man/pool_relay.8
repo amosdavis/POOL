@@ -33,8 +33,12 @@ A score of 1.0 means equal contribution and consumption.
 Scores above 1.0 indicate a net contributor.
 Scores are exchanged between peers periodically and persist across restarts.
 .SH PROTOCOL
-Relay uses POOL channel 2 for control messages and score exchange.
-Data forwarding uses channel 0.
+Relay uses POOL channel 2 for control messages, forwarded data and score
+exchange. It subscribes to channel 2 on every session, because POOL's flow
+control (protocol version 4) lets a peer send only on subscribed
+channels. A peer that has not subscribed to channel 2 misses score
+exchanges. A forward to a destination that grants no credit within 10
+seconds fails, is reported, and is not counted as relayed.
 .SH FILES
 .TP
 .I /var/lib/pool/relay_state.dat

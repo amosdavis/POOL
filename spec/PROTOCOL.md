@@ -57,7 +57,7 @@ All POOL packets share a common header. Multi-byte fields are big-endian (networ
 
 | Field | Bits | Description |
 |-------|------|-------------|
-| Version | 4 | Protocol version (currently 1) |
+| Version | 4 | Protocol version (currently 4: §3, §14) |
 | Type | 4 | Packet type (see §2.1) |
 | Flags | 16 | Bitfield flags (see §2.2) |
 | Sequence | 64 | Cryptographic sequence number (CSPRNG-derived) |
@@ -108,9 +108,12 @@ All POOL packets share a common header. Multi-byte fields are big-endian (networ
 Unlike TCP's 3-way handshake which allocates server resources on SYN receipt,
 POOL uses a **stateless challenge-response** that allocates ZERO server resources
 until the client proves it can receive replies and solve a computational puzzle.
-Protocol version 2 (the only version spoken; version 3, hybrid post-quantum, is
-reserved) also makes the server prove **who it is** before the client spends any
-work. Byte layouts: `common/pool_hs2.h`; test vectors:
+Protocol version 4 (the only version spoken) also makes the server prove **who it
+is** before the client spends any work. Version 4 is version 2 (this handshake and
+these packet formats) with mandatory flow control (§14); version 3, hybrid
+post-quantum, is reserved. Each end refuses a packet of any other version with
+CLOSE VERSION_MISMATCH, so a version 2 peer is turned away at its first INIT,
+before any puzzle work. Byte layouts: `common/pool_hs2.h`; test vectors:
 `tests/vectors/hs2-vectors.json`.
 
 ```
@@ -263,7 +266,8 @@ client's per-connection static key C, and organization and segment are zero.
 
 ### 7. Built-in Telemetry (Self-Monitoring)
 
-Every HEARTBEAT packet (sent every 5 seconds by default) contains:
+Every HEARTBEAT packet (sent every 5 seconds by default) starts with this
+56-byte big-endian telemetry block:
 
 ```
 struct pool_telemetry {
@@ -276,8 +280,13 @@ struct pool_telemetry {
     uint64_t uptime_ns;        // Session uptime
     uint32_t rekey_count;      // Number of key rotations completed
     uint32_t config_version;   // Current configuration version
+    uint32_t state_digest;     // CRC-32 of the session state (T4)
+    uint64_t journal_head;     // Change journal chain head commitment (T7)
 };
 ```
+
+In version 4 the credit block of §14.4 follows it, and extra HEARTBEATs are
+sent when §14.4 calls for them.
 
 **This eliminates:**
 - Need for external monitoring tools to detect degradation
@@ -350,7 +359,7 @@ Error categories:
 | 0x06 | CONFIG_REJECT | Configuration change rejected by policy |
 | 0x07 | REKEY_FAIL | Key rotation failed |
 | 0x08 | JOURNAL_FULL | Journal storage exhausted |
-| 0x09 | OVERLOAD | Node is overloaded (backpressure signal) |
+| 0x09 | OVERLOAD | Node is overloaded (backpressure signal), or its peer sent past its credit (§14.5) |
 | 0x0A | VERSION_MISMATCH | Protocol version incompatible |
 
 ### 11. Security Vulnerability Response
@@ -434,7 +443,7 @@ widths accommodating the longer IPv6 address format.
 | Vendor lock-in | Proprietary CLIs | Single open specification |
 | BGP hijacking | No route auth | Crypto-bound addresses verify origin |
 | DNS dependency | Separate service | Embedded peer discovery, no DNS needed |
-| Cascading failure | No backpressure | OVERLOAD signal + built-in flow control |
+| Cascading failure | No backpressure | OVERLOAD signal + built-in flow control (§14) |
 | Change window risk | No auto-rollback | Deadline-based automatic rollback |
 
 ### 13. Security Amendments (P01–P13)
@@ -568,3 +577,103 @@ Implementations MUST maintain a sliding window of at least 64 sequence
 numbers. Packets with sequence numbers older than (highest_seen - 64)
 MUST be silently discarded. Duplicate sequence numbers within the
 window MUST also be discarded.
+
+### 14. Flow Control (Receive Credit)
+
+POOL has its own flow control and does not rely on the transport beneath
+it. A receiver tells its peer, per channel, how much it may send, and a
+sender never sends more. Version 4 (§3) makes this mandatory. There is no
+fallback, so there is nothing to downgrade to (§13.9). Before version 4, a
+receiver whose queue was full dropped new DATA and the sender was not told
+(the "No backpressure" row of §13).
+
+#### 14.1 Credit
+
+Credit is kept per channel and per direction as two running totals since
+the session was established:
+
+- **messages**: DATA messages sent on the channel; a fragmented message
+  (§6) counts once;
+- **bytes**: their payload bytes; a fragmented message counts its whole
+  length.
+
+The receiver grants a limit on each total: "you may send up to message M
+and byte B on channel c". A sender MUST NOT start a message of L bytes on
+channel c unless `sent_msgs + 1 <= M` and `sent_bytes + L <= B`, and it
+adds the message to its totals before the message's first packet goes out.
+A sender without credit waits, or tells a non-blocking caller that the
+call would block. It never discards the message.
+
+Limits only grow. A sender keeps the highest M and B it has been given, so
+a repeated, reordered or lost HEARTBEAT can neither grant too much nor take
+credit back. Totals and limits are 64-bit, carry across REKEY and end with
+the session.
+
+#### 14.2 Starting Credit
+
+When a session is established, each end may send one message of up to
+65,535 bytes on channel 0 (M = 1, B = 65,535) and has no credit on any
+other channel. Each end MUST send a HEARTBEAT with its limits (§14.4) as
+soon as the session is established.
+
+The handshake carries no credit. The server allocates nothing until
+RESPONSE (§3), and the protocol version already tells each end that the
+other keeps credit.
+
+#### 14.3 Granting Credit
+
+A receiver grants credit only on channels its application receives on
+(**subscribed** channels). Channel 0 is subscribed when the session is
+established; the application subscribes to other channels and may
+unsubscribe. Unsubscribing stops new grants; DATA within credit already
+granted is still accepted.
+
+A receiver chooses each channel's **window**: how far past what it has
+delivered to its application it grants. It MUST hold memory for everything
+it has granted and not yet delivered, and MUST NOT grant more than it can
+hold. Once everything that arrived on a subscribed channel has been
+delivered, the channel's limits MUST allow at least one more message of
+65,535 bytes (`M >= delivered_msgs + 1` and `B >= delivered_bytes + 65535`),
+so every channel can make progress by itself, whatever happens on the
+others. A receiver that cannot set aside that much for a new channel
+refuses the subscription locally.
+
+#### 14.4 HEARTBEAT Credit Block
+
+Limits travel in HEARTBEAT, after the 56-byte telemetry block (§7). The
+credit block is big-endian:
+
+```
+be16  count              0..64
+count times:
+  u8    channel
+  be64  max_msgs         M
+  be64  max_bytes        B
+```
+
+A HEARTBEAT whose payload is not exactly 56 + 2 + 17 x count bytes is a
+protocol error and is otherwise ignored.
+
+A receiver MUST send a channel's limits:
+
+1. in every periodic HEARTBEAT, for each subscribed channel (at most 64
+   per HEARTBEAT; a receiver with more channels uses more HEARTBEATs),
+   which repairs any loss; and
+2. at once, in an extra HEARTBEAT, when the limits it has granted have
+   grown by half the channel's window since it last sent them, or when its
+   application has taken everything that arrived on the channel and the
+   peer is within half a window (and never less than one 65,535-byte
+   message, or one message) of the limits it was told.
+
+Rule 2 means a sender that is waiting for credit never waits for the
+periodic HEARTBEAT.
+
+#### 14.5 Overrun
+
+DATA past the limits of its channel, including DATA on a channel without
+credit, is a protocol violation. The receiver MUST NOT queue it; it counts
+it as a protocol error, records a journal entry and closes the session with
+CLOSE OVERLOAD (0x09). The receive-queue bounds stay in place as a backstop
+that a peer within its credit never reaches.
+
+Credit bookkeeping: `common/pool_credit.h`; checks: `tests/unit/test_credit.c`.

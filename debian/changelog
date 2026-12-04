@@ -1,3 +1,17 @@
+pool (2.0.4-1) unstable; urgency=medium
+
+  * Windows engine: unify kernel/user-mode CNG crypto with RNG health tests,
+    handshake limits, runtime integrity checks, rekey/key-wipe lifecycle,
+    and protocol-error telemetry.
+  * Protocol v4: mandatory per-channel receive credit across common, Linux,
+    Windows engine, browser extension, CLI tools, and shim.
+  * Fix big-endian section 7 telemetry encoding/decoding, monotonic recv
+    deadlines with post-CLOSE delivery, graceful Windows TCP CLOSE shutdown,
+    fragment send serialization and frag-drop journaling, and shim idle recv.
+  * Align Linux, Windows, macOS, and Browser Extension on POOL v2.0.4.
+
+ -- POOL Protocol Maintainers <pool-dev@example.com>  Fri, 04 Dec 2026 21:40:00 +0000
+
 pool (2.0.3-1) unstable; urgency=medium
 
   * Port native POOL tools (poolctl, pool_bridge, pool_migrate, pool_vault,

@@ -172,10 +172,9 @@ static int pool_heartbeat_fn(void *data)
                                      s->integrity_challenge, 16);
             }
 
-            pool_net_send_packet(s, POOL_PKT_HEARTBEAT,
-                                 POOL_FLAG_TELEMETRY, 0,
-                                 &s->telemetry,
-                                 sizeof(struct pool_telemetry));
+            /* Telemetry, then every subscribed channel's limits (spec
+             * 14.4 rule 1: repairs any lost credit HEARTBEAT) */
+            pool_credit_heartbeat(s);
 
             /* Check if rekey is needed */
             if (s->crypto.packets_since_rekey >= POOL_REKEY_PACKETS ||

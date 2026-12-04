@@ -72,10 +72,27 @@ Start a listener on the specified port.
 Initiate a session with handshake, puzzle, and key exchange.
 .TP
 .B POOL_IOC_SEND
-Send encrypted data on an established session.
+Send encrypted data on an established session. Flow control (protocol
+version 4): the send waits until the peer has granted credit for the
+whole message on its channel. It fails with
+.B ETIMEDOUT
+after 10 seconds without credit. With
+.B POOL_SEND_NONBLOCK
+in the request's flags it fails at once with
+.B EAGAIN
+instead.
 .TP
 .B POOL_IOC_RECV
-Receive and decrypt data from a session.
+Receive and decrypt data from a session. Each message taken lets the
+peer send another in its place.
+.TP
+.B POOL_IOC_CHANNEL
+Subscribe to a session's channel, unsubscribe from it, or list the
+subscribed channels. A peer can send only on channels this end has
+subscribed to. Channel 0 is subscribed from the start and stays
+subscribed. Subscribing fails with
+.B ENOSPC
+when the module's receive budget has no room for another channel.
 .TP
 .B POOL_IOC_SESSIONS
 Query the list of active sessions.

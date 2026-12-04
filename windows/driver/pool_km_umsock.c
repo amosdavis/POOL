@@ -367,6 +367,16 @@ void pool_wsk_abort(POOL_KM_SOCKET *sock)
         (void)shutdown(sock->s, SD_BOTH);
 }
 
+void pool_wsk_shutdown(POOL_KM_SOCKET *sock)
+{
+    if (!sock)
+        return;
+    if (InterlockedCompareExchange(&sock->closed, 1, 0) != 0)
+        return;
+    if (!sock->is_listen)
+        (void)shutdown(sock->s, SD_SEND);
+}
+
 void pool_wsk_release(POOL_KM_SOCKET *sock)
 {
     if (!sock)

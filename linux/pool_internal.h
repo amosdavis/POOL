@@ -24,6 +24,7 @@
 #include "../common/pool_state.h"  /* Entity: session state machine */
 #include "../common/pool_ident.h"  /* v2 node identity (key event log) */
 #include "../common/pool_hs2.h"    /* v2 handshake layouts and key schedule */
+#include "../common/pool_credit.h" /* receive credit bookkeeping (spec 14) */
 
 /*
  * T1: locate the module's .text section across kernel API changes.
@@ -78,6 +79,28 @@ struct pool_frag_buf {
     uint8_t  *data;
     unsigned long start_jiffies;
     int      complete;
+    uint8_t  channel;      /* counted in full against this channel's credit */
+};
+
+/* ---- Receive credit (spec 14) ----
+ *
+ * A session grants at most POOL_RX_SESS_MAX_BYTES and POOL_RX_QUEUE_MAX
+ * messages beyond what its application has taken; all sessions share
+ * POOL_RX_MEM_MAX_BYTES, in which every session slot keeps channel 0's
+ * floor. The Windows engine keeps the same budget.
+ */
+#define POOL_RX_QUEUE_MAX      512
+#define POOL_RX_SESS_MAX_BYTES (4u * 1024u * 1024u)
+#define POOL_RX_MEM_MAX_BYTES  (32ULL * 1024 * 1024)
+/* a blocking sender waits this long for credit, then gets ETIMEDOUT */
+#define POOL_CREDIT_WAIT_MS    10000
+
+struct pool_credit_state {
+    struct pool_credit_tx tx[POOL_CREDIT_CHANNELS]; /* what we may send */
+    struct pool_credit_rx rx[POOL_CREDIT_CHANNELS]; /* what we granted */
+    uint64_t held_msgs;    /* granted, not yet taken by the application */
+    uint64_t held_bytes;
+    uint32_t subscribed;   /* channels with rx[].subscribed set */
 };
 
 /* ---- Receive queue entry ---- */
@@ -148,6 +171,7 @@ struct pool_session {
     uint64_t last_integrity_challenge; /* ktime_get_ns() of last challenge */
 
     struct mutex send_lock;/* protects send_packet (seq, HMAC, socket write) */
+    struct mutex frag_send_lock; /* serializes fragmented sends and next_msg_id */
     struct mutex crypto_lock; /* protects per-session crypto transforms */
     struct mutex lock;
 
@@ -159,8 +183,12 @@ struct pool_session {
     uint64_t mtu_last_probe;   /* ktime_get_ns() of last probe */
     uint16_t mtu_probe_size;   /* size of current in-flight probe */
 
-    /* Channel subscriptions: bitmap of 256 channels */
-    uint8_t  channel_subs[32]; /* 256 bits = 32 bytes */
+    /* Receive credit (spec 14): NULL until the session is established,
+     * guarded by pool.credit_lock. Channel subscriptions are
+     * credit->rx[].subscribed. Senders waiting for credit sleep on
+     * credit_wait. */
+    struct pool_credit_state *credit;
+    wait_queue_head_t credit_wait;
 };
 
 /* ---- v2 handshake responder tables ---- */
@@ -214,6 +242,12 @@ struct pool_state {
     /* Sessions */
     struct pool_session sessions[POOL_MAX_SESSIONS];
     struct mutex sessions_lock;
+
+    /* Receive credit (spec 14) of all sessions: the innermost lock,
+     * never held while sending */
+    spinlock_t credit_lock;
+    uint64_t credit_held_bytes;
+    uint32_t credit_sessions;
 
     /* Procfs */
     struct proc_dir_entry *proc_dir;
@@ -438,7 +472,7 @@ int pool_session_rekey(struct pool_session *sess);
 
 /* pool_data.c */
 int pool_data_send(struct pool_session *sess, uint8_t channel,
-                   const void *data, uint32_t len);
+                   const void *data, uint32_t len, uint8_t flags);
 int pool_data_recv(struct pool_session *sess, uint8_t channel,
                    void *buf, uint32_t *len, int timeout_ms);
 int pool_data_send_fragmented(struct pool_session *sess, uint8_t channel,
@@ -448,6 +482,17 @@ int pool_data_handle_fragment(struct pool_session *sess,
                               uint16_t flags, uint8_t channel,
                               uint8_t **out_data, uint32_t *out_len,
                               uint8_t *out_channel);
+/* receive credit (spec 14), pool_data.c */
+int pool_credit_open(struct pool_session *sess);
+void pool_credit_close(struct pool_session *sess);
+void pool_credit_wake(struct pool_session *sess);
+void pool_credit_heartbeat(struct pool_session *sess);
+int pool_credit_take(struct pool_session *sess, uint8_t ch, uint32_t len);
+void pool_credit_used(struct pool_session *sess, uint8_t ch, uint32_t len);
+int pool_credit_rx_heartbeat(struct pool_session *sess,
+                             const uint8_t *payload, uint32_t plen);
+int pool_credit_channel(struct pool_session *sess, uint8_t ch, uint8_t op,
+                        uint8_t subs[32]);
 
 /* pool_telemetry.c */
 int pool_telemetry_init(void);

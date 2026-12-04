@@ -239,6 +239,7 @@ def collect_linux(version: str, verify: bool) -> dict:
         ("library", Path("shim/libpool_shim.so")),
         ("application", Path("linux/poolctl")),
         ("application", Path("linux/poold")),
+        ("application", Path("linux/pool_test")),
         ("application", Path("bridge/pool_bridge")),
         ("application", Path("bridge/pool_migrate")),
         ("application", Path("relay/pool_relay")),
@@ -252,7 +253,9 @@ def collect_linux(version: str, verify: bool) -> dict:
         Path("shim/libpool_shim.so"),
         Path("linux/poolctl"),
         Path("linux/poold"),
+        Path("linux/pool_test"),
         Path("bridge/pool_bridge"),
+        Path("bridge/pool_migrate"),
         Path("relay/pool_relay"),
         Path("vault/pool_vault"),
     ]
@@ -345,7 +348,90 @@ def collect_linux(version: str, verify: bool) -> dict:
     )
 
 
-def collect_windows(version: str) -> dict:
+def collect_mingw_libs(verify: bool) -> dict:
+    """Resolve statically linked MinGW archives, hash them, and verify owning debs."""
+    required_libs = [
+        ("libgcc.a", []),
+        ("libwinpthread.a", ["libpthread.a"]),
+        ("libmingw32.a", []),
+        ("libmingwex.a", []),
+        ("libmsvcrt.a", []),
+    ]
+    optional_libs = [
+        ("libgcc_eh.a", []),
+        ("libmoldname.a", []),
+    ]
+
+    pkg_meta_cache: dict[str, tuple[str, str, str] | None] = {}
+    verified_pkgs: set[str] = set()
+    verify_errors: list[str] = []
+    seen_real: set[str] = set()
+    components: list[dict] = []
+
+    for primary, fallbacks in required_libs + optional_libs:
+        is_required = any(req == primary for req, _ in required_libs)
+        resolved_path: str | None = None
+        for cand_name in [primary] + fallbacks:
+            rc, out, _ = run_cmd(["x86_64-w64-mingw32-gcc", f"--print-file-name={cand_name}"])
+            cand_out = out.strip()
+            if rc == 0 and cand_out and cand_out != cand_name and os.path.isfile(cand_out):
+                resolved_path = os.path.realpath(cand_out)
+                break
+        if not resolved_path:
+            if is_required:
+                raise RuntimeError(f"Required MinGW static library not found: {primary}")
+            continue
+        if resolved_path in seen_real:
+            continue
+        seen_real.add(resolved_path)
+
+        digest = sha256_file(Path(resolved_path))
+        if resolved_path not in pkg_meta_cache:
+            pkg_meta_cache[resolved_path] = _dpkg_lookup_pkg(resolved_path)
+        pkg_info = pkg_meta_cache[resolved_path]
+        props = [
+            ("pool:archive", os.path.basename(resolved_path)),
+            ("pool:path", resolved_path),
+            ("pool:linked-by", "windows-mingw-static"),
+        ]
+        if pkg_info:
+            pkg_name, pkg_ver, pkg_arch = pkg_info
+            if verify and pkg_name not in verified_pkgs:
+                verify_errors.extend(_verify_dpkg_package(pkg_name))
+                verified_pkgs.add(pkg_name)
+            props.append(("pool:deb-package", f"{pkg_name}={pkg_ver}"))
+            props.append(("pool:integrity", "dpkg-verify" if verify else "dpkg-query"))
+            purl = f"pkg:deb/ubuntu/{pkg_name}@{pkg_ver}?arch={pkg_arch}"
+            comp_ver = pkg_ver
+        else:
+            if verify:
+                verify_errors.append(f"No owning Debian package found for {resolved_path}")
+            props.append(("pool:integrity", "sha256-only"))
+            purl = None
+            comp_ver = "unknown"
+
+        components.append(
+            make_component(
+                "library",
+                os.path.basename(resolved_path),
+                version=comp_ver,
+                purl=purl,
+                sha256=digest,
+                properties=props,
+                bom_ref=f"mingw-lib:{resolved_path}@{comp_ver}",
+            )
+        )
+
+    if verify_errors:
+        raise RuntimeError("MinGW library verification failed:\n" + "\n".join(verify_errors))
+
+    return {
+        "components": components,
+        "dpkg_verified_packages": len(verified_pkgs),
+    }
+
+
+def collect_windows(version: str, require_bundled_libs: bool = False) -> dict:
     components: list[dict] = []
 
     win_exes = [
@@ -385,6 +471,7 @@ def collect_windows(version: str) -> dict:
                 )
             )
 
+    found_go_mods: set[str] = set()
     bn_exe = Path("windows/pool_behavioral_number.exe")
     if bn_exe.is_file():
         rc, out, _ = run_cmd(["go", "version", "-m", str(bn_exe)])
@@ -408,6 +495,7 @@ def collect_windows(version: str) -> dict:
                 m_dep = re.match(r"^\s+dep\s+(\S+)\s+(\S+)\s+(\S+)", line)
                 if m_dep:
                     mod_path, mod_ver, h1_hash = m_dep.groups()
+                    found_go_mods.add(mod_path)
                     components.append(
                         make_component(
                             "library",
@@ -421,6 +509,64 @@ def collect_windows(version: str) -> dict:
                             bom_ref=f"golang:{mod_path}@{mod_ver}",
                         )
                     )
+
+    extra_props: list[tuple[str, str]] = []
+    mingw_path = Path("windows/mingw-libs.json")
+    mingw_count = 0
+    if mingw_path.is_file():
+        mingw_data = json.loads(mingw_path.read_text(encoding="utf-8-sig"))
+        mingw_comps = mingw_data.get("components", [])
+        components.extend(mingw_comps)
+        mingw_count = len(mingw_comps)
+        if "dpkg_verified_packages" in mingw_data:
+            extra_props.append(("pool:mingw-dpkg-verified-packages", str(mingw_data["dpkg_verified_packages"])))
+
+    wdk_path = Path("windows/driver/wdk-libs.json")
+    wdk_nuget_count = 0
+    wdk_lib_count = 0
+    if wdk_path.is_file():
+        wdk_data = json.loads(wdk_path.read_text(encoding="utf-8-sig"))
+        for pkg in wdk_data.get("nuget_packages", []):
+            wdk_nuget_count += 1
+            components.append(
+                make_component(
+                    "library",
+                    pkg["name"],
+                    version=pkg["version"],
+                    purl=pkg.get("purl"),
+                    sha256=pkg["sha256"],
+                    properties=[("pool:integrity", "nuget-sha256-pin")],
+                    bom_ref=f"nuget:{pkg['name']}@{pkg['version']}",
+                )
+            )
+        for lib in wdk_data.get("static_libs", []):
+            wdk_lib_count += 1
+            components.append(
+                make_component(
+                    "library",
+                    lib["name"],
+                    purl=f"pkg:generic/wdk-{lib['name'].lower()}",
+                    sha256=lib["sha256"],
+                    properties=[
+                        ("pool:path", lib["path"]),
+                        ("pool:linked-by", "pool.sys"),
+                        ("pool:integrity", "wdk-static-lib"),
+                    ],
+                    bom_ref=f"wdk-lib:{lib['name'].lower()}",
+                )
+            )
+
+    if require_bundled_libs:
+        if mingw_count < 5:
+            raise RuntimeError(f"Expected >=5 verified MinGW static libraries in {mingw_path}, got {mingw_count}")
+        if wdk_nuget_count < 2 or wdk_lib_count < 7:
+            raise RuntimeError(
+                f"Expected >=2 WDK NuGet packages and >=7 static libs in {wdk_path}, "
+                f"got {wdk_nuget_count} packages / {wdk_lib_count} libs"
+            )
+        missing_go = {"golang.org/x/crypto", "golang.org/x/sys"} - found_go_mods
+        if missing_go:
+            raise RuntimeError(f"Missing required Go bundled dependencies in SBOM: {sorted(missing_go)}")
 
     dll_users: dict[str, tuple[str, set[str]]] = {}
     for exe in win_exes + [win_driver_sys]:
@@ -446,10 +592,10 @@ def collect_windows(version: str) -> dict:
             )
         )
 
-    return build_bom("windows", version, components)
+    return build_bom("windows", version, components, extra_meta_props=extra_props or None)
 
 
-def collect_macos(version: str) -> dict:
+def collect_macos(version: str, require_bundled_libs: bool = False) -> dict:
     components: list[dict] = []
     targets = [
         ("application", Path("macos/poold_darwin")),
@@ -523,6 +669,19 @@ def collect_macos(version: str) -> dict:
             )
         )
 
+    if require_bundled_libs:
+        hashed_libs = {
+            c["name"].lower()
+            for c in components
+            if c["type"] == "library" and c.get("hashes")
+        }
+        has_crypto = any(n.startswith("libcrypto") for n in hashed_libs)
+        has_ssl = any(n.startswith("libssl") for n in hashed_libs)
+        if not (has_crypto and has_ssl):
+            raise RuntimeError(
+                f"Expected hashed OpenSSL libcrypto and libssl in macOS SBOM, found: {sorted(hashed_libs)}"
+            )
+
     return build_bom("macos", version, components)
 
 
@@ -573,22 +732,31 @@ def collect_extension(version: str) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Generate POOL CycloneDX 1.5 SBOM.")
-    parser.add_argument("platform", choices=["linux", "windows", "macos", "extension"])
-    parser.add_argument("--version", required=True, help="POOL release version (e.g. 2.0.2)")
+    parser.add_argument("platform", choices=["linux", "windows", "macos", "extension", "mingw-libs"])
+    parser.add_argument("--version", required=False, help="POOL release version (e.g. 2.0.4)")
     parser.add_argument("--out", required=True, help="Output JSON path")
     parser.add_argument(
         "--verify",
         action="store_true",
-        help="Verify system packages owning linked shared libraries (linux: dpkg --verify)",
+        help="Verify system packages owning linked shared/static libraries (linux/mingw-libs: dpkg --verify)",
+    )
+    parser.add_argument(
+        "--require-bundled-libs",
+        action="store_true",
+        help="Fail if required bundled library manifests or hashes are missing",
     )
     args = parser.parse_args(argv)
 
-    if args.platform == "linux":
+    if args.platform == "mingw-libs":
+        bom = collect_mingw_libs(verify=args.verify)
+    elif not args.version:
+        parser.error(f"--version is required for platform {args.platform}")
+    elif args.platform == "linux":
         bom = collect_linux(args.version, verify=args.verify)
     elif args.platform == "windows":
-        bom = collect_windows(args.version)
+        bom = collect_windows(args.version, require_bundled_libs=args.require_bundled_libs)
     elif args.platform == "macos":
-        bom = collect_macos(args.version)
+        bom = collect_macos(args.version, require_bundled_libs=args.require_bundled_libs)
     elif args.platform == "extension":
         bom = collect_extension(args.version)
     else:

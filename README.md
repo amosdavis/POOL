@@ -14,6 +14,7 @@ A secure transport protocol implemented as a Linux kernel module. POOL replaces 
 - **HMAC-SHA256 on every packet** — prevents hijacking, injection, and replay
 - **Cryptographic sequence numbers** — derived from HKDF, not predictable
 - **Built-in telemetry** — per-session RTT, jitter, loss, throughput via HEARTBEAT packets
+- **Built-in flow control** — per-channel receive credit carried in HEARTBEATs (protocol version 4). A sender waits for credit, so a receiver never drops data in silence. A peer that sends past its credit is closed with OVERLOAD.
 - **Automatic rekeying** — after configurable packet count or time interval
 - **Change journaling** — SHA256-chained audit log of all state transitions
 - **procfs reporting** — `/proc/pool/{status,sessions,telemetry,journal}`

@@ -186,6 +186,18 @@ static struct relay_peer *add_peer(const uint8_t addr[16], uint8_t af,
 
 /* ---- Commands ---- */
 
+/* Spec 14.3: a peer may send on RELAY_CHANNEL only once this end has
+ * subscribed it on the session. Subscribing again changes nothing. */
+static int relay_subscribe(uint32_t session_idx)
+{
+    struct pool_channel_req creq;
+    memset(&creq, 0, sizeof(creq));
+    creq.session_idx = session_idx;
+    creq.channel = RELAY_CHANNEL;
+    creq.operation = POOL_CHAN_SUBSCRIBE;
+    return pool_dev_ioctl(pool_fd, POOL_IOC_CHANNEL, &creq);
+}
+
 static int cmd_start(void)
 {
     uint16_t port = RELAY_PORT;
@@ -248,6 +260,10 @@ static int cmd_start(void)
             }
             pthread_mutex_unlock(&state_lock);
 
+            /* Spec 14.3: credit for this peer's relay messages */
+            if (relay_subscribe(infos[i].index) < 0)
+                continue;
+
             /* Try to receive relay messages on channel 2 */
             memset(&rreq, 0, sizeof(rreq));
             rreq.session_idx = infos[i].index;
@@ -288,7 +304,13 @@ static int cmd_start(void)
                         sreq.channel = RELAY_CHANNEL;
                         sreq.len = rreq.len;
                         sreq.data_ptr = (uint64_t)(uintptr_t)fwd_buf;
-                        pool_dev_ioctl(pool_fd, POOL_IOC_SEND, &sreq);
+                        if (pool_dev_ioctl(pool_fd, POOL_IOC_SEND, &sreq) < 0) {
+                            /* Spec 14.1: the destination gave no credit in
+                             * time. Not relayed, so not counted either. */
+                            fprintf(stderr, "Relay: forward to session %d failed: %s\n",
+                                    dest_session, strerror(errno));
+                            continue;
+                        }
 
                         pthread_mutex_lock(&state_lock);
                         state.total_bytes_relayed += rreq.len;
@@ -366,6 +388,10 @@ static int cmd_start(void)
                     memset(&sreq, 0, sizeof(sreq));
                     sreq.session_idx = state.peers[j].session_idx;
                     sreq.channel = RELAY_CHANNEL;
+                    /* Spec 14.1: a peer that has given no credit (no relay
+                     * running there) misses this round instead of holding
+                     * up the loop; the next round sends a fresh score */
+                    sreq.flags = POOL_SEND_NONBLOCK;
                     sreq.len = sizeof(score_msg);
                     sreq.data_ptr = (uint64_t)(uintptr_t)&score_msg;
                     pool_dev_ioctl(pool_fd, POOL_IOC_SEND, &sreq);
@@ -442,7 +468,7 @@ static int cmd_enroll(const char *peer_str)
     struct addrinfo hints, *res;
     struct relay_msg msg;
     struct pool_send_req sreq;
-    int ret;
+    int ret, sent = -1, tries;
 
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
@@ -474,6 +500,15 @@ static int cmd_enroll(const char *peer_str)
 
     printf("Connected to relay %s (session %d)\n", peer_str, ret);
 
+    /* Spec 14.3: credit for the relay's answers on RELAY_CHANNEL */
+    if (relay_subscribe((uint32_t)ret) < 0) {
+        uint32_t idx = (uint32_t)ret;
+        fprintf(stderr, "Cannot subscribe the relay channel on session %d: %s\n",
+                ret, strerror(errno));
+        pool_dev_ioctl(pool_fd, POOL_IOC_CLOSE_SESS, &idx);
+        return 1;
+    }
+
     /* Send enrollment request */
     load_state();
     memset(&msg, 0, sizeof(msg));
@@ -486,7 +521,19 @@ static int cmd_enroll(const char *peer_str)
     sreq.channel = RELAY_CHANNEL;
     sreq.len = sizeof(msg);
     sreq.data_ptr = (uint64_t)(uintptr_t)&msg;
-    pool_dev_ioctl(pool_fd, POOL_IOC_SEND, &sreq);
+    /* Spec 14.1: the send waits for the relay to subscribe RELAY_CHANNEL
+     * on this session; a relay busy with other sessions may take longer
+     * than one wait, so wait up to 6 times */
+    for (tries = 0; tries < 6; tries++) {
+        sent = pool_dev_ioctl(pool_fd, POOL_IOC_SEND, &sreq);
+        if (sent >= 0 || errno != ETIMEDOUT)
+            break;
+    }
+    if (sent < 0) {
+        fprintf(stderr, "Cannot send the enrollment to relay %s: %s\n",
+                peer_str, strerror(errno));
+        return 1;
+    }
 
     pthread_mutex_lock(&state_lock);
     add_peer(creq.peer_addr, creq.addr_family, RELAY_PORT, ret);

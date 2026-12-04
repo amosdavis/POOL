@@ -3,6 +3,12 @@
  */
 
 #include "pool_km_internal.h"
+#include "../pool_win_crypto.h"
+
+#ifndef POOL_KM_USERMODE
+#include <ntimage.h>
+#include <stdarg.h>
+#endif
 
 #define POOL_KM_HS_NSEC         1000000000ULL
 #define POOL_KM_HS_TS_WINDOW_NS ((uint64_t)POOL_HS2_TS_WINDOW_SEC * POOL_KM_HS_NSEC)
@@ -18,6 +24,10 @@ static VOID pool_km_heartbeat_fn(PVOID ctx);
 static int32_t pool_km_send_packet(POOL_KM_SESSION *sess, uint8_t type,
                                    uint16_t flags, uint8_t channel,
                                    const void *payload, uint32_t plen);
+static int  pool_km_credit_take(POOL_KM_SESSION *sess, uint8_t ch, uint32_t len);
+static void pool_km_credit_used(POOL_KM_SESSION *sess, uint8_t ch, uint32_t len);
+static void pool_km_proto_error(POOL_KM_SESSION *sess, uint8_t pkt_type,
+                                const char *what);
 
 struct pool_km_hs_keys {
     uint8_t secret[32], seed[32], th0[32], th1[32], th2[32];
@@ -118,9 +128,11 @@ static void pool_km_rx_mem_uncharge(uint32_t n)
 }
 
 /* Queues a received message; takes ownership of data (already charged
- * to rx_mem). Over the count or byte bound the message is dropped. */
-static void pool_km_rx_enqueue(POOL_KM_SESSION *sess, uint8_t channel,
-                               uint8_t *data, uint32_t len)
+ * to rx_mem). Returns -1, with the message freed, at the count or byte
+ * bound. Grants never reach these bounds (spec 14), so only a fault in
+ * this engine's accounting can; the caller ends the session. */
+static int pool_km_rx_enqueue(POOL_KM_SESSION *sess, uint8_t channel,
+                              uint8_t *data, uint32_t len)
 {
     POOL_KM_RX_ITEM *item = (POOL_KM_RX_ITEM *)pool_km_zalloc(sizeof(*item));
     KIRQL irql;
@@ -137,13 +149,14 @@ static void pool_km_rx_enqueue(POOL_KM_SESSION *sess, uint8_t channel,
             sess->rx_queue_bytes += len;
             KeSetEvent(&sess->rx_event, IO_NO_INCREMENT, FALSE);
             KeReleaseSpinLock(&sess->rx_lock, irql);
-            return;
+            return 0;
         }
         KeReleaseSpinLock(&sess->rx_lock, irql);
         pool_km_free(item);
     }
     pool_km_free(data);
     pool_km_rx_mem_uncharge(len);
+    return -1;
 }
 
 /* ---- N02: 64-packet anti-replay window ---- */
@@ -195,6 +208,22 @@ static void pool_km_frag_free_all(POOL_KM_SESSION *sess)
         pool_km_frag_free(&sess->frags[i]);
 }
 
+/* Drops a message being assembled. Its first fragment counted the whole
+ * message against credit (spec 14.1), so that is returned as delivered. */
+static void pool_km_frag_drop(POOL_KM_SESSION *sess, struct pool_km_frag *f)
+{
+    uint8_t ch = f->channel;
+    uint32_t total = f->total_len;
+    int counted = f->data != NULL;
+
+    pool_km_frag_free(f);
+    if (counted) {
+        pool_km_proto_error(sess, POOL_PKT_DATA, "fragment dropped");
+        pool_km_journal_add(POOL_JOURNAL_ERROR, "frag-drop");
+        pool_km_credit_used(sess, ch, total);
+    }
+}
+
 /*
  * Adds one fragment: 8-byte header {be32 msg_id, be16 offset, be16 total}
  * then data. At most POOL_KM_FRAG_SLOTS messages are assembled at once; an
@@ -204,9 +233,14 @@ static void pool_km_frag_free_all(POOL_KM_SESSION *sess)
  * ended (no gaps or overlaps to track), and a message is complete when
  * its LAST_FRAG brings it to total_len.
  *
+ * A message counts against its channel's credit in full when its first
+ * fragment arrives (spec 14.1), so its reassembly buffer is memory the
+ * receiver already promised.
+ *
  * Returns 1 with the message in *out (still charged to rx_mem), 0 when
  * more fragments are needed, -1 when the fragment is refused (the message
- * it belongs to is dropped).
+ * it belongs to is dropped), -2 when a new message is past its channel's
+ * credit (spec 14.5), -3 when there is no memory for it.
  */
 static int pool_km_frag_input(POOL_KM_SESSION *sess, uint16_t flags,
                               uint8_t channel, const uint8_t *p, uint32_t plen,
@@ -230,7 +264,7 @@ static int pool_km_frag_input(POOL_KM_SESSION *sess, uint16_t flags,
     for (i = 0; i < POOL_KM_FRAG_SLOTS; i++) {
         struct pool_km_frag *f = &sess->frags[i];
         if (f->data && now - f->start_ns > POOL_KM_FRAG_TIMEOUT_NS)
-            pool_km_frag_free(f);
+            pool_km_frag_drop(sess, f);
         if (!f->data) {
             if (free_slot < 0)
                 free_slot = i;
@@ -250,16 +284,21 @@ static int pool_km_frag_input(POOL_KM_SESSION *sess, uint16_t flags,
         if (free_slot < 0) {
             if (lru < 0)
                 return -1;
-            pool_km_frag_free(&sess->frags[lru]);
+            pool_km_frag_drop(sess, &sess->frags[lru]);
             free_slot = lru;
         }
-        if (pool_km_rx_mem_charge(total) != 0)
-            return -1;
+        if (pool_km_credit_take(sess, channel, total) != 0)
+            return -2;
+        if (pool_km_rx_mem_charge(total) != 0) {
+            pool_km_credit_used(sess, channel, total);
+            return -3;
+        }
         fb = &sess->frags[free_slot];
         fb->data = (uint8_t *)pool_km_alloc(total);
         if (!fb->data) {
             pool_km_rx_mem_uncharge(total);
-            return -1;
+            pool_km_credit_used(sess, channel, total);
+            return -3;
         }
         fb->msg_id = msg_id;
         fb->total_len = total;
@@ -270,7 +309,7 @@ static int pool_km_frag_input(POOL_KM_SESSION *sess, uint16_t flags,
 
     if (fb->total_len != total || fb->channel != channel ||
         off != fb->received) {
-        pool_km_frag_free(fb);
+        pool_km_frag_drop(sess, fb);
         return -1;
     }
     memcpy(fb->data + off, p + POOL_KM_FRAG_HDR, dlen);
@@ -278,7 +317,7 @@ static int pool_km_frag_input(POOL_KM_SESSION *sess, uint16_t flags,
 
     if (fb->received == fb->total_len) {
         if (!(flags & POOL_FLAG_LAST_FRAG)) {
-            pool_km_frag_free(fb);
+            pool_km_frag_drop(sess, fb);
             return -1;
         }
         *out = fb->data;
@@ -289,9 +328,726 @@ static int pool_km_frag_input(POOL_KM_SESSION *sess, uint16_t flags,
         return 1;
     }
     if (flags & POOL_FLAG_LAST_FRAG) {
-        pool_km_frag_free(fb);
+        pool_km_frag_drop(sess, fb);
         return -1;
     }
+    return 0;
+}
+
+/* ---- Alerts and notices ----
+ * pool.sys: DbgPrintEx, alerts at the error level (always printed) and
+ * notices at the info level. pool_service.exe: debugger output and stderr.
+ */
+
+void pool_km_alert(const char *msg)
+{
+#ifdef POOL_KM_USERMODE
+    char buf[256];
+
+    snprintf(buf, sizeof(buf), "POOL: ALERT: %s\n", msg ? msg : "");
+    OutputDebugStringA(buf);
+    fputs(buf, stderr);
+#else
+    DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_ERROR_LEVEL, "POOL: ALERT: %s\n",
+               msg ? msg : "");
+#endif
+}
+
+static void pool_km_notice(const char *fmt, ...)
+{
+    va_list ap;
+#ifdef POOL_KM_USERMODE
+    char buf[256];
+
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    OutputDebugStringA(buf);
+    fputs(buf, stderr);
+#else
+    va_start(ap, fmt);
+    vDbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_INFO_LEVEL, fmt, ap);
+    va_end(ap);
+#endif
+}
+
+/* ---- Change journal (T5, T7; linux/pool_journal.c) ----
+ * Bounded and append-only: when it is full the oldest entry goes. As on
+ * Linux each entry's hash is SHA-256(previous hash || timestamp (8, LE) ||
+ * type (2, LE) || detail), so the newest hash commits to the whole history.
+ * Its first 8 bytes go to peers in every heartbeat (journal_head), and the
+ * whole of it to the log every minute.
+ */
+
+void pool_km_journal_add(uint16_t change_type, const char *detail)
+{
+    struct pool_km_journal_entry *e;
+    struct pool_iov v[4];
+    uint8_t ts_le[8], type_le[2];
+    size_t dlen = detail ? strlen(detail) : 0;
+    int b, n = 0;
+
+    if (!g_pool.journal)
+        return;                 /* not set up yet, or already torn down */
+    pool_km_mutex_lock(&g_pool.journal_lock);
+    if (!g_pool.journal)
+        goto out;
+
+    e = &g_pool.journal[g_pool.journal_next];
+    e->timestamp = pool_km_unix_ns();
+    e->change_type = change_type;
+    e->detail_length = (uint16_t)(dlen > 0xFFFF ? 0xFFFF : dlen);
+    for (b = 0; b < 8; b++)
+        ts_le[b] = (uint8_t)(e->timestamp >> (8 * b));
+    type_le[0] = (uint8_t)change_type;
+    type_le[1] = (uint8_t)(change_type >> 8);
+
+    if (g_pool.journal_total > 0) {
+        v[n].base = g_pool.journal_head;
+        v[n].len = 32;
+        n++;
+    }
+    v[n].base = ts_le;
+    v[n].len = sizeof(ts_le);
+    n++;
+    v[n].base = type_le;
+    v[n].len = sizeof(type_le);
+    n++;
+    if (dlen > 0) {
+        v[n].base = detail;
+        v[n].len = e->detail_length;
+        n++;
+    }
+    if (pool_win_sha256_iov(v, n, e->change_hash) != 0)
+        RtlZeroMemory(e->change_hash, sizeof(e->change_hash));  /* as Linux */
+    memcpy(g_pool.journal_head, e->change_hash, 32);
+
+    g_pool.journal_next = (g_pool.journal_next + 1) % POOL_KM_JOURNAL_MAX;
+    if (g_pool.journal_count < POOL_KM_JOURNAL_MAX)
+        g_pool.journal_count++;
+    g_pool.journal_total++;
+out:
+    pool_km_mutex_unlock(&g_pool.journal_lock);
+}
+
+/* telemetry journal_head: the first 8 bytes of the head, big-endian */
+static uint64_t pool_km_journal_head64(void)
+{
+    uint64_t h = 0;
+    int b;
+
+    if (!g_pool.journal)
+        return 0;
+    pool_km_mutex_lock(&g_pool.journal_lock);
+    for (b = 0; b < 8; b++)
+        h = (h << 8) | g_pool.journal_head[b];
+    pool_km_mutex_unlock(&g_pool.journal_lock);
+    return h;
+}
+
+/* T7: this engine's journal head, and each peer's when it has changed */
+static void pool_km_journal_publish(void)
+{
+    static const char hexd[] = "0123456789abcdef";
+    char hex[65];
+    uint8_t head[32];
+    uint64_t total;
+    int i;
+
+    if (!g_pool.journal)
+        return;
+    pool_km_mutex_lock(&g_pool.journal_lock);
+    memcpy(head, g_pool.journal_head, sizeof(head));
+    total = g_pool.journal_total;
+    pool_km_mutex_unlock(&g_pool.journal_lock);
+    for (i = 0; i < 32; i++) {
+        hex[2 * i] = hexd[head[i] >> 4];
+        hex[2 * i + 1] = hexd[head[i] & 15];
+    }
+    hex[64] = 0;
+    pool_km_notice("POOL: journal chain head %s (entries=%lu)\n", hex,
+                   (unsigned long)total);
+
+    for (i = 0; i < POOL_MAX_SESSIONS; i++) {
+        POOL_KM_SESSION *s = &g_pool.sessions[i];
+        uint64_t ph;
+
+        if (InterlockedCompareExchange(&s->active, 0, 0) == 0 ||
+            s->state != POOL_STATE_ESTABLISHED)
+            continue;
+        ph = s->peer_journal_head;
+        if (ph == s->peer_journal_logged)
+            continue;
+        s->peer_journal_logged = ph;
+        pool_km_notice("POOL: session %d peer journal head %08lx%08lx\n", i,
+                       (unsigned long)(ph >> 32),
+                       (unsigned long)(ph & 0xFFFFFFFFULL));
+    }
+}
+
+/* ---- Runtime integrity (T1, T2, T8; spec/RUNTIME_INTEGRITY.md) ----
+ * A failed check marks the engine compromised, once: it is logged and
+ * journaled, and from then on no new session is set up (T8). Sessions
+ * already running carry on, as on Linux.
+ */
+
+void pool_km_integrity_fail(const char *reason)
+{
+    if (InterlockedCompareExchange(&g_pool.integrity_compromised, 1, 0) != 0)
+        return;
+    g_pool.integrity_reason = reason;
+    pool_km_alert(reason);
+    pool_km_alert("engine integrity compromised: new sessions are refused (T8)");
+    pool_km_journal_add(POOL_JOURNAL_ERROR, "integrity");
+}
+
+int pool_km_integrity_ok(void)
+{
+    return InterlockedCompareExchange(&g_pool.integrity_compromised, 0, 0) == 0;
+}
+
+/*
+ * T1 (RT-C01): SHA-256 of the engine's code, every section of the loaded
+ * image that is executable and not discardable (pool.sys: .text and PAGE;
+ * INIT is freed after DriverEntry). Taken at start, compared every minute.
+ */
+static int pool_km_text_hash(uint8_t out[32])
+{
+    const uint8_t *base = (const uint8_t *)g_pool.image_base;
+    const IMAGE_DOS_HEADER *dos;
+    const IMAGE_NT_HEADERS *nt;
+    const IMAGE_SECTION_HEADER *sec;
+    struct pool_iov v[16];
+    unsigned int i;
+    int n = 0;
+
+    if (!base)
+        return -1;
+    dos = (const IMAGE_DOS_HEADER *)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 ||
+        dos->e_lfanew > 0x10000)
+        return -1;
+    nt = (const IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE ||
+        nt->FileHeader.NumberOfSections > 96)
+        return -1;
+    sec = IMAGE_FIRST_SECTION(nt);
+    for (i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+        uint32_t ch = sec[i].Characteristics;
+
+        if (!(ch & IMAGE_SCN_MEM_EXECUTE) || (ch & IMAGE_SCN_MEM_DISCARDABLE) ||
+            sec[i].Misc.VirtualSize == 0)
+            continue;
+        if (n == (int)(sizeof(v) / sizeof(v[0])))
+            return -1;
+        v[n].base = base + sec[i].VirtualAddress;
+        v[n].len = sec[i].Misc.VirtualSize;
+        n++;
+    }
+    if (n == 0)
+        return -1;
+    return pool_win_sha256_iov(v, n, out);
+}
+
+/* Every POOL_KM_INTEGRITY_BEATS heartbeats (heartbeat thread) */
+static void pool_km_integrity_tick(void)
+{
+    uint8_t h[32];
+
+    if (++g_pool.hb_count % POOL_KM_INTEGRITY_BEATS != 0)
+        return;
+    if (pool_km_integrity_ok()) {
+        if (pool_km_crypto_runtime_check() != 0)
+            pool_km_integrity_fail("runtime crypto self-test failed (T1, T2)");
+        else if (pool_win_crypto_rng_failures() != 0)
+            pool_km_integrity_fail("RNG health test failed (RT-C06)");
+        else if (g_pool.text_hash_valid &&
+                 (pool_km_text_hash(h) != 0 ||
+                  !pool_ct_eq(h, g_pool.text_hash, 32)))
+            pool_km_integrity_fail("engine code changed since it started "
+                                   "(T1, RT-C01)");
+    }
+    pool_km_journal_publish();
+}
+
+/* ---- Session state digest (T4, RT-S01) ----
+ * CRC-32 as Linux computes it (crc32_le: seed 0, no inversion) over
+ * local_seq, remote_seq, packets_since_rekey and state, in memory order.
+ * Not a security function; it lets the two ends' views be compared.
+ */
+
+static uint32_t pool_km_crc32_le(uint32_t crc, const void *data, size_t n)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    int k;
+
+    while (n--) {
+        crc ^= *p++;
+        for (k = 0; k < 8; k++)
+            crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    }
+    return crc;
+}
+
+static uint32_t pool_km_state_digest(POOL_KM_SESSION *sess)
+{
+    uint64_t lseq, rseq;
+    uint32_t psr, crc;
+    uint8_t st = sess->state;
+
+    pool_km_mutex_lock(&sess->crypto_lock);
+    lseq = sess->crypto.local_seq;
+    rseq = sess->crypto.remote_seq;
+    psr = sess->crypto.packets_since_rekey;
+    pool_km_mutex_unlock(&sess->crypto_lock);
+
+    crc = pool_km_crc32_le(0, &lseq, sizeof(lseq));
+    crc = pool_km_crc32_le(crc, &rseq, sizeof(rseq));
+    crc = pool_km_crc32_le(crc, &psr, sizeof(psr));
+    return pool_km_crc32_le(crc, &st, sizeof(st));
+}
+
+/* ---- Telemetry (linux/pool_telemetry.c) ---- */
+
+/* RTT and jitter as EWMAs (7/8), from the ACKs to this end's packets */
+static void pool_km_rtt_sample(POOL_KM_SESSION *sess, uint64_t rtt)
+{
+    struct pool_telemetry *t = &sess->telemetry;
+    uint64_t diff;
+
+    t->rtt_ns = t->rtt_ns ? (t->rtt_ns * 7 + rtt) / 8 : rtt;
+    diff = rtt > t->rtt_ns ? rtt - t->rtt_ns : t->rtt_ns - rtt;
+    t->jitter_ns = t->jitter_ns ? (t->jitter_ns * 7 + diff) / 8 : diff;
+}
+
+/* Heartbeat thread: loss, throughput over the last interval, and the rest
+ * of what the next HEARTBEAT carries */
+static void pool_km_telemetry_update(POOL_KM_SESSION *sess, uint64_t now)
+{
+    struct pool_telemetry *t = &sess->telemetry;
+    uint64_t lost = sess->packets_lost;
+    uint64_t total = sess->packets_recv + lost;
+    uint64_t sent = sess->bytes_sent;
+
+    t->loss_rate_ppm = total ? (uint32_t)(lost * 1000000ULL / total) : 0;
+    if (now > sess->tput_ns + 1000000ULL) {
+        uint64_t us = (now - sess->tput_ns) / 1000ULL;
+        uint64_t bps = (sent - sess->tput_bytes) * 8ULL * 1000000ULL / us;
+
+        t->throughput_bps = bps > 0xFFFFFFFFULL ? 0xFFFFFFFFu : (uint32_t)bps;
+        sess->tput_ns = now;
+        sess->tput_bytes = sent;
+    }
+    t->mtu_current = POOL_DEFAULT_MTU;
+    t->queue_depth = (uint16_t)sess->rx_queue_count;
+    t->uptime_ns = now > sess->connect_time_ns ? now - sess->connect_time_ns : 0;
+    t->rekey_count = sess->rekey_count;
+    t->state_digest = pool_km_state_digest(sess);
+    t->journal_head = pool_km_journal_head64();
+}
+
+/* ---- Protocol errors (ROB-05) ----
+ * An authenticated packet that cannot be used -- a type unknown or not
+ * valid in the session's state, or a malformed payload -- is counted per
+ * session and in total, and logged at most once a minute.
+ */
+static void pool_km_proto_error(POOL_KM_SESSION *sess, uint8_t pkt_type,
+                                const char *what)
+{
+    uint64_t now = pool_km_mono_ns();
+    LONG64 last = InterlockedCompareExchange64(&g_pool.proto_err_log_ns, 0, 0);
+    LONG64 total;
+
+    InterlockedIncrement64(&sess->proto_errors);
+    total = InterlockedIncrement64(&g_pool.proto_errors);
+    if ((last == 0 || now - (uint64_t)last >= 60ULL * POOL_KM_HS_NSEC) &&
+        InterlockedCompareExchange64(&g_pool.proto_err_log_ns, (LONG64)now,
+                                     last) == last)
+        pool_km_notice("POOL: protocol error: %s (type 0x%x) on session %d; "
+                       "%lu in total\n", what, (unsigned int)pkt_type,
+                       (int)(sess - g_pool.sessions), (unsigned long)total);
+}
+
+/* ---- Spec 14: receive credit ----
+ *
+ * The rules are common/pool_credit.c's; this part holds the budget and the
+ * locking. g_pool.credit_lock guards every session's credit and the totals
+ * in g_pool. It is the innermost lock: nothing else is taken and nothing
+ * is sent while it is held. A session's subscribed channels share
+ * POOL_RX_SESS_MAX_BYTES and POOL_RX_QUEUE_MAX messages; all sessions share
+ * POOL_RX_MEM_MAX_BYTES, in which every free session slot keeps channel 0's
+ * floor. Grants never exceed these, so a peer within its credit never meets
+ * the receive-queue bounds.
+ *
+ * Each subscribed channel has a share of the session's budget: an equal
+ * part that leaves one part over for the next subscription. Its window
+ * starts at a quarter of that and grows with what the application takes,
+ * up to the share (pool_credit_rx_window), so idle channels hold little
+ * and subscribing a channel seldom finds the budget spent.
+ */
+
+typedef char pool_km_telemetry_is_56[(sizeof(struct pool_telemetry) == 56) ? 1 : -1];
+
+struct pool_km_credit_waiter {
+    KEVENT ev;
+    LIST_ENTRY link;        /* in sess->credit_waiters while it waits */
+};
+
+/* credit_lock held: wakes every sender waiting on sess */
+static void pool_km_credit_wake(POOL_KM_SESSION *sess)
+{
+    while (!IsListEmpty(&sess->credit_waiters)) {
+        struct pool_km_credit_waiter *w = CONTAINING_RECORD(
+            RemoveHeadList(&sess->credit_waiters),
+            struct pool_km_credit_waiter, link);
+        InitializeListHead(&w->link);
+        KeSetEvent(&w->ev, IO_NO_INCREMENT, FALSE);
+    }
+}
+
+/* credit_lock held: channel c held hm0 messages and hb0 bytes before a
+ * change; keep the session's and the engine's totals */
+static void pool_km_credit_reheld(struct pool_km_credit *cr,
+                                  const struct pool_credit_rx *c,
+                                  uint64_t hm0, uint64_t hb0)
+{
+    uint64_t hm1 = pool_credit_rx_held_msgs(c);
+    uint64_t hb1 = pool_credit_rx_held_bytes(c);
+
+    cr->held_msgs = cr->held_msgs - hm0 + hm1;
+    cr->held_bytes = cr->held_bytes - hb0 + hb1;
+    g_pool.credit_held_bytes = g_pool.credit_held_bytes - hb0 + hb1;
+}
+
+/* credit_lock held: how much more the session may hold */
+static void pool_km_credit_spare(const struct pool_km_credit *cr,
+                                 uint64_t *spare_m, uint64_t *spare_b)
+{
+    uint64_t all = (uint64_t)POOL_RX_MEM_MAX_BYTES;
+    uint64_t kept = g_pool.credit_held_bytes +
+                    (uint64_t)(POOL_MAX_SESSIONS - g_pool.credit_sessions) *
+                    POOL_CREDIT_FLOOR_BYTES;
+    uint64_t g = all > kept ? all - kept : 0;
+    uint64_t s = (uint64_t)POOL_RX_SESS_MAX_BYTES > cr->held_bytes
+                 ? (uint64_t)POOL_RX_SESS_MAX_BYTES - cr->held_bytes : 0;
+
+    *spare_m = (uint64_t)POOL_RX_QUEUE_MAX > cr->held_msgs
+               ? (uint64_t)POOL_RX_QUEUE_MAX - cr->held_msgs : 0;
+    *spare_b = s < g ? s : g;
+}
+
+/* credit_lock held: channel c's window. Sessions split the engine's
+ * budget evenly (less the floors kept for free slots), up to
+ * POOL_RX_SESS_MAX_BYTES each. */
+static void pool_km_credit_window(const struct pool_km_credit *cr,
+                                  const struct pool_credit_rx *c,
+                                  uint64_t *win_m, uint64_t *win_b)
+{
+    uint64_t share = (uint64_t)POOL_RX_SESS_MAX_BYTES;
+    uint64_t even = ((uint64_t)POOL_RX_MEM_MAX_BYTES -
+                     (uint64_t)POOL_MAX_SESSIONS * POOL_CREDIT_FLOOR_BYTES) /
+                    (g_pool.credit_sessions ? g_pool.credit_sessions : 1);
+    uint64_t parts = (uint64_t)cr->subscribed + 1;
+
+    if (even < share)
+        share = even;
+    pool_credit_rx_window(c, (uint64_t)POOL_RX_QUEUE_MAX / parts,
+                          share / parts, win_m, win_b);
+}
+
+/* credit_lock held: grants channel ch what its window and the budget
+ * allow. Fills *e and returns 1 when the peer should hear the limits:
+ * with every set, always (spec 14.4 rule 1), else when rule 2 says so. */
+static int pool_km_credit_grant(struct pool_km_credit *cr, uint8_t ch,
+                                int every, struct pool_credit_entry *e)
+{
+    struct pool_credit_rx *c = &cr->rx[ch];
+    uint64_t wm, wb, sm, sb, hm0, hb0;
+
+    if (!c->subscribed)
+        return 0;
+    pool_km_credit_window(cr, c, &wm, &wb);
+    pool_km_credit_spare(cr, &sm, &sb);
+    hm0 = pool_credit_rx_held_msgs(c);
+    hb0 = pool_credit_rx_held_bytes(c);
+    pool_credit_rx_grant(c, wm, wb, sm, sb);
+    pool_km_credit_reheld(cr, c, hm0, hb0);
+    if (!every &&
+        !pool_credit_rx_should_tell(c, wm, wb, c->got_msgs == c->used_msgs))
+        return 0;
+    pool_credit_rx_tell(c, ch, e);
+    return 1;
+}
+
+/* A HEARTBEAT: telemetry (spec 7), then a credit block (spec 14.4) of n
+ * entries, n <= POOL_CREDIT_MAX_ENTRIES */
+static int32_t pool_km_send_heartbeat(POOL_KM_SESSION *sess,
+                                      const struct pool_credit_entry *e,
+                                      unsigned n)
+{
+    uint8_t buf[POOL_TELEMETRY_WIRE_LEN + POOL_CREDIT_BLOCK_MAX];
+    struct pool_telemetry t = sess->telemetry;
+    size_t blen;
+
+    pool_telemetry_encode(buf, &t);
+    blen = pool_credit_encode(buf + POOL_TELEMETRY_WIRE_LEN,
+                              sizeof(buf) - POOL_TELEMETRY_WIRE_LEN, e, n);
+    if (blen == 0)
+        return POOL_WIN_ERR_INVAL;
+    return pool_km_send_packet(sess, POOL_PKT_HEARTBEAT, POOL_FLAG_TELEMETRY,
+                               0, buf, (uint32_t)(POOL_TELEMETRY_WIRE_LEN + blen));
+}
+
+/* Spec 14.4 rule 1 (and 14.2 when the session is established): grants
+ * and tells every subscribed channel, in as many HEARTBEATs as that takes
+ * -- one, as the budget allows at most 64 subscriptions a session. Sends
+ * at least one HEARTBEAT. */
+static void pool_km_credit_heartbeat(POOL_KM_SESSION *sess)
+{
+    struct pool_credit_entry e[POOL_CREDIT_MAX_ENTRIES];
+    unsigned ch = 0;
+
+    do {
+        unsigned n = 0;
+        KIRQL irql;
+
+        KeAcquireSpinLock(&g_pool.credit_lock, &irql);
+        if (!sess->credit)
+            ch = POOL_CREDIT_CHANNELS;
+        for (; ch < POOL_CREDIT_CHANNELS && n < POOL_CREDIT_MAX_ENTRIES; ch++)
+            n += (unsigned)pool_km_credit_grant(sess->credit, (uint8_t)ch, 1,
+                                                &e[n]);
+        KeReleaseSpinLock(&g_pool.credit_lock, irql);
+        if (pool_km_send_heartbeat(sess, e, n) != 0)
+            return;
+    } while (ch < POOL_CREDIT_CHANNELS);
+}
+
+/* Spec 14.2: the starting credit, before the session is established */
+static int32_t pool_km_credit_open(POOL_KM_SESSION *sess)
+{
+    struct pool_km_credit *cr =
+        (struct pool_km_credit *)pool_km_zalloc(sizeof(*cr));
+    KIRQL irql;
+
+    if (!cr)
+        return POOL_WIN_ERR_GENERIC;
+    pool_credit_tx_init(cr->tx);
+    pool_credit_rx_init(cr->rx);
+    cr->held_msgs = pool_credit_rx_held_msgs(&cr->rx[0]);
+    cr->held_bytes = pool_credit_rx_held_bytes(&cr->rx[0]);
+    cr->subscribed = 1;
+    KeAcquireSpinLock(&g_pool.credit_lock, &irql);
+    /* channel 0's floor moves from the free slots' reserve to the session */
+    sess->credit = cr;
+    g_pool.credit_sessions++;
+    g_pool.credit_held_bytes += cr->held_bytes;
+    KeReleaseSpinLock(&g_pool.credit_lock, irql);
+    return 0;
+}
+
+static void pool_km_credit_close(POOL_KM_SESSION *sess)
+{
+    struct pool_km_credit *cr;
+    KIRQL irql;
+
+    KeAcquireSpinLock(&g_pool.credit_lock, &irql);
+    cr = sess->credit;
+    sess->credit = NULL;
+    if (cr) {
+        g_pool.credit_sessions--;
+        g_pool.credit_held_bytes -= cr->held_bytes;
+    }
+    pool_km_credit_wake(sess);
+    KeReleaseSpinLock(&g_pool.credit_lock, irql);
+    if (cr)
+        pool_km_free(cr);
+}
+
+/* The session is ending: senders waiting for credit return at once */
+static void pool_km_credit_end(POOL_KM_SESSION *sess)
+{
+    KIRQL irql;
+
+    KeAcquireSpinLock(&g_pool.credit_lock, &irql);
+    pool_km_credit_wake(sess);
+    KeReleaseSpinLock(&g_pool.credit_lock, irql);
+}
+
+/* Spec 14.5: counts a message of len bytes on channel ch against what
+ * this end granted. -1: past it (an overrun; nothing is counted). */
+static int pool_km_credit_take(POOL_KM_SESSION *sess, uint8_t ch, uint32_t len)
+{
+    KIRQL irql;
+    int rc = -1;
+
+    KeAcquireSpinLock(&g_pool.credit_lock, &irql);
+    if (sess->credit)
+        rc = pool_credit_rx_take(&sess->credit->rx[ch], len);
+    KeReleaseSpinLock(&g_pool.credit_lock, irql);
+    return rc;
+}
+
+/* A message counted on channel ch was delivered to the application or
+ * discarded: grant its room again, and tell the peer at once when spec
+ * 14.4 rule 2 says so. */
+static void pool_km_credit_used(POOL_KM_SESSION *sess, uint8_t ch, uint32_t len)
+{
+    struct pool_credit_entry e;
+    int tell = 0;
+    KIRQL irql;
+
+    KeAcquireSpinLock(&g_pool.credit_lock, &irql);
+    if (sess->credit) {
+        struct pool_km_credit *cr = sess->credit;
+        struct pool_credit_rx *c = &cr->rx[ch];
+        uint64_t hm0 = pool_credit_rx_held_msgs(c);
+        uint64_t hb0 = pool_credit_rx_held_bytes(c);
+
+        pool_credit_rx_used(c, len);
+        pool_km_credit_reheld(cr, c, hm0, hb0);
+        tell = pool_km_credit_grant(cr, ch, 0, &e);
+    }
+    KeReleaseSpinLock(&g_pool.credit_lock, irql);
+    if (tell)
+        (void)pool_km_send_heartbeat(sess, &e, 1);
+}
+
+/*
+ * Spec 14.1: waits until channel ch has credit for one more message of
+ * len bytes, and counts the message. Returns 0, POOL_WIN_ERR_AGAIN for a
+ * non-blocking caller, POOL_WIN_ERR_TIMEDOUT after POOL_KM_CREDIT_WAIT_MS,
+ * or POOL_WIN_ERR_NOTCONN once the session (the one with this sid) ends.
+ * Each waiter has its own event, so a grant wakes every waiter.
+ */
+static int32_t pool_km_credit_charge(POOL_KM_SESSION *s,
+                                     const uint8_t sid[POOL_SESSION_ID_SIZE],
+                                     uint8_t ch, uint32_t len, int nonblock)
+{
+    struct pool_km_credit_waiter w;
+    uint64_t deadline = pool_km_mono_ns() +
+                        (uint64_t)POOL_KM_CREDIT_WAIT_MS * 1000000ULL;
+
+    KeInitializeEvent(&w.ev, NotificationEvent, FALSE);
+    InitializeListHead(&w.link);
+    for (;;) {
+        LARGE_INTEGER to;
+        uint64_t now = 0;
+        int32_t rc;
+        KIRQL irql;
+
+        KeAcquireSpinLock(&g_pool.credit_lock, &irql);
+        if (!IsListEmpty(&w.link)) {        /* timed out while queued */
+            RemoveEntryList(&w.link);
+            InitializeListHead(&w.link);
+        }
+        if (!s->credit || s->state != POOL_STATE_ESTABLISHED ||
+            !RtlEqualMemory(s->session_id, sid, POOL_SESSION_ID_SIZE)) {
+            rc = POOL_WIN_ERR_NOTCONN;
+        } else if (pool_credit_tx_fits(&s->credit->tx[ch], len)) {
+            pool_credit_tx_charge(&s->credit->tx[ch], len);
+            rc = 0;
+        } else if (nonblock) {
+            rc = POOL_WIN_ERR_AGAIN;
+        } else if ((now = pool_km_mono_ns()) >= deadline) {
+            rc = POOL_WIN_ERR_TIMEDOUT;
+        } else {
+            KeClearEvent(&w.ev);
+            InsertTailList(&s->credit_waiters, &w.link);
+            rc = 1;
+        }
+        KeReleaseSpinLock(&g_pool.credit_lock, irql);
+        if (rc != 1)
+            return rc;
+        to.QuadPart = -(LONGLONG)((deadline - now) / 100ULL);
+        (void)KeWaitForSingleObject(&w.ev, Executive, KernelMode, FALSE, &to);
+    }
+}
+
+/* HEARTBEAT from the peer: its telemetry (spec 7) and its credit block
+ * (spec 14.4). Returns -1, having counted a protocol error, when the
+ * payload is not exactly 56 + 2 + 17 x count bytes; it is then ignored. */
+static int pool_km_rx_heartbeat(POOL_KM_SESSION *sess, const uint8_t *payload,
+                                uint32_t plen)
+{
+    struct pool_credit_entry e[POOL_CREDIT_MAX_ENTRIES];
+    struct pool_telemetry t;
+    int n, i, raised = 0;
+    KIRQL irql;
+
+    if (plen < POOL_TELEMETRY_WIRE_LEN ||
+        (n = pool_credit_decode(payload + POOL_TELEMETRY_WIRE_LEN,
+                                plen - POOL_TELEMETRY_WIRE_LEN, e,
+                                POOL_CREDIT_MAX_ENTRIES)) < 0) {
+        pool_km_proto_error(sess, POOL_PKT_HEARTBEAT, "malformed HEARTBEAT");
+        return -1;
+    }
+    pool_telemetry_decode(payload, &t);
+    /* T7: keep the peer's journal head. Its RTT, jitter and loss are its
+     * own measurements, not this end's. */
+    sess->peer_journal_head = t.journal_head;
+
+    KeAcquireSpinLock(&g_pool.credit_lock, &irql);
+    if (sess->credit) {
+        for (i = 0; i < n; i++)
+            raised |= pool_credit_tx_raise(&sess->credit->tx[e[i].channel],
+                                           e[i].max_msgs, e[i].max_bytes);
+        if (raised)
+            pool_km_credit_wake(sess);
+    }
+    KeReleaseSpinLock(&g_pool.credit_lock, irql);
+    return 0;
+}
+
+/* ---- Handshake load (linux/pool_session.c) ---- */
+
+/* CHALLENGE token bucket: the X25519 for each INIT is the server's cost */
+static int pool_km_hs_take_token(void)
+{
+    uint64_t now = pool_km_mono_ns();
+    int ok = 0;
+
+    pool_km_mutex_lock(&g_pool.hs_lock);
+    if (now > g_pool.hs_refill_ns) {
+        uint64_t add = (now - g_pool.hs_refill_ns) * POOL_HS_CHAL_RATE /
+                       POOL_KM_HS_NSEC;
+
+        if (add > 0) {
+            uint64_t t = (uint64_t)g_pool.hs_tokens + add;
+
+            g_pool.hs_tokens = (uint32_t)(t > POOL_HS_CHAL_BURST
+                                          ? POOL_HS_CHAL_BURST : t);
+            g_pool.hs_refill_ns = now;
+        }
+    }
+    if (g_pool.hs_tokens > 0) {
+        g_pool.hs_tokens--;
+        ok = 1;
+    }
+    pool_km_mutex_unlock(&g_pool.hs_lock);
+    return ok;
+}
+
+/* Spec 13.8 (P11): at least 16 bits; more as handshakes pile up */
+static uint16_t pool_km_hs_difficulty(void)
+{
+    LONG busy = InterlockedCompareExchange(&g_pool.hs_inflight, 0, 0) / 8;
+
+    if (busy < 0)
+        busy = 0;
+    if (busy > POOL_HS2_DIFF_MAX - POOL_HS2_DIFF_MIN)
+        busy = POOL_HS2_DIFF_MAX - POOL_HS2_DIFF_MIN;
+    return (uint16_t)(POOL_HS2_DIFF_MIN + busy);
+}
+
+/* c8a1752: CONNECT on a full session table fails with ENOSPC up front */
+static int pool_km_session_slot_free(void)
+{
+    int i;
+
+    for (i = 0; i < POOL_MAX_SESSIONS; i++)
+        if (InterlockedCompareExchange(&g_pool.sessions[i].active, 0, 0) == 0)
+            return 1;
     return 0;
 }
 
@@ -306,6 +1062,26 @@ int32_t pool_km_sessions_init(void)
     pool_km_mutex_init(&g_pool.ident_lock);
     pool_km_mutex_init(&g_pool.hs_lock);
     pool_km_mutex_init(&g_pool.hs_socks_lock);
+    pool_km_mutex_init(&g_pool.journal_lock);
+    KeInitializeSpinLock(&g_pool.credit_lock);
+    g_pool.credit_held_bytes = 0;
+    g_pool.credit_sessions = 0;
+
+    g_pool.journal = (struct pool_km_journal_entry *)pool_km_zalloc(
+        sizeof(struct pool_km_journal_entry) * POOL_KM_JOURNAL_MAX);
+    if (!g_pool.journal)
+        return POOL_WIN_ERR_GENERIC;
+    g_pool.hs_tokens = POOL_HS_CHAL_BURST;
+    g_pool.hs_refill_ns = pool_km_mono_ns();
+
+    /* T1: the code hash every later check compares against */
+#ifdef POOL_KM_USERMODE
+    if (!g_pool.image_base)
+        g_pool.image_base = (PVOID)GetModuleHandleW(NULL);
+#endif
+    g_pool.text_hash_valid = pool_km_text_hash(g_pool.text_hash) == 0;
+    if (!g_pool.text_hash_valid)
+        pool_km_alert("engine code hash unavailable; the T1 code check is off");
 
     for (i = 0; i < POOL_MAX_SESSIONS; i++) {
         POOL_KM_SESSION *s = &g_pool.sessions[i];
@@ -313,7 +1089,9 @@ int32_t pool_km_sessions_init(void)
         KeInitializeSpinLock(&s->rx_lock);
         KeInitializeEvent(&s->rx_event, NotificationEvent, FALSE);
         InitializeListHead(&s->rx_queue);
+        InitializeListHead(&s->credit_waiters);
         pool_km_mutex_init(&s->send_lock);
+        pool_km_mutex_init(&s->frag_send_lock);
         pool_km_mutex_init(&s->crypto_lock);
         pool_km_mutex_init(&s->state_lock);
         pool_km_mutex_init(&s->close_lock);
@@ -404,6 +1182,16 @@ void pool_km_sessions_cleanup(void)
 
     RtlSecureZeroMemory(g_pool.node_privkey, sizeof(g_pool.node_privkey));
     RtlSecureZeroMemory(g_pool.node_pubkey, sizeof(g_pool.node_pubkey));
+
+    if (g_pool.journal) {
+        struct pool_km_journal_entry *j;
+
+        pool_km_mutex_lock(&g_pool.journal_lock);
+        j = g_pool.journal;
+        g_pool.journal = NULL;
+        pool_km_mutex_unlock(&g_pool.journal_lock);
+        pool_km_free(j);
+    }
 }
 
 /* ---- Node Identity ---- */
@@ -468,6 +1256,7 @@ int32_t pool_km_set_identity(const uint8_t cert_sig[64],
     pool_km_mutex_unlock(&g_pool.ident_lock);
 
     pool_km_free(st);
+    pool_km_journal_add(POOL_JOURNAL_CONFIG, "identity");
     return 0;
 }
 
@@ -553,7 +1342,7 @@ static int32_t pool_km_hs_replay(const uint8_t tag[16], uint64_t now_sec,
     }
     if (insert) {
         if (free_slot < 0) {
-            ret = POOL_WIN_ERR_GENERIC;
+            ret = POOL_WIN_ERR_NOSPC;     /* every slot live: fail closed */
             goto out;
         }
         memcpy(g_pool.hs_replay[free_slot].tag, tag, 16);
@@ -666,6 +1455,9 @@ static void pool_km_hs_send_close(POOL_KM_SOCKET *sock, uint8_t err_code)
 static POOL_KM_SESSION *pool_km_session_alloc(int32_t *out_idx)
 {
     int i;
+
+    if (!pool_km_integrity_ok())
+        return NULL;        /* T8: a compromised engine takes no new sessions */
     pool_km_mutex_lock(&g_pool.sessions_lock);
     for (i = 0; i < POOL_MAX_SESSIONS; i++) {
         if (InterlockedCompareExchange(&g_pool.sessions[i].active, 1, 0) == 0) {
@@ -702,6 +1494,16 @@ static POOL_KM_SESSION *pool_km_session_alloc(int32_t *out_idx)
             s->pkts_since_rekey = 0;
             s->rekey_epoch_tx = 0;
             s->rekey_epoch_rx = 0;
+            s->rk_since_ns = 0;
+            s->shadow_local_seq = 0;
+            s->packets_lost = 0;
+            s->tput_ns = 0;
+            s->tput_bytes = 0;
+            s->peer_journal_head = 0;
+            s->peer_journal_logged = 0;
+            s->disc_tokens = 0;
+            s->disc_refill_ns = 0;
+            s->proto_errors = 0;
             if (out_idx)
                 *out_idx = i;
             pool_km_mutex_unlock(&g_pool.sessions_lock);
@@ -731,6 +1533,9 @@ static int32_t pool_km_hs_install(POOL_KM_SESSION *sess, int32_t sess_idx,
 
     if (pool_km_derive_keys(&sess->crypto) != 0)
         return POOL_WIN_ERR_GENERIC;
+    /* T2: derive_keys picked the random sequence start; the shadow
+     * counter starts there too (rekeys keep the counter) */
+    sess->shadow_local_seq = sess->crypto.local_seq;
 
     memcpy(sess->session_id, sid, POOL_SESSION_ID_SIZE);
     memcpy(sess->peer_node_addr, peer_node_addr, POOL_ADDR_SIZE);
@@ -742,7 +1547,17 @@ static int32_t pool_km_hs_install(POOL_KM_SESSION *sess, int32_t sess_idx,
     sess->last_send_ns = sess->connect_time_ns;
     sess->last_recv_ns = sess->connect_time_ns;
     sess->last_rekey_ns = sess->connect_time_ns;
+    sess->tput_ns = sess->connect_time_ns;
+    sess->tput_bytes = 0;
+    sess->disc_tokens = POOL_KM_DISCOVER_BURST;
+    sess->disc_refill_ns = sess->connect_time_ns;
     sess->telemetry.mtu_current = POOL_DEFAULT_MTU;
+    sess->telemetry.journal_head = pool_km_journal_head64();
+
+    if (pool_km_credit_open(sess) != 0) {       /* spec 14.2 */
+        RtlSecureZeroMemory(&sess->crypto, sizeof(sess->crypto));
+        return POOL_WIN_ERR_GENERIC;
+    }
 
     /* The session becomes ESTABLISHED and gets its rx thread in one step:
      * pool_km_close_session leaves a session that is still IDLE alone, so
@@ -752,11 +1567,15 @@ static int32_t pool_km_hs_install(POOL_KM_SESSION *sess, int32_t sess_idx,
     if (pool_km_spawn_thread(pool_km_rx_thread_fn, sess, &rx_thr) != 0) {
         sess->state = POOL_STATE_IDLE;
         pool_km_mutex_unlock(&sess->state_lock);
+        pool_km_credit_close(sess);
         RtlSecureZeroMemory(&sess->crypto, sizeof(sess->crypto));
         return POOL_WIN_ERR_GENERIC;
     }
     sess->rx_thread = rx_thr;
     pool_km_mutex_unlock(&sess->state_lock);
+    pool_km_journal_add(POOL_JOURNAL_CONNECT, is_client ? "connect" : "accept");
+    /* spec 14.2: tell the peer this end's limits at once */
+    pool_km_credit_heartbeat(sess);
     return sess_idx;
 }
 
@@ -803,8 +1622,12 @@ int32_t pool_km_close_session(uint32_t idx)
     s->sock = NULL;
     pool_km_mutex_unlock(&s->send_lock);
 
-    if (sock)
-        pool_wsk_abort(sock);
+    if (sock) {
+        if (send_close)
+            pool_wsk_shutdown(sock);
+        else
+            pool_wsk_abort(sock);
+    }
 
     KeSetEvent(&s->rx_event, IO_NO_INCREMENT, FALSE);
 
@@ -818,6 +1641,7 @@ int32_t pool_km_close_session(uint32_t idx)
 
     pool_km_drain_rx_queue(s);
     pool_km_frag_free_all(s);       /* S02: the rx thread is gone */
+    pool_km_credit_close(s);        /* and wakes any sender waiting */
 
     pool_km_mutex_lock(&s->state_lock);
     pool_km_mutex_lock(&s->crypto_lock);
@@ -834,6 +1658,7 @@ int32_t pool_km_close_session(uint32_t idx)
     InterlockedExchange(&s->active, 0);
     pool_km_mutex_unlock(&s->state_lock);
     pool_km_mutex_unlock(&s->close_lock);
+    pool_km_journal_add(POOL_JOURNAL_DISCONNECT, "close");
     return 0;
 }
 
@@ -877,6 +1702,17 @@ static int32_t pool_km_send_packet(POOL_KM_SESSION *sess, uint8_t type,
         goto out_unlock;
     }
     sess->crypto.local_seq++;
+    if (++sess->shadow_local_seq != sess->crypto.local_seq) {
+        /* T2 (RT-S02): the counters moved apart -- memory corruption or
+         * tampering. Send nothing more on this session. */
+        pool_km_mutex_unlock(&sess->crypto_lock);
+        pool_km_integrity_fail("sequence counter mismatch (T2, RT-S02)");
+        sess->state = POOL_STATE_CLOSING;
+        pool_wsk_abort(sess->sock);
+        KeSetEvent(&sess->rx_event, IO_NO_INCREMENT, FALSE);
+        rc = POOL_WIN_ERR_IO;
+        goto out_unlock;
+    }
     sess->crypto.packets_since_rekey++;
     sess->pkts_since_rekey++;
     seq = sess->crypto.local_seq;
@@ -909,8 +1745,6 @@ static int32_t pool_km_send_packet(POOL_KM_SESSION *sess, uint8_t type,
     if (rc >= 0) {
         sess->packets_sent++;
         sess->bytes_sent += total_len;
-        sess->telemetry.throughput_bps =
-            (uint32_t)((sess->bytes_sent + sess->bytes_recv) & 0xFFFFFFFFULL);
         rc = 0;
     } else {
         /* A packet may have been cut off mid-stream; every later packet
@@ -1015,6 +1849,13 @@ static int32_t pool_km_recv_packet(POOL_KM_SESSION *sess,
         goto out;
     }
 
+    /* a gap in the peer's sequence is loss (telemetry); the first packet
+     * under new keys has nothing to compare with */
+    if (current && win->seen && seq > win->top + 1) {
+        uint64_t gap = seq - win->top - 1;
+        sess->packets_lost += gap > POOL_KM_LOSS_GAP_MAX
+                              ? POOL_KM_LOSS_GAP_MAX : gap;
+    }
     pool_km_replay_commit(win, seq);
     if (current && (sess->rk_old_valid || sess->rk_alt_valid ||
                     sess->rk_pending)) {
@@ -1039,9 +1880,11 @@ out:
             plen = dec_len;
         }
         sess->last_recv_ns = now;
-        if (pool_km_be64(hdr->ack) == sess->crypto.local_seq &&
+        /* RTT: an ACK to the last packet this end sent */
+        if (pool_pkt_type(hdr) == POOL_PKT_ACK &&
+            pool_km_be64(hdr->ack) == sess->crypto.local_seq &&
             sess->last_send_ns && now >= sess->last_send_ns)
-            sess->telemetry.rtt_ns = now - sess->last_send_ns;
+            pool_km_rtt_sample(sess, now - sess->last_send_ns);
         sess->packets_recv++;
         sess->bytes_recv += POOL_HEADER_SIZE + plen;
         *plain_len_out = plen;
@@ -1053,8 +1896,14 @@ out:
     return rc;
 }
 
-static void pool_km_rx_data(POOL_KM_SESSION *sess, const struct pool_header *hdr,
-                            const uint8_t *payload, uint32_t plen)
+/*
+ * DATA from the peer. Returns -1 when the session must end, and the caller
+ * closes it with CLOSE OVERLOAD: the message is past its channel's credit
+ * (spec 14.5: a protocol error, recorded in the journal), or there is no
+ * memory for a message within credit, which is never dropped quietly.
+ */
+static int pool_km_rx_data(POOL_KM_SESSION *sess, const struct pool_header *hdr,
+                           const uint8_t *payload, uint32_t plen)
 {
     uint16_t flags = pool_km_be16(hdr->flags);
     uint8_t channel = hdr->channel;
@@ -1062,21 +1911,43 @@ static void pool_km_rx_data(POOL_KM_SESSION *sess, const struct pool_header *hdr
     uint32_t len = 0;
 
     if (flags & POOL_FLAG_FRAGMENT) {
-        if (pool_km_frag_input(sess, flags, hdr->channel, payload, plen,
-                               &data, &len, &channel) != 1)
-            return;
+        int rc = pool_km_frag_input(sess, flags, hdr->channel, payload, plen,
+                                    &data, &len, &channel);
+        if (rc == 0 || rc == -1)
+            return 0;       /* more to come, or a refused fragment */
+        if (rc == -2)
+            goto overrun;
+        if (rc < 0)
+            goto nomem;
     } else {
-        if (plen == 0 || pool_km_rx_mem_charge(plen) != 0)
-            return;
+        if (pool_km_credit_take(sess, channel, plen) != 0)
+            goto overrun;
+        if (plen == 0) {
+            /* an empty message: counted, nothing to deliver */
+            pool_km_credit_used(sess, channel, 0);
+            return 0;
+        }
+        if (pool_km_rx_mem_charge(plen) != 0)
+            goto nomem;
         data = (uint8_t *)pool_km_alloc(plen);
         if (!data) {
             pool_km_rx_mem_uncharge(plen);
-            return;
+            goto nomem;
         }
         memcpy(data, payload, plen);
         len = plen;
     }
-    pool_km_rx_enqueue(sess, channel, data, len);
+    if (pool_km_rx_enqueue(sess, channel, data, len) == 0)
+        return 0;
+
+nomem:
+    pool_km_journal_add(POOL_JOURNAL_ERROR, "rx-no-memory");
+    return -1;
+
+overrun:
+    pool_km_proto_error(sess, POOL_PKT_DATA, "DATA past its channel's credit");
+    pool_km_journal_add(POOL_JOURNAL_ERROR, "credit-overrun");
+    return -1;
 }
 
 /* ---- Rekey (spec 4.4, P06, RT-S03) ----
@@ -1147,12 +2018,14 @@ static void pool_km_rekey_install(POOL_KM_SESSION *sess, const POOL_KM_CRYPTO *n
     sess->last_rekey_ns = pool_km_mono_ns();
 }
 
-/* crypto_lock held: keep the current keys acceptable for a while */
+/* crypto_lock held: keep the current keys acceptable for a while
+ * (at most POOL_KM_REKEY_OLD_SEC; see pool_km_heartbeat_one) */
 static void pool_km_rekey_keep_old(POOL_KM_SESSION *sess)
 {
     sess->rk_old = sess->crypto;
     sess->rk_old_win = sess->rx_win;
     sess->rk_old_valid = 1;
+    sess->rk_since_ns = pool_km_mono_ns();
 }
 
 /* Starts a rekey (heartbeat thread). */
@@ -1162,6 +2035,7 @@ static int32_t pool_km_rekey_initiate(POOL_KM_SESSION *sess)
     uint8_t priv[32], pub[32], payload[POOL_KM_REKEY_PAYLOAD];
     uint32_t epoch = 0;
     int32_t rc = 0;
+    int done = 0;
 
     nk = (POOL_KM_CRYPTO *)pool_km_zalloc(sizeof(*nk));
     if (!nk)
@@ -1204,12 +2078,15 @@ static int32_t pool_km_rekey_initiate(POOL_KM_SESSION *sess)
     sess->rekey_count++;
     sess->telemetry.rekey_count = sess->rekey_count;
     pool_km_mutex_unlock(&sess->crypto_lock);
+    done = 1;
 
 out:
     pool_km_mutex_unlock(&sess->send_lock);
     RtlSecureZeroMemory(priv, sizeof(priv));
     RtlSecureZeroMemory(nk, sizeof(*nk));
     pool_km_free(nk);
+    if (done)
+        pool_km_journal_add(POOL_JOURNAL_REKEY, "initiate");
     return rc;
 }
 
@@ -1222,9 +2099,12 @@ static int32_t pool_km_rx_rekey(POOL_KM_SESSION *sess, const uint8_t *p,
     uint8_t priv[32], pub[32], payload[POOL_KM_REKEY_PAYLOAD];
     uint32_t epoch_in = 0, epoch = 0;
     int32_t rc = 0;
+    int done = 0;
 
-    if (plen < POOL_KEY_SIZE)
+    if (plen < POOL_KEY_SIZE) {
+        pool_km_proto_error(sess, POOL_PKT_REKEY, "short REKEY");
         return 0;
+    }
     if (plen >= POOL_KM_REKEY_PAYLOAD) {
         epoch_in = ((uint32_t)p[32] << 24) | ((uint32_t)p[33] << 16) |
                    ((uint32_t)p[34] << 8) | (uint32_t)p[35];
@@ -1297,6 +2177,7 @@ static int32_t pool_km_rx_rekey(POOL_KM_SESSION *sess, const uint8_t *p,
     sess->rekey_count++;
     sess->telemetry.rekey_count = sess->rekey_count;
     pool_km_mutex_unlock(&sess->crypto_lock);
+    done = 1;
 
 out:
     pool_km_mutex_unlock(&sess->send_lock);
@@ -1305,6 +2186,8 @@ out:
     RtlSecureZeroMemory(kalt, sizeof(*kalt));
     pool_km_free(kb);
     pool_km_free(kalt);
+    if (done)
+        pool_km_journal_add(POOL_JOURNAL_REKEY, "peer");
     return rc;
 }
 
@@ -1312,7 +2195,6 @@ out:
 
 static void pool_km_heartbeat_one(POOL_KM_SESSION *sess)
 {
-    struct pool_telemetry t;
     uint64_t now, last, due, pkts;
 
     if (InterlockedCompareExchange(&sess->active, 0, 0) == 0 ||
@@ -1333,14 +2215,21 @@ static void pool_km_heartbeat_one(POOL_KM_SESSION *sess)
         return;
     }
 
-    RtlZeroMemory(&t, sizeof(t));
-    t.rtt_ns = sess->telemetry.rtt_ns;
-    t.mtu_current = POOL_DEFAULT_MTU;
-    t.queue_depth = (uint16_t)sess->rx_queue_count;
-    t.uptime_ns = (now > sess->connect_time_ns) ? now - sess->connect_time_ns : 0;
-    t.rekey_count = sess->rekey_count;
-    (void)pool_km_send_packet(sess, POOL_PKT_HEARTBEAT, POOL_FLAG_TELEMETRY, 0,
-                              &t, sizeof(t));
+    /* spec 5.4: previous keys a peer never moved off are wiped anyway */
+    pool_km_mutex_lock(&sess->crypto_lock);
+    if ((sess->rk_old_valid || sess->rk_alt_valid || sess->rk_pending) &&
+        now > sess->rk_since_ns &&
+        now - sess->rk_since_ns > (uint64_t)POOL_KM_REKEY_OLD_SEC * POOL_KM_HS_NSEC) {
+        RtlSecureZeroMemory(&sess->rk_old, sizeof(sess->rk_old));
+        RtlSecureZeroMemory(&sess->rk_alt, sizeof(sess->rk_alt));
+        sess->rk_old_valid = 0;
+        sess->rk_alt_valid = 0;
+        sess->rk_pending = 0;
+    }
+    pool_km_mutex_unlock(&sess->crypto_lock);
+
+    pool_km_telemetry_update(sess, now);
+    pool_km_credit_heartbeat(sess);     /* telemetry and credit, spec 14.4 */
 
     due = sess->is_client ? g_pool.rekey_client_ns : g_pool.rekey_server_ns;
     pkts = sess->is_client ? POOL_KM_REKEY_CLIENT_PKTS : POOL_KM_REKEY_SERVER_PKTS;
@@ -1362,11 +2251,50 @@ static VOID pool_km_heartbeat_fn(PVOID ctx)
                                     FALSE, &to);
         if (InterlockedCompareExchange(&g_pool.hb_stop, 0, 0) != 0)
             break;
+        pool_km_integrity_tick();
         for (i = 0; i < POOL_MAX_SESSIONS; i++)
             pool_km_heartbeat_one(&g_pool.sessions[i]);
     }
 
     PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+/*
+ * DISCOVER from the peer (spec section 6, linux/pool_mtu.c). An MTU probe
+ * is echoed back with flags 0, which is how the prober knows the answer.
+ * Linux sends its probes without REQUIRE_ACK, so both forms are answered;
+ * this engine never probes, so no DISCOVER is an answer to it. A DISCOVER
+ * with TELEMETRY is the peer-list exchange, which this engine does not
+ * take part in. P05: answers per session are limited to a burst of
+ * POOL_KM_DISCOVER_BURST, then one a second.
+ */
+static void pool_km_rx_discover(POOL_KM_SESSION *sess, uint16_t flags,
+                                const uint8_t *payload, uint32_t plen)
+{
+    uint64_t now;
+
+    if (flags & POOL_FLAG_TELEMETRY)
+        return;
+    if (plen < sizeof(uint16_t)) {
+        pool_km_proto_error(sess, POOL_PKT_DISCOVER, "short DISCOVER");
+        return;
+    }
+    now = pool_km_mono_ns();
+    if (now > sess->disc_refill_ns) {
+        uint64_t add = (now - sess->disc_refill_ns) / POOL_KM_HS_NSEC;
+
+        if (add > 0) {
+            uint64_t t = (uint64_t)sess->disc_tokens + add;
+
+            sess->disc_tokens = (uint32_t)(t > POOL_KM_DISCOVER_BURST
+                                           ? POOL_KM_DISCOVER_BURST : t);
+            sess->disc_refill_ns += add * POOL_KM_HS_NSEC;
+        }
+    }
+    if (sess->disc_tokens == 0)
+        return;
+    sess->disc_tokens--;
+    (void)pool_km_send_packet(sess, POOL_PKT_DISCOVER, 0, 0, payload, plen);
 }
 
 static VOID pool_km_rx_thread_fn(PVOID ctx)
@@ -1377,6 +2305,7 @@ static VOID pool_km_rx_thread_fn(PVOID ctx)
     POOL_KM_SOCKET *sock = sess->sock;
     uint8_t *pkt_buf = (uint8_t *)pool_km_alloc(POOL_KM_PKT_BUF_SIZE);
     struct pool_header hdr;
+    int graceful = 0;
 
     if (!pkt_buf) {
         sess->state = POOL_STATE_CLOSING;
@@ -1401,41 +2330,51 @@ static VOID pool_km_rx_thread_fn(PVOID ctx)
         pkt_type = pool_pkt_type(&hdr);
 
         /* RT-S05: the state machine decides what a session processes */
-        if (!pool_state_valid_pkt(sess->state, pkt_type))
+        if (!pool_state_valid_pkt(sess->state, pkt_type)) {
+            pool_km_proto_error(sess, pkt_type, "type not valid in this state");
             continue;
+        }
 
         if (pkt_type == POOL_PKT_DATA) {
-            pool_km_rx_data(sess, &hdr, payload, plen);
-        } else if (pkt_type == POOL_PKT_HEARTBEAT) {
-            if (plen >= sizeof(struct pool_telemetry)) {
-                struct pool_telemetry t;
-                memcpy(&t, payload, sizeof(t));
-                sess->telemetry.rtt_ns = t.rtt_ns;
-                sess->telemetry.jitter_ns = t.jitter_ns;
-                sess->telemetry.loss_rate_ppm = t.loss_rate_ppm;
-                sess->telemetry.journal_head = t.journal_head;
+            if (pool_km_rx_data(sess, &hdr, payload, plen) < 0) {
+                uint8_t code = POOL_ERR_OVERLOAD;      /* spec 14.5 */
+                (void)pool_km_send_packet(sess, POOL_PKT_CLOSE, 0, 0, &code, 1);
+                graceful = 1;
+                break;
             }
-            (void)pool_km_send_packet(sess, POOL_PKT_ACK, 0, 0, NULL, 0);
+        } else if (pkt_type == POOL_PKT_HEARTBEAT) {
+            /* a malformed HEARTBEAT is ignored: no ACK */
+            if (pool_km_rx_heartbeat(sess, payload, plen) == 0)
+                (void)pool_km_send_packet(sess, POOL_PKT_ACK, 0, 0, NULL, 0);
         } else if (pkt_type == POOL_PKT_REKEY) {
             if (pool_km_rx_rekey(sess, payload, plen) < 0)
                 break;
+        } else if (pkt_type == POOL_PKT_DISCOVER) {
+            pool_km_rx_discover(sess, pool_km_be16(hdr.flags), payload, plen);
         } else if (pkt_type == POOL_PKT_CLOSE) {
             sess->state = pool_state_transition(sess->state, POOL_PKT_CLOSE);
+            pool_km_journal_add(POOL_JOURNAL_DISCONNECT, "peer-close");
+            graceful = 1;
             break;
         }
-        /* ACK: RTT was taken in recv_packet. CONFIG, ROLLBACK, DISCOVER,
-         * JOURNAL and INTEGRITY are not implemented here and are ignored:
-         * a peer's MTU probe times out and it keeps the default MTU, and
+        /* ACK: RTT was taken in recv_packet. CONFIG and ROLLBACK (this
+         * engine has no runtime configuration), JOURNAL, INTEGRITY and the
+         * DISCOVER peer exchange are not implemented here and are ignored;
          * an INTEGRITY challenge goes unanswered. */
     }
 
     sess->state = POOL_STATE_CLOSING;
-    /* Nothing more can be received: reset the connection so the peer
-     * learns at once rather than at its dead-peer timeout. (After
-     * pool_km_close_session's own abort this does nothing; the socket is
-     * freed only once this thread has ended.) */
-    pool_wsk_abort(sock);
+    /* Nothing more can be received: shut the connection down so the peer
+     * learns at once rather than at its dead-peer timeout. Graceful on CLOSE
+     * so the packet flushes; abortive otherwise. (After
+     * pool_km_close_session's own shutdown/abort this does nothing; the
+     * socket is freed only once this thread has ended.) */
+    if (graceful)
+        pool_wsk_shutdown(sock);
+    else
+        pool_wsk_abort(sock);
     KeSetEvent(&sess->rx_event, IO_NO_INCREMENT, FALSE);
+    pool_km_credit_end(sess);
     pool_km_free(pkt_buf);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -1473,6 +2412,13 @@ static int32_t pool_km_hs_on_init(POOL_KM_SOCKET *sock,
 
     if (plen <= POOL_HS2_CHAL_FIXED)
         return POOL_WIN_ERR_INVAL;
+
+    if (!pool_km_hs_take_token()) {
+        /* CHALLENGE rate limit (POOL_HS_CHAL_RATE) reached */
+        pool_km_hs_send_close(sock, POOL_ERR_OVERLOAD);
+        return POOL_WIN_ERR_GENERIC;
+    }
+
     cap = plen - POOL_HS2_CHAL_FIXED;
     if (cap > 0xFFFFu)
         cap = 0xFFFFu;
@@ -1484,7 +2430,7 @@ static int32_t pool_km_hs_on_init(POOL_KM_SOCKET *sock,
         return ret;
 
     memcpy(ch.s, g_pool.node_pubkey, 32);
-    ch.difficulty = POOL_HS2_DIFF_MIN;
+    ch.difficulty = pool_km_hs_difficulty();
     ch.epoch = pool_hs2_epoch_of(now_ns / POOL_KM_HS_NSEC);
     memcpy(ch.client_ip, ip, 16);
     ch.kel_total = kel_len;
@@ -1602,6 +2548,8 @@ static int32_t pool_km_hs_on_response(POOL_KM_SOCKET *sock,
 
     ret = pool_km_hs_replay(k->th1, now_sec,
                             r.ts / POOL_KM_HS_NSEC + POOL_HS_REPLAY_SEC + 1, 1);
+    if (ret == POOL_WIN_ERR_NOSPC)
+        pool_km_hs_send_close(sock, POOL_ERR_OVERLOAD);   /* replay cache full */
     if (ret != 0) {
         pool_km_free(cst);
         return ret;
@@ -1733,6 +2681,7 @@ static VOID pool_km_hs_worker_fn(PVOID ctx)
     if (g_pool.hs_socks[slot] == sock)
         g_pool.hs_socks[slot] = NULL;
     InterlockedExchange(&g_pool.hs_active[slot], 0);
+    InterlockedDecrement(&g_pool.hs_inflight);
     pool_km_mutex_unlock(&g_pool.hs_socks_lock);
 
     if (!owned)
@@ -1762,6 +2711,7 @@ static int32_t pool_km_accept_async(POOL_KM_SOCKET *csock)
             }
             slot = i;
             InterlockedExchange(&g_pool.hs_active[i], 1);
+            InterlockedIncrement(&g_pool.hs_inflight);
             g_pool.hs_socks[i] = csock;
             break;
         }
@@ -1780,6 +2730,7 @@ static int32_t pool_km_accept_async(POOL_KM_SOCKET *csock)
         pool_km_mutex_lock(&g_pool.hs_socks_lock);
         g_pool.hs_socks[slot] = NULL;
         InterlockedExchange(&g_pool.hs_active[slot], 0);
+        InterlockedDecrement(&g_pool.hs_inflight);
         pool_km_mutex_unlock(&g_pool.hs_socks_lock);
         pool_km_free(w);
         return POOL_WIN_ERR_GENERIC;
@@ -1841,6 +2792,7 @@ int32_t pool_km_listen(uint16_t port)
     }
     g_pool.listen_thread = lthr;
     pool_km_mutex_unlock(&g_pool.listen_lock);
+    pool_km_journal_add(POOL_JOURNAL_CONNECT, "listen");
     return 0;
 }
 
@@ -1901,6 +2853,10 @@ int32_t pool_km_connect(const struct pool_win_connect_req *req)
         return POOL_WIN_ERR_INVAL;
     if (req->pool_version != 0 && req->pool_version != POOL_VERSION)
         return POOL_WIN_ERR_INVAL;
+    if (!pool_km_integrity_ok())
+        return POOL_WIN_ERR_IO;         /* T8: no new sessions */
+    if (!pool_km_session_slot_free())
+        return POOL_WIN_ERR_NOSPC;      /* nothing to install it in */
 
     c = (struct pool_km_hs_client *)pool_km_zalloc(sizeof(*c));
     if (!c)
@@ -2093,7 +3049,8 @@ int32_t pool_km_connect(const struct pool_win_connect_req *req)
 
     sess = pool_km_session_alloc(&sess_idx);
     if (!sess) {
-        ret = POOL_WIN_ERR_GENERIC;
+        /* the table filled up during the handshake (or T8) */
+        ret = pool_km_integrity_ok() ? POOL_WIN_ERR_NOSPC : POOL_WIN_ERR_IO;
         goto out;
     }
 
@@ -2122,7 +3079,10 @@ out:
  * fragments of POOL_KM_FRAG_CHUNK bytes behind an 8-byte header
  * {be32 msg_id, be16 offset, be16 total}. A message is at most
  * POOL_MAX_PAYLOAD bytes (EMSGSIZE above that, never cut short). The
- * engine chooses the packet flags; the caller's flags are not used.
+ * engine chooses the packet flags. The message counts against the
+ * channel's credit in full before its first packet goes out (spec 14.1);
+ * without credit the call waits up to POOL_KM_CREDIT_WAIT_MS, or with
+ * POOL_WIN_SEND_NONBLOCK in flags fails with POOL_WIN_ERR_AGAIN.
  * Returns the number of bytes sent or a POOL_WIN_ERR_* code.
  */
 int32_t pool_km_send(uint32_t idx, uint8_t channel, uint8_t flags,
@@ -2130,10 +3090,10 @@ int32_t pool_km_send(uint32_t idx, uint8_t channel, uint8_t flags,
 {
     POOL_KM_SESSION *s;
     uint8_t *frag;
+    uint8_t sid[POOL_SESSION_ID_SIZE];
     uint32_t off = 0, msg_id;
     int32_t rc = 0;
 
-    UNREFERENCED_PARAMETER(flags);
     if (idx >= POOL_MAX_SESSIONS)
         return POOL_WIN_ERR_INVAL;
     if (len > POOL_MAX_PAYLOAD)
@@ -2144,6 +3104,11 @@ int32_t pool_km_send(uint32_t idx, uint8_t channel, uint8_t flags,
     if (InterlockedCompareExchange(&s->active, 0, 0) == 0 ||
         s->state != POOL_STATE_ESTABLISHED)
         return POOL_WIN_ERR_NOTCONN;
+    memcpy(sid, s->session_id, sizeof(sid));
+    rc = pool_km_credit_charge(s, sid, channel, len,
+                               (flags & POOL_WIN_SEND_NONBLOCK) != 0);
+    if (rc != 0)
+        return rc;
 
     if (len <= POOL_KM_DATA_MTU) {
         rc = pool_km_send_packet(s, POOL_PKT_DATA, POOL_FLAG_REQUIRE_ACK,
@@ -2154,6 +3119,7 @@ int32_t pool_km_send(uint32_t idx, uint8_t channel, uint8_t flags,
     frag = (uint8_t *)pool_km_alloc(POOL_KM_FRAG_HDR + POOL_KM_FRAG_CHUNK);
     if (!frag)
         return POOL_WIN_ERR_GENERIC;
+    pool_km_mutex_lock(&s->frag_send_lock);
     msg_id = (uint32_t)InterlockedIncrement(&s->next_msg_id);
     while (off < len) {
         uint32_t chunk = len - off;
@@ -2178,6 +3144,7 @@ int32_t pool_km_send(uint32_t idx, uint8_t channel, uint8_t flags,
             break;
         off += chunk;
     }
+    pool_km_mutex_unlock(&s->frag_send_lock);
     RtlSecureZeroMemory(frag, POOL_KM_FRAG_HDR + POOL_KM_FRAG_CHUNK);
     pool_km_free(frag);
     return (rc == 0) ? (int32_t)len : rc;
@@ -2197,15 +3164,17 @@ int32_t pool_km_recv(uint32_t idx, uint8_t channel, uint8_t *out,
     PLIST_ENTRY entry;
     KIRQL irql;
     LARGE_INTEGER timeout;
+    uint64_t deadline, now;
     uint32_t len;
-    int attempt;
+    uint8_t ch;
 
     *out_len = 0;
     if (idx >= POOL_MAX_SESSIONS)
         return POOL_WIN_ERR_INVAL;
     s = &g_pool.sessions[idx];
+    deadline = pool_km_mono_ns() + 500ULL * 1000000ULL;
 
-    for (attempt = 0; attempt < 2; attempt++) {
+    for (;;) {
         KeAcquireSpinLock(&s->rx_lock, &irql);
         for (entry = s->rx_queue.Flink; entry != &s->rx_queue; entry = entry->Flink) {
             POOL_KM_RX_ITEM *item = CONTAINING_RECORD(entry, POOL_KM_RX_ITEM, link);
@@ -2233,10 +3202,16 @@ int32_t pool_km_recv(uint32_t idx, uint8_t channel, uint8_t *out,
             s->state != POOL_STATE_ESTABLISHED)
             return POOL_WIN_ERR_NOTCONN;
 
-        if (attempt > 0)
+        now = pool_km_mono_ns();
+        if (now >= deadline)
             return POOL_WIN_ERR_TIMEDOUT;
 
-        timeout.QuadPart = -500LL * 10000LL; /* 500 ms */
+        {
+            uint64_t rem_100ns = (deadline - now + 99ULL) / 100ULL;
+            if (rem_100ns == 0)
+                rem_100ns = 1;
+            timeout.QuadPart = -(LONGLONG)rem_100ns;
+        }
         (void)KeWaitForSingleObject(&s->rx_event, Executive, KernelMode,
                                     FALSE, &timeout);
     }
@@ -2245,12 +3220,89 @@ int32_t pool_km_recv(uint32_t idx, uint8_t channel, uint8_t *out,
         return POOL_WIN_ERR_TIMEDOUT;
 
     len = found->len;
+    ch = found->channel;
     memcpy(out, found->data, len);
     *out_len = len;
     pool_km_free(found->data);
     pool_km_free(found);
     pool_km_rx_mem_uncharge(len);
+    pool_km_credit_used(s, ch, len);    /* spec 14.3: grant the room again */
     return (int32_t)len;
+}
+
+/*
+ * POOL_CMD_CHANNEL / IOCTL_POOL_CHANNEL. Only subscribed channels get
+ * credit (spec 14.3). Channel 0 is subscribed from the start and stays so:
+ * its floor is the part of the budget every session slot keeps. SUBSCRIBE
+ * sets aside one maximum message for the channel, or fails with
+ * POOL_WIN_ERR_NOSPC when the budget cannot; credit already granted stays
+ * usable after UNSUBSCRIBE. LIST fills subs (one bit per channel) and
+ * returns how many channels are subscribed.
+ */
+int32_t pool_km_channel(uint32_t idx, uint8_t channel, uint8_t op,
+                        uint8_t subs[32])
+{
+    POOL_KM_SESSION *s;
+    struct pool_km_credit *cr;
+    struct pool_credit_entry e;
+    int tell = 0;
+    int32_t rc = 0;
+    KIRQL irql;
+
+    if (idx >= POOL_MAX_SESSIONS)
+        return POOL_WIN_ERR_INVAL;
+    s = &g_pool.sessions[idx];
+    KeAcquireSpinLock(&g_pool.credit_lock, &irql);
+    cr = s->credit;
+    if (!cr || s->state != POOL_STATE_ESTABLISHED) {
+        rc = POOL_WIN_ERR_NOTCONN;
+    } else if (op == POOL_WIN_CHAN_SUBSCRIBE) {
+        struct pool_credit_rx *c = &cr->rx[channel];
+        if (!c->subscribed) {
+            uint64_t hm0 = pool_credit_rx_held_msgs(c);
+            uint64_t hb0 = pool_credit_rx_held_bytes(c);
+            uint64_t sm, sb;
+
+            pool_km_credit_spare(cr, &sm, &sb);
+            if ((hm0 < POOL_CREDIT_FLOOR_MSGS &&
+                 POOL_CREDIT_FLOOR_MSGS - hm0 > sm) ||
+                (hb0 < POOL_CREDIT_FLOOR_BYTES &&
+                 POOL_CREDIT_FLOOR_BYTES - hb0 > sb)) {
+                rc = POOL_WIN_ERR_NOSPC;
+            } else {
+                c->subscribed = 1;
+                cr->subscribed++;
+                pool_km_credit_reheld(cr, c, hm0, hb0);
+                tell = pool_km_credit_grant(cr, channel, 0, &e);
+            }
+        }
+    } else if (op == POOL_WIN_CHAN_UNSUBSCRIBE) {
+        struct pool_credit_rx *c = &cr->rx[channel];
+        if (channel == 0) {
+            rc = POOL_WIN_ERR_INVAL;
+        } else if (c->subscribed) {
+            uint64_t hm0 = pool_credit_rx_held_msgs(c);
+            uint64_t hb0 = pool_credit_rx_held_bytes(c);
+
+            c->subscribed = 0;
+            cr->subscribed--;
+            pool_km_credit_reheld(cr, c, hm0, hb0);
+        }
+    } else if (op == POOL_WIN_CHAN_LIST && subs) {
+        unsigned i;
+
+        RtlZeroMemory(subs, 32);
+        for (i = 0; i < POOL_CREDIT_CHANNELS; i++)
+            if (cr->rx[i].subscribed)
+                subs[i / 8] |= (uint8_t)(1u << (i % 8));
+        rc = (int32_t)cr->subscribed;
+    } else {
+        rc = POOL_WIN_ERR_INVAL;
+    }
+    KeReleaseSpinLock(&g_pool.credit_lock, irql);
+    if (tell)
+        (void)pool_km_send_heartbeat(s, &e, 1);
+    return rc;
 }
 
 uint32_t pool_km_list_sessions(struct pool_win_session_info *out,

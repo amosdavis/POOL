@@ -158,8 +158,18 @@ static void *bidir_thread(void *arg)
             sreq.channel = 0;
             sreq.len = (uint32_t)n;
             sreq.data_ptr = (uint64_t)(uintptr_t)tcp_buf;
-            if (pool_dev_ioctl(bc->pool_fd, POOL_IOC_SEND, &sreq) < 0)
-                break;
+            /* Spec 14.1: the send waits for the peer's credit. Running out
+             * of it means the POOL side is slow, not gone, so keep waiting
+             * while the connection lives, as a TCP send would. */
+            {
+                int sret;
+                do {
+                    sret = pool_dev_ioctl(bc->pool_fd, POOL_IOC_SEND, &sreq);
+                } while (sret < 0 && (errno == ETIMEDOUT || errno == EINTR) &&
+                         running && bc->active && !bc->closing);
+                if (sret < 0)
+                    break;
+            }
             bc->bytes_forwarded += (uint64_t)n;
         }
     }
@@ -484,13 +494,14 @@ static void usage(void)
         "  pool_bridge pool2tcp <pool_port> <tcp_dest> <tcp_port>\n"
         "    Accept POOL on <pool_port>, forward to TCP <tcp_dest>:<tcp_port>\n\n"
         "Options:\n"
-        "  --pool-version N   POOL protocol version for outbound connections (default: 2)\n"
-        "                     2 = v2 (X25519 + ChaCha20-Poly1305, Ed25519 node identity)\n"
+        "  --pool-version N   POOL protocol version for outbound connections (default: 4)\n"
+        "                     4 = v4 (X25519 + ChaCha20-Poly1305, Ed25519 node identity,\n"
+        "                         receive credit)\n"
         "                     3 = v3 (hybrid X25519 + ML-KEM-768, PQC; reserved, not built)\n\n"
         "Addresses can be IPv4 (10.4.4.101) or IPv6 (::1, [2001:db8::1])\n\n"
         "Examples:\n"
         "  pool_bridge tcp2pool 8080 10.4.4.101 9253\n"
-        "  pool_bridge tcp2pool 8080 ::1 9253 --pool-version 2\n"
+        "  pool_bridge tcp2pool 8080 ::1 9253 --pool-version 4\n"
         "Both modes need this node's identity loaded (poolctl identity load).\n"
         "  pool_bridge pool2tcp 9253 127.0.0.1 80\n");
 }
@@ -554,10 +565,12 @@ int main(int argc, char **argv)
         if (strcmp(argv[i], "--pool-version") == 0) {
             long v = atol(argv[i + 1]);
             /* One fixed suite per version; the bridge picks, the
-             * endpoints never negotiate. Version 1 is no longer spoken. */
-            if (v < POOL_VERSION || v > POOL_VERSION_PQC) {
+             * endpoints never negotiate. Versions 1 and 2 are no longer
+             * spoken. */
+            if (v != POOL_VERSION && v != POOL_VERSION_PQC) {
                 fprintf(stderr,
-                        "pool_bridge: --pool-version must be 2 or 3\n");
+                        "pool_bridge: --pool-version must be %d (%d, PQC, is reserved)\n",
+                        POOL_VERSION, POOL_VERSION_PQC);
                 return 1;
             }
             g_pool_version = (uint8_t)v;

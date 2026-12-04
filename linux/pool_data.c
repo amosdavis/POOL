@@ -5,12 +5,15 @@
  *   - Sending data on channels (with fragmentation if needed)
  *   - Receiving data from RX queue
  *   - Fragment reassembly
+ *   - Receive credit (flow control, spec 14)
  */
 
 #include <linux/slab.h>
+#include <linux/mm.h>
 #include <linux/sched.h>
 #include <linux/wait.h>
 #include <linux/jiffies.h>
+#include <linux/math64.h>
 
 #include "pool_internal.h"
 
@@ -26,18 +29,33 @@ static inline uint16_t pool_data_mtu(struct pool_session *sess)
     return mtu - POOL_HEADER_SIZE - POOL_TAG_SIZE;
 }
 
+static int pool_credit_charge(struct pool_session *sess, uint8_t ch,
+                              uint32_t len, int nonblock);
+
 /*
- * Send data, fragmenting if necessary.
+ * Send one message, fragmenting if necessary. It waits for the peer's
+ * credit on the channel first (spec 14.1), or with POOL_SEND_NONBLOCK in
+ * flags fails with -EAGAIN when there is none.
  */
 int pool_data_send(struct pool_session *sess, uint8_t channel,
-                   const void *data, uint32_t len)
+                   const void *data, uint32_t len, uint8_t flags)
 {
+    int ret;
+
     if (!sess->active || sess->state != POOL_STATE_ESTABLISHED)
         return -ENOTCONN;
+    if (len > 0xFFFF)
+        return -EMSGSIZE;
+
+    /* the whole message is counted before its first packet goes out */
+    ret = pool_credit_charge(sess, channel, len,
+                             (flags & POOL_SEND_NONBLOCK) != 0);
+    if (ret)
+        return ret;
 
     if (len <= pool_data_mtu(sess)) {
         /* Single packet */
-        int ret = pool_net_send_packet(sess, POOL_PKT_DATA,
+        ret = pool_net_send_packet(sess, POOL_PKT_DATA,
                                        POOL_FLAG_REQUIRE_ACK,
                                        channel, data, len);
         if (ret == 0)
@@ -56,11 +74,14 @@ int pool_data_send_fragmented(struct pool_session *sess, uint8_t channel,
                               const void *data, uint32_t len)
 {
     uint32_t offset = 0;
-    uint32_t msg_id = sess->next_msg_id++;
-    int ret;
+    uint32_t msg_id;
+    int ret = 0;
 
     if (len > 0xFFFF)
         return -EMSGSIZE;
+
+    mutex_lock(&sess->frag_send_lock);
+    msg_id = sess->next_msg_id++;
 
     while (offset < len) {
         uint32_t chunk = len - offset;
@@ -81,8 +102,10 @@ int pool_data_send_fragmented(struct pool_session *sess, uint8_t channel,
 
         pkt_len = sizeof(fhdr) + chunk;
         pkt_data = kmalloc(pkt_len, GFP_KERNEL);
-        if (!pkt_data)
-            return -ENOMEM;
+        if (!pkt_data) {
+            ret = -ENOMEM;
+            break;
+        }
 
         memcpy(pkt_data, &fhdr, sizeof(fhdr));
         memcpy(pkt_data + sizeof(fhdr), (const char *)data + offset, chunk);
@@ -91,13 +114,14 @@ int pool_data_send_fragmented(struct pool_session *sess, uint8_t channel,
                                    channel, pkt_data, pkt_len);
         kfree(pkt_data);
         if (ret)
-            return ret;
+            break;
 
         pool_telemetry_record_send(sess, chunk);
         offset += chunk;
     }
 
-    return 0;
+    mutex_unlock(&sess->frag_send_lock);
+    return ret;
 }
 
 /*
@@ -146,7 +170,8 @@ int pool_data_handle_fragment(struct pool_session *sess,
     if (!fb) {
         /* Allocate a new reassembly buffer */
         if (free_slot < 0) {
-            /* S04: LRU eviction — evict oldest incomplete fragment */
+            /* S04: LRU eviction — evict oldest incomplete fragment; its
+             * credit comes back as if delivered (spec 14.1) */
             unsigned long oldest_time = jiffies;
             int oldest_slot = -1;
             for (i = 0; i < ARRAY_SIZE(sess->frags); i++) {
@@ -157,11 +182,16 @@ int pool_data_handle_fragment(struct pool_session *sess,
                 }
             }
             if (oldest_slot >= 0) {
+                uint8_t ech = sess->frags[oldest_slot].channel;
+                uint32_t etot = sess->frags[oldest_slot].total_len;
+
                 pr_warn("POOL: evicting stale fragment msg_id=%u for new msg_id=%u\n",
                         sess->frags[oldest_slot].msg_id, msg_id);
                 kfree(sess->frags[oldest_slot].data);
                 memset(&sess->frags[oldest_slot], 0,
                        sizeof(sess->frags[oldest_slot]));
+                pool_journal_add(POOL_JOURNAL_ERROR, 0, 0, "frag-drop", 9);
+                pool_credit_used(sess, ech, etot);
                 free_slot = oldest_slot;
             } else {
                 pr_warn("POOL: no free fragment reassembly slot for msg_id=%u\n",
@@ -169,10 +199,17 @@ int pool_data_handle_fragment(struct pool_session *sess,
                 return -ENOSPC;
             }
         }
+        /* Spec 14.1: a new message counts in full at its first fragment;
+         * -EDQUOT when that is past the channel's credit (an overrun) */
+        if (pool_credit_take(sess, channel, total_len) != 0)
+            return -EDQUOT;
         fb = &sess->frags[free_slot];
         fb->data = kzalloc(total_len, GFP_KERNEL);
-        if (!fb->data)
+        if (!fb->data) {
+            pool_credit_used(sess, channel, total_len);
             return -ENOMEM;
+        }
+        fb->channel = channel;
         fb->msg_id = msg_id;
         fb->total_len = total_len;
         fb->received = 0;
@@ -180,7 +217,13 @@ int pool_data_handle_fragment(struct pool_session *sess,
         fb->start_jiffies = jiffies;
     }
 
-    /* Validate consistency: total_len must match across fragments */
+    /* Validate consistency: total_len and channel must match across
+     * fragments (the message was counted on its first fragment's) */
+    if (fb->channel != channel) {
+        pr_warn("POOL: fragment channel mismatch msg_id=%u (%u vs %u)\n",
+                msg_id, fb->channel, channel);
+        return -EINVAL;
+    }
     if (fb->total_len != total_len) {
         pr_warn("POOL: fragment total_len mismatch msg_id=%u (%u vs %u)\n",
                 msg_id, fb->total_len, total_len);
@@ -216,6 +259,22 @@ int pool_data_handle_fragment(struct pool_session *sess,
     return 0;
 }
 
+static int pool_rx_has_match(struct pool_session *sess, uint8_t channel)
+{
+    struct pool_rx_entry *e;
+    int match = 0;
+
+    spin_lock(&sess->rx_lock);
+    list_for_each_entry(e, &sess->rx_queue, list) {
+        if (channel == 0 || e->channel == channel) {
+            match = 1;
+            break;
+        }
+    }
+    spin_unlock(&sess->rx_lock);
+    return match;
+}
+
 /*
  * Receive data from session RX queue.
  * Blocks up to timeout_ms milliseconds.
@@ -224,64 +283,446 @@ int pool_data_recv(struct pool_session *sess, uint8_t channel,
                    void *buf, uint32_t *len, int timeout_ms)
 {
     struct pool_rx_entry *entry;
-    unsigned long timeout;
-    int ret;
+    unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
+    long ret;
 
     if (!sess->active)
         return -ENOTCONN;
 
-    timeout = msecs_to_jiffies(timeout_ms);
-
-    ret = wait_event_interruptible_timeout(
-        sess->rx_wait,
-        !list_empty(&sess->rx_queue) || !sess->active ||
-            sess->state == POOL_STATE_CLOSING,
-        timeout);
-
-    if (!sess->active || sess->state == POOL_STATE_CLOSING)
-        return -ECONNRESET;
-    if (ret == 0)
-        return -ETIMEDOUT;
-    if (ret < 0)
-        return ret;
-
-    spin_lock(&sess->rx_lock);
-    if (list_empty(&sess->rx_queue)) {
-        spin_unlock(&sess->rx_lock);
-        return -EAGAIN;
-    }
-
-    /* Find first entry matching channel (0 = any) */
-    entry = NULL;
-    {
-        struct pool_rx_entry *e;
-        list_for_each_entry(e, &sess->rx_queue, list) {
-            if (channel == 0 || e->channel == channel) {
-                entry = e;
-                break;
+    for (;;) {
+        /* Deliver already-queued messages on this channel even if the
+         * peer has already closed (CLOSING). */
+        spin_lock(&sess->rx_lock);
+        entry = NULL;
+        {
+            struct pool_rx_entry *e;
+            list_for_each_entry(e, &sess->rx_queue, list) {
+                if (channel == 0 || e->channel == channel) {
+                    entry = e;
+                    break;
+                }
             }
         }
-    }
-
-    if (!entry) {
+        if (entry) {
+            if (entry->len > *len) {
+                /* Buffer too small — report required size, leave entry in queue */
+                *len = entry->len;
+                spin_unlock(&sess->rx_lock);
+                return -EMSGSIZE;
+            }
+            list_del(&entry->list);
+            spin_unlock(&sess->rx_lock);
+            break;
+        }
         spin_unlock(&sess->rx_lock);
-        return -EAGAIN;
-    }
 
-    if (entry->len > *len) {
-        /* Buffer too small — report required size, leave entry in queue */
-        *len = entry->len;
-        spin_unlock(&sess->rx_lock);
-        return -EMSGSIZE;
-    }
+        if (!sess->active)
+            return -ENOTCONN;
+        if (sess->state == POOL_STATE_CLOSING)
+            return -ECONNRESET;
 
-    list_del(&entry->list);
-    spin_unlock(&sess->rx_lock);
+        {
+            long rem = (long)(deadline - jiffies);
+            if (rem <= 0)
+                return -ETIMEDOUT;
+            ret = wait_event_interruptible_timeout(
+                sess->rx_wait,
+                pool_rx_has_match(sess, channel) || !sess->active ||
+                    sess->state == POOL_STATE_CLOSING,
+                rem);
+        }
+        if (ret < 0)
+            return (int)ret;
+    }
 
     memcpy(buf, entry->data, entry->len);
     *len = entry->len;
+    /* spec 14.3: the application took it; grant its room again */
+    pool_credit_used(sess, entry->channel, entry->len);
 
     kfree(entry->data);
     kfree(entry);
     return 0;
+}
+
+/* ==================================================================
+ * Receive credit (spec 14)
+ *
+ * The rules are common/pool_credit.c's; this part keeps the budget. A
+ * session may grant at most POOL_RX_SESS_MAX_BYTES and POOL_RX_QUEUE_MAX
+ * messages beyond what its application has taken, and all sessions share
+ * POOL_RX_MEM_MAX_BYTES, of which every free session slot keeps channel
+ * 0's floor. Each subscribed channel's window starts at a quarter of its
+ * share of the session's budget and grows with what the application
+ * takes (pool_credit_rx_window). pool.credit_lock, a spin lock and the
+ * innermost lock, guards every session's credit; nothing is sent while
+ * it is held. The Windows engine (pool_km_session.c) keeps the same.
+ * ================================================================== */
+
+/* credit_lock held: channel c held hm0 messages and hb0 bytes before a
+ * change; keep the session's and the module's totals */
+static void pool_credit_reheld(struct pool_credit_state *cr,
+                               const struct pool_credit_rx *c,
+                               uint64_t hm0, uint64_t hb0)
+{
+    uint64_t hm1 = pool_credit_rx_held_msgs(c);
+    uint64_t hb1 = pool_credit_rx_held_bytes(c);
+
+    cr->held_msgs = cr->held_msgs - hm0 + hm1;
+    cr->held_bytes = cr->held_bytes - hb0 + hb1;
+    pool.credit_held_bytes = pool.credit_held_bytes - hb0 + hb1;
+}
+
+/* credit_lock held: how much more the session may hold */
+static void pool_credit_spare(const struct pool_credit_state *cr,
+                              uint64_t *spare_m, uint64_t *spare_b)
+{
+    uint64_t kept = pool.credit_held_bytes +
+                    (uint64_t)(POOL_MAX_SESSIONS - pool.credit_sessions) *
+                    POOL_CREDIT_FLOOR_BYTES;
+    uint64_t g = POOL_RX_MEM_MAX_BYTES > kept ? POOL_RX_MEM_MAX_BYTES - kept : 0;
+    uint64_t s = (uint64_t)POOL_RX_SESS_MAX_BYTES > cr->held_bytes
+                 ? (uint64_t)POOL_RX_SESS_MAX_BYTES - cr->held_bytes : 0;
+
+    *spare_m = (uint64_t)POOL_RX_QUEUE_MAX > cr->held_msgs
+               ? (uint64_t)POOL_RX_QUEUE_MAX - cr->held_msgs : 0;
+    *spare_b = s < g ? s : g;
+}
+
+/* credit_lock held: channel c's window. Sessions split the module's
+ * budget evenly (less the floors kept for free slots), up to
+ * POOL_RX_SESS_MAX_BYTES each. */
+static void pool_credit_window(const struct pool_credit_state *cr,
+                               const struct pool_credit_rx *c,
+                               uint64_t *win_m, uint64_t *win_b)
+{
+    uint64_t share = POOL_RX_SESS_MAX_BYTES;
+    uint64_t even = div64_u64(POOL_RX_MEM_MAX_BYTES -
+                              (uint64_t)POOL_MAX_SESSIONS * POOL_CREDIT_FLOOR_BYTES,
+                              pool.credit_sessions ? pool.credit_sessions : 1);
+    uint64_t parts = (uint64_t)cr->subscribed + 1;
+
+    if (even < share)
+        share = even;
+    pool_credit_rx_window(c, div64_u64(POOL_RX_QUEUE_MAX, parts),
+                          div64_u64(share, parts), win_m, win_b);
+}
+
+/* credit_lock held: grants channel ch what its window and the budget
+ * allow. Fills *e and returns 1 when the peer should hear the limits:
+ * with every set, always (spec 14.4 rule 1), else when rule 2 says so. */
+static int pool_credit_grant(struct pool_credit_state *cr, uint8_t ch,
+                             int every, struct pool_credit_entry *e)
+{
+    struct pool_credit_rx *c = &cr->rx[ch];
+    uint64_t wm, wb, sm, sb, hm0, hb0;
+
+    if (!c->subscribed)
+        return 0;
+    pool_credit_window(cr, c, &wm, &wb);
+    pool_credit_spare(cr, &sm, &sb);
+    hm0 = pool_credit_rx_held_msgs(c);
+    hb0 = pool_credit_rx_held_bytes(c);
+    pool_credit_rx_grant(c, wm, wb, sm, sb);
+    pool_credit_reheld(cr, c, hm0, hb0);
+    if (!every &&
+        !pool_credit_rx_should_tell(c, wm, wb, c->got_msgs == c->used_msgs))
+        return 0;
+    pool_credit_rx_tell(c, ch, e);
+    return 1;
+}
+
+/* A HEARTBEAT: our telemetry (spec 7), then a credit block (spec 14.4)
+ * of n entries, n <= POOL_CREDIT_MAX_ENTRIES */
+static int pool_credit_send_heartbeat(struct pool_session *sess,
+                                      const struct pool_credit_entry *e,
+                                      unsigned int n)
+{
+    const size_t tl = sizeof(struct pool_telemetry);
+    uint8_t *buf = kmalloc(tl + POOL_CREDIT_BLOCK_MAX, GFP_KERNEL);
+    size_t blen;
+    int ret = -EINVAL;
+
+    if (!buf)
+        return -ENOMEM;
+    pool_telemetry_encode(buf, &sess->telemetry);
+    blen = pool_credit_encode(buf + tl, POOL_CREDIT_BLOCK_MAX, e, n);
+    if (blen)
+        ret = pool_net_send_packet(sess, POOL_PKT_HEARTBEAT,
+                                   POOL_FLAG_TELEMETRY, 0, buf, tl + blen);
+    kfree(buf);
+    return ret;
+}
+
+/* Spec 14.4 rule 1 (and 14.2 when the session is established): grants
+ * and tells every subscribed channel, 64 to a HEARTBEAT. Always sends at
+ * least one HEARTBEAT. */
+void pool_credit_heartbeat(struct pool_session *sess)
+{
+    struct pool_credit_entry *e;
+    unsigned int ch = 0;
+
+    e = kmalloc_array(POOL_CREDIT_MAX_ENTRIES, sizeof(*e), GFP_KERNEL);
+    if (!e) {
+        /* telemetry and an empty block; the next beat tells the limits */
+        (void)pool_credit_send_heartbeat(sess, NULL, 0);
+        return;
+    }
+    do {
+        unsigned int n = 0;
+
+        spin_lock(&pool.credit_lock);
+        if (!sess->credit)
+            ch = POOL_CREDIT_CHANNELS;
+        for (; ch < POOL_CREDIT_CHANNELS && n < POOL_CREDIT_MAX_ENTRIES; ch++)
+            n += pool_credit_grant(sess->credit, (uint8_t)ch, 1, &e[n]);
+        spin_unlock(&pool.credit_lock);
+        if (pool_credit_send_heartbeat(sess, e, n) != 0)
+            break;
+    } while (ch < POOL_CREDIT_CHANNELS);
+    kfree(e);
+}
+
+/* Spec 14.2: the starting credit, before the session is established */
+int pool_credit_open(struct pool_session *sess)
+{
+    struct pool_credit_state *cr = kvzalloc(sizeof(*cr), GFP_KERNEL);
+
+    if (!cr)
+        return -ENOMEM;
+    pool_credit_tx_init(cr->tx);
+    pool_credit_rx_init(cr->rx);
+    cr->held_msgs = pool_credit_rx_held_msgs(&cr->rx[0]);
+    cr->held_bytes = pool_credit_rx_held_bytes(&cr->rx[0]);
+    cr->subscribed = 1;
+    spin_lock(&pool.credit_lock);
+    /* channel 0's floor moves from the free slots' reserve to the session */
+    sess->credit = cr;
+    pool.credit_sessions++;
+    pool.credit_held_bytes += cr->held_bytes;
+    spin_unlock(&pool.credit_lock);
+    return 0;
+}
+
+void pool_credit_close(struct pool_session *sess)
+{
+    struct pool_credit_state *cr;
+
+    spin_lock(&pool.credit_lock);
+    cr = sess->credit;
+    sess->credit = NULL;
+    if (cr) {
+        pool.credit_sessions--;
+        pool.credit_held_bytes -= cr->held_bytes;
+    }
+    spin_unlock(&pool.credit_lock);
+    wake_up_all(&sess->credit_wait);
+    kvfree(cr);
+}
+
+/* Senders waiting for credit look again: the session is ending */
+void pool_credit_wake(struct pool_session *sess)
+{
+    wake_up_all(&sess->credit_wait);
+}
+
+/* Spec 14.5: counts a message of len bytes on channel ch against what
+ * this end granted. -1: past it (an overrun; nothing is counted). */
+int pool_credit_take(struct pool_session *sess, uint8_t ch, uint32_t len)
+{
+    int rc = -1;
+
+    spin_lock(&pool.credit_lock);
+    if (sess->credit)
+        rc = pool_credit_rx_take(&sess->credit->rx[ch], len);
+    spin_unlock(&pool.credit_lock);
+    return rc;
+}
+
+/* A message counted on channel ch was delivered to the application or
+ * discarded: grant its room again, and tell the peer at once when spec
+ * 14.4 rule 2 says so. */
+void pool_credit_used(struct pool_session *sess, uint8_t ch, uint32_t len)
+{
+    struct pool_credit_entry e;
+    int tell = 0;
+
+    spin_lock(&pool.credit_lock);
+    if (sess->credit) {
+        struct pool_credit_state *cr = sess->credit;
+        struct pool_credit_rx *c = &cr->rx[ch];
+        uint64_t hm0 = pool_credit_rx_held_msgs(c);
+        uint64_t hb0 = pool_credit_rx_held_bytes(c);
+
+        pool_credit_rx_used(c, len);
+        pool_credit_reheld(cr, c, hm0, hb0);
+        tell = pool_credit_grant(cr, ch, 0, &e);
+    }
+    spin_unlock(&pool.credit_lock);
+    if (tell)
+        (void)pool_credit_send_heartbeat(sess, &e, 1);
+}
+
+/* 0 when channel ch had room for one more message of len bytes (now
+ * counted), 1 when it has not, -ENOTCONN once the session with this id
+ * has ended */
+static int pool_credit_try(struct pool_session *sess,
+                           const uint8_t sid[POOL_SESSION_ID_SIZE],
+                           uint8_t ch, uint32_t len)
+{
+    int rc = 1;
+
+    spin_lock(&pool.credit_lock);
+    if (!sess->credit || !sess->active ||
+        sess->state != POOL_STATE_ESTABLISHED ||
+        memcmp(sess->session_id, sid, POOL_SESSION_ID_SIZE) != 0) {
+        rc = -ENOTCONN;
+    } else if (pool_credit_tx_fits(&sess->credit->tx[ch], len)) {
+        pool_credit_tx_charge(&sess->credit->tx[ch], len);
+        rc = 0;
+    }
+    spin_unlock(&pool.credit_lock);
+    return rc;
+}
+
+/*
+ * Spec 14.1: waits until channel ch has credit for one more message of
+ * len bytes, and counts the message. Returns 0, -EAGAIN for a
+ * non-blocking caller, -ETIMEDOUT after POOL_CREDIT_WAIT_MS, -ERESTARTSYS
+ * on a signal, or -ENOTCONN once the session ends. The message is never
+ * dropped: the caller is told.
+ */
+static int pool_credit_charge(struct pool_session *sess, uint8_t ch,
+                              uint32_t len, int nonblock)
+{
+    uint8_t sid[POOL_SESSION_ID_SIZE];
+    long left;
+    int rc;
+
+    memcpy(sid, sess->session_id, sizeof(sid));
+    rc = pool_credit_try(sess, sid, ch, len);
+    if (rc != 1)
+        return rc;
+    if (nonblock)
+        return -EAGAIN;
+    left = wait_event_interruptible_timeout(sess->credit_wait,
+               (rc = pool_credit_try(sess, sid, ch, len)) != 1,
+               msecs_to_jiffies(POOL_CREDIT_WAIT_MS));
+    if (left < 0)
+        return (int)left;
+    return rc == 1 ? -ETIMEDOUT : rc;
+}
+
+/*
+ * HEARTBEAT from the peer: its credit block (spec 14.4) after the
+ * telemetry. Returns -EPROTO when the payload is not exactly 56 + 2 + 17
+ * x count bytes (a protocol error; the HEARTBEAT is otherwise ignored),
+ * -ENOMEM when its limits could not be read this time (the next periodic
+ * HEARTBEAT repeats them), else 0.
+ */
+int pool_credit_rx_heartbeat(struct pool_session *sess,
+                             const uint8_t *payload, uint32_t plen)
+{
+    const size_t tl = sizeof(struct pool_telemetry);
+    struct pool_credit_entry *e = NULL;
+    unsigned int n;
+    int i, got, raised = 0;
+
+    if (plen < tl + 2)
+        return -EPROTO;
+    n = ((unsigned int)payload[tl] << 8) | payload[tl + 1];
+    if (n > POOL_CREDIT_MAX_ENTRIES ||
+        plen != tl + 2 + (size_t)n * POOL_CREDIT_ENTRY_LEN)
+        return -EPROTO;
+    if (n) {
+        e = kmalloc_array(n, sizeof(*e), GFP_KERNEL);
+        if (!e)
+            return -ENOMEM;
+    }
+    got = pool_credit_decode(payload + tl, plen - tl, e, n);
+    if (got < 0) {
+        kfree(e);
+        return -EPROTO;
+    }
+    spin_lock(&pool.credit_lock);
+    if (sess->credit) {
+        for (i = 0; i < got; i++)
+            raised |= pool_credit_tx_raise(&sess->credit->tx[e[i].channel],
+                                           e[i].max_msgs, e[i].max_bytes);
+    }
+    spin_unlock(&pool.credit_lock);
+    kfree(e);
+    if (raised)
+        wake_up_all(&sess->credit_wait);
+    return 0;
+}
+
+/*
+ * POOL_IOC_CHANNEL. Only subscribed channels get credit (spec 14.3).
+ * Channel 0 is subscribed from the start and stays so: its floor is the
+ * part of the budget every session slot keeps. SUBSCRIBE sets aside one
+ * maximum message for the channel, or fails with -ENOSPC when the budget
+ * cannot; credit already granted stays usable after UNSUBSCRIBE. LIST
+ * fills subs (one bit per channel) and returns how many are subscribed.
+ */
+int pool_credit_channel(struct pool_session *sess, uint8_t ch, uint8_t op,
+                        uint8_t subs[32])
+{
+    struct pool_credit_state *cr;
+    struct pool_credit_entry e;
+    int tell = 0, rc = 0;
+
+    spin_lock(&pool.credit_lock);
+    cr = sess->credit;
+    if (!cr || sess->state != POOL_STATE_ESTABLISHED) {
+        rc = -ENOTCONN;
+    } else if (op == POOL_CHAN_SUBSCRIBE) {
+        struct pool_credit_rx *c = &cr->rx[ch];
+
+        if (!c->subscribed) {
+            uint64_t hm0 = pool_credit_rx_held_msgs(c);
+            uint64_t hb0 = pool_credit_rx_held_bytes(c);
+            uint64_t sm, sb;
+
+            pool_credit_spare(cr, &sm, &sb);
+            if ((hm0 < POOL_CREDIT_FLOOR_MSGS &&
+                 POOL_CREDIT_FLOOR_MSGS - hm0 > sm) ||
+                (hb0 < POOL_CREDIT_FLOOR_BYTES &&
+                 POOL_CREDIT_FLOOR_BYTES - hb0 > sb)) {
+                rc = -ENOSPC;
+            } else {
+                c->subscribed = 1;
+                cr->subscribed++;
+                pool_credit_reheld(cr, c, hm0, hb0);
+                tell = pool_credit_grant(cr, ch, 0, &e);
+            }
+        }
+    } else if (op == POOL_CHAN_UNSUBSCRIBE) {
+        struct pool_credit_rx *c = &cr->rx[ch];
+
+        if (ch == 0) {
+            rc = -EINVAL;
+        } else if (c->subscribed) {
+            uint64_t hm0 = pool_credit_rx_held_msgs(c);
+            uint64_t hb0 = pool_credit_rx_held_bytes(c);
+
+            c->subscribed = 0;
+            cr->subscribed--;
+            pool_credit_reheld(cr, c, hm0, hb0);
+        }
+    } else if (op == POOL_CHAN_LIST && subs) {
+        unsigned int i;
+
+        memset(subs, 0, 32);
+        for (i = 0; i < POOL_CREDIT_CHANNELS; i++)
+            if (cr->rx[i].subscribed)
+                subs[i / 8] |= (uint8_t)(1u << (i % 8));
+        rc = (int)cr->subscribed;
+    } else {
+        rc = -EINVAL;
+    }
+    spin_unlock(&pool.credit_lock);
+    if (tell)
+        (void)pool_credit_send_heartbeat(sess, &e, 1);
+    return rc;
 }
