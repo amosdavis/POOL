@@ -8,8 +8,20 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 }
 
 $ServiceName = 'POOLProtocol'
+$BridgeServiceName = 'POOLBridge'
 $InstallDir = Join-Path $env:ProgramFiles 'POOL'
 $TargetExe = Join-Path $InstallDir 'pool_service.exe'
+
+$existingBridgeSvc = Get-Service -Name $BridgeServiceName -ErrorAction SilentlyContinue
+if ($existingBridgeSvc) {
+    if ($existingBridgeSvc.Status -ne 'Stopped') {
+        Write-Host "Stopping $BridgeServiceName service..."
+        Stop-Service -Name $BridgeServiceName -Force -ErrorAction SilentlyContinue
+        $existingBridgeSvc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(20))
+    }
+    & sc.exe delete $BridgeServiceName | Out-Null
+    Start-Sleep -Seconds 1
+}
 
 $existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
 if ($existing) {
@@ -37,4 +49,4 @@ if (Test-Path $InstallDir) {
     }
 }
 
-Write-Host 'POOL Windows service uninstalled.'
+Write-Host 'POOL Windows services uninstalled.'

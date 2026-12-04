@@ -1,75 +1,253 @@
 <?xml version="1.0" encoding="utf-8"?>
-<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
-  <Product Id="*"
-           Name="POOL Protected Overlay Transport"
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="POOL Protected Overlay Transport"
            Language="1033"
            Version="$(var.Version)"
            Manufacturer="POOL Protocol Maintainers"
-           UpgradeCode="E4C9E4F2-7A8D-4C2B-9E12-4F5A8D1C2001">
+           UpgradeCode="E4C9E4F2-7A8D-4C2B-9E12-4F5A8D1C2001"
+           Scope="perMachine"
+           InstallerVersion="500"
+           Compressed="yes">
 
-    <Package InstallerVersion="200"
-             Compressed="yes"
-             InstallScope="perMachine"
-             Description="POOL Protected Orchestrated Overlay Link Windows Service"
-             Comments="POOL Windows Service v$(var.Version)" />
+    <SummaryInformation Description="POOL Protected Orchestrated Overlay Link Windows Service"
+                        Comments="POOL Windows Service and Native Bridge v$(var.Version)" />
 
-    <Media Id="1" Cabinet="pool.cab" EmbedCab="yes" />
+    <MediaTemplate EmbedCab="yes" />
     <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
 
-    <Directory Id="TARGETDIR" Name="SourceDir">
-      <Directory Id="ProgramFiles64Folder">
-        <Directory Id="INSTALLFOLDER" Name="POOL">
-          <Component Id="PoolServiceComponent" Guid="E4C9E4F2-7A8D-4C2B-9E12-4F5A8D1C2002" Win64="yes">
-            <File Id="PoolServiceExe"
-                  Name="pool_service.exe"
-                  DiskId="1"
-                  Source="windows/pool_service.exe"
+    <Property Id="BRIDGE_LISTEN_HOST" Value="127.0.0.1" Secure="yes" />
+    <Property Id="BRIDGE_LOCAL_PORT" Value="8787" Secure="yes" />
+    <Property Id="BRIDGE_POOL_HOST" Value="pool.twilightparadox.com" Secure="yes" />
+    <Property Id="BRIDGE_POOL_PORT" Value="9253" Secure="yes" />
+    <Property Id="INSTALL_BRIDGE_SERVICE" Secure="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="POOL">
+        <Component Id="PoolServiceComponent" Guid="E4C9E4F2-7A8D-4C2B-9E12-4F5A8D1C2002">
+          <File Id="PoolServiceExe"
+                Name="pool_service.exe"
+                Source="windows/pool_service.exe"
+                KeyPath="yes" />
+          <ServiceInstall Id="PoolServiceInstall"
+                          Name="POOLProtocol"
+                          DisplayName="POOL Protected Overlay Transport"
+                          Description="Protected Orchestrated Overlay Link (POOL) Windows userspace service."
+                          Type="ownProcess"
+                          Start="auto"
+                          ErrorControl="normal"
+                          Account="LocalSystem"
+                          Vital="yes" />
+          <ServiceControl Id="PoolServiceControl"
+                          Name="POOLProtocol"
+                          Start="install"
+                          Stop="both"
+                          Remove="uninstall"
+                          Wait="yes" />
+          <Environment Id="PoolPathEnv"
+                       Name="PATH"
+                       Value="[INSTALLFOLDER]"
+                       Permanent="no"
+                       Part="last"
+                       Action="set"
+                       System="yes" />
+        </Component>
+
+        <Component Id="PoolBridgeComponent" Guid="E4C9E4F2-7A8D-4C2B-9E12-4F5A8D1C2006">
+          <File Id="PoolBridgeExe"
+                Name="pool_bridge.exe"
+                Source="windows/pool_bridge.exe"
+                KeyPath="yes" />
+        </Component>
+
+        <Component Id="PoolInstallPs1" Guid="E4C9E4F2-7A8D-4C2B-9E12-4F5A8D1C2003">
+          <File Id="InstallPs1File" Name="install.ps1" Source="windows/install.ps1" KeyPath="yes" />
+        </Component>
+
+        <Component Id="PoolUninstallPs1" Guid="E4C9E4F2-7A8D-4C2B-9E12-4F5A8D1C2004">
+          <File Id="UninstallPs1File" Name="uninstall.ps1" Source="windows/uninstall.ps1" KeyPath="yes" />
+        </Component>
+
+        <Component Id="PoolReadme" Guid="E4C9E4F2-7A8D-4C2B-9E12-4F5A8D1C2005">
+          <File Id="ReadmeFile" Name="README.md" Source="windows/README.md" KeyPath="yes" />
+        </Component>
+
+        <Directory Id="BRIDGE_SERVICE_DIR" Name="service">
+          <Component Id="PoolBridgeServiceComponent" Guid="E4C9E4F2-7A8D-4C2B-9E12-4F5A8D1C2007">
+            <File Id="PoolBridgeServiceExe"
+                  Name="pool_bridge.exe"
+                  Source="windows/pool_bridge.exe"
                   KeyPath="yes" />
-            <ServiceInstall Id="PoolServiceInstall"
-                            Name="POOLProtocol"
-                            DisplayName="POOL Protected Overlay Transport"
-                            Description="Protected Orchestrated Overlay Link (POOL) Windows userspace service."
+            <ServiceInstall Id="PoolBridgeServiceInstall"
+                            Name="POOLBridge"
+                            DisplayName="POOL Native TCP-to-POOL Bridge"
+                            Description="Local TCP-to-POOL v2 tunnel (http://[BRIDGE_LISTEN_HOST]:[BRIDGE_LOCAL_PORT] -&gt; [BRIDGE_POOL_HOST]:[BRIDGE_POOL_PORT])."
                             Type="ownProcess"
                             Start="auto"
                             ErrorControl="normal"
                             Account="LocalSystem"
+                            Arguments="--service --no-probe --listen [BRIDGE_LISTEN_HOST] --tcp-listen [BRIDGE_LOCAL_PORT] --pool-dest [BRIDGE_POOL_HOST] --pool-port [BRIDGE_POOL_PORT] --pins &quot;[CommonAppDataFolder]POOL\pins.json&quot;"
                             Vital="yes" />
-            <ServiceControl Id="PoolServiceControl"
-                            Name="POOLProtocol"
+            <ServiceControl Id="PoolBridgeServiceControl"
+                            Name="POOLBridge"
                             Start="install"
                             Stop="both"
                             Remove="uninstall"
                             Wait="yes" />
-            <Environment Id="PoolPathEnv"
-                         Name="PATH"
-                         Value="[INSTALLFOLDER]"
-                         Permanent="no"
-                         Part="last"
-                         Action="set"
-                         System="yes" />
-          </Component>
-          <Component Id="PoolBridgeComponent" Guid="E4C9E4F2-7A8D-4C2B-9E12-4F5A8D1C2006" Win64="yes">
-            <File Id="PoolBridgeExe" Name="pool_bridge.exe" DiskId="1" Source="windows/pool_bridge.exe" KeyPath="yes" />
-          </Component>
-          <Component Id="PoolInstallPs1" Guid="E4C9E4F2-7A8D-4C2B-9E12-4F5A8D1C2003" Win64="yes">
-            <File Id="InstallPs1File" Name="install.ps1" DiskId="1" Source="windows/install.ps1" KeyPath="yes" />
-          </Component>
-          <Component Id="PoolUninstallPs1" Guid="E4C9E4F2-7A8D-4C2B-9E12-4F5A8D1C2004" Win64="yes">
-            <File Id="UninstallPs1File" Name="uninstall.ps1" DiskId="1" Source="windows/uninstall.ps1" KeyPath="yes" />
-          </Component>
-          <Component Id="PoolReadme" Guid="E4C9E4F2-7A8D-4C2B-9E12-4F5A8D1C2005" Win64="yes">
-            <File Id="ReadmeFile" Name="README.md" DiskId="1" Source="windows/README.md" KeyPath="yes" />
           </Component>
         </Directory>
       </Directory>
-    </Directory>
+    </StandardDirectory>
 
-    <Feature Id="ProductFeature" Title="POOL Windows Service" Level="1">
+    <Feature Id="PoolServiceFeature"
+             Title="POOL Windows Service"
+             Description="Installs the POOLProtocol Windows service and core scripts."
+             Level="1"
+             AllowAbsent="no"
+             AllowAdvertise="no"
+             ConfigurableDirectory="INSTALLFOLDER">
       <ComponentRef Id="PoolServiceComponent" />
-      <ComponentRef Id="PoolBridgeComponent" />
       <ComponentRef Id="PoolInstallPs1" />
       <ComponentRef Id="PoolUninstallPs1" />
       <ComponentRef Id="PoolReadme" />
+
+      <Feature Id="PoolBridgeFeature"
+               Title="POOL Native Bridge (pool_bridge.exe)"
+               Description="Installs the native POOL v2 TCP-to-POOL bridge for browserless access without an extension."
+               Level="1"
+               AllowAdvertise="no">
+        <ComponentRef Id="PoolBridgeComponent" />
+
+        <Feature Id="PoolBridgeServiceFeature"
+                 Title="POOL Bridge Background Service"
+                 Description="Registers and starts the auto-starting POOLBridge Windows service."
+                 Level="1000"
+                 AllowAdvertise="no">
+          <Level Value="1" Condition="INSTALL_BRIDGE_SERVICE = &quot;1&quot;" />
+          <ComponentRef Id="PoolBridgeServiceComponent" />
+        </Feature>
+      </Feature>
     </Feature>
-  </Product>
+
+    <UI Id="PoolWixUI">
+      <UIRef Id="WixUI_Common" />
+      <UIRef Id="WixUI_ErrorProgressText" />
+
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Tahoma" Size="9" Bold="yes" />
+
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+      <Property Id="WixUI_Mode" Value="FeatureTree" />
+
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+
+      <Dialog Id="PoolBridgeConfigDlg" Width="370" Height="270" Title="!(loc.CustomizeDlg_Title)">
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="yes" Text="WixUI_Bmp_Banner" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="280" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}POOL Native Bridge Service" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="320" Height="15" Transparent="yes" NoPrefix="yes" Text="Optionally run POOL Bridge automatically on startup without an extension." />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+
+        <Control Id="BridgeServiceCheckBox"
+                 Type="CheckBox"
+                 X="25"
+                 Y="58"
+                 Width="320"
+                 Height="17"
+                 Property="INSTALL_BRIDGE_SERVICE"
+                 CheckBoxValue="1"
+                 Text="Configure and start POOL Bridge as an auto-starting Windows service (POOLBridge)" />
+
+        <Control Id="LocalPortLabel" Type="Text" X="25" Y="84" Width="150" Height="12" Text="Local HTTP listen port (127.0.0.1):" />
+        <Control Id="LocalPortEdit"
+                 Type="Edit"
+                 X="25"
+                 Y="98"
+                 Width="90"
+                 Height="18"
+                 Property="BRIDGE_LOCAL_PORT"
+                 Integer="yes"
+                 EnableCondition="INSTALL_BRIDGE_SERVICE = &quot;1&quot;"
+                 DisableCondition="NOT INSTALL_BRIDGE_SERVICE" />
+
+        <Control Id="PoolHostLabel" Type="Text" X="25" Y="126" Width="220" Height="12" Text="Target POOL server hostname:" />
+        <Control Id="PoolHostEdit"
+                 Type="Edit"
+                 X="25"
+                 Y="140"
+                 Width="220"
+                 Height="18"
+                 Property="BRIDGE_POOL_HOST"
+                 EnableCondition="INSTALL_BRIDGE_SERVICE = &quot;1&quot;"
+                 DisableCondition="NOT INSTALL_BRIDGE_SERVICE" />
+
+        <Control Id="PoolPortLabel" Type="Text" X="260" Y="126" Width="85" Height="12" Text="Target POOL port:" />
+        <Control Id="PoolPortEdit"
+                 Type="Edit"
+                 X="260"
+                 Y="140"
+                 Width="85"
+                 Height="18"
+                 Property="BRIDGE_POOL_PORT"
+                 Integer="yes"
+                 EnableCondition="INSTALL_BRIDGE_SERVICE = &quot;1&quot;"
+                 DisableCondition="NOT INSTALL_BRIDGE_SERVICE" />
+
+        <Control Id="ServiceHint" Type="Text" X="25" Y="172" Width="320" Height="40" Transparent="yes" Text="When enabled, open http://[BRIDGE_LISTEN_HOST]:[BRIDGE_LOCAL_PORT] in any browser to access the POOL server over POOL v2. Leave unchecked to run pool_bridge.exe manually from the command line." />
+
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Back" Type="PushButton" X="192" Y="243" Width="56" Height="17" Text="!(loc.WixUIBack)" />
+        <Control Id="Next"
+                 Type="PushButton"
+                 X="248"
+                 Y="243"
+                 Width="56"
+                 Height="17"
+                 Default="yes"
+                 Text="!(loc.WixUINext)"
+                 DisableCondition="INSTALL_BRIDGE_SERVICE = &quot;1&quot; AND (BRIDGE_LOCAL_PORT = &quot;&quot; OR BRIDGE_POOL_HOST = &quot;&quot; OR BRIDGE_POOL_PORT = &quot;&quot;)"
+                 EnableCondition="NOT (INSTALL_BRIDGE_SERVICE = &quot;1&quot; AND (BRIDGE_LOCAL_PORT = &quot;&quot; OR BRIDGE_POOL_HOST = &quot;&quot; OR BRIDGE_POOL_PORT = &quot;&quot;))" />
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="!(loc.WixUICancel)">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="CustomizeDlg" Condition="NOT Installed" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Condition="Installed AND PATCH" />
+
+      <Publish Dialog="CustomizeDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Condition="Installed" Order="1" />
+      <Publish Dialog="CustomizeDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Condition="NOT Installed" Order="2" />
+
+      <Publish Dialog="CustomizeDlg" Control="Next" Property="INSTALL_BRIDGE_SERVICE" Value="1" Condition="&amp;PoolBridgeServiceFeature = 3" Order="1" />
+      <Publish Dialog="CustomizeDlg" Control="Next" Property="INSTALL_BRIDGE_SERVICE" Value="{}" Condition="&amp;PoolBridgeFeature = 2" Order="1" />
+      <Publish Dialog="CustomizeDlg" Control="Next" Event="Remove" Value="PoolBridgeServiceFeature" Condition="&amp;PoolBridgeFeature = 2" Order="1" />
+      <Publish Dialog="CustomizeDlg" Control="Next" Event="NewDialog" Value="PoolBridgeConfigDlg" Condition="(&amp;PoolBridgeFeature = 3) OR (!PoolBridgeFeature = 3 AND NOT (&amp;PoolBridgeFeature = 2))" Order="2" />
+      <Publish Dialog="CustomizeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Condition="NOT ((&amp;PoolBridgeFeature = 3) OR (!PoolBridgeFeature = 3 AND NOT (&amp;PoolBridgeFeature = 2)))" Order="3" />
+
+      <Publish Dialog="PoolBridgeConfigDlg" Control="Back" Event="NewDialog" Value="CustomizeDlg" />
+      <Publish Dialog="PoolBridgeConfigDlg" Control="Next" Event="AddLocal" Value="PoolBridgeServiceFeature" Condition="INSTALL_BRIDGE_SERVICE = &quot;1&quot;" Order="1" />
+      <Publish Dialog="PoolBridgeConfigDlg" Control="Next" Event="Remove" Value="PoolBridgeServiceFeature" Condition="NOT INSTALL_BRIDGE_SERVICE" Order="2" />
+      <Publish Dialog="PoolBridgeConfigDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Order="3" />
+
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="PoolBridgeConfigDlg" Condition="(NOT Installed OR WixUI_InstallMode = &quot;Change&quot;) AND ((&amp;PoolBridgeFeature = 3) OR (!PoolBridgeFeature = 3 AND NOT (&amp;PoolBridgeFeature = 2)))" Order="1" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="CustomizeDlg" Condition="NOT Installed OR WixUI_InstallMode = &quot;Change&quot;" Order="2" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Condition="Installed AND NOT PATCH" Order="3" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Condition="Installed AND PATCH" Order="4" />
+
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="ChangeButton" Event="NewDialog" Value="CustomizeDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
+
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
+    </UI>
+  </Package>
 </Wix>

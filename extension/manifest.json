@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "POOL — Protected Orchestrated Overlay Link",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "Routes HTTP traffic over POOL (X25519, ChaCha20-Poly1305, HMAC-SHA256) to gateways that prove their POOL address. No kernel module.",
   "permissions": ["storage"],
   "host_permissions": ["ws://*/", "wss://*/"],

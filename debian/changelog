@@ -1,3 +1,10 @@
+pool (2.0.2-1) unstable; urgency=medium
+
+  * Make POOL Native Bridge optional with POOLBridge Windows service wizard in MSI/install.ps1.
+  * Align Linux, Windows, and Browser Extension packages on unified POOL v2.0.2 release.
+
+ -- POOL Protocol Maintainers <pool-dev@example.com>  Thu, 03 Dec 2026 23:59:00 +0000
+
 pool (2.0.1-1) unstable; urgency=medium
 
   * Fix DKMS module build target and systemd install behavior.

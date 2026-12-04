@@ -18,7 +18,7 @@
         return;
     window.__poolPageBridgeInstalled = true;
 
-    const EXT_VERSION = '2.0.1';
+    const EXT_VERSION = '2.0.2';
     const origFetch = window.fetch.bind(window);
     const pending = new Map();
 

@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-const bridgeVersion = "2.0.1"
+const bridgeVersion = "2.0.2"
 
 func usage() {
 	fmt.Fprintf(os.Stderr, `pool_bridge v%s — Native userspace POOL v2 TCP-to-POOL bridge
@@ -30,6 +30,7 @@ Options:
   --pins <path>         Pin store path (default: user config dir POOL/pins.json)
   --no-pin              Disable TOFU pin store checks
   --no-probe            Skip initial startup handshake check
+  --service             Run as Windows service (POOLBridge)
   --version             Show version and exit
   --help                Show this help and exit
 
@@ -40,14 +41,16 @@ Example:
 }
 
 type bridgeConfig struct {
-	localHost  string
-	localPort  int
-	poolHost   string
-	poolPort   int
-	expectAddr string
-	pinsPath   string
-	noPin      bool
-	noProbe    bool
+	localHost    string
+	localPort    int
+	poolHost     string
+	poolPort     int
+	expectAddr   string
+	pinsPath     string
+	pinsExplicit bool
+	noPin        bool
+	noProbe      bool
+	serviceMode  bool
 }
 
 func parseArgs(args []string) (*bridgeConfig, bool, int) {
@@ -67,6 +70,8 @@ func parseArgs(args []string) (*bridgeConfig, bool, int) {
 		case "-v", "--version":
 			fmt.Printf("pool_bridge %s (POOL protocol v%d)\n", bridgeVersion, PoolVersion)
 			return nil, true, 0
+		case "--service":
+			cfg.serviceMode = true
 		case "--listen":
 			i++
 			if i >= len(args) {
@@ -88,6 +93,7 @@ func parseArgs(args []string) (*bridgeConfig, bool, int) {
 				return nil, true, 1
 			}
 			cfg.pinsPath = args[i]
+			cfg.pinsExplicit = true
 		case "--no-pin":
 			cfg.noPin = true
 		case "--no-probe":
@@ -167,7 +173,7 @@ func parseArgs(args []string) (*bridgeConfig, bool, int) {
 	return cfg, false, 0
 }
 
-func bridgeConn(ctx context.Context, id uint64, localConn net.Conn, remoteAddr string, opts DialOptions) {
+func bridgeConn(ctx context.Context, id uint64, localConn net.Conn, remoteAddr string, opts DialOptions, logger io.Writer) {
 	defer localConn.Close()
 	if tcp, ok := localConn.(*net.TCPConn); ok {
 		_ = tcp.SetNoDelay(true)
@@ -177,7 +183,9 @@ func bridgeConn(ctx context.Context, id uint64, localConn net.Conn, remoteAddr s
 	sess, err := DialPOOLv2(dialCtx, remoteAddr, opts)
 	cancel()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[conn %d] POOL handshake failed: %v\n", id, err)
+		if logger != nil {
+			fmt.Fprintf(logger, "[conn %d] POOL handshake failed: %v\n", id, err)
+		}
 		return
 	}
 	defer sess.Close()
@@ -256,10 +264,9 @@ func bridgeConn(ctx context.Context, id uint64, localConn net.Conn, remoteAddr s
 	}
 }
 
-func main() {
-	cfg, exitNow, exitCode := parseArgs(os.Args[1:])
-	if exitNow {
-		os.Exit(exitCode)
+func runBridge(ctx context.Context, cfg *bridgeConfig, logger io.Writer, onReady func(listenAddr string)) error {
+	if logger == nil {
+		logger = io.Discard
 	}
 
 	var expectBytes []byte
@@ -267,8 +274,7 @@ func main() {
 		var err error
 		expectBytes, err = ParseAddress(cfg.expectAddr)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "invalid --expect-addr: %v\n", err)
-			os.Exit(1)
+			return fmt.Errorf("invalid --expect-addr: %w", err)
 		}
 	}
 
@@ -284,51 +290,80 @@ func main() {
 		GatewayKey: remoteAddr,
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
 	if !cfg.noProbe {
 		probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		probe, err := DialPOOLv2(probeCtx, remoteAddr, opts)
 		cancel()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Failed to verify POOL v2 peer %s: %v\n", remoteAddr, err)
-			os.Exit(1)
+			return fmt.Errorf("failed to verify POOL v2 peer %s: %w", remoteAddr, err)
 		}
 		peer := probe.Peer()
 		pinStatus := probe.PinStatus()
 		_ = probe.Close()
-		fmt.Printf("Verified POOL v2 server %s\n", remoteAddr)
-		fmt.Printf("  Address: %s (%s)\n", peer.AddrHex, pinStatus)
-		fmt.Printf("  AID:     %s (key event %d)\n", peer.AIDHex, peer.SN)
+		fmt.Fprintf(logger, "Verified POOL v2 server %s\n", remoteAddr)
+		fmt.Fprintf(logger, "  Address: %s (%s)\n", peer.AddrHex, pinStatus)
+		fmt.Fprintf(logger, "  AID:     %s (key event %d)\n", peer.AIDHex, peer.SN)
 	}
 
 	listenAddr := net.JoinHostPort(cfg.localHost, strconv.Itoa(cfg.localPort))
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to listen on %s: %v\n", listenAddr, err)
-		os.Exit(1)
+		return fmt.Errorf("failed to listen on %s: %w", listenAddr, err)
 	}
 	defer ln.Close()
 
+	done := make(chan struct{})
+	defer close(done)
 	go func() {
-		<-ctx.Done()
-		_ = ln.Close()
+		select {
+		case <-ctx.Done():
+			_ = ln.Close()
+		case <-done:
+		}
 	}()
 
-	fmt.Printf("pool_bridge listening on http://%s -> POOL %s\n", listenAddr, remoteAddr)
-	fmt.Println("Press Ctrl+C to stop.")
+	if onReady != nil {
+		onReady(ln.Addr().String())
+	}
 
 	var nextID atomic.Uint64
 	for {
 		c, err := ln.Accept()
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
-				break
+				return nil
 			}
 			continue
 		}
 		connID := nextID.Add(1)
-		go bridgeConn(ctx, connID, c, remoteAddr, opts)
+		go bridgeConn(ctx, connID, c, remoteAddr, opts, logger)
+	}
+}
+
+func main() {
+	cfg, exitNow, exitCode := parseArgs(os.Args[1:])
+	if exitNow {
+		os.Exit(exitCode)
+	}
+
+	if cfg.serviceMode || isWindowsService() {
+		if err := runAsWindowsService(cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "POOLBridge service error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	remoteAddr := net.JoinHostPort(cfg.poolHost, strconv.Itoa(cfg.poolPort))
+	err := runBridge(ctx, cfg, os.Stderr, func(listenAddr string) {
+		fmt.Printf("pool_bridge listening on http://%s -> POOL %s\n", listenAddr, remoteAddr)
+		fmt.Println("Press Ctrl+C to stop.")
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(1)
 	}
 }

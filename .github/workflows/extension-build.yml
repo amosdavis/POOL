@@ -161,12 +161,21 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v{0}', steps.build.outputs.version) }}
-          name: POOL Browser Extension v${{ steps.build.outputs.version }}
+          name: POOL v${{ steps.build.outputs.version }}
           make_latest: true
           body: |
-            POOL MV3 Browser Extension **v${{ steps.build.outputs.version }}**
+            POOL (Protected Orchestrated Overlay Link) **v${{ steps.build.outputs.version }}**
 
-            ### Direct Downloads
+            ### Windows Downloads
+            - **MSI Installer (recommended):** `pool-${{ steps.build.outputs.version }}-windows-amd64.msi` / `pool-windows-amd64.msi` — installs `POOLProtocol` and lets you choose **POOL Native Bridge (`pool_bridge.exe`)** and optionally configure the auto-starting **`POOLBridge`** Windows service in the setup wizard.
+            - **Portable ZIP:** `pool-${{ steps.build.outputs.version }}-windows-amd64.zip` / `pool-windows-amd64.zip` (includes `pool_service.exe`, `pool_bridge.exe`, `install.ps1`, `uninstall.ps1`).
+            - **Standalone binaries & checksums:** `pool_bridge.exe`, `pool_service.exe`, `SHA256SUMS-windows.txt`.
+
+            ### Linux Downloads
+            - **Debian / Ubuntu packages:** `pool-dkms_${{ steps.build.outputs.version }}-1_all.deb` (`pool-dkms.deb`), `pool-tools_${{ steps.build.outputs.version }}-1_amd64.deb` (`pool-tools-amd64.deb`).
+            - **Portable tarball & checksums:** `pool-${{ steps.build.outputs.version }}-linux-amd64.tar.gz` (`pool-linux-amd64.tar.gz`), `SHA256SUMS-linux.txt`.
+
+            ### Browser Extension Downloads
             - **Microsoft Edge (CRX3):** `pool-extension-edge.crx` (Edge Extension ID: `${{ steps.build.outputs.edge_extension_id }}`)
             - **Firefox (XPI):** `pool-extension-firefox.xpi` (Add-on ID: `${{ steps.build.outputs.firefox_addon_id }}`, AMO signed: `${{ steps.firefox_sign.outputs.firefox_signed }}`)
             - **Unpacked (ZIP):** `pool-extension.zip`
