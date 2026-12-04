@@ -15,22 +15,25 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <time.h>
+#ifndef _WIN32
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <sys/ioctl.h>
+#endif
 #include <sys/time.h>
 #include <errno.h>
 
+#include "../common/pool_win_compat.h"
 #include "pool.h"
 
-#define CHUNK_SIZE  (64 * 1024)  /* 64KB per send */
+#define CHUNK_SIZE  POOL_MAX_PAYLOAD  /* the largest message one SEND carries */
 #define TEST_PATTERN 0xA5
 
 static int pool_fd = -1;
 
 static int open_pool(void)
 {
-    pool_fd = open("/dev/pool", O_RDWR);
+    pool_fd = pool_dev_open();
     if (pool_fd < 0) {
         perror("open /dev/pool");
         return -1;
@@ -68,24 +71,36 @@ static void cmd_server(int argc, char **argv)
     double start;
     int ret;
     int timeout_count = 0;
+    uint32_t sess_idx = 0;
 
     if (argc > 2)
         port = (uint16_t)atoi(argv[2]);
 
-    if (ioctl(pool_fd, POOL_IOC_LISTEN, &port) < 0) {
+    if (pool_dev_ioctl(pool_fd, POOL_IOC_LISTEN, &port) < 0) {
         perror("POOL_IOC_LISTEN");
         return;
     }
     printf("Server listening on port %d, waiting for connection...\n", port);
 
-    /* Wait for a session to be established */
+    /* Wait for a session to be established; its slot need not be 0 */
     while (1) {
+        uint32_t k;
+        int found = 0;
+
         memset(&slist, 0, sizeof(slist));
         slist.max_sessions = POOL_MAX_SESSIONS;
-        slist.info_ptr = (uint64_t)(unsigned long)sinfo;
-        ioctl(pool_fd, POOL_IOC_SESSIONS, &slist);
-        if (slist.count > 0) {
-            printf("Connection accepted! Starting receive...\n");
+        slist.info_ptr = (uint64_t)(uintptr_t)sinfo;
+        pool_dev_ioctl(pool_fd, POOL_IOC_SESSIONS, &slist);
+        for (k = 0; k < slist.count && k < POOL_MAX_SESSIONS; k++) {
+            if (sinfo[k].state == POOL_STATE_ESTABLISHED) {
+                sess_idx = sinfo[k].index;
+                found = 1;
+                break;
+            }
+        }
+        if (found) {
+            printf("Connection accepted (session %u)! Starting receive...\n",
+                   sess_idx);
             break;
         }
         usleep(100000);
@@ -102,12 +117,12 @@ static void cmd_server(int argc, char **argv)
     /* Receive until 60 consecutive timeouts */
     while (timeout_count < 60) {
         memset(&rreq, 0, sizeof(rreq));
-        rreq.session_idx = 0;
+        rreq.session_idx = sess_idx;
         rreq.channel = 0;
         rreq.len = CHUNK_SIZE;
-        rreq.data_ptr = (uint64_t)(unsigned long)buf;
+        rreq.data_ptr = (uint64_t)(uintptr_t)buf;
 
-        ret = ioctl(pool_fd, POOL_IOC_RECV, &rreq);
+        ret = pool_dev_ioctl(pool_fd, POOL_IOC_RECV, &rreq);
         if (ret < 0) {
             if (errno == ETIMEDOUT) {
                 timeout_count++;
@@ -158,6 +173,7 @@ static void cmd_client(int argc, char **argv)
     uint32_t checksum = 0;
     double start, elapsed;
     int ret;
+    uint32_t sess_idx;
 
     if (argc < 4) {
         fprintf(stderr, "Usage: pool_test client <ip|host> <port> [mb]\n");
@@ -191,11 +207,12 @@ static void cmd_client(int argc, char **argv)
     creq.peer_port = port;
     freeaddrinfo(res);
 
-    ret = ioctl(pool_fd, POOL_IOC_CONNECT, &creq);
+    ret = pool_dev_ioctl(pool_fd, POOL_IOC_CONNECT, &creq);
     if (ret < 0) {
         perror("POOL_IOC_CONNECT");
         return;
     }
+    sess_idx = (uint32_t)ret;   /* CONNECT returns the session's slot */
     printf("Connected (session %d), sending %u MB...\n", ret, mb);
 
     /* Prepare data buffer with known pattern */
@@ -220,12 +237,12 @@ static void cmd_client(int argc, char **argv)
         checksum ^= compute_checksum(buf, chunk);
 
         memset(&sreq, 0, sizeof(sreq));
-        sreq.session_idx = 0;
+        sreq.session_idx = sess_idx;
         sreq.channel = 0;
         sreq.len = chunk;
-        sreq.data_ptr = (uint64_t)(unsigned long)buf;
+        sreq.data_ptr = (uint64_t)(uintptr_t)buf;
 
-        ret = ioctl(pool_fd, POOL_IOC_SEND, &sreq);
+        ret = pool_dev_ioctl(pool_fd, POOL_IOC_SEND, &sreq);
         if (ret < 0) {
             perror("POOL_IOC_SEND");
             printf("Failed after %llu bytes\n", (unsigned long long)sent);
@@ -235,7 +252,7 @@ static void cmd_client(int argc, char **argv)
 
         sent += chunk;
 
-        if (sent % (10 * 1024 * 1024) == 0) {
+        if (sent % (10 * 1024 * 1024) < chunk) {
             elapsed = now_sec() - start;
             double mbps = elapsed > 0 ? (sent * 8.0) / (elapsed * 1000000.0) : 0;
             double pct = (sent * 100.0) / total_bytes;
@@ -300,10 +317,10 @@ int main(int argc, char **argv)
     else {
         fprintf(stderr, "Unknown mode: %s\n", argv[1]);
         usage();
-        close(pool_fd);
+        pool_dev_close(pool_fd);
         return 1;
     }
 
-    close(pool_fd);
+    pool_dev_close(pool_fd);
     return 0;
 }

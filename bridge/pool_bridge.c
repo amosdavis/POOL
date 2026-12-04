@@ -26,14 +26,17 @@
 #include <errno.h>
 #include <signal.h>
 #include <pthread.h>
+#ifndef _WIN32
 #include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <netdb.h>
-#include <fcntl.h>
 #include <poll.h>
+#endif
+#include <fcntl.h>
 
+#include "../common/pool_win_compat.h"
 #include "../linux/pool.h"
 #include "../common/pool_integrity.h"
 
@@ -68,7 +71,7 @@ static int write_all(int fd, const char *buf, size_t len)
 {
     size_t off = 0;
     while (off < len) {
-        ssize_t w = write(fd, buf + off, len - off);
+        ssize_t w = tcp_write(fd, buf + off, len - off);
         if (w <= 0) {
             if (w < 0 && errno == EINTR)
                 continue;
@@ -99,8 +102,8 @@ static void *pool_to_tcp_thread(void *arg)
         rreq.session_idx = session_idx;
         rreq.channel = 0;
         rreq.len = BRIDGE_BUF_SIZE;
-        rreq.data_ptr = (uint64_t)(unsigned long)pool_buf;
-        if (ioctl(bc->pool_fd, POOL_IOC_RECV, &rreq) < 0) {
+        rreq.data_ptr = (uint64_t)(uintptr_t)pool_buf;
+        if (pool_dev_ioctl(bc->pool_fd, POOL_IOC_RECV, &rreq) < 0) {
             if (errno == ETIMEDOUT || errno == EAGAIN || errno == EINTR)
                 continue;
             break;
@@ -144,7 +147,7 @@ static void *bidir_thread(void *arg)
         if (ret == 0)
             continue;
         if (pfd.revents & (POLLIN | POLLHUP | POLLERR)) {
-            ssize_t n = read(bc->tcp_fd, tcp_buf, BRIDGE_BUF_SIZE);
+            ssize_t n = tcp_read(bc->tcp_fd, tcp_buf, BRIDGE_BUF_SIZE);
             if (n < 0 && errno == EINTR)
                 continue;
             if (n <= 0)
@@ -154,8 +157,8 @@ static void *bidir_thread(void *arg)
             sreq.session_idx = bc->session_idx;
             sreq.channel = 0;
             sreq.len = (uint32_t)n;
-            sreq.data_ptr = (uint64_t)(unsigned long)tcp_buf;
-            if (ioctl(bc->pool_fd, POOL_IOC_SEND, &sreq) < 0)
+            sreq.data_ptr = (uint64_t)(uintptr_t)tcp_buf;
+            if (pool_dev_ioctl(bc->pool_fd, POOL_IOC_SEND, &sreq) < 0)
                 break;
             bc->bytes_forwarded += (uint64_t)n;
         }
@@ -166,7 +169,7 @@ static void *bidir_thread(void *arg)
     if (bc->session_idx >= 0) {
         uint32_t idx = bc->session_idx;
         bc->session_idx = -1;
-        ioctl(bc->pool_fd, POOL_IOC_CLOSE_SESS, &idx);
+        pool_dev_ioctl(bc->pool_fd, POOL_IOC_CLOSE_SESS, &idx);
     }
     if (bc->tcp_fd >= 0)
         shutdown(bc->tcp_fd, SHUT_RDWR);
@@ -174,11 +177,11 @@ static void *bidir_thread(void *arg)
         pthread_join(rx_tid, NULL);
 
     if (bc->tcp_fd >= 0) {
-        close(bc->tcp_fd);
+        tcp_close(bc->tcp_fd);
         bc->tcp_fd = -1;
     }
     if (bc->pool_fd >= 0 && bc->pool_fd != pool_fd_global) {
-        close(bc->pool_fd);
+        pool_dev_close(bc->pool_fd);
         bc->pool_fd = -1;
     }
 
@@ -230,8 +233,8 @@ static int run_tcp_to_pool(uint16_t tcp_port,
     listen_fd = socket(AF_INET6, SOCK_STREAM, 0);
     if (listen_fd < 0) { perror("socket"); return 1; }
 
-    setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    setsockopt(listen_fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+    setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof(opt));
+    setsockopt(listen_fd, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&v6only, sizeof(v6only));
 
     memset(&addr6, 0, sizeof(addr6));
     addr6.sin6_family = AF_INET6;
@@ -239,10 +242,10 @@ static int run_tcp_to_pool(uint16_t tcp_port,
     addr6.sin6_port = htons(tcp_port);
 
     if (bind(listen_fd, (struct sockaddr *)&addr6, sizeof(addr6)) < 0) {
-        perror("bind"); close(listen_fd); return 1;
+        perror("bind"); tcp_close(listen_fd); return 1;
     }
     if (listen(listen_fd, 64) < 0) {
-        perror("listen"); close(listen_fd); return 1;
+        perror("listen"); tcp_close(listen_fd); return 1;
     }
 
     printf("pool_bridge: TCP:%d → POOL:%s:%d\n", tcp_port, dest_str, pool_port);
@@ -260,15 +263,15 @@ static int run_tcp_to_pool(uint16_t tcp_port,
         if (!bc) {
             fprintf(stderr, "pool_bridge: connection limit reached (%d/%d)\n",
                     MAX_BRIDGES, MAX_BRIDGES);
-            close(client_fd);
+            tcp_close(client_fd);
             continue;
         }
 
         bc->tcp_fd = client_fd;
-        bc->pool_fd = open("/dev/pool", O_RDWR);
+        bc->pool_fd = pool_dev_open();
         if (bc->pool_fd < 0) {
             fprintf(stderr, "Cannot open /dev/pool\n");
-            close(client_fd);
+            tcp_close(client_fd);
             bc->active = 0;
             continue;
         }
@@ -289,11 +292,11 @@ static int run_tcp_to_pool(uint16_t tcp_port,
         creq.peer_port = pool_port;
         creq.pool_version = g_pool_version;
 
-        ret = ioctl(bc->pool_fd, POOL_IOC_CONNECT, &creq);
+        ret = pool_dev_ioctl(bc->pool_fd, POOL_IOC_CONNECT, &creq);
         if (ret < 0) {
             fprintf(stderr, "POOL connect failed\n");
-            close(client_fd);
-            close(bc->pool_fd);
+            tcp_close(client_fd);
+            pool_dev_close(bc->pool_fd);
             bc->active = 0;
             continue;
         }
@@ -322,7 +325,7 @@ static int run_tcp_to_pool(uint16_t tcp_port,
             pthread_join(threads_to_join[idx], NULL);
     }
 
-    close(listen_fd);
+    tcp_close(listen_fd);
     return 0;
 }
 
@@ -331,7 +334,6 @@ static int run_pool_to_tcp(uint16_t pool_port,
                            const struct sockaddr_storage *tcp_dest,
                            uint16_t tcp_port)
 {
-    int ret;
     uint16_t port = pool_port;
     char dest_str[INET6_ADDRSTRLEN];
 
@@ -343,11 +345,11 @@ static int run_pool_to_tcp(uint16_t pool_port,
         inet_ntop(AF_INET, &s4->sin_addr, dest_str, sizeof(dest_str));
     }
 
-    pool_fd_global = open("/dev/pool", O_RDWR);
+    pool_fd_global = pool_dev_open();
     if (pool_fd_global < 0) { perror("/dev/pool"); return 1; }
 
-    if (ioctl(pool_fd_global, POOL_IOC_LISTEN, &port) < 0) {
-        perror("POOL listen"); close(pool_fd_global); return 1;
+    if (pool_dev_ioctl(pool_fd_global, POOL_IOC_LISTEN, &port) < 0) {
+        perror("POOL listen"); pool_dev_close(pool_fd_global); return 1;
     }
 
     printf("pool_bridge: POOL:%d → TCP:%s:%d\n",
@@ -361,8 +363,8 @@ static int run_pool_to_tcp(uint16_t pool_port,
 
         memset(&list, 0, sizeof(list));
         list.max_sessions = POOL_MAX_SESSIONS;
-        list.info_ptr = (uint64_t)(unsigned long)infos;
-        ioctl(pool_fd_global, POOL_IOC_SESSIONS, &list);
+        list.info_ptr = (uint64_t)(uintptr_t)infos;
+        pool_dev_ioctl(pool_fd_global, POOL_IOC_SESSIONS, &list);
 
         for (i = 0; i < list.count; i++) {
             int found = 0, j;
@@ -421,7 +423,7 @@ static int run_pool_to_tcp(uint16_t pool_port,
                 dest6.sin6_port = htons(tcp_port);
                 if (connect(bc->tcp_fd, (struct sockaddr *)&dest6,
                             sizeof(dest6)) < 0) {
-                    close(bc->tcp_fd);
+                    tcp_close(bc->tcp_fd);
                     bc->active = 0;
                     continue;
                 }
@@ -435,7 +437,7 @@ static int run_pool_to_tcp(uint16_t pool_port,
                 dest4.sin_port = htons(tcp_port);
                 if (connect(bc->tcp_fd, (struct sockaddr *)&dest4,
                             sizeof(dest4)) < 0) {
-                    close(bc->tcp_fd);
+                    tcp_close(bc->tcp_fd);
                     bc->active = 0;
                     continue;
                 }
@@ -467,8 +469,8 @@ static int run_pool_to_tcp(uint16_t pool_port,
             pthread_join(threads_to_join[idx], NULL);
     }
 
-    ioctl(pool_fd_global, POOL_IOC_STOP);
-    close(pool_fd_global);
+    pool_dev_ioctl(pool_fd_global, POOL_IOC_STOP);
+    pool_dev_close(pool_fd_global);
     return 0;
 }
 

@@ -1,0 +1,86 @@
+<#
+.SYNOPSIS
+    Installs, optionally trusts/starts, or uninstalls the POOL Windows kernel
+    driver (POOLDriver / pool.sys).
+#>
+#Requires -Version 5.1
+param(
+    [switch]$InstallTestCert,
+    [switch]$Start,
+    [switch]$Uninstall
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'Run install-driver.ps1 from an elevated (Administrator) PowerShell prompt.'
+}
+
+$DriverServiceName = 'POOLDriver'
+$DisplayName = 'POOL Protected Overlay Transport Kernel Driver'
+$SysSrc = Join-Path $PSScriptRoot 'pool.sys'
+$CerSrc = Join-Path $PSScriptRoot 'pool-test.cer'
+$SysDst = Join-Path $env:SystemRoot 'System32\drivers\pool.sys'
+
+if ($Uninstall) {
+    $existing = Get-Service -Name $DriverServiceName -ErrorAction SilentlyContinue
+    if ($existing) {
+        if ($existing.Status -ne 'Stopped') {
+            Stop-Service -Name $DriverServiceName -Force -ErrorAction SilentlyContinue
+            $existing.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15))
+        }
+        & sc.exe delete $DriverServiceName | Out-Null
+        Start-Sleep -Seconds 1
+    }
+    if (Test-Path $SysDst) {
+        Remove-Item -Path $SysDst -Force -ErrorAction SilentlyContinue
+    }
+    Write-Host 'POOLDriver uninstalled.'
+    exit 0
+}
+
+if (-not (Test-Path $SysSrc)) {
+    throw "pool.sys not found next to install-driver.ps1 ($SysSrc)."
+}
+
+$existing = Get-Service -Name $DriverServiceName -ErrorAction SilentlyContinue
+if ($existing) {
+    if ($existing.Status -ne 'Stopped') {
+        Stop-Service -Name $DriverServiceName -Force -ErrorAction SilentlyContinue
+        $existing.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15))
+    }
+    & sc.exe delete $DriverServiceName | Out-Null
+    Start-Sleep -Seconds 1
+}
+
+Copy-Item -Path $SysSrc -Destination $SysDst -Force
+
+if ($InstallTestCert -and (Test-Path $CerSrc)) {
+    Import-Certificate -FilePath $CerSrc -CertStoreLocation 'Cert:\LocalMachine\Root' | Out-Null
+    Import-Certificate -FilePath $CerSrc -CertStoreLocation 'Cert:\LocalMachine\TrustedPublisher' | Out-Null
+    Write-Host "Imported $CerSrc into LocalMachine\Root and TrustedPublisher."
+}
+
+$scOut = & sc.exe create $DriverServiceName type= kernel start= demand error= normal binPath= "System32\drivers\pool.sys" DisplayName= "$DisplayName" 2>&1
+if ($LASTEXITCODE -ne 0) {
+    throw "sc.exe create $DriverServiceName failed: $scOut"
+}
+Write-Host "Registered kernel driver service $DriverServiceName (demand-start) at $SysDst."
+
+if ($Start) {
+    $startOut = & sc.exe start $DriverServiceName 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        $msg = ($startOut | Out-String).Trim()
+        Write-Warning "Could not start ${DriverServiceName}: $msg"
+        Write-Host 'On 64-bit Windows, loading a test-signed kernel driver requires Test Signing mode:'
+        Write-Host '  1. Disable Secure Boot in UEFI/BIOS if enabled'
+        Write-Host '  2. Run: bcdedit /set testsigning on'
+        Write-Host '  3. Reboot Windows, run install-driver.ps1 -InstallTestCert -Start'
+        Write-Host 'For production hosts with Secure Boot enabled, countersign pool.sys via Microsoft Partner Center Attestation/WHQL.'
+        Write-Host 'Meanwhile, the POOLProtocol userspace service fallback (\\.\pipe\pool_control) remains available.'
+    } else {
+        Write-Host "$DriverServiceName started and exposing \\.\POOL."
+    }
+}

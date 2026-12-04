@@ -8,18 +8,34 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 }
 
 $ServiceName = 'POOLProtocol'
-$BridgeServiceName = 'POOLBridge'
+$DriverServiceName = 'POOLDriver'
+$LegacyBridgeServiceName = 'POOLBridge'
 $InstallDir = Join-Path $env:ProgramFiles 'POOL'
 $TargetExe = Join-Path $InstallDir 'pool_service.exe'
+$DriverSys = Join-Path $env:SystemRoot 'System32\drivers\pool.sys'
 
-$existingBridgeSvc = Get-Service -Name $BridgeServiceName -ErrorAction SilentlyContinue
-if ($existingBridgeSvc) {
-    if ($existingBridgeSvc.Status -ne 'Stopped') {
-        Write-Host "Stopping $BridgeServiceName service..."
-        Stop-Service -Name $BridgeServiceName -Force -ErrorAction SilentlyContinue
-        $existingBridgeSvc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(20))
+$existingDrv = Get-Service -Name $DriverServiceName -ErrorAction SilentlyContinue
+if ($existingDrv) {
+    if ($existingDrv.Status -ne 'Stopped') {
+        Write-Host "Stopping $DriverServiceName kernel driver..."
+        Stop-Service -Name $DriverServiceName -Force -ErrorAction SilentlyContinue
+        $existingDrv.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15))
     }
-    & sc.exe delete $BridgeServiceName | Out-Null
+    & sc.exe delete $DriverServiceName | Out-Null
+    Start-Sleep -Seconds 1
+}
+if (Test-Path $DriverSys) {
+    Remove-Item -Path $DriverSys -Force -ErrorAction SilentlyContinue
+}
+
+$legacySvc = Get-Service -Name $LegacyBridgeServiceName -ErrorAction SilentlyContinue
+if ($legacySvc) {
+    if ($legacySvc.Status -ne 'Stopped') {
+        Write-Host "Stopping legacy $LegacyBridgeServiceName service..."
+        Stop-Service -Name $LegacyBridgeServiceName -Force -ErrorAction SilentlyContinue
+        $legacySvc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(20))
+    }
+    & sc.exe delete $LegacyBridgeServiceName | Out-Null
     Start-Sleep -Seconds 1
 }
 
@@ -49,4 +65,4 @@ if (Test-Path $InstallDir) {
     }
 }
 
-Write-Host 'POOL Windows services uninstalled.'
+Write-Host 'POOL Windows service and tools uninstalled.'

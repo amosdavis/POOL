@@ -32,6 +32,12 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <ctype.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 #if defined(__GNUC__)
 #define POOL_INTEGRITY_UNUSED __attribute__((unused))
@@ -256,6 +262,31 @@ static POOL_INTEGRITY_UNUSED int pool_integrity_selfcheck(const char *tool_name)
     }
 
     /* RT-U01/RT-U02: on-disk binary replacement */
+#ifdef _WIN32
+    {
+        char exe_path[MAX_PATH];
+        DWORD n = GetModuleFileNameA(NULL, exe_path, (DWORD)sizeof(exe_path));
+        if (n > 0 && n < (DWORD)sizeof(exe_path) &&
+            pool_integrity_hash_file(exe_path, hex) == 0) {
+            POOL_INTEGRITY_ALERT("%s: self sha256=%s", tool_name, hex);
+            if (expected && *expected) {
+                if (pool_integrity_hex_cmp(hex, expected) != 0) {
+                    POOL_INTEGRITY_ALERT(
+                        "%s: SELF-INTEGRITY FAILED: binary hash does not match "
+                        "POOL_EXPECTED_SHA256 — refusing to run (RT-U01)",
+                        tool_name);
+                    return -1;
+                }
+                POOL_INTEGRITY_ALERT("%s: self-integrity verified", tool_name);
+            }
+        } else if (strict_on) {
+            POOL_INTEGRITY_ALERT(
+                "%s: cannot hash executable — refusing to run "
+                "(POOL_STRICT_INTEGRITY=1)", tool_name);
+            return -1;
+        }
+    }
+#else
     if (pool_integrity_hash_file("/proc/self/exe", hex) == 0) {
         POOL_INTEGRITY_ALERT("%s: self sha256=%s", tool_name, hex);
         if (expected && *expected) {
@@ -274,6 +305,7 @@ static POOL_INTEGRITY_UNUSED int pool_integrity_selfcheck(const char *tool_name)
             "(POOL_STRICT_INTEGRITY=1)", tool_name);
         return -1;
     }
+#endif
 
     return 0;
 }

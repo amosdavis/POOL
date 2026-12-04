@@ -1,5 +1,5 @@
 PACKAGE_NAME="pool"
-PACKAGE_VERSION="2.0.2"
+PACKAGE_VERSION="2.0.3"
 MAKE[0]="make -C ${dkms_tree}/${PACKAGE_NAME}/${PACKAGE_VERSION}/build/linux modules KDIR=/lib/modules/${kernelver}/build"
 CLEAN="make -C ${dkms_tree}/${PACKAGE_NAME}/${PACKAGE_VERSION}/build/linux clean"
 BUILT_MODULE_NAME[0]="pool"

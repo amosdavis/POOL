@@ -16,7 +16,9 @@
 #include <linux/ioctl.h>
 #else
 #include <stdint.h>
+#ifndef _WIN32
 #include <sys/ioctl.h>
+#endif
 #endif
 
 /* ---- Protocol Constants ---- */
@@ -180,6 +182,25 @@ struct pool_journal_entry {
 
 #define POOL_IOC_MAGIC 'P'
 
+/* Request codes. On Linux these are the usual ioctl numbers. On Windows
+ * they only name the request for pool_dev_ioctl() (common/pool_win_compat.h)
+ * and get the same layout from macros of their own: winsock2.h already
+ * defines _IO, _IOR and _IOW (for ioctlsocket) and no _IOWR. */
+#ifdef _WIN32
+#define POOL_IOC_ENC(dir, nr, size) \
+    (((uint32_t)(dir) << 30) | ((uint32_t)(size) << 16) | \
+     ((uint32_t)POOL_IOC_MAGIC << 8) | (uint32_t)(nr))
+#define POOL_IOC_NONE(nr)    POOL_IOC_ENC(0U, (nr), 0U)
+#define POOL_IOC_R(nr, t)    POOL_IOC_ENC(2U, (nr), sizeof(t))
+#define POOL_IOC_W(nr, t)    POOL_IOC_ENC(1U, (nr), sizeof(t))
+#define POOL_IOC_RW(nr, t)   POOL_IOC_ENC(3U, (nr), sizeof(t))
+#else
+#define POOL_IOC_NONE(nr)    _IO(POOL_IOC_MAGIC, nr)
+#define POOL_IOC_R(nr, t)    _IOR(POOL_IOC_MAGIC, nr, t)
+#define POOL_IOC_W(nr, t)    _IOW(POOL_IOC_MAGIC, nr, t)
+#define POOL_IOC_RW(nr, t)   _IOWR(POOL_IOC_MAGIC, nr, t)
+#endif
+
 /* Connect to a remote POOL node */
 struct pool_connect_req {
     uint8_t  peer_addr[16]; /* IPv4: stored as ::ffff:x.x.x.x (IPv4-mapped) */
@@ -241,16 +262,16 @@ struct pool_session_list {
 #define POOL_STATE_REKEYING     4
 #define POOL_STATE_CLOSING      5
 
-#define POOL_IOC_LISTEN       _IOW(POOL_IOC_MAGIC, 1, uint16_t)
-#define POOL_IOC_CONNECT      _IOW(POOL_IOC_MAGIC, 2, struct pool_connect_req)
-#define POOL_IOC_SEND         _IOW(POOL_IOC_MAGIC, 3, struct pool_send_req)
-#define POOL_IOC_RECV         _IOWR(POOL_IOC_MAGIC, 4, struct pool_recv_req)
-#define POOL_IOC_SESSIONS     _IOWR(POOL_IOC_MAGIC, 5, struct pool_session_list)
-#define POOL_IOC_CLOSE_SESS   _IOW(POOL_IOC_MAGIC, 6, uint32_t)
-#define POOL_IOC_STOP         _IO(POOL_IOC_MAGIC, 7)
-#define POOL_IOC_CHANNEL      _IOWR(POOL_IOC_MAGIC, 8, struct pool_channel_req)
-#define POOL_IOC_HSKEY        _IOR(POOL_IOC_MAGIC, 9, struct pool_hskey_req)
-#define POOL_IOC_SET_IDENTITY _IOW(POOL_IOC_MAGIC, 10, struct pool_identity_req)
+#define POOL_IOC_LISTEN       POOL_IOC_W(1, uint16_t)
+#define POOL_IOC_CONNECT      POOL_IOC_W(2, struct pool_connect_req)
+#define POOL_IOC_SEND         POOL_IOC_W(3, struct pool_send_req)
+#define POOL_IOC_RECV         POOL_IOC_RW(4, struct pool_recv_req)
+#define POOL_IOC_SESSIONS     POOL_IOC_RW(5, struct pool_session_list)
+#define POOL_IOC_CLOSE_SESS   POOL_IOC_W(6, uint32_t)
+#define POOL_IOC_STOP         POOL_IOC_NONE(7)
+#define POOL_IOC_CHANNEL      POOL_IOC_RW(8, struct pool_channel_req)
+#define POOL_IOC_HSKEY        POOL_IOC_R(9, struct pool_hskey_req)
+#define POOL_IOC_SET_IDENTITY POOL_IOC_W(10, struct pool_identity_req)
 
 /* Node identity (common/pool_ident.h). poold reads the handshake key the
  * module made at load (HSKEY), signs it with the identity's current key,

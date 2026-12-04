@@ -30,14 +30,17 @@
 #include <unistd.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <dirent.h>
 #include <signal.h>
 #include <time.h>
 #include <sys/stat.h>
+#ifndef _WIN32
+#include <dirent.h>
 #include <sys/ioctl.h>
 #include <arpa/inet.h>
 #include <netdb.h>
+#endif
 
+#include "../common/pool_win_compat.h"
 #include "../linux/pool.h"
 
 #define VAULT_PORT      9253
@@ -48,6 +51,13 @@
  * Validate a path for safety: reject directory traversal and absolute paths.
  * Returns 0 if safe, -1 if unsafe.
  */
+/* Windows also takes '\' as a path separator */
+#ifdef _WIN32
+#define VAULT_IS_SEP(c) ((c) == '/' || (c) == '\\')
+#else
+#define VAULT_IS_SEP(c) ((c) == '/')
+#endif
+
 static int vault_path_is_safe(const char *path, uint16_t path_len)
 {
     const char *p;
@@ -57,7 +67,7 @@ static int vault_path_is_safe(const char *path, uint16_t path_len)
         return -1;
 
     /* Reject absolute paths */
-    if (path[0] == '/')
+    if (VAULT_IS_SEP(path[0]))
         return -1;
 
     /* Reject paths containing ".." component */
@@ -66,13 +76,13 @@ static int vault_path_is_safe(const char *path, uint16_t path_len)
     while (p < end) {
         if (p[0] == '.') {
             if ((p + 1 < end && p[1] == '.') &&
-                (p + 2 >= end || p[2] == '/')) {
-                if (p == path || (p > path && p[-1] == '/'))
+                (p + 2 >= end || VAULT_IS_SEP(p[2]))) {
+                if (p == path || (p > path && VAULT_IS_SEP(p[-1])))
                     return -1;
             }
         }
         /* Advance to next path component */
-        while (p < end && *p != '/')
+        while (p < end && !VAULT_IS_SEP(*p))
             p++;
         if (p < end)
             p++; /* skip '/' */
@@ -83,6 +93,14 @@ static int vault_path_is_safe(const char *path, uint16_t path_len)
         if (*p == '\0')
             return -1;
     }
+
+#ifdef _WIN32
+    /* ':' names a drive (C:...) or an alternate data stream (file:stream) */
+    for (p = path; p < end; p++) {
+        if (*p == ':')
+            return -1;
+    }
+#endif
 
     return 0;
 }
@@ -122,7 +140,7 @@ static void sighandler(int sig) { (void)sig; running = 0; }
 
 static int open_pool(void)
 {
-    pool_fd = open("/dev/pool", O_RDWR);
+    pool_fd = pool_dev_open();
     if (pool_fd < 0) {
         fprintf(stderr, "Cannot open /dev/pool. Is the POOL module loaded?\n");
         fprintf(stderr, "  insmod /lib/modules/$(uname -r)/extra/pool.ko\n");
@@ -158,7 +176,7 @@ static int pool_connect(const char *host_str)
     req.peer_port = VAULT_PORT;
     freeaddrinfo(res);
 
-    ret = ioctl(pool_fd, POOL_IOC_CONNECT, &req);
+    ret = pool_dev_ioctl(pool_fd, POOL_IOC_CONNECT, &req);
     if (ret < 0) {
         fprintf(stderr, "POOL handshake failed to %s: %s\n",
                 host_str, strerror(errno));
@@ -179,8 +197,8 @@ static int pool_send(int session_idx, const void *data, uint32_t len)
     req.session_idx = session_idx;
     req.channel = 1; /* vault uses channel 1 */
     req.len = len;
-    req.data_ptr = (uint64_t)(unsigned long)data;
-    return ioctl(pool_fd, POOL_IOC_SEND, &req);
+    req.data_ptr = (uint64_t)(uintptr_t)data;
+    return pool_dev_ioctl(pool_fd, POOL_IOC_SEND, &req);
 }
 
 static int pool_recv(int session_idx, void *buf, uint32_t *len)
@@ -191,8 +209,8 @@ static int pool_recv(int session_idx, void *buf, uint32_t *len)
     req.session_idx = session_idx;
     req.channel = 1;
     req.len = *len;
-    req.data_ptr = (uint64_t)(unsigned long)buf;
-    ret = ioctl(pool_fd, POOL_IOC_RECV, &req);
+    req.data_ptr = (uint64_t)(uintptr_t)buf;
+    ret = pool_dev_ioctl(pool_fd, POOL_IOC_RECV, &req);
     if (ret >= 0)
         *len = req.len;
     return ret;
@@ -213,7 +231,7 @@ static int cmd_push(const char *peer_ip, const char *local_path,
     if (stat(local_path, &st) < 0) {
         perror(local_path); return 1;
     }
-    fd = open(local_path, O_RDONLY);
+    fd = open(local_path, O_RDONLY | POOL_OPEN_BINARY);
     if (fd < 0) { perror(local_path); return 1; }
 
     session = pool_connect(peer_ip);
@@ -260,7 +278,7 @@ static int cmd_push(const char *peer_ip, const char *local_path,
 
     /* Close session */
     uint32_t idx = session;
-    ioctl(pool_fd, POOL_IOC_CLOSE_SESS, &idx);
+    pool_dev_ioctl(pool_fd, POOL_IOC_CLOSE_SESS, &idx);
     return (sent == (uint64_t)st.st_size) ? 0 : 1;
 }
 
@@ -293,15 +311,15 @@ static int cmd_pull(const char *peer_ip, const char *remote_path,
     if (pool_recv(session, &msg, &len) < 0 || msg.cmd == VAULT_CMD_ERR) {
         fprintf(stderr, "Remote error: file not found or access denied\n");
         idx = session;
-        ioctl(pool_fd, POOL_IOC_CLOSE_SESS, &idx);
+        pool_dev_ioctl(pool_fd, POOL_IOC_CLOSE_SESS, &idx);
         return 1;
     }
 
-    fd = open(local_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    fd = open(local_path, O_WRONLY | O_CREAT | O_TRUNC | POOL_OPEN_BINARY, 0644);
     if (fd < 0) {
         perror(local_path);
         idx = session;
-        ioctl(pool_fd, POOL_IOC_CLOSE_SESS, &idx);
+        pool_dev_ioctl(pool_fd, POOL_IOC_CLOSE_SESS, &idx);
         return 1;
     }
 
@@ -329,7 +347,7 @@ static int cmd_pull(const char *peer_ip, const char *remote_path,
     }
 
     idx = session;
-    ioctl(pool_fd, POOL_IOC_CLOSE_SESS, &idx);
+    pool_dev_ioctl(pool_fd, POOL_IOC_CLOSE_SESS, &idx);
     return (received == msg.data_len) ? 0 : 1;
 }
 
@@ -345,9 +363,9 @@ static int cmd_status(void)
 
     memset(&list, 0, sizeof(list));
     list.max_sessions = POOL_MAX_SESSIONS;
-    list.info_ptr = (uint64_t)(unsigned long)infos;
+    list.info_ptr = (uint64_t)(uintptr_t)infos;
 
-    if (ioctl(pool_fd, POOL_IOC_SESSIONS, &list) < 0) {
+    if (pool_dev_ioctl(pool_fd, POOL_IOC_SESSIONS, &list) < 0) {
         printf("Cannot query sessions\n");
         return 1;
     }
@@ -393,7 +411,7 @@ static int cmd_serve(const char *directory)
     printf("Security: all transfers encrypted + authenticated by POOL\n\n");
 
     /* Start POOL listener */
-    if (ioctl(pool_fd, POOL_IOC_LISTEN, &port) < 0) {
+    if (pool_dev_ioctl(pool_fd, POOL_IOC_LISTEN, &port) < 0) {
         perror("Cannot start POOL listener");
         return 1;
     }
@@ -407,8 +425,8 @@ static int cmd_serve(const char *directory)
         /* Poll for sessions with data */
         memset(&list, 0, sizeof(list));
         list.max_sessions = POOL_MAX_SESSIONS;
-        list.info_ptr = (uint64_t)(unsigned long)infos;
-        ioctl(pool_fd, POOL_IOC_SESSIONS, &list);
+        list.info_ptr = (uint64_t)(uintptr_t)infos;
+        pool_dev_ioctl(pool_fd, POOL_IOC_SESSIONS, &list);
 
         for (i = 0; i < list.count; i++) {
             struct vault_msg msg;
@@ -423,6 +441,7 @@ static int cmd_serve(const char *directory)
                 continue;
 
             /* Read path */
+            path[0] = '\0';
             if (msg.path_len > 0) {
                 if (msg.path_len >= VAULT_MAX_PATH) {
                     /* U02: reject oversized path_len */
@@ -433,7 +452,8 @@ static int cmd_serve(const char *directory)
                     continue;
                 }
                 len = msg.path_len;
-                pool_recv(infos[i].index, path, &len);
+                if (pool_recv(infos[i].index, path, &len) < 0)
+                    continue;
                 path[len] = '\0';
 
                 /* U01: reject directory traversal and absolute paths */
@@ -444,6 +464,16 @@ static int cmd_serve(const char *directory)
                     pool_send(infos[i].index, &err_resp, sizeof(err_resp));
                     continue;
                 }
+            }
+
+            /* U01: GET and PUT name a file; never act on an empty path */
+            if ((msg.cmd == VAULT_CMD_GET || msg.cmd == VAULT_CMD_PUT) &&
+                path[0] == '\0') {
+                struct vault_msg err_resp;
+                memset(&err_resp, 0, sizeof(err_resp));
+                err_resp.cmd = VAULT_CMD_ERR;
+                pool_send(infos[i].index, &err_resp, sizeof(err_resp));
+                continue;
             }
 
             /* Handle command */
@@ -459,7 +489,7 @@ static int cmd_serve(const char *directory)
                          directory, path);
 
                 if (stat(fullpath, &st) < 0 ||
-                    (fd = open(fullpath, O_RDONLY)) < 0) {
+                    (fd = open(fullpath, O_RDONLY | POOL_OPEN_BINARY)) < 0) {
                     memset(&resp, 0, sizeof(resp));
                     resp.cmd = VAULT_CMD_ERR;
                     pool_send(infos[i].index, &resp, sizeof(resp));
@@ -491,7 +521,7 @@ static int cmd_serve(const char *directory)
                 snprintf(fullpath, sizeof(fullpath), "%s/%s",
                          directory, path);
 
-                fd = open(fullpath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                fd = open(fullpath, O_WRONLY | O_CREAT | O_TRUNC | POOL_OPEN_BINARY, 0644);
                 if (fd < 0) {
                     struct vault_msg resp;
                     memset(&resp, 0, sizeof(resp));
@@ -518,7 +548,7 @@ static int cmd_serve(const char *directory)
         usleep(50000); /* 50ms poll interval */
     }
 
-    ioctl(pool_fd, POOL_IOC_STOP);
+    pool_dev_ioctl(pool_fd, POOL_IOC_STOP);
     return 0;
 }
 

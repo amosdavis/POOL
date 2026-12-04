@@ -1,0 +1,49 @@
+;
+; pool.inf - POOL Protected Overlay Transport Kernel Driver (Windows x64)
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = NetTrans
+ClassGuid   = {4d36e975-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+CatalogFile = pool.cat
+DriverVer   = 12/03/2026,2.0.3.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+pool.sys = 1,,
+
+[DefaultInstall.NTamd64]
+CopyFiles = POOLDriver.CopyFiles
+
+[DefaultInstall.NTamd64.Services]
+AddService = POOLDriver,,POOLDriver.Service
+
+[DefaultUninstall.NTamd64]
+LegacyUninstall = 1
+DelFiles = POOLDriver.CopyFiles
+
+[DefaultUninstall.NTamd64.Services]
+DelService = POOLDriver,0x200
+
+[POOLDriver.CopyFiles]
+pool.sys
+
+[POOLDriver.Service]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 3 ; SERVICE_DEMAND_START
+ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %12%\pool.sys
+
+[Strings]
+ManufacturerName = "POOL Protocol Maintainers"
+ServiceDesc      = "POOL Protected Overlay Transport Kernel Driver"
+DiskName         = "POOL Kernel Driver Installation Disk"

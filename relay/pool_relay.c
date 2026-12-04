@@ -40,15 +40,22 @@
 #include <signal.h>
 #include <time.h>
 #include <pthread.h>
+#ifndef _WIN32
 #include <sys/ioctl.h>
 #include <arpa/inet.h>
 #include <netdb.h>
+#endif
 
+#include "../common/pool_win_compat.h"
 #include "../linux/pool.h"
 
 #define RELAY_PORT           9254    /* relay-to-relay port (different from app port) */
 #define RELAY_MAX_PEERS      128
+#ifdef _WIN32
+#define RELAY_STATE_FILE     "C:\\ProgramData\\POOL\\relay_state.dat"
+#else
 #define RELAY_STATE_FILE     "/var/lib/pool/relay_state.dat"
+#endif
 #define RELAY_CHANNEL        2      /* POOL channel for relay control */
 #define RELAY_BUF_SIZE       4096   /* relay data buffer size */
 
@@ -195,7 +202,7 @@ static int cmd_start(void)
     printf("  • Score is signed by your node key (unforgeable)\n");
     printf("  • Built-in POOL telemetry provides network visibility\n\n");
 
-    if (ioctl(pool_fd, POOL_IOC_LISTEN, &port) < 0) {
+    if (pool_dev_ioctl(pool_fd, POOL_IOC_LISTEN, &port) < 0) {
         perror("Cannot start relay listener");
         return 1;
     }
@@ -211,8 +218,8 @@ static int cmd_start(void)
 
         memset(&list, 0, sizeof(list));
         list.max_sessions = POOL_MAX_SESSIONS;
-        list.info_ptr = (uint64_t)(unsigned long)infos;
-        ioctl(pool_fd, POOL_IOC_SESSIONS, &list);
+        list.info_ptr = (uint64_t)(uintptr_t)infos;
+        pool_dev_ioctl(pool_fd, POOL_IOC_SESSIONS, &list);
 
         for (i = 0; i < list.count; i++) {
             struct relay_msg msg;
@@ -246,9 +253,9 @@ static int cmd_start(void)
             rreq.session_idx = infos[i].index;
             rreq.channel = RELAY_CHANNEL;
             rreq.len = sizeof(msg);
-            rreq.data_ptr = (uint64_t)(unsigned long)&msg;
+            rreq.data_ptr = (uint64_t)(uintptr_t)&msg;
 
-            if (ioctl(pool_fd, POOL_IOC_RECV, &rreq) < 0)
+            if (pool_dev_ioctl(pool_fd, POOL_IOC_RECV, &rreq) < 0)
                 continue;
 
             if (msg.type == RELAY_MSG_FORWARD) {
@@ -273,15 +280,15 @@ static int cmd_start(void)
                     rreq.session_idx = infos[i].index;
                     rreq.channel = RELAY_CHANNEL;
                     rreq.len = fwd_len;
-                    rreq.data_ptr = (uint64_t)(unsigned long)fwd_buf;
-                    if (ioctl(pool_fd, POOL_IOC_RECV, &rreq) >= 0) {
+                    rreq.data_ptr = (uint64_t)(uintptr_t)fwd_buf;
+                    if (pool_dev_ioctl(pool_fd, POOL_IOC_RECV, &rreq) >= 0) {
                         /* Forward to destination */
                         memset(&sreq, 0, sizeof(sreq));
                         sreq.session_idx = dest_session;
                         sreq.channel = RELAY_CHANNEL;
                         sreq.len = rreq.len;
-                        sreq.data_ptr = (uint64_t)(unsigned long)fwd_buf;
-                        ioctl(pool_fd, POOL_IOC_SEND, &sreq);
+                        sreq.data_ptr = (uint64_t)(uintptr_t)fwd_buf;
+                        pool_dev_ioctl(pool_fd, POOL_IOC_SEND, &sreq);
 
                         pthread_mutex_lock(&state_lock);
                         state.total_bytes_relayed += rreq.len;
@@ -333,8 +340,8 @@ static int cmd_start(void)
                 sreq.session_idx = infos[i].index;
                 sreq.channel = RELAY_CHANNEL;
                 sreq.len = sizeof(ack);
-                sreq.data_ptr = (uint64_t)(unsigned long)&ack;
-                ioctl(pool_fd, POOL_IOC_SEND, &sreq);
+                sreq.data_ptr = (uint64_t)(uintptr_t)&ack;
+                pool_dev_ioctl(pool_fd, POOL_IOC_SEND, &sreq);
             }
         }
 
@@ -360,8 +367,8 @@ static int cmd_start(void)
                     sreq.session_idx = state.peers[j].session_idx;
                     sreq.channel = RELAY_CHANNEL;
                     sreq.len = sizeof(score_msg);
-                    sreq.data_ptr = (uint64_t)(unsigned long)&score_msg;
-                    ioctl(pool_fd, POOL_IOC_SEND, &sreq);
+                    sreq.data_ptr = (uint64_t)(uintptr_t)&score_msg;
+                    pool_dev_ioctl(pool_fd, POOL_IOC_SEND, &sreq);
                 }
                 pthread_mutex_unlock(&state_lock);
                 last_score_exchange = now;
@@ -373,7 +380,7 @@ static int cmd_start(void)
     }
 
     save_state();
-    ioctl(pool_fd, POOL_IOC_STOP);
+    pool_dev_ioctl(pool_fd, POOL_IOC_STOP);
     printf("\nRelay stopped. Session stats saved.\n");
     return 0;
 }
@@ -458,7 +465,7 @@ static int cmd_enroll(const char *peer_str)
     creq.peer_port = RELAY_PORT;
     freeaddrinfo(res);
 
-    ret = ioctl(pool_fd, POOL_IOC_CONNECT, &creq);
+    ret = pool_dev_ioctl(pool_fd, POOL_IOC_CONNECT, &creq);
     if (ret < 0) {
         fprintf(stderr, "Cannot connect to relay %s: %s\n",
                 peer_str, strerror(errno));
@@ -478,8 +485,8 @@ static int cmd_enroll(const char *peer_str)
     sreq.session_idx = ret;
     sreq.channel = RELAY_CHANNEL;
     sreq.len = sizeof(msg);
-    sreq.data_ptr = (uint64_t)(unsigned long)&msg;
-    ioctl(pool_fd, POOL_IOC_SEND, &sreq);
+    sreq.data_ptr = (uint64_t)(uintptr_t)&msg;
+    pool_dev_ioctl(pool_fd, POOL_IOC_SEND, &sreq);
 
     pthread_mutex_lock(&state_lock);
     add_peer(creq.peer_addr, creq.addr_family, RELAY_PORT, ret);
@@ -517,7 +524,7 @@ int main(int argc, char **argv)
 
     if (argc < 2) { usage(); return 1; }
 
-    pool_fd = open("/dev/pool", O_RDWR);
+    pool_fd = pool_dev_open();
     if (pool_fd < 0) {
         fprintf(stderr, "Cannot open /dev/pool. Load the POOL module first.\n");
         return 1;

@@ -18,12 +18,15 @@
 #include <ctype.h>
 #include <fcntl.h>
 #include <unistd.h>
+#ifndef _WIN32
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <sys/ioctl.h>
 #include <sys/random.h>
+#endif
 #include <sys/stat.h>
 
+#include "../common/pool_win_compat.h"
 #include "pool.h"
 #include "../common/pool_integrity.h"
 #include "../common/pool_ident.h"
@@ -35,7 +38,7 @@ static int hex_decode(const char *s, uint8_t *out, size_t n);
 
 static int open_pool(void)
 {
-    pool_fd = open("/dev/pool", O_RDWR);
+    pool_fd = pool_dev_open();
     if (pool_fd < 0) {
         perror("open /dev/pool");
         return -1;
@@ -51,7 +54,7 @@ static void cmd_listen(int argc, char **argv)
         return;
     }
     port = (uint16_t)atoi(argv[2]);
-    if (ioctl(pool_fd, POOL_IOC_LISTEN, &port) < 0) {
+    if (pool_dev_ioctl(pool_fd, POOL_IOC_LISTEN, &port) < 0) {
         perror("POOL_IOC_LISTEN");
         if (errno == ENOKEY)
             fprintf(stderr, "No identity loaded: run 'poolctl identity load' "
@@ -98,7 +101,7 @@ static void cmd_connect(int argc, char **argv)
         return;
     }
 
-    ret = ioctl(pool_fd, POOL_IOC_CONNECT, &req);
+    ret = pool_dev_ioctl(pool_fd, POOL_IOC_CONNECT, &req);
     if (ret < 0) {
         perror("POOL_IOC_CONNECT");
         if (errno == ENOKEY)
@@ -122,9 +125,9 @@ static void cmd_sessions(void)
 
     memset(&list, 0, sizeof(list));
     list.max_sessions = POOL_MAX_SESSIONS;
-    list.info_ptr = (uint64_t)(unsigned long)infos;
+    list.info_ptr = (uint64_t)(uintptr_t)infos;
 
-    if (ioctl(pool_fd, POOL_IOC_SESSIONS, &list) < 0) {
+    if (pool_dev_ioctl(pool_fd, POOL_IOC_SESSIONS, &list) < 0) {
         perror("POOL_IOC_SESSIONS");
         return;
     }
@@ -163,9 +166,9 @@ static void cmd_send(int argc, char **argv)
     req.flags = 0;
     req.reserved = 0;
     req.len = strlen(argv[3]);
-    req.data_ptr = (uint64_t)(unsigned long)argv[3];
+    req.data_ptr = (uint64_t)(uintptr_t)argv[3];
 
-    if (ioctl(pool_fd, POOL_IOC_SEND, &req) < 0)
+    if (pool_dev_ioctl(pool_fd, POOL_IOC_SEND, &req) < 0)
         perror("POOL_IOC_SEND");
     else
         printf("Sent %u bytes on session %u\n", req.len, req.session_idx);
@@ -179,7 +182,7 @@ static void cmd_close(int argc, char **argv)
         return;
     }
     idx = (uint32_t)atoi(argv[2]);
-    if (ioctl(pool_fd, POOL_IOC_CLOSE_SESS, &idx) < 0)
+    if (pool_dev_ioctl(pool_fd, POOL_IOC_CLOSE_SESS, &idx) < 0)
         perror("POOL_IOC_CLOSE_SESS");
     else
         printf("Session %u closed\n", idx);
@@ -187,7 +190,7 @@ static void cmd_close(int argc, char **argv)
 
 static void cmd_stop(void)
 {
-    if (ioctl(pool_fd, POOL_IOC_STOP) < 0)
+    if (pool_dev_ioctl(pool_fd, POOL_IOC_STOP) < 0)
         perror("POOL_IOC_STOP");
     else
         printf("Listener stopped\n");
@@ -201,13 +204,18 @@ static void cmd_stop(void)
  * by digest in the log) belongs offline with the owner, who rotates to it
  * if the current key is lost or stolen. The address stays the same.
  *
- * Identity file (mode 0600, directory 0700):
+ * Identity file (mode 0600, directory 0700; on Windows a protected DACL
+ * for the user, SYSTEM and Administrators instead):
  *   "POOLID02" | kel_len (u32 BE) | 4 zero bytes | current seed (32) | KEL
  * Key file (poolctl identity keygen; keep it offline):
  *   "POOLKEY2" | Ed25519 seed (32)
  */
 
+#ifdef _WIN32
+#define POOL_IDENT_FILE_DEFAULT "C:\\ProgramData\\POOL\\identity"
+#else
 #define POOL_IDENT_FILE_DEFAULT "/var/lib/pool/identity"
+#endif
 #define POOL_IDENT_MAGIC        "POOLID02"
 #define POOL_KEY_MAGIC          "POOLKEY2"
 #define POOL_IDENT_HDR          (8 + 4 + 4 + 32)
@@ -285,7 +293,7 @@ static void wipe(void *p, size_t n)
 
 static int read_all(const char *path, uint8_t *buf, size_t cap, size_t *len)
 {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_CLOEXEC | POOL_OPEN_BINARY);
     size_t got = 0;
 
     if (fd < 0)
@@ -325,7 +333,7 @@ static int write_secret(const char *path, const uint8_t *p, size_t n,
 {
     char tmp[4096];
     const char *target = path;
-    int fd, flags = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC;
+    int fd, flags = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | POOL_OPEN_BINARY;
 
     if (!exclusive) {
         if (snprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp)) {
@@ -335,7 +343,7 @@ static int write_secret(const char *path, const uint8_t *p, size_t n,
         unlink(tmp);
         target = tmp;
     }
-    fd = open(target, flags, 0600);
+    fd = pool_open_private(target, flags, 0600);
     if (fd < 0)
         return -1;
     while (n > 0) {
@@ -355,7 +363,7 @@ static int write_secret(const char *path, const uint8_t *p, size_t n,
         unlink(target);
         return -1;
     }
-    if (!exclusive && rename(tmp, path) < 0) {
+    if (!exclusive && pool_rename_replace(tmp, path) < 0) {
         unlink(tmp);
         return -1;
     }
@@ -365,16 +373,30 @@ static int write_secret(const char *path, const uint8_t *p, size_t n,
 static int ensure_private_dir(const char *file_path)
 {
     char dir[4096];
-    char *slash;
+    char *p;
+    size_t len;
 
     if (snprintf(dir, sizeof(dir), "%s", file_path) >= (int)sizeof(dir))
         return -1;
-    slash = strrchr(dir, '/');
-    if (!slash || slash == dir)
+    len = strlen(dir);
+    while (len > 0 && dir[len - 1] != '/' && dir[len - 1] != '\\')
+        len--;
+    if (len == 0)
         return 0;
-    *slash = '\0';
-    if (mkdir(dir, 0700) < 0 && errno != EEXIST)
-        return -1;
+    dir[len] = '\0';
+    for (p = dir + 1; *p; p++) {
+        if (*p == '/' || *p == '\\') {
+            char saved = *p;
+            *p = '\0';
+            if (!(p - dir == 2 && dir[1] == ':')) {
+                if (pool_mkdir(dir, 0700) < 0 && errno != EEXIST) {
+                    *p = saved;
+                    return -1;
+                }
+            }
+            *p = saved;
+        }
+    }
     return 0;
 }
 
@@ -561,7 +583,7 @@ static int ident_load_into_module(const struct ident_file *id)
     if (pool_fd < 0 && open_pool() < 0)
         return -1;
     memset(&hk, 0, sizeof(hk));
-    if (ioctl(pool_fd, POOL_IOC_HSKEY, &hk) < 0) {
+    if (pool_dev_ioctl(pool_fd, POOL_IOC_HSKEY, &hk) < 0) {
         perror("POOL_IOC_HSKEY");
         return -1;
     }
@@ -575,7 +597,7 @@ static int ident_load_into_module(const struct ident_file *id)
     }
     req.kel_len = id->kel_len;
     req.kel_ptr = (uint64_t)(uintptr_t)id->kel;
-    if (ioctl(pool_fd, POOL_IOC_SET_IDENTITY, &req) < 0) {
+    if (pool_dev_ioctl(pool_fd, POOL_IOC_SET_IDENTITY, &req) < 0) {
         perror("POOL_IOC_SET_IDENTITY");
         return -1;
     }
@@ -739,7 +761,7 @@ new_out:
         printf("Rotated to key event %llu; the address is unchanged.\n",
                (unsigned long long)id.st.sn);
         ident_print(&id);
-        if (access("/dev/pool", F_OK) == 0) {
+        if (pool_dev_available()) {
             if (ident_load_into_module(&id) == 0)
                 printf("Loaded into the running module.\n");
             else
@@ -809,7 +831,7 @@ int main(int argc, char **argv)
         int rc = cmd_identity(argc, argv);
 
         if (pool_fd >= 0)
-            close(pool_fd);
+            pool_dev_close(pool_fd);
         return rc;
     }
 
@@ -831,10 +853,10 @@ int main(int argc, char **argv)
     else {
         fprintf(stderr, "Unknown command: %s\n", argv[1]);
         usage();
-        close(pool_fd);
+        pool_dev_close(pool_fd);
         return 1;
     }
 
-    close(pool_fd);
+    pool_dev_close(pool_fd);
     return 0;
 }

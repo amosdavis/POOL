@@ -5,3 +5,12 @@
 
 # Signing keys never belong in the repo (docs/extension-distribution-failure-modes.md, D3)
 *.pem
+
+# Windows kernel driver build artifacts
+windows/driver/*.obj
+windows/driver/*.pdb
+windows/driver/*.sys
+windows/driver/*.cer
+windows/driver/*.pfx
+windows/driver/*.cat
+windows/*.exe

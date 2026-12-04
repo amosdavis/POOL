@@ -8,7 +8,14 @@ on:
     paths:
       - 'windows/**'
       - 'common/**'
-      - 'tools/pool_bridge/**'
+      - 'bridge/**'
+      - 'vault/**'
+      - 'relay/**'
+      - 'linux/poolctl.c'
+      - 'linux/pool_test.c'
+      - 'linux/pool.h'
+      - 'tools/pool_behavioral_number/**'
+      - 'tools/pool_exporter.py'
       - 'linux/packaging/dkms.conf'
       - 'scripts/generate-sbom.py'
       - '.github/workflows/windows-build.yml'
@@ -17,7 +24,14 @@ on:
     paths:
       - 'windows/**'
       - 'common/**'
-      - 'tools/pool_bridge/**'
+      - 'bridge/**'
+      - 'vault/**'
+      - 'relay/**'
+      - 'linux/poolctl.c'
+      - 'linux/pool_test.c'
+      - 'linux/pool.h'
+      - 'tools/pool_behavioral_number/**'
+      - 'tools/pool_exporter.py'
       - 'linux/packaging/dkms.conf'
       - 'scripts/generate-sbom.py'
       - '.github/workflows/windows-build.yml'
@@ -48,17 +62,20 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
 
-      - name: Build pool_service.exe
+      - name: Cross-compile POOL service and Windows C tools
         run: |
+          set -euo pipefail
           make -C windows CC=x86_64-w64-mingw32-gcc
-          test -f windows/pool_service.exe
-          file windows/pool_service.exe
+          for exe in pool_service.exe poolctl.exe pool_bridge.exe pool_migrate.exe pool_vault.exe pool_relay.exe pool_test.exe; do
+            test -s "windows/${exe}"
+          done
+          file windows/*.exe
 
-      - name: Upload pool_service.exe artifact
+      - name: Upload Windows C binaries artifact
         uses: actions/upload-artifact@v4
         with:
-          name: pool-service-exe
-          path: windows/pool_service.exe
+          name: pool-windows-c-bins
+          path: windows/*.exe
           if-no-files-found: error
 
   package-and-verify-windows:
@@ -68,10 +85,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Download pool_service.exe
+      - name: Download compiled Windows C binaries
         uses: actions/download-artifact@v4
         with:
-          name: pool-service-exe
+          name: pool-windows-c-bins
           path: windows
 
       - name: Set up Go
@@ -80,8 +97,8 @@ jobs:
           go-version: '1.22'
           cache: false
 
-      - name: Verify Go dependencies, test, and build pool_bridge.exe
-        working-directory: tools/pool_bridge
+      - name: Verify Go dependencies and build pool_behavioral_number.exe
+        working-directory: tools/pool_behavioral_number
         env:
           GOSUMDB: sum.golang.org
         shell: pwsh
@@ -91,14 +108,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "go mod download exited with code $LASTEXITCODE" }
           go mod verify
           if ($LASTEXITCODE -ne 0) { throw "go mod verify exited with code $LASTEXITCODE" }
-          go test -v ./...
-          if ($LASTEXITCODE -ne 0) { throw "go test exited with code $LASTEXITCODE" }
           $env:CGO_ENABLED = '0'
-          go build -trimpath -ldflags="-s -w" -o ..\..\windows\pool_bridge.exe .
+          go build -trimpath -ldflags="-s -w" -o ..\..\windows\pool_behavioral_number.exe .
           if ($LASTEXITCODE -ne 0) { throw "go build exited with code $LASTEXITCODE" }
           Remove-Item Env:CGO_ENABLED
 
-      - name: Install WiX Toolset v5 and UI extension
+      - name: Install WiX Toolset v5 with UI and Util extensions
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -107,31 +122,68 @@ jobs:
           $wixTools = Join-Path $env:USERPROFILE '.dotnet\tools'
           $wixTools | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           & (Join-Path $wixTools 'wix.exe') extension add -g WixToolset.UI.wixext/5.0.2
-          if ($LASTEXITCODE -ne 0) { throw "wix extension add failed ($LASTEXITCODE)" }
+          if ($LASTEXITCODE -ne 0) { throw "wix extension add (UI) failed ($LASTEXITCODE)" }
+          # Util: WixQuietExec, which registers the POOLDriver kernel service
+          & (Join-Path $wixTools 'wix.exe') extension add -g WixToolset.Util.wixext/5.0.2
+          if ($LASTEXITCODE -ne 0) { throw "wix extension add (Util) failed ($LASTEXITCODE)" }
 
-      - name: Package MSI, portable ZIP, and checksums
+      - name: Build and test-sign Windows kernel driver (pool.sys)
+        env:
+          VERSION: ${{ needs.build-windows-binaries.outputs.version }}
+          WIN_CODESIGN_PFX_BASE64: ${{ secrets.WIN_CODESIGN_PFX_BASE64 }}
+          WIN_CODESIGN_PFX_PASSWORD: ${{ secrets.WIN_CODESIGN_PFX_PASSWORD }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & '.\windows\driver\build-driver.ps1' -Version $env:VERSION
+          if ($LASTEXITCODE -ne 0) { throw "build-driver.ps1 exited with code $LASTEXITCODE" }
+
+      - name: Package MSI, portable ZIP, CycloneDX SBOM, and checksums
         env:
           VERSION: ${{ needs.build-windows-binaries.outputs.version }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $ver = $env:VERSION
-          if (-not (Test-Path 'windows\pool_service.exe')) { throw 'windows\pool_service.exe missing' }
-          if (-not (Test-Path 'windows\pool_bridge.exe')) { throw 'windows\pool_bridge.exe missing' }
+          $exes = @(
+            'pool_service.exe',
+            'poolctl.exe',
+            'pool_bridge.exe',
+            'pool_migrate.exe',
+            'pool_vault.exe',
+            'pool_relay.exe',
+            'pool_test.exe',
+            'pool_behavioral_number.exe'
+          )
+          foreach ($e in $exes) {
+            if (-not (Test-Path (Join-Path 'windows' $e))) { throw "windows\$e missing" }
+          }
+          foreach ($df in @('windows\driver\pool.sys', 'windows\driver\pool.inf', 'windows\driver\pool-test.cer', 'windows\install-driver.ps1')) {
+            if (-not (Test-Path $df)) { throw "$df missing" }
+          }
 
-          New-Item -ItemType Directory -Force -Path 'dist\stage\pool-windows-amd64' | Out-Null
-          Copy-Item 'windows\pool_service.exe' 'dist\pool_service.exe' -Force
-          Copy-Item 'windows\pool_bridge.exe' 'dist\pool_bridge.exe' -Force
+          New-Item -ItemType Directory -Force -Path 'dist\stage\pool-windows-amd64\driver' | Out-Null
+          foreach ($e in $exes) {
+            Copy-Item (Join-Path 'windows' $e) (Join-Path 'dist' $e) -Force
+            Copy-Item (Join-Path 'windows' $e) (Join-Path 'dist\stage\pool-windows-amd64' $e) -Force
+          }
+          Copy-Item 'tools\pool_exporter.py' 'dist\pool_exporter.py' -Force
+          Copy-Item 'tools\pool_exporter.py' 'dist\stage\pool-windows-amd64\pool_exporter.py' -Force
+          foreach ($f in @('install.ps1', 'uninstall.ps1', 'README.md')) {
+            Copy-Item (Join-Path 'windows' $f) (Join-Path 'dist\stage\pool-windows-amd64' $f) -Force
+          }
+          Copy-Item 'windows\driver\pool.sys' 'dist\pool.sys' -Force
+          Copy-Item 'windows\driver\pool.inf' 'dist\pool.inf' -Force
+          Copy-Item 'windows\driver\pool.sys' 'dist\stage\pool-windows-amd64\driver\pool.sys' -Force
+          Copy-Item 'windows\driver\pool.inf' 'dist\stage\pool-windows-amd64\driver\pool.inf' -Force
+          Copy-Item 'windows\driver\pool-test.cer' 'dist\stage\pool-windows-amd64\driver\pool-test.cer' -Force
+          Copy-Item 'windows\install-driver.ps1' 'dist\stage\pool-windows-amd64\driver\install-driver.ps1' -Force
 
           $verMsi = "dist\pool-$ver-windows-amd64.msi"
           $aliasMsi = 'dist\pool-windows-amd64.msi'
-          wix build -arch x64 -ext WixToolset.UI.wixext -d "Version=$ver" -o $verMsi 'windows\pool.wxs'
+          wix build -arch x64 -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext -d "Version=$ver" -o $verMsi 'windows\pool.wxs'
           if ($LASTEXITCODE -ne 0) { throw "wix build failed with code $LASTEXITCODE" }
           Copy-Item $verMsi $aliasMsi -Force
-
-          foreach ($f in @('pool_service.exe', 'pool_bridge.exe', 'install.ps1', 'uninstall.ps1', 'README.md')) {
-            Copy-Item (Join-Path 'windows' $f) (Join-Path 'dist\stage\pool-windows-amd64' $f) -Force
-          }
 
           $verZip = "dist\pool-$ver-windows-amd64.zip"
           $aliasZip = 'dist\pool-windows-amd64.zip'
@@ -147,8 +199,10 @@ jobs:
             'pool-windows-amd64.msi',
             "pool-$ver-windows-amd64.zip",
             'pool-windows-amd64.zip',
-            'pool_service.exe',
-            'pool_bridge.exe',
+            'pool.sys',
+            'pool.inf'
+          ) + $exes + @(
+            'pool_exporter.py',
             'sbom-windows.cdx.json'
           )
           $lines = foreach ($name in $filesToHash) {
@@ -161,31 +215,12 @@ jobs:
           Get-ChildItem 'dist' | Format-Table Name, Length -AutoSize
           Get-Content 'dist\SHA256SUMS-windows.txt'
 
-      - name: Verify executables, MSI install variants, and install.ps1
+      - name: Verify Windows tools execution, MSI variants, and install.ps1
         env:
           VERSION: ${{ needs.build-windows-binaries.outputs.version }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-
-          function Test-TcpPortOpen([string]$TargetHost, [int]$Port, [int]$TimeoutSeconds = 5) {
-            $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-            while ((Get-Date) -lt $deadline) {
-              $client = New-Object System.Net.Sockets.TcpClient
-              try {
-                $ar = $client.BeginConnect($TargetHost, $Port, $null, $null)
-                if ($ar.AsyncWaitHandle.WaitOne(250) -and $client.Connected) {
-                  $client.EndConnect($ar)
-                  return $true
-                }
-              } catch {
-              } finally {
-                $client.Dispose()
-              }
-              Start-Sleep -Milliseconds 150
-            }
-            return $false
-          }
 
           function Assert-MsiExec([string[]]$MsiArgs, [string]$LogFile) {
             $proc = Start-Process msiexec.exe -ArgumentList ($MsiArgs + @('/l*v', $LogFile)) -Wait -PassThru
@@ -195,109 +230,156 @@ jobs:
             }
           }
 
-          $helpOut = cmd /c 'dist\pool_service.exe --help 2>&1'
-          $helpExit = $LASTEXITCODE
-          $global:LASTEXITCODE = 0
-          Write-Host "Help output (exit $helpExit): $helpOut"
-          if ($helpExit -ne 1 -or "$helpOut" -notmatch 'Usage:') {
-            throw "Unexpected pool_service.exe --help output: $helpOut (exit $helpExit)"
+          # Verify every compiled binary starts natively on Windows with no missing DLLs
+          $toolExpects = @{
+            'pool_service.exe --help' = 'Usage:'
+            'poolctl.exe'             = 'Usage: poolctl'
+            'pool_bridge.exe'         = 'pool_bridge - TCP'
+            'pool_migrate.exe'        = 'pool_migrate'
+            'pool_vault.exe'          = 'pool_vault'
+            'pool_relay.exe'          = 'pool_relay'
+            'pool_test.exe'           = 'Usage: pool_test'
+          }
+          foreach ($kv in $toolExpects.GetEnumerator()) {
+            $out = cmd /c "dist\$($kv.Key) 2>&1"
+            $rc = $LASTEXITCODE
+            $global:LASTEXITCODE = 0
+            $txt = ($out | Out-String)
+            Write-Host "$($kv.Key) -> exit $rc"
+            if ($txt -notmatch [regex]::Escape($kv.Value)) {
+              throw "Unexpected output from $($kv.Key) (exit $rc): $txt"
+            }
           }
 
-          $bridgeVerOut = & 'dist\pool_bridge.exe' --version
+          & 'dist\pool_behavioral_number.exe' --verify 86ea816be859ea16764f6371c1b0e0b5577efb5e6e72b20ed5f683c503f8e80f hmac
           if ($LASTEXITCODE -ne 0) {
-            throw "pool_bridge.exe --version exited with code $LASTEXITCODE"
+            throw "pool_behavioral_number.exe HMAC BN verification failed ($LASTEXITCODE)"
           }
-          Write-Host "Bridge version: $bridgeVerOut"
-          if ("$bridgeVerOut" -notmatch [regex]::Escape($env:VERSION)) {
-            throw "Expected pool_bridge.exe version $($env:VERSION), got $bridgeVerOut"
+
+          # Verify kernel driver pool.sys PE32+ native header, imports, and Authenticode signature
+          python -c "import importlib.util, pathlib, struct; p = pathlib.Path('dist/pool.sys'); b = p.read_bytes(); off = struct.unpack_from('<I', b, 0x3C)[0]; magic = struct.unpack_from('<H', b, off + 24)[0]; subsys = struct.unpack_from('<H', b, off + 24 + 68)[0]; dllch = struct.unpack_from('<H', b, off + 24 + 70)[0]; assert magic == 0x20B and subsys == 1 and (dllch & 0x0080), (magic, subsys, dllch); spec = importlib.util.spec_from_file_location('gs', 'scripts/generate-sbom.py'); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); imps = {x.lower() for x in m.parse_pe_imports(p)}; assert 'ntoskrnl.exe' in imps and 'netio.sys' in imps, imps; print('pool.sys verified imports:', sorted(imps))"
+          if ($LASTEXITCODE -ne 0) { throw "pool.sys PE verification failed" }
+          $drvSig = Get-AuthenticodeSignature -FilePath 'dist\pool.sys'
+          if (-not $drvSig.SignerCertificate -or $drvSig.Status -in @('NotSigned', 'HashMismatch')) {
+            throw "pool.sys Authenticode check failed: $($drvSig.Status)"
+          }
+
+          # Verify native BCryptGenRandom + Ed25519 + KERI KEL + O_BINARY file ops in poolctl.exe
+          $nextKey = Join-Path $env:TEMP 'pool_ci_next.key'
+          $idFile = Join-Path $env:TEMP 'pool_ci_test.id'
+          Remove-Item -Force -ErrorAction SilentlyContinue $nextKey, $idFile
+          try {
+            $env:POOL_IDENTITY_FILE = $idFile
+            & 'dist\poolctl.exe' identity keygen $nextKey
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path $nextKey)) { throw "poolctl identity keygen failed" }
+            & 'dist\poolctl.exe' identity new --sec 0 --next-pub $nextKey
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path $idFile)) { throw "poolctl identity new failed" }
+            $showOut = & 'dist\poolctl.exe' identity show | Out-String
+            if ($LASTEXITCODE -ne 0 -or $showOut -notmatch 'POOL address:') { throw "poolctl identity show failed: $showOut" }
+            Write-Host $showOut
+          } finally {
+            Remove-Item Env:POOL_IDENTITY_FILE -ErrorAction SilentlyContinue
+            Remove-Item -Force -ErrorAction SilentlyContinue $nextKey, $idFile
           }
 
           $msiPath = (Resolve-Path 'dist\pool-windows-amd64.msi').Path
-          $installedExe = Join-Path $env:ProgramFiles 'POOL\pool_service.exe'
-          $installedBridge = Join-Path $env:ProgramFiles 'POOL\pool_bridge.exe'
-          $installedSvcBridge = Join-Path $env:ProgramFiles 'POOL\service\pool_bridge.exe'
+          $installDir = Join-Path $env:ProgramFiles 'POOL'
+          $sysDrv = Join-Path $env:SystemRoot 'System32\drivers\pool.sys'
+          $allInstalled = @(
+            'pool_service.exe', 'poolctl.exe', 'pool_bridge.exe', 'pool_migrate.exe',
+            'pool_vault.exe', 'pool_relay.exe', 'pool_test.exe', 'pool_behavioral_number.exe',
+            'pool_exporter.py'
+          )
 
-          # 1. Default MSI install (POOLProtocol + CLI pool_bridge.exe, no POOLBridge service)
-          Write-Host '=== Case 1: Default MSI install ==='
+          # 1. Default MSI install (POOLProtocol + POOLDriver + CLI tools + pool_bridge.exe)
+          Write-Host '=== Case 1: Default MSI install (Service + Driver + CLI Tools + Bridge) ==='
           Assert-MsiExec @('/i', $msiPath, '/qn', '/norestart') 'msi-default-install.log'
-          if (-not (Test-Path $installedExe)) { throw "Missing $installedExe" }
-          if (-not (Test-Path $installedBridge)) { throw "Missing $installedBridge" }
+          foreach ($f in ($allInstalled + @('driver\pool.sys', 'driver\pool.inf', 'driver\pool-test.cer', 'driver\install-driver.ps1'))) {
+            $p = Join-Path $installDir $f
+            if (-not (Test-Path $p)) { throw "Missing $p after default MSI install" }
+          }
           $svc = Get-Service -Name 'POOLProtocol' -ErrorAction Stop
           $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
-          if (Get-Service -Name 'POOLBridge' -ErrorAction SilentlyContinue) {
-            throw 'POOLBridge service should not be installed by default'
+          if (-not (Test-Path $sysDrv)) { throw "Missing $sysDrv after default MSI install" }
+          $qcOut = (& sc.exe qc POOLDriver | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $qcOut -notmatch 'KERNEL_DRIVER' -or $qcOut -notmatch 'DEMAND_START' -or $qcOut -notmatch 'drivers\\pool\.sys') {
+            throw "POOLDriver service not properly registered after default MSI install: $qcOut"
           }
           Assert-MsiExec @('/x', $msiPath, '/qn', '/norestart') 'msi-default-uninstall.log'
           if (Get-Service -Name 'POOLProtocol' -ErrorAction SilentlyContinue) {
             throw 'POOLProtocol still present after default uninstall'
           }
+          if (Get-Service -Name 'POOLDriver' -ErrorAction SilentlyContinue) {
+            throw 'POOLDriver still present after default uninstall'
+          }
+          if (Test-Path $sysDrv) { throw "$sysDrv still present after default MSI uninstall" }
 
-          # 2. MSI Skip Bridge (ADDLOCAL=PoolServiceFeature)
-          Write-Host '=== Case 2: MSI install skipping POOL Bridge ==='
-          Assert-MsiExec @('/i', $msiPath, '/qn', '/norestart', 'ADDLOCAL=PoolServiceFeature') 'msi-nobridge-install.log'
-          if (-not (Test-Path $installedExe)) { throw "Missing $installedExe" }
-          if (Test-Path $installedBridge) { throw "$installedBridge should not be installed when ADDLOCAL=PoolServiceFeature is set" }
+          # 2. MSI Service-only install (ADDLOCAL=PoolServiceFeature)
+          Write-Host '=== Case 2: MSI Service-only install (ADDLOCAL=PoolServiceFeature) ==='
+          Assert-MsiExec @('/i', $msiPath, '/qn', '/norestart', 'ADDLOCAL=PoolServiceFeature') 'msi-svc-only-install.log'
+          if (-not (Test-Path (Join-Path $installDir 'pool_service.exe'))) { throw 'Missing pool_service.exe' }
+          if (Test-Path (Join-Path $installDir 'driver\pool.sys')) { throw 'pool.sys should not be installed in service-only mode' }
+          if (Test-Path (Join-Path $installDir 'poolctl.exe')) { throw 'poolctl.exe should not be installed in service-only mode' }
+          if (Test-Path (Join-Path $installDir 'pool_bridge.exe')) { throw 'pool_bridge.exe should not be installed in service-only mode' }
+          if (Get-Service -Name 'POOLDriver' -ErrorAction SilentlyContinue) { throw 'POOLDriver should not be registered in service-only mode' }
+          if (Test-Path $sysDrv) { throw "$sysDrv should not be installed in service-only mode" }
           $svc = Get-Service -Name 'POOLProtocol' -ErrorAction Stop
           $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
-          if (Get-Service -Name 'POOLBridge' -ErrorAction SilentlyContinue) {
-            throw 'POOLBridge should not be installed when ADDLOCAL=PoolServiceFeature is set'
-          }
-          Assert-MsiExec @('/x', $msiPath, '/qn', '/norestart') 'msi-nobridge-uninstall.log'
+          Assert-MsiExec @('/x', $msiPath, '/qn', '/norestart') 'msi-svc-only-uninstall.log'
           if (Get-Service -Name 'POOLProtocol' -ErrorAction SilentlyContinue) {
-            throw 'POOLProtocol still present after skip-bridge uninstall'
+            throw 'POOLProtocol still present after service-only uninstall'
           }
 
-          # 3. MSI With POOLBridge background service
-          Write-Host '=== Case 3: MSI install with POOLBridge service ==='
-          Assert-MsiExec @('/i', $msiPath, '/qn', '/norestart', 'INSTALL_BRIDGE_SERVICE=1', 'BRIDGE_LOCAL_PORT=18787', 'BRIDGE_POOL_HOST=pool.twilightparadox.com', 'BRIDGE_POOL_PORT=9253') 'msi-bridge-install.log'
-          if (-not (Test-Path $installedExe)) { throw "Missing $installedExe" }
-          if (-not (Test-Path $installedBridge)) { throw "Missing $installedBridge" }
-          if (-not (Test-Path $installedSvcBridge)) { throw "Missing $installedSvcBridge" }
+          # 3. MSI Service + CLI tools (ADDLOCAL=PoolServiceFeature,PoolToolsFeature)
+          Write-Host '=== Case 3: MSI Service + CLI Tools without bridge or driver ==='
+          Assert-MsiExec @('/i', $msiPath, '/qn', '/norestart', 'ADDLOCAL=PoolServiceFeature,PoolToolsFeature') 'msi-tools-install.log'
+          if (-not (Test-Path (Join-Path $installDir 'pool_service.exe'))) { throw 'Missing pool_service.exe' }
+          if (-not (Test-Path (Join-Path $installDir 'poolctl.exe'))) { throw 'Missing poolctl.exe' }
+          if (Test-Path (Join-Path $installDir 'pool_bridge.exe')) { throw 'pool_bridge.exe should not be installed without PoolBridgeFeature' }
+          if (Get-Service -Name 'POOLDriver' -ErrorAction SilentlyContinue) { throw 'POOLDriver should not be registered without PoolDriverFeature' }
           $svc = Get-Service -Name 'POOLProtocol' -ErrorAction Stop
           $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
-          $bridgeSvc = Get-Service -Name 'POOLBridge' -ErrorAction Stop
-          $bridgeSvc.WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
-          if (-not (Test-TcpPortOpen '127.0.0.1' 18787 5)) {
-            throw 'POOLBridge did not accept TCP connection on 127.0.0.1:18787 after MSI install'
-          }
-          Assert-MsiExec @('/x', $msiPath, '/qn', '/norestart') 'msi-bridge-uninstall.log'
+          Assert-MsiExec @('/x', $msiPath, '/qn', '/norestart') 'msi-tools-uninstall.log'
           if (Get-Service -Name 'POOLProtocol' -ErrorAction SilentlyContinue) {
-            throw 'POOLProtocol still present after bridge-service MSI uninstall'
-          }
-          if (Get-Service -Name 'POOLBridge' -ErrorAction SilentlyContinue) {
-            throw 'POOLBridge still present after bridge-service MSI uninstall'
+            throw 'POOLProtocol still present after tools-only uninstall'
           }
 
-          # 4. Portable ZIP + install.ps1 / uninstall.ps1 with BridgeService
+          # 4. Portable ZIP + install.ps1 / uninstall.ps1
           Write-Host '=== Case 4: Portable ZIP + install.ps1 / uninstall.ps1 ==='
           Expand-Archive -Path 'dist\pool-windows-amd64.zip' -DestinationPath 'zip-check' -Force
-          foreach ($f in @('pool_service.exe', 'pool_bridge.exe', 'install.ps1', 'uninstall.ps1', 'README.md')) {
+          foreach ($f in ($allInstalled + @('install.ps1', 'uninstall.ps1', 'README.md', 'driver\pool.sys', 'driver\pool.inf', 'driver\pool-test.cer', 'driver\install-driver.ps1'))) {
             if (-not (Test-Path (Join-Path 'zip-check' $f))) {
               throw "Missing $f inside pool-windows-amd64.zip"
             }
           }
-          & '.\zip-check\install.ps1' -NonInteractive -BridgeService -BridgeLocalPort 18788 -BridgeHost 'pool.twilightparadox.com' -BridgePort 9253
+          & '.\zip-check\install.ps1' -NonInteractive
           if ($LASTEXITCODE -ne 0) { throw "install.ps1 exited with code $LASTEXITCODE" }
+          foreach ($f in ($allInstalled + @('driver\pool.sys', 'driver\pool.inf', 'driver\pool-test.cer', 'driver\install-driver.ps1'))) {
+            if (-not (Test-Path (Join-Path $installDir $f))) { throw "Missing $f after install.ps1" }
+          }
+          if (-not (Test-Path $sysDrv)) { throw "Missing $sysDrv after install.ps1" }
+          $qcZipOut = (& sc.exe qc POOLDriver | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $qcZipOut -notmatch 'KERNEL_DRIVER' -or $qcZipOut -notmatch 'DEMAND_START') {
+            throw "POOLDriver not properly registered after install.ps1: $qcZipOut"
+          }
           $svc = Get-Service -Name 'POOLProtocol' -ErrorAction Stop
           $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
-          $bridgeSvc = Get-Service -Name 'POOLBridge' -ErrorAction Stop
-          $bridgeSvc.WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
-          if (-not (Test-TcpPortOpen '127.0.0.1' 18788 5)) {
-            throw 'POOLBridge did not accept TCP connection on 127.0.0.1:18788 after install.ps1'
-          }
           & '.\zip-check\uninstall.ps1'
           if ($LASTEXITCODE -ne 0) { throw "uninstall.ps1 exited with code $LASTEXITCODE" }
           if (Get-Service -Name 'POOLProtocol' -ErrorAction SilentlyContinue) {
             throw 'POOLProtocol still present after uninstall.ps1'
           }
-          if (Get-Service -Name 'POOLBridge' -ErrorAction SilentlyContinue) {
-            throw 'POOLBridge still present after uninstall.ps1'
+          if (Get-Service -Name 'POOLDriver' -ErrorAction SilentlyContinue) {
+            throw 'POOLDriver still present after uninstall.ps1'
           }
-          if (Test-Path (Join-Path $env:ProgramFiles 'POOL')) {
+          if (Test-Path $sysDrv) {
+            throw "$sysDrv still present after uninstall.ps1"
+          }
+          if (Test-Path $installDir) {
             throw 'Install directory still present after uninstall.ps1'
           }
 
-          Write-Host 'All Windows MSI and ZIP verification checks passed.'
+          Write-Host 'All Windows tools, MSI variants, and ZIP checks passed.'
           $global:LASTEXITCODE = 0
           exit 0
 
@@ -308,8 +390,10 @@ jobs:
           path: |
             dist/*.msi
             dist/*.zip
-            dist/pool_service.exe
-            dist/pool_bridge.exe
+            dist/*.exe
+            dist/pool.sys
+            dist/pool.inf
+            dist/pool_exporter.py
             dist/sbom-windows.cdx.json
             dist/SHA256SUMS-windows.txt
           if-no-files-found: error
@@ -340,7 +424,16 @@ jobs:
             "dist/pool-${VERSION}-windows-amd64.zip" \
             "dist/pool-windows-amd64.zip" \
             "dist/pool_service.exe" \
+            "dist/poolctl.exe" \
             "dist/pool_bridge.exe" \
+            "dist/pool_migrate.exe" \
+            "dist/pool_vault.exe" \
+            "dist/pool_relay.exe" \
+            "dist/pool_test.exe" \
+            "dist/pool_behavioral_number.exe" \
+            "dist/pool.sys" \
+            "dist/pool.inf" \
+            "dist/pool_exporter.py" \
             "dist/sbom-windows.cdx.json" \
             "dist/SHA256SUMS-windows.txt"; do
             cosign sign-blob --yes --bundle "${f}.sigstore.json" "$f"
@@ -352,6 +445,9 @@ jobs:
 
           for target in \
             "dist/pool-windows-amd64.msi" \
+            "dist/pool-windows-amd64.zip" \
+            "dist/pool.sys" \
+            "dist/poolctl.exe" \
             "dist/pool_bridge.exe" \
             "dist/pool_service.exe"; do
             cosign attest-blob \
@@ -379,8 +475,10 @@ jobs:
             dist/pool-windows-amd64.msi
             dist/pool-${{ needs.build-windows-binaries.outputs.version }}-windows-amd64.zip
             dist/pool-windows-amd64.zip
-            dist/pool_service.exe
-            dist/pool_bridge.exe
+            dist/*.exe
+            dist/pool.sys
+            dist/pool.inf
+            dist/pool_exporter.py
             dist/sbom-windows.cdx.json
             dist/SHA256SUMS-windows.txt
             dist/*.sigstore.json

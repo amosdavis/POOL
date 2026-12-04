@@ -1,14 +1,22 @@
 /*
- * pool_win_service.c - POOL Windows Service
+ * pool_win_service.c - POOL Windows service: the user-mode fallback
  *
- * Runs POOL as a Windows service or console application. Provides:
- *   - Service registration (install/uninstall)
- *   - Named pipe control interface (equivalent to /dev/pool on Linux)
- *   - Session management using the cross-platform pool_platform.h API
- *   - Event logging
+ * POOL tools on Windows talk to the pool.sys kernel driver through
+ * \\.\POOL. When that driver is not loaded (it needs test signing or a
+ * Microsoft-signed build), common/pool_win_compat.h falls back to this
+ * service over the named pipe \\.\pipe\pool_control.
  *
- * Build: cl /O2 /W4 pool_win_service.c pool_win_platform.c
- *        /link bcrypt.lib ws2_32.lib advapi32.lib
+ * The service runs the driver's own POOL v2 engine: pool_km_session.c and
+ * pool_km_crypto.c built with POOL_KM_USERMODE, over Winsock
+ * (pool_km_umsock.c) and CNG. Its sessions are the driver's sessions: the
+ * v2 handshake between node identities, HMAC-SHA256 and ChaCha20-Poly1305
+ * on every packet, the replay window, fragmentation, heartbeats and
+ * rekeying. Nothing passes through in plaintext.
+ *
+ * Each pipe command maps onto one of the driver's IOCTLs (pool_km_main.c)
+ * and returns the same result. W03: only SYSTEM and Administrators can
+ * open the pipe, and remote clients are refused. W04: every command's
+ * length is checked against what was read.
  *
  * Install:   pool_service.exe --install
  * Uninstall: pool_service.exe --uninstall
@@ -17,287 +25,469 @@
 
 #ifdef _WIN32
 
-#include <windows.h>
+#include "driver/pool_km_internal.h"
+
 #include <sddl.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 
-#include "../common/pool_proto.h"
-#include "../common/pool_platform.h"
+#include "../common/pool_platform.h"   /* pool_log_* */
 
-#define POOL_SERVICE_NAME   L"POOLProtocol"
-#define POOL_DISPLAY_NAME   L"POOL Protected Overlay Transport"
-#define POOL_PIPE_NAME      L"\\\\.\\pipe\\pool_control"
-#define POOL_MAX_WIN_SESSIONS 64
+#ifdef POOL_SVC_TEST_PIPE
+/* Test builds only (make test-service), never shipped: the test runner is
+ * not elevated, so its private pipe (POOL_PIPE_NAME in pool_win_ipc.h)
+ * also admits the pipe's owner. */
+#define POOL_SVC_PIPE_SDDL "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)"
+#else
+#define POOL_SVC_PIPE_SDDL "D:(A;;GA;;;SY)(A;;GA;;;BA)"
+#endif
 
-/* Pipe command codes (mirror Linux ioctl commands) */
-#define POOL_CMD_LISTEN     1
-#define POOL_CMD_CONNECT    2
-#define POOL_CMD_SEND       3
-#define POOL_CMD_RECV       4
-#define POOL_CMD_SESSIONS   5
-#define POOL_CMD_CLOSE      6
-#define POOL_CMD_STOP       7
+#define POOL_SVC_PIPE_INSTANCES  64
+#define POOL_SVC_IO_TIMEOUT_MS   10000   /* a client must send or read within */
+#define POOL_SVC_DRAIN_MS        45000   /* > the handshake's own deadlines */
 
-/* Service globals */
 static SERVICE_STATUS_HANDLE g_status_handle;
 static SERVICE_STATUS g_status;
 static HANDLE g_stop_event;
-static HANDLE g_pipe_thread;
+static volatile LONG g_inflight;       /* pipe commands being served */
 
-/* Session table */
-struct pool_win_session {
-    int active;
-    uint32_t peer_ip;
-    uint16_t peer_port;
-    pool_socket_t sock;
-    uint8_t session_id[POOL_SESSION_ID_SIZE];
-    uint64_t bytes_sent;
-    uint64_t bytes_recv;
-};
+/* ---- Pipe I/O ---- */
 
-static struct pool_win_session g_sessions[POOL_MAX_WIN_SESSIONS];
-static CRITICAL_SECTION g_session_lock;
-
-/* Pipe command header */
-struct pool_pipe_cmd {
-    uint32_t cmd;
-    uint32_t len;
-    uint8_t data[4096];
-};
-
-/* Pipe response header */
-struct pool_pipe_resp {
-    int32_t  result;
-    uint32_t len;
-    uint8_t  data[4096];
-};
-
-static void init_sessions(void)
+/* One overlapped read or write that gives up after timeout_ms, or at once
+ * when the service stops if stop_aborts. */
+static BOOL pipe_io(HANDLE pipe, void *buf, DWORD len, DWORD *done,
+                    BOOL write, DWORD timeout_ms, BOOL stop_aborts)
 {
-    InitializeCriticalSection(&g_session_lock);
-    memset(g_sessions, 0, sizeof(g_sessions));
-}
+    OVERLAPPED ov;
+    BOOL ok;
 
-static struct pool_win_session *alloc_session(void)
-{
-    int i;
-    EnterCriticalSection(&g_session_lock);
-    for (i = 0; i < POOL_MAX_WIN_SESSIONS; i++) {
-        if (!g_sessions[i].active) {
-            g_sessions[i].active = 1;
-            g_sessions[i].bytes_sent = 0;
-            g_sessions[i].bytes_recv = 0;
-            pool_crypto_random(g_sessions[i].session_id,
-                               POOL_SESSION_ID_SIZE);
-            LeaveCriticalSection(&g_session_lock);
-            return &g_sessions[i];
-        }
+    *done = 0;
+    memset(&ov, 0, sizeof(ov));
+    ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ov.hEvent)
+        return FALSE;
+
+    ok = write ? WriteFile(pipe, buf, len, NULL, &ov)
+               : ReadFile(pipe, buf, len, NULL, &ov);
+    if (!ok && GetLastError() == ERROR_IO_PENDING) {
+        HANDLE hs[2];
+        DWORD w;
+        hs[0] = ov.hEvent;
+        hs[1] = g_stop_event;
+        w = WaitForMultipleObjects(stop_aborts ? 2 : 1, hs, FALSE, timeout_ms);
+        if (w != WAIT_OBJECT_0)
+            CancelIoEx(pipe, &ov);
+        ok = GetOverlappedResult(pipe, &ov, done, TRUE);
+        if (w != WAIT_OBJECT_0)
+            ok = FALSE;
+    } else if (ok) {
+        ok = GetOverlappedResult(pipe, &ov, done, FALSE);
     }
-    LeaveCriticalSection(&g_session_lock);
-    return NULL;
+    CloseHandle(ov.hEvent);
+    return ok;
 }
 
-static void free_session(struct pool_win_session *sess)
-{
-    if (sess) {
-        pool_net_close(sess->sock);
-        sess->active = 0;
-    }
-}
+/* ---- Commands (one per driver IOCTL) ---- */
 
-/* Handle a control pipe command */
 static void handle_pipe_command(const struct pool_pipe_cmd *cmd,
                                 DWORD bytes_read,
                                 struct pool_pipe_resp *resp)
 {
-    resp->result = -1;
+    resp->result = POOL_WIN_ERR_GENERIC;
     resp->len = 0;
 
-    /* W04: Validate cmd.len against bytes actually read */
-    if (cmd->len > bytes_read - offsetof(struct pool_pipe_cmd, data)) {
-        pool_log_warn("pipe command len %u exceeds read %lu", cmd->len,
+    /* W04: validate cmd.len against what actually arrived (bytes_read) */
+    if (bytes_read < offsetof(struct pool_pipe_cmd, data)) {
+        pool_log_warn("pipe command shorter than header (%lu bytes)",
                       (unsigned long)bytes_read);
         return;
     }
-    if (cmd->len > sizeof(cmd->data)) {
-        pool_log_warn("pipe command len %u exceeds data buffer", cmd->len);
+    if (cmd->len > bytes_read - offsetof(struct pool_pipe_cmd, data) ||
+        cmd->len > sizeof(cmd->data)) {
+        pool_log_warn("pipe command len %u exceeds what was read", cmd->len);
+        resp->result = POOL_WIN_ERR_INVAL;
         return;
     }
 
     switch (cmd->cmd) {
-    case POOL_CMD_CONNECT: {
-        /* data = [ip:4][port:2] */
-        uint32_t ip;
+    case POOL_CMD_LISTEN: {
         uint16_t port;
-        struct pool_win_session *sess;
-
-        if (cmd->len < 6)
-            break;
-        memcpy(&ip, cmd->data, 4);
-        memcpy(&port, cmd->data + 4, 2);
-        ip = ntohl(ip);
-        port = ntohs(port);
-
-        sess = alloc_session();
-        if (!sess)
-            break;
-
-        sess->peer_ip = ip;
-        sess->peer_port = port;
-
-        if (pool_net_tcp_connect(&sess->sock, ip, port) != 0) {
-            free_session(sess);
+        if (cmd->len < sizeof(port)) {
+            resp->result = POOL_WIN_ERR_INVAL;
             break;
         }
+        memcpy(&port, cmd->data, sizeof(port));
+        resp->result = pool_km_listen(port);
+        if (resp->result >= 0)
+            pool_log_info("listening on port %u", port);
+        break;
+    }
 
-        resp->result = 0;
-        memcpy(resp->data, sess->session_id, POOL_SESSION_ID_SIZE);
-        resp->len = POOL_SESSION_ID_SIZE;
-        pool_log_info("connected to %u.%u.%u.%u:%u",
-                      (ip >> 24) & 0xFF, (ip >> 16) & 0xFF,
-                      (ip >> 8) & 0xFF, ip & 0xFF, port);
+    case POOL_CMD_CONNECT: {
+        struct pool_win_connect_req req;
+        if (cmd->len < sizeof(req)) {
+            resp->result = POOL_WIN_ERR_INVAL;
+            break;
+        }
+        memcpy(&req, cmd->data, sizeof(req));
+        resp->result = pool_km_connect(&req);
+        if (resp->result >= 0)
+            pool_log_info("session %d established", resp->result);
+        break;
+    }
+
+    case POOL_CMD_SEND: {
+        struct pool_win_data_hdr hdr;
+        if (cmd->len < sizeof(hdr)) {
+            resp->result = POOL_WIN_ERR_INVAL;
+            break;
+        }
+        memcpy(&hdr, cmd->data, sizeof(hdr));
+        if (hdr.length > POOL_MAX_PAYLOAD) {
+            resp->result = POOL_WIN_ERR_MSGSIZE;    /* never cut short */
+            break;
+        }
+        if (hdr.length != cmd->len - sizeof(hdr)) {
+            resp->result = POOL_WIN_ERR_INVAL;
+            break;
+        }
+        resp->result = pool_km_send(hdr.session_idx, hdr.channel, hdr.flags,
+                                    cmd->data + sizeof(hdr), hdr.length);
+        break;
+    }
+
+    case POOL_CMD_RECV: {
+        struct pool_win_data_hdr hdr;
+        uint32_t want, got = 0;
+        if (cmd->len < sizeof(hdr)) {
+            resp->result = POOL_WIN_ERR_INVAL;
+            break;
+        }
+        memcpy(&hdr, cmd->data, sizeof(hdr));
+        want = hdr.length;
+        if (want > POOL_MAX_PAYLOAD)
+            want = POOL_MAX_PAYLOAD;
+        resp->result = pool_km_recv(hdr.session_idx, hdr.channel, resp->data,
+                                    want, &got);
+        if (resp->result >= 0) {
+            resp->len = got;
+        } else if (resp->result == POOL_WIN_ERR_MSGSIZE) {
+            /* the message stays queued; the reply carries the size it
+             * needs as a uint32 */
+            memcpy(resp->data, &got, sizeof(got));
+            resp->len = sizeof(got);
+        }
         break;
     }
 
     case POOL_CMD_SESSIONS: {
-        /* Return list of active sessions */
-        int i, count = 0;
-        EnterCriticalSection(&g_session_lock);
-        for (i = 0; i < POOL_MAX_WIN_SESSIONS; i++) {
-            if (!g_sessions[i].active)
-                continue;
-            /* Pack: [session_id:16][ip:4][port:2] = 22 bytes each */
-            int off = count * 22;
-            if (off + 22 > (int)sizeof(resp->data))
-                break;
-            memcpy(resp->data + off, g_sessions[i].session_id,
-                   POOL_SESSION_ID_SIZE);
-            uint32_t nip = htonl(g_sessions[i].peer_ip);
-            uint16_t nport = htons(g_sessions[i].peer_port);
-            memcpy(resp->data + off + 16, &nip, 4);
-            memcpy(resp->data + off + 20, &nport, 2);
-            count++;
-        }
-        LeaveCriticalSection(&g_session_lock);
-        resp->result = 0;
-        resp->len = count * 22;
+        uint32_t n = pool_km_list_sessions(
+            (struct pool_win_session_info *)resp->data,
+            (uint32_t)(sizeof(resp->data) / sizeof(struct pool_win_session_info)));
+        resp->result = (int32_t)n;
+        resp->len = n * (uint32_t)sizeof(struct pool_win_session_info);
         break;
     }
 
     case POOL_CMD_CLOSE: {
-        /* data = session_id */
-        int i;
-        if (cmd->len < POOL_SESSION_ID_SIZE)
-            break;
-        EnterCriticalSection(&g_session_lock);
-        for (i = 0; i < POOL_MAX_WIN_SESSIONS; i++) {
-            if (!g_sessions[i].active)
-                continue;
-            if (memcmp(g_sessions[i].session_id, cmd->data,
-                       POOL_SESSION_ID_SIZE) == 0) {
-                free_session(&g_sessions[i]);
-                resp->result = 0;
+        uint32_t idx;
+        if (cmd->len == sizeof(idx)) {
+            memcpy(&idx, cmd->data, sizeof(idx));
+            resp->result = pool_km_close_session(idx);
+        } else if (cmd->len == POOL_SESSION_ID_SIZE) {
+            /* by session id: find its slot */
+            struct pool_win_session_info *list =
+                (struct pool_win_session_info *)calloc(POOL_MAX_SESSIONS,
+                                                       sizeof(*list));
+            uint32_t n, i;
+            resp->result = POOL_WIN_ERR_NOTCONN;
+            if (!list) {
+                resp->result = POOL_WIN_ERR_GENERIC;
                 break;
             }
+            n = pool_km_list_sessions(list, POOL_MAX_SESSIONS);
+            for (i = 0; i < n; i++) {
+                if (memcmp(list[i].session_id, cmd->data,
+                           POOL_SESSION_ID_SIZE) == 0) {
+                    resp->result = pool_km_close_session(list[i].index);
+                    break;
+                }
+            }
+            free(list);
+        } else {
+            resp->result = POOL_WIN_ERR_INVAL;
         }
-        LeaveCriticalSection(&g_session_lock);
         break;
     }
 
     case POOL_CMD_STOP:
-        SetEvent(g_stop_event);
-        resp->result = 0;
+        /* as the driver and Linux do: stop listening, sessions stay */
+        resp->result = pool_km_stop_listen();
+        break;
+
+    case POOL_CMD_HSKEY:
+        resp->result = pool_km_get_hskey(resp->data);
+        if (resp->result == 0)
+            resp->len = POOL_KEY_SIZE;
+        break;
+
+    case POOL_CMD_SET_IDENTITY:
+        if (cmd->len < 64) {
+            resp->result = POOL_WIN_ERR_INVAL;
+            break;
+        }
+        resp->result = pool_km_set_identity(cmd->data, cmd->data + 64,
+                                            cmd->len - 64);
+        if (resp->result == 0)
+            pool_log_info("node identity loaded (%u KEL bytes)", cmd->len - 64);
         break;
 
     default:
         pool_log_warn("unknown pipe command: %u", cmd->cmd);
+        resp->result = POOL_WIN_ERR_INVAL;
         break;
     }
 }
 
-/* Named pipe listener thread */
+static DWORD WINAPI pipe_client_worker(LPVOID param)
+{
+    HANDLE pipe = (HANDLE)param;
+    struct pool_pipe_cmd *cmd = (struct pool_pipe_cmd *)calloc(1, sizeof(*cmd));
+    struct pool_pipe_resp *resp = (struct pool_pipe_resp *)calloc(1, sizeof(*resp));
+    DWORD bytes_read = 0, done = 0;
+
+    if (cmd && resp &&
+        pipe_io(pipe, cmd, (DWORD)sizeof(*cmd), &bytes_read, FALSE,
+                POOL_SVC_IO_TIMEOUT_MS, TRUE)) {
+        uint8_t probe;
+        handle_pipe_command(cmd, bytes_read, resp);
+        if (pipe_io(pipe, resp,
+                    (DWORD)(offsetof(struct pool_pipe_resp, data) + resp->len),
+                    &done, TRUE, POOL_SVC_IO_TIMEOUT_MS, FALSE)) {
+            /* let the client read the reply before the pipe is cut: this
+             * read ends when the client closes its end */
+            (void)pipe_io(pipe, &probe, 1, &done, FALSE,
+                          POOL_SVC_IO_TIMEOUT_MS, FALSE);
+        }
+    }
+
+    /* commands and replies carry message plaintext and identity data */
+    if (cmd) {
+        SecureZeroMemory(cmd, sizeof(*cmd));
+        free(cmd);
+    }
+    if (resp) {
+        SecureZeroMemory(resp, sizeof(*resp));
+        free(resp);
+    }
+    DisconnectNamedPipe(pipe);
+    CloseHandle(pipe);
+    InterlockedDecrement(&g_inflight);
+    return 0;
+}
+
 static DWORD WINAPI pipe_listener_thread(LPVOID param)
 {
     SECURITY_ATTRIBUTES sa;
     PSECURITY_DESCRIPTOR psd = NULL;
-    BOOL acl_ok = FALSE;
+    HANDLE ev;
 
     (void)param;
 
-    /*
-     * W03: Create a DACL that restricts pipe access to SYSTEM and
-     * local Administrators only (prevents local DoS and privilege
-     * escalation via unprivileged pipe connections).
-     */
-    if (ConvertStringSecurityDescriptorToSecurityDescriptorA(
-            "D:(A;;GA;;;SY)(A;;GA;;;BA)",
-            SDDL_REVISION_1, &psd, NULL)) {
-        memset(&sa, 0, sizeof(sa));
-        sa.nLength = sizeof(sa);
-        sa.lpSecurityDescriptor = psd;
-        sa.bInheritHandle = FALSE;
-        acl_ok = TRUE;
+    /* W03: SYSTEM and Administrators only. Without this descriptor the
+     * pipe is not created at all (never with a default DACL). */
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorA(
+            POOL_SVC_PIPE_SDDL, SDDL_REVISION_1, &psd, NULL)) {
+        pool_log_error("pipe security descriptor failed: %lu", GetLastError());
+        SetEvent(g_stop_event);
+        return 1;
+    }
+    memset(&sa, 0, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = psd;
+    sa.bInheritHandle = FALSE;
+
+    ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ev) {
+        LocalFree(psd);
+        SetEvent(g_stop_event);
+        return 1;
     }
 
     while (WaitForSingleObject(g_stop_event, 0) != WAIT_OBJECT_0) {
+        OVERLAPPED ov;
+        HANDLE hs[2];
+        HANDLE wthread;
+        DWORD w, dummy;
+        BOOL connected;
         HANDLE pipe = CreateNamedPipeW(
             POOL_PIPE_NAME,
-            PIPE_ACCESS_DUPLEX,
-            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
-            4,  /* limit to 4 concurrent instances instead of unlimited */
-            sizeof(struct pool_pipe_resp),
-            sizeof(struct pool_pipe_cmd),
-            5000, acl_ok ? &sa : NULL);
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT |
+                PIPE_REJECT_REMOTE_CLIENTS,
+            POOL_SVC_PIPE_INSTANCES,
+            (DWORD)sizeof(struct pool_pipe_resp),
+            (DWORD)sizeof(struct pool_pipe_cmd),
+            5000, &sa);
 
         if (pipe == INVALID_HANDLE_VALUE) {
             pool_log_error("CreateNamedPipe failed: %lu", GetLastError());
-            Sleep(1000);
+            if (WaitForSingleObject(g_stop_event, 1000) == WAIT_OBJECT_0)
+                break;
             continue;
         }
 
-        if (ConnectNamedPipe(pipe, NULL) ||
-            GetLastError() == ERROR_PIPE_CONNECTED) {
-            struct pool_pipe_cmd cmd;
-            struct pool_pipe_resp resp;
-            DWORD bytes_read, bytes_written;
-
-            if (ReadFile(pipe, &cmd, sizeof(cmd), &bytes_read, NULL)) {
-                handle_pipe_command(&cmd, bytes_read, &resp);
-                WriteFile(pipe, &resp, sizeof(resp), &bytes_written, NULL);
+        memset(&ov, 0, sizeof(ov));
+        ResetEvent(ev);
+        ov.hEvent = ev;
+        connected = ConnectNamedPipe(pipe, &ov);
+        if (!connected) {
+            DWORD e = GetLastError();
+            if (e == ERROR_PIPE_CONNECTED) {
+                connected = TRUE;
+            } else if (e == ERROR_IO_PENDING) {
+                hs[0] = ev;
+                hs[1] = g_stop_event;
+                w = WaitForMultipleObjects(2, hs, FALSE, INFINITE);
+                if (w != WAIT_OBJECT_0) {
+                    CancelIoEx(pipe, &ov);
+                    (void)GetOverlappedResult(pipe, &ov, &dummy, TRUE);
+                    CloseHandle(pipe);
+                    break;
+                }
+                connected = GetOverlappedResult(pipe, &ov, &dummy, FALSE);
             }
         }
+        if (!connected) {
+            CloseHandle(pipe);
+            continue;
+        }
 
-        DisconnectNamedPipe(pipe);
-        CloseHandle(pipe);
+        InterlockedIncrement(&g_inflight);
+        wthread = CreateThread(NULL, 0, pipe_client_worker, pipe, 0, NULL);
+        if (wthread) {
+            CloseHandle(wthread);
+        } else {
+            InterlockedDecrement(&g_inflight);
+            DisconnectNamedPipe(pipe);
+            CloseHandle(pipe);
+        }
     }
 
-    if (psd)
-        LocalFree(psd);
+    CloseHandle(ev);
+    LocalFree(psd);
     return 0;
 }
 
-/* Service control handler */
+/* ---- Engine lifetime ---- */
+
+static int engine_start(void)
+{
+    if (!NT_SUCCESS(pool_km_crypto_init())) {
+        pool_log_error("CNG providers unavailable");
+        return -1;
+    }
+    if (pool_km_crypto_selftest() != 0) {
+        pool_log_error("crypto self-test failed");
+        pool_km_crypto_cleanup();
+        return -1;
+    }
+    if (!NT_SUCCESS(pool_wsk_init())) {
+        pool_log_error("Winsock initialization failed");
+        pool_km_crypto_cleanup();
+        return -1;
+    }
+    if (pool_km_sessions_init() != 0) {
+        pool_log_error("session engine initialization failed");
+        pool_km_sessions_cleanup();
+        pool_wsk_cleanup();
+        pool_km_crypto_cleanup();
+        return -1;
+    }
+    return 0;
+}
+
+static void report_status(DWORD state, DWORD wait_hint)
+{
+    static DWORD checkpoint = 1;
+    if (!g_status_handle)
+        return;
+    g_status.dwCurrentState = state;
+    g_status.dwWaitHint = wait_hint;
+    g_status.dwCheckPoint = (state == SERVICE_RUNNING ||
+                             state == SERVICE_STOPPED) ? 0 : checkpoint++;
+    SetServiceStatus(g_status_handle, &g_status);
+}
+
+/* Serves the pipe until the stop event; then lets running commands finish
+ * before the engine is torn down under them. */
+static int run_engine(void)
+{
+    HANDLE pipe_thread;
+    DWORD waited = 0;
+
+    if (engine_start() != 0)
+        return 1;
+
+    pipe_thread = CreateThread(NULL, 0, pipe_listener_thread, NULL, 0, NULL);
+    if (!pipe_thread) {
+        pool_log_error("pipe listener thread failed: %lu", GetLastError());
+        pool_km_sessions_cleanup();
+        pool_wsk_cleanup();
+        pool_km_crypto_cleanup();
+        return 1;
+    }
+
+    report_status(SERVICE_RUNNING, 0);
+    pool_log_info("POOL service started (pipe %ls)", POOL_PIPE_NAME);
+
+    WaitForSingleObject(g_stop_event, INFINITE);
+
+    report_status(SERVICE_STOP_PENDING, POOL_SVC_DRAIN_MS);
+    WaitForSingleObject(pipe_thread, INFINITE);
+    CloseHandle(pipe_thread);
+
+    while (InterlockedCompareExchange(&g_inflight, 0, 0) != 0 &&
+           waited < POOL_SVC_DRAIN_MS) {
+        Sleep(100);
+        waited += 100;
+        if (waited % 2000 == 0)
+            report_status(SERVICE_STOP_PENDING, POOL_SVC_DRAIN_MS - waited);
+    }
+    if (InterlockedCompareExchange(&g_inflight, 0, 0) == 0) {
+        pool_km_sessions_cleanup();     /* CLOSE to peers, keys wiped */
+        pool_wsk_cleanup();
+        pool_km_crypto_cleanup();
+    } else {
+        /* a command is still inside the engine: tearing it down now could
+         * free what that command uses; process exit releases it all */
+        pool_log_warn("%ld pipe commands still running at stop",
+                      (long)InterlockedCompareExchange(&g_inflight, 0, 0));
+    }
+    pool_log_info("POOL service stopped");
+    return 0;
+}
+
+/* ---- Service and console entry points ---- */
+
 static VOID WINAPI service_ctrl_handler(DWORD ctrl)
 {
     switch (ctrl) {
     case SERVICE_CONTROL_STOP:
     case SERVICE_CONTROL_SHUTDOWN:
-        g_status.dwCurrentState = SERVICE_STOP_PENDING;
-        SetServiceStatus(g_status_handle, &g_status);
+        report_status(SERVICE_STOP_PENDING, POOL_SVC_DRAIN_MS);
         SetEvent(g_stop_event);
         break;
-
     case SERVICE_CONTROL_INTERROGATE:
         SetServiceStatus(g_status_handle, &g_status);
         break;
     }
 }
 
-/* Service main */
 static VOID WINAPI service_main(DWORD argc, LPWSTR *argv)
 {
+    int rc;
+
     (void)argc;
     (void)argv;
 
@@ -307,52 +497,25 @@ static VOID WINAPI service_main(DWORD argc, LPWSTR *argv)
         return;
 
     g_status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
-    g_status.dwCurrentState = SERVICE_START_PENDING;
-    g_status.dwControlsAccepted = SERVICE_ACCEPT_STOP |
-                                   SERVICE_ACCEPT_SHUTDOWN;
-    SetServiceStatus(g_status_handle, &g_status);
+    g_status.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
+    report_status(SERVICE_START_PENDING, 10000);
 
-    g_stop_event = CreateEvent(NULL, TRUE, FALSE, NULL);
-    init_sessions();
-
-    /* Start pipe listener */
-    g_pipe_thread = CreateThread(NULL, 0, pipe_listener_thread, NULL, 0, NULL);
-
-    g_status.dwCurrentState = SERVICE_RUNNING;
-    SetServiceStatus(g_status_handle, &g_status);
-
-    pool_log_info("POOL service started");
-
-    /* Wait for stop signal */
-    WaitForSingleObject(g_stop_event, INFINITE);
-
-    /* Cleanup */
-    {
-        int i;
-        EnterCriticalSection(&g_session_lock);
-        for (i = 0; i < POOL_MAX_WIN_SESSIONS; i++) {
-            if (g_sessions[i].active)
-                free_session(&g_sessions[i]);
-        }
-        LeaveCriticalSection(&g_session_lock);
+    g_stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    rc = g_stop_event ? run_engine() : 1;
+    if (rc != 0) {
+        g_status.dwWin32ExitCode = ERROR_SERVICE_SPECIFIC_ERROR;
+        g_status.dwServiceSpecificExitCode = (DWORD)rc;
     }
-
-    WaitForSingleObject(g_pipe_thread, 5000);
-    CloseHandle(g_pipe_thread);
-    CloseHandle(g_stop_event);
-
-    g_status.dwCurrentState = SERVICE_STOPPED;
-    SetServiceStatus(g_status_handle, &g_status);
-    pool_log_info("POOL service stopped");
+    report_status(SERVICE_STOPPED, 0);
 }
 
-/* Install service */
 static int service_install(void)
 {
     SC_HANDLE scm, svc;
     WCHAR path[MAX_PATH];
 
-    GetModuleFileNameW(NULL, path, MAX_PATH);
+    if (!GetModuleFileNameW(NULL, path, MAX_PATH))
+        return 1;
 
     scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CREATE_SERVICE);
     if (!scm) {
@@ -361,9 +524,9 @@ static int service_install(void)
     }
 
     svc = CreateServiceW(scm, POOL_SERVICE_NAME, POOL_DISPLAY_NAME,
-                          SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS,
-                          SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
-                          path, NULL, NULL, NULL, NULL, NULL);
+                         SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS,
+                         SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+                         path, NULL, NULL, NULL, NULL, NULL);
     if (!svc) {
         fprintf(stderr, "CreateService failed: %lu\n", GetLastError());
         CloseServiceHandle(scm);
@@ -376,7 +539,6 @@ static int service_install(void)
     return 0;
 }
 
-/* Uninstall service */
 static int service_uninstall(void)
 {
     SC_HANDLE scm, svc;
@@ -398,38 +560,36 @@ static int service_uninstall(void)
     return 0;
 }
 
+static BOOL WINAPI console_ctrl_handler(DWORD type)
+{
+    switch (type) {
+    case CTRL_C_EVENT:
+    case CTRL_BREAK_EVENT:
+    case CTRL_CLOSE_EVENT:
+        SetEvent(g_stop_event);
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
 /* Console mode (for testing) */
 static int run_console(void)
 {
     printf("POOL service running in console mode. Press Ctrl+C to stop.\n");
+    fflush(stdout);
 
-    g_stop_event = CreateEvent(NULL, TRUE, FALSE, NULL);
-    init_sessions();
-
-    g_pipe_thread = CreateThread(NULL, 0, pipe_listener_thread, NULL, 0, NULL);
-
-    pool_log_info("POOL console mode started, pipe: %ls", POOL_PIPE_NAME);
-
-    WaitForSingleObject(g_stop_event, INFINITE);
-
-    {
-        int i;
-        EnterCriticalSection(&g_session_lock);
-        for (i = 0; i < POOL_MAX_WIN_SESSIONS; i++) {
-            if (g_sessions[i].active)
-                free_session(&g_sessions[i]);
-        }
-        LeaveCriticalSection(&g_session_lock);
-    }
-
-    WaitForSingleObject(g_pipe_thread, 5000);
-    CloseHandle(g_pipe_thread);
-    CloseHandle(g_stop_event);
-    return 0;
+    g_stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!g_stop_event)
+        return 1;
+    SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+    return run_engine();
 }
 
 int wmain(int argc, wchar_t *argv[])
 {
+    SERVICE_TABLE_ENTRYW dispatch[2];
+
     if (argc > 1) {
         if (wcscmp(argv[1], L"--install") == 0)
             return service_install();
@@ -442,14 +602,13 @@ int wmain(int argc, wchar_t *argv[])
         return 1;
     }
 
-    /* Run as service */
-    SERVICE_TABLE_ENTRYW dispatch[] = {
-        { (LPWSTR)POOL_SERVICE_NAME, service_main },
-        { NULL, NULL }
-    };
+    dispatch[0].lpServiceName = (LPWSTR)POOL_SERVICE_NAME;
+    dispatch[0].lpServiceProc = service_main;
+    dispatch[1].lpServiceName = NULL;
+    dispatch[1].lpServiceProc = NULL;
 
     if (!StartServiceCtrlDispatcherW(dispatch)) {
-        /* If not started as service, run in console mode */
+        /* not started by the service manager: run in the console */
         if (GetLastError() == ERROR_FAILED_SERVICE_CONTROLLER_CONNECT)
             return run_console();
         return 1;

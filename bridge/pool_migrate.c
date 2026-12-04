@@ -17,13 +17,20 @@
 #include <errno.h>
 #include <unistd.h>
 #include <fcntl.h>
+#ifndef _WIN32
 #include <sys/ioctl.h>
 #include <arpa/inet.h>
 #include <netdb.h>
+#endif
 
+#include "../common/pool_win_compat.h"
 #include "../linux/pool.h"
 
+#ifdef _WIN32
+#define MIGRATE_CONF "C:\\ProgramData\\POOL\\migrate.conf"
+#else
 #define MIGRATE_CONF "/etc/pool/migrate.conf"
+#endif
 
 static void cmd_status(void)
 {
@@ -36,7 +43,7 @@ static void cmd_status(void)
     printf("=== POOL Migration Status ===\n\n");
 
     /* Check if POOL module is loaded */
-    pool_fd = open("/dev/pool", O_RDWR);
+    pool_fd = pool_dev_open();
     if (pool_fd < 0) {
         printf("POOL module: NOT LOADED\n");
         printf("  Run: insmod pool.ko\n");
@@ -47,8 +54,8 @@ static void cmd_status(void)
     /* Query sessions */
     memset(&list, 0, sizeof(list));
     list.max_sessions = POOL_MAX_SESSIONS;
-    list.info_ptr = (uint64_t)(unsigned long)infos;
-    ioctl(pool_fd, POOL_IOC_SESSIONS, &list);
+    list.info_ptr = (uint64_t)(uintptr_t)infos;
+    pool_dev_ioctl(pool_fd, POOL_IOC_SESSIONS, &list);
 
     printf("Active POOL sessions: %u\n\n", list.count);
 
@@ -90,7 +97,7 @@ static void cmd_status(void)
         printf("  Create with: pool_migrate enable <service>\n");
     }
 
-    close(pool_fd);
+    pool_dev_close(pool_fd);
 }
 
 static void cmd_test(const char *ip, const char *port_str)
@@ -99,7 +106,7 @@ static void cmd_test(const char *ip, const char *port_str)
     struct pool_connect_req req;
     uint32_t idx;
 
-    pool_fd = open("/dev/pool", O_RDWR);
+    pool_fd = pool_dev_open();
     if (pool_fd < 0) {
         printf("FAIL: Cannot open /dev/pool (module not loaded?)\n");
         return;
@@ -112,7 +119,7 @@ static void cmd_test(const char *ip, const char *port_str)
     hints.ai_socktype = SOCK_STREAM;
     if (getaddrinfo(ip, NULL, &hints, &res) != 0) {
         printf("FAIL: Cannot resolve '%s'\n", ip);
-        close(pool_fd);
+        pool_dev_close(pool_fd);
         return;
     }
 
@@ -131,7 +138,7 @@ static void cmd_test(const char *ip, const char *port_str)
     req.peer_port = (uint16_t)atoi(port_str);
     freeaddrinfo(res);
 
-    ret = ioctl(pool_fd, POOL_IOC_CONNECT, &req);
+    ret = pool_dev_ioctl(pool_fd, POOL_IOC_CONNECT, &req);
     if (ret < 0) {
         printf("FAIL: POOL handshake failed (%s)\n", strerror(errno));
     } else {
@@ -142,11 +149,11 @@ static void cmd_test(const char *ip, const char *port_str)
 
         /* Close test session */
         idx = ret;
-        ioctl(pool_fd, POOL_IOC_CLOSE_SESS, &idx);
+        pool_dev_ioctl(pool_fd, POOL_IOC_CLOSE_SESS, &idx);
         printf("  Test session closed.\n");
     }
 
-    close(pool_fd);
+    pool_dev_close(pool_fd);
 }
 
 static void usage(void)

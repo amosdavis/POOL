@@ -348,9 +348,26 @@ def collect_linux(version: str, verify: bool) -> dict:
 def collect_windows(version: str) -> dict:
     components: list[dict] = []
 
-    candidates = [
-        ("application", Path("windows/pool_service.exe")),
-        ("application", Path("windows/pool_bridge.exe")),
+    win_exes = [
+        Path("windows/pool_service.exe"),
+        Path("windows/poolctl.exe"),
+        Path("windows/pool_bridge.exe"),
+        Path("windows/pool_migrate.exe"),
+        Path("windows/pool_vault.exe"),
+        Path("windows/pool_relay.exe"),
+        Path("windows/pool_test.exe"),
+        Path("windows/pool_behavioral_number.exe"),
+    ]
+    win_driver_sys = Path("windows/driver/pool.sys")
+    win_driver_inf = Path("windows/driver/pool.inf")
+    win_driver_cer = Path("windows/driver/pool-test.cer")
+    win_driver_ps1 = Path("windows/install-driver.ps1")
+    candidates = [("application", p) for p in win_exes] + [
+        ("application", Path("tools/pool_exporter.py")),
+        ("file", win_driver_sys),
+        ("file", win_driver_inf),
+        ("file", win_driver_cer),
+        ("file", win_driver_ps1),
         ("file", Path(f"dist/pool-{version}-windows-amd64.msi")),
         ("file", Path(f"dist/pool-{version}-windows-amd64.zip")),
     ]
@@ -368,9 +385,9 @@ def collect_windows(version: str) -> dict:
                 )
             )
 
-    bridge_exe = Path("windows/pool_bridge.exe")
-    if bridge_exe.is_file():
-        rc, out, _ = run_cmd(["go", "version", "-m", str(bridge_exe)])
+    bn_exe = Path("windows/pool_behavioral_number.exe")
+    if bn_exe.is_file():
+        rc, out, _ = run_cmd(["go", "version", "-m", str(bn_exe)])
         if rc == 0:
             lines = out.splitlines()
             if lines:
@@ -406,7 +423,7 @@ def collect_windows(version: str) -> dict:
                     )
 
     dll_users: dict[str, tuple[str, set[str]]] = {}
-    for exe in (Path("windows/pool_service.exe"), Path("windows/pool_bridge.exe")):
+    for exe in win_exes + [win_driver_sys]:
         if not exe.is_file():
             continue
         for dll in parse_pe_imports(exe):

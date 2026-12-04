@@ -1,63 +1,108 @@
 # POOL for Windows
 
-Windows userspace implementation of the POOL protocol using the cross-platform
-abstraction layer (`common/pool_platform.h`), together with the native POOL v2
-TCP-to-POOL bridge (`pool_bridge.exe`).
+A native kernel-mode driver (`pool.sys`, exposing `\\.\POOL`), a user-mode fallback service (`pool_service.exe`, exposing `\\.\pipe\pool_control`), the TCP <-> POOL network bridge, and the POOL command-line tools built natively for Windows.
 
-## Architecture
+The tools use the kernel driver `\\.\POOL` when `POOLDriver` is running and fall back to the `POOLProtocol` service pipe `\\.\pipe\pool_control` when it isn't. Both accept only SYSTEM and Administrators, so run the tools from an elevated prompt.
 
-Unlike the Linux version (which is a kernel module), the Windows implementation
-runs as a userspace Windows service communicating via named pipes, paired with an
-optional native Go POOL v2 TCP-to-POOL bridge for browserless/extensionless access.
+## Components
 
-| Component | File | Purpose |
-|-----------|------|---------|
-| Platform layer | `pool_win_platform.c` | BCrypt crypto, Winsock2 networking, Windows threads |
-| Core service | `pool_win_service.c` | Windows service (`POOLProtocol`) with named pipe control interface |
-| Native bridge | `tools/pool_bridge/` | Native POOL v2 TCP-to-POOL bridge CLI & optional `POOLBridge` service |
+| Binary / File | Source | Purpose |
+|---------------|--------|---------|
+| `driver\pool.sys` | `windows/driver/pool_km_*.c`, `common/pool_{ed25519,ident,hs2,state}.c` | Kernel driver (WDM + WSK + CNG) exposing `\\.\POOL` |
+| `driver\pool.inf` | `windows/driver/pool.inf` | Driver INF |
+| `pool_service.exe` | `windows/pool_win_service.c` + the driver's session engine (`windows/driver/pool_km_session.c`, `pool_km_crypto.c`, `pool_km_umsock.c`, `common/pool_{ed25519,ident,hs2,state}.c`) | `POOLProtocol` service: the same POOL v2 engine in user mode, behind `\\.\pipe\pool_control` |
+| `poolctl.exe` | `linux/poolctl.c` | Node identity (`identity keygen/new/show/rotate/load`) and session control |
+| `pool_bridge.exe` | `bridge/pool_bridge.c` | TCP <-> POOL bridge (`tcp2pool`, `pool2tcp`) |
+| `pool_migrate.exe` | `bridge/pool_migrate.c` | Migration status and connectivity test (`status`, `test`) |
+| `pool_vault.exe` | `vault/pool_vault.c` | Encrypted file transfer over POOL (`serve`, `push`, `pull`, `status`) |
+| `pool_relay.exe` | `relay/pool_relay.c` | POOL relay daemon (`start`, `status`, `enroll`) |
+| `pool_test.exe` | `linux/pool_test.c` | Throughput and integrity test (`server`, `client`, `bench`) |
+| `pool_behavioral_number.exe` | `tools/pool_behavioral_number` | Behavioral number verifier (`hmac`, `aead`, `hkdf`, `ecdh`) |
+| `pool_exporter.py` | `tools/pool_exporter.py` | Telemetry and metrics exporter |
+
+## Driver and fallback service
+
+`pool_service.exe` runs the driver's own session engine, compiled for user mode (Winsock in place of WSK, Win32 threads and events in place of kernel ones). Both speak the same POOL v2 as Linux and the browser extension:
+
+- **Handshake and identity:** the node's KERI-style identity (`poolctl identity load`) certifies a fresh X25519 handshake key; the connecting side can require the peer to prove a given POOL address (`poolctl connect <ip> <port> <addr>`).
+- **Keys:** the connecting side renews the session keys (REKEY) after 3300 s or 2^27 packets, the accepting side after 3720 s or 2^27 + 2^25 packets. Old keys are kept only until the first packet under the new ones.
+- **Liveness:** a HEARTBEAT every 5 s; a peer silent for 90 s is disconnected.
+- **Messages:** one SEND carries up to 65535 bytes (larger fails with `EMSGSIZE`, empty with `EINVAL`). Messages over 1304 bytes are split into fragments on the wire and reassembled before delivery. A RECV whose buffer is too small fails with `EMSGSIZE`, reports the size needed and leaves the message queued.
+- **Replay and tampering:** duplicate and out-of-window packets are dropped; a packet that fails authentication ends the session.
+- **STOP** stops listening only: established sessions stay up and the service keeps running. Stop the service itself with `net stop POOLProtocol`.
 
 ## Installation
 
 ### MSI Installer (`pool-windows-amd64.msi`)
 
-Running the MSI wizard interactively displays a feature tree where **POOL Native Bridge (`pool_bridge.exe`)** is selected by default (you can deselect it), followed by a configuration page to optionally install and start **POOL Bridge** as an auto-starting Windows service (`POOLBridge`) with custom local listen port (default `8787`) and target POOL server (`pool.twilightparadox.com:9253`).
+The setup wizard offers:
+- **POOL Windows Service** (required): `pool_service.exe` (`POOLProtocol`), and adds `C:\Program Files\POOL` to `PATH`.
+- **POOL Kernel Driver (`pool.sys`)** (selected by default): installs `driver\pool.sys`, `pool.inf`, `pool-test.cer` and `install-driver.ps1`, and registers `POOLDriver` as a demand-start kernel driver. It does not start the driver; see below.
+- **POOL CLI Tools** (selected by default): `poolctl.exe`, `pool_migrate.exe`, `pool_vault.exe`, `pool_relay.exe`, `pool_test.exe`, `pool_behavioral_number.exe` and `pool_exporter.py`.
+- **POOL TCP-to-POOL Bridge** (selected by default): `pool_bridge.exe`.
 
 #### Silent `msiexec` options
 
-- **Default install** (`POOLProtocol` service + `pool_bridge.exe` CLI):
+- **Default install** (`POOLProtocol` + `POOLDriver` + CLI tools + `pool_bridge.exe`):
   ```cmd
   msiexec /i pool-windows-amd64.msi /qn
   ```
-- **Skip `pool_bridge.exe`** (`POOLProtocol` service only):
+- **Service only** (no driver, CLI tools or `pool_bridge.exe`):
   ```cmd
   msiexec /i pool-windows-amd64.msi /qn ADDLOCAL=PoolServiceFeature
   ```
-- **Install with auto-starting `POOLBridge` background service**:
+- **Service + CLI tools, without the driver or `pool_bridge.exe`**:
   ```cmd
-  msiexec /i pool-windows-amd64.msi /qn INSTALL_BRIDGE_SERVICE=1 BRIDGE_LOCAL_PORT=8787 BRIDGE_POOL_HOST=pool.twilightparadox.com BRIDGE_POOL_PORT=9253
+  msiexec /i pool-windows-amd64.msi /qn ADDLOCAL=PoolServiceFeature,PoolToolsFeature
   ```
+
+### Enabling the Kernel Driver (`POOLDriver` / `\\.\POOL`)
+
+Read this before starting `pool.sys`:
+
+- **How release builds are signed.** The release `pool.sys` is signed with a test certificate created during that CI build (shipped as `driver\pool-test.cer`; each release has its own, and its private key is discarded after signing). It is not signed by Microsoft.
+- **What Windows needs to load it.** With Secure Boot on, 64-bit Windows 10 (1607 and later) and Windows 11 load only kernel drivers signed by Microsoft: attestation signing through the Partner Center hardware program (which needs an EV code-signing certificate) or WHQL. `pool.sys` has been through neither. A test-signed driver loads only in **Test Signing mode**, which needs Secure Boot turned off.
+- **Status.** `pool.sys` builds with `/kernel`, `/GS` and `/guard:cf`, and its session engine is tested as `pool_service.exe`, but the driver itself has not yet been run on a test machine. A fault in a kernel driver stops Windows with a blue screen: use a lab machine.
+
+On a lab machine:
+
+```powershell
+# Elevated PowerShell, Secure Boot already turned off in the UEFI settings:
+bcdedit /set testsigning on
+# Reboot, then trust the bundled test certificate and start POOLDriver:
+cd "C:\Program Files\POOL\driver"
+.\install-driver.ps1 -InstallTestCert -Start
+```
+
+`-InstallTestCert` adds `pool-test.cer` to the machine's Trusted Root and Trusted Publishers stores. Remove it (`certlm.msc`) and run `bcdedit /set testsigning off` when you finish testing; Test Signing mode lowers the machine's protection and shows a desktop watermark.
+
+While `POOLDriver` is stopped, or on machines where it can't load, the tools use `POOLProtocol` (`\\.\pipe\pool_control`).
 
 ### Portable ZIP (`pool-windows-amd64.zip`) & PowerShell Installer
 
-Run `install.ps1` from an elevated (Administrator) PowerShell prompt. Without switches, it prompts whether to install `pool_bridge.exe` (default `Y`) and whether to register it as the `POOLBridge` Windows service (default `N`).
+Run `install.ps1` from an elevated (Administrator) PowerShell prompt. Without switches it asks whether to install the **POOL CLI Tools**, the **TCP <-> POOL Bridge** and the **POOL Kernel Driver** (each `[Y/n]`):
 
 ```powershell
 # Interactive prompts
 .\install.ps1
 
-# Silent install with POOLBridge background service
-.\install.ps1 -NonInteractive -BridgeService -BridgeLocalPort 8787 -BridgeHost pool.twilightparadox.com -BridgePort 9253
+# Silent install with all components (registers POOLDriver as demand-start)
+.\install.ps1 -NonInteractive
 
-# Silent install skipping pool_bridge.exe
+# Also trust the bundled test certificate and try to start POOLDriver (Test Signing mode only)
+.\install.ps1 -NonInteractive -InstallTestCert -StartDriver
+
+# Silent install without pool_bridge.exe, the CLI tools or the kernel driver
 .\install.ps1 -NonInteractive -SkipBridge
+.\install.ps1 -NonInteractive -SkipTools -SkipBridge -SkipDriver
 
-# Uninstall both POOLProtocol and POOLBridge
+# Uninstall
 .\uninstall.ps1
 ```
 
 ### Verifying Downloads (Cosign)
 
-Every release binary, MSI/ZIP archive, and `SHA256SUMS-windows.txt` on GitHub Releases is signed with keyless Sigstore Cosign (`.sigstore.json` bundle):
+Every release binary, MSI/ZIP archive, `sbom-windows.cdx.json`, and `SHA256SUMS-windows.txt` on GitHub Releases is signed with keyless Sigstore Cosign (`.sigstore.json` bundle and `.cyclonedx.sigstore.json` SBOM attestations):
 
 ```powershell
 cosign verify-blob pool-windows-amd64.msi `
@@ -73,68 +118,86 @@ cosign verify-blob-attestation `
   pool-windows-amd64.msi
 ```
 
-## Building
-
-Requires Visual Studio 2019+ or Windows SDK with CL compiler (for `pool_service.exe`) and Go 1.22+ (for `pool_bridge.exe`):
-
-```cmd
-cl /O2 /W4 pool_win_service.c pool_win_platform.c ^
-   /I..\common ^
-   /link bcrypt.lib ws2_32.lib advapi32.lib
-```
-
 ## Usage
 
-### Native POOL v2 bridge (no browser extension required)
-Use `pool_bridge.exe` (installed in `C:\Program Files\POOL\` and added to `PATH`) to browse POOL-backed web apps natively without installing a browser extension or WebSocket gateway:
+Run these from an elevated prompt (the driver and the service accept only Administrators and SYSTEM).
 
-```powershell
-pool_bridge.exe tcp2pool 8787 pool.twilightparadox.com 9253
+### Node Identity & Connectivity
+
+```cmd
+REM Make an offline next key, then this node's identity (C:\ProgramData\POOL\identity)
+poolctl.exe identity keygen next.key
+poolctl.exe identity new --next-pub next.key
+poolctl.exe identity show
+REM Load it into the driver or service (needed after every driver or service start)
+poolctl.exe identity load
+poolctl.exe listen 9253
+poolctl.exe connect 10.4.4.101 9253 <peer-address>
+poolctl.exe sessions
 ```
 
-Then open `http://127.0.0.1:8787` in any browser. `pool_bridge.exe` verifies the server's KERI/Ed25519 identity and tunnels local HTTP traffic over POOL v2 (`X25519` + `ChaCha20-Poly1305` + `HMAC-SHA256`) directly to port `9253`. If you enabled the `POOLBridge` Windows service during setup, this tunnel starts automatically on boot (TOFU pins in `C:\ProgramData\POOL\pins.json` and logs in `C:\ProgramData\POOL\bridge.log`).
+`poolctl` creates the identity folder and key files with a private ACL (you, SYSTEM and Administrators, nothing inherited), the Windows counterpart of the 0600/0700 modes it uses on Linux. Keep `next.key` offline: it is the only way to recover the address if the current key is lost or stolen (`poolctl identity rotate`). Set `POOL_IDENTITY_FILE` to use another path.
 
-### Install `POOLProtocol` manually as a Windows service
+### TCP <-> POOL Bridge (`pool_bridge.exe`)
+
+```cmd
+REM Accept TCP on port 8080 and forward over POOL to 10.4.4.101:9253
+pool_bridge.exe tcp2pool 8080 10.4.4.101 9253
+
+REM Accept POOL on port 9253 and forward to TCP 127.0.0.1:80
+pool_bridge.exe pool2tcp 9253 127.0.0.1 80
+```
+
+### Service Commands (`POOLProtocol`)
+
 ```cmd
 pool_service.exe --install
 net start POOLProtocol
-```
-
-### Run `POOLProtocol` in console mode (for testing)
-```cmd
+net stop POOLProtocol
+pool_service.exe --uninstall
+REM In the foreground, for testing:
 pool_service.exe --console
 ```
 
-### Uninstall `POOLProtocol`
-```cmd
-net stop POOLProtocol
-pool_service.exe --uninstall
+## Building
+
+Service and tools, with MinGW-w64:
+
+```sh
+# Cross-compile from Linux
+make -C windows CC=x86_64-w64-mingw32-gcc
+# Or natively, in an MSYS2 MINGW64 shell
+make -C windows CC=gcc
 ```
 
-## Control Interface (`POOLProtocol`)
+`make -C windows test-service` builds test-only copies (`pool_service_test.exe`, `poolctl_test.exe`, `pool_test_test.exe`) that use a private pipe, `\\.\pipe\pool_control_test`, which their own (non-elevated) user may open. Never install them as a service.
 
-The service exposes a named pipe at `\\.\pipe\pool_control` that accepts
-commands mirroring the Linux ioctl interface:
+Kernel driver, with the Visual Studio 2022 C++ build tools (the script downloads the matching WDK and SDK NuGet packages):
 
-| Command | Code | Description |
-|---------|------|-------------|
-| CONNECT | 2 | Connect to a POOL peer |
-| SESSIONS | 5 | List active sessions |
-| CLOSE | 6 | Close a session |
-| STOP | 7 | Stop the service |
+```powershell
+.\windows\driver\build-driver.ps1            # builds and test-signs windows\driver\pool.sys
+.\windows\driver\build-driver.ps1 -SkipSign  # unsigned local build
+```
+
+## Control Interface
+
+`\\.\POOL` and `\\.\pipe\pool_control` take the same commands as the Linux `/dev/pool` ioctls (`LISTEN`, `CONNECT`, `SEND`, `RECV`, `SESSIONS`, `CLOSE`, `STOP`, `HSKEY`, `SET_IDENTITY`). Both allow only SYSTEM and Administrators (for the pipe this is W03); the pipe also refuses remote clients and checks every command's declared length against what arrived (W04).
 
 ## Crypto Backend
 
-Uses Windows CNG (Cryptography Next Generation) via BCrypt:
+The session engine (driver and service) uses Windows CNG (`ksecdd.sys` in the kernel, `bcrypt.dll` in user mode):
 
-- **X25519**: `BCryptGenerateKeyPair` with `BCRYPT_ECC_CURVE_25519`
-- **ChaCha20-Poly1305**: `BCRYPT_CHACHA20_POLY1305_ALGORITHM` (Windows 10 1903+)
-- **HMAC-SHA256**: `BCRYPT_SHA256_ALGORITHM` with `BCRYPT_ALG_HANDLE_HMAC_FLAG`
-- **HKDF**: Software implementation using HMAC-SHA256
+- **ChaCha20-Poly1305**: `BCRYPT_CHACHA20_POLY1305_ALGORITHM` (Windows 10 1903+); no fallback cipher (W01)
+- **SHA-256 / HMAC-SHA256**: `BCRYPT_SHA256_ALGORITHM` (with `BCRYPT_ALG_HANDLE_HMAC_FLAG` for HMAC)
+- **HKDF-SHA256**: built on CNG HMAC-SHA256
 - **RNG**: `BCryptGenRandom` with `BCRYPT_USE_SYSTEM_PREFERRED_RNG`
+- **X25519**: POOL's constant-time RFC 7748 implementation (`pool_km_crypto.c`)
+- **Ed25519** (identity): `common/pool_ed25519.c`
+
+Known-answer self-tests (RFC 4231, RFC 7748, RFC 8032, RFC 8439) run every time the driver loads or the service starts; if one fails, it doesn't start.
 
 ## Minimum Requirements
 
-- Windows 10 version 1903 (for ChaCha20-Poly1305 support)
-- Visual Studio 2019+ (or MinGW-w64) and Go 1.22+ for building
-- Administrator privileges for service installation
+- Windows 10 version 1903 or later (ChaCha20-Poly1305 in CNG), 64-bit
+- Administrator rights to install, and to use the tools (`\\.\POOL` and the service pipe allow only Administrators and SYSTEM)
+- For `pool.sys`: Test Signing mode (see above) until the driver is signed by Microsoft

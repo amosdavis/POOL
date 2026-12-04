@@ -1,3 +1,19 @@
+pool (2.0.3-1) unstable; urgency=medium
+
+  * Port native POOL tools (poolctl, pool_bridge, pool_migrate, pool_vault,
+    pool_relay, pool_test, pool_behavioral_number) to Windows and remove
+    the Go HTTP bridge.
+  * Package all Windows tools as optional features in the MSI and install.ps1.
+  * Add the Windows kernel driver (pool.sys); the POOLProtocol fallback
+    service now runs the same POOL v2 session engine in user mode.
+  * pool_vault: refuse GET and PUT without a path (U01).
+  * pool_test: use the session slot that CONNECT returned or LISTEN
+    accepted, and send at most 65535 bytes per message.
+  * poolctl: create missing parent directories of the identity file (0700).
+  * Align Linux, Windows, macOS, and Browser Extension on POOL v2.0.3.
+
+ -- POOL Protocol Maintainers <pool-dev@example.com>  Thu, 03 Dec 2026 23:59:30 +0000
+
 pool (2.0.2-1) unstable; urgency=medium
 
   * Make POOL Native Bridge optional with POOLBridge Windows service wizard in MSI/install.ps1.
