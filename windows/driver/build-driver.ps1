@@ -160,7 +160,7 @@ if (-not $cryptoLib) {
     throw "Neither ksecdd.lib nor cng.lib found in $wdkKmLib"
 }
 # BufferOverflowFastFailK.lib: /GS stack cookies and GsDriverEntry (T6)
-foreach ($reqLib in @('ntoskrnl.lib', 'hal.lib', 'netio.lib', 'wdmsec.lib', 'libcntpr.lib', 'BufferOverflowFastFailK.lib')) {
+foreach ($reqLib in @('ntoskrnl.lib', 'hal.lib', 'netio.lib', 'fwpkclnt.lib', 'ndis.lib', 'wdmsec.lib', 'libcntpr.lib', 'BufferOverflowFastFailK.lib')) {
     if (-not (Test-Path (Join-Path $wdkKmLib $reqLib))) {
         throw "Required WDK kernel library $reqLib missing in $wdkKmLib"
     }
@@ -191,6 +191,8 @@ $sources = @(
     'windows\driver\pool_km_crypto.c',
     'windows\driver\pool_km_wsk.c',
     'windows\driver\pool_km_session.c',
+    'windows\driver\pool_km_flow.c',
+    'windows\driver\pool_km_wfp.c',
     'windows\pool_win_platform.c',
     'common\pool_ed25519.c',
     'common\pool_ident.c',
@@ -241,6 +243,8 @@ $linkArgs = @(
     'ntoskrnl.lib',
     'hal.lib',
     'netio.lib',
+    'fwpkclnt.lib',
+    'ndis.lib',
     $cryptoLib,
     'wdmsec.lib',
     'libcntpr.lib'
@@ -277,7 +281,7 @@ if (($dllChars -band 0x0100) -eq 0) { throw "pool.sys missing IMAGE_DLLCHARACTER
 if (($dllChars -band 0x4000) -eq 0) { throw "pool.sys missing IMAGE_DLLCHARACTERISTICS_GUARD_CF" }
 
 # 6b. Record verified WDK/SDK NuGet packages and linked kernel .lib hashes for CycloneDX SBOM
-$linkedLibs = @('BufferOverflowFastFailK.lib', 'ntoskrnl.lib', 'hal.lib', 'netio.lib', $cryptoLib, 'wdmsec.lib', 'libcntpr.lib')
+$linkedLibs = @('BufferOverflowFastFailK.lib', 'ntoskrnl.lib', 'hal.lib', 'netio.lib', 'fwpkclnt.lib', 'ndis.lib', $cryptoLib, 'wdmsec.lib', 'libcntpr.lib')
 $wdkMeta = [ordered]@{
     nuget_packages = @($script:VerifiedNugetPackages)
     static_libs    = @(

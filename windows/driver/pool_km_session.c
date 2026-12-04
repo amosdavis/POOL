@@ -45,6 +45,9 @@ struct pool_km_hs_client {
     uint8_t me_addr[POOL_ADDR_SIZE], me_cert[64];
     uint64_t me_sn;
     uint32_t me_kel_len;
+    /* ephemeral clients (spec 5: type-2 address): the per-connection
+     * static key C; node clients use the node's certified key instead */
+    uint8_t c_priv[32], c_pub[32];
     uint8_t me_kel[POOL_KEL_MAX_LEN];
     uint8_t kel[POOL_KEL_MAX_LEN];
     uint8_t rx[POOL_HS_BUF_SIZE];
@@ -61,8 +64,8 @@ static int pool_km_within(uint64_t a, uint64_t b, uint64_t w)
     return a > b ? (a - b <= w) : (b - a <= w);
 }
 
-static int32_t pool_km_spawn_thread(PKSTART_ROUTINE fn, PVOID ctx,
-                                    PKTHREAD *out_thr)
+int32_t pool_km_spawn_thread(PKSTART_ROUTINE fn, PVOID ctx,
+                             PKTHREAD *out_thr)
 {
 #ifdef POOL_KM_USERMODE
     if (out_thr)
@@ -2368,8 +2371,13 @@ static VOID pool_km_rx_thread_fn(PVOID ctx)
      * learns at once rather than at its dead-peer timeout. Graceful on CLOSE
      * so the packet flushes; abortive otherwise. (After
      * pool_km_close_session's own shutdown/abort this does nothing; the
-     * socket is freed only once this thread has ended.) */
-    if (graceful)
+     * socket is freed only once this thread has ended.) When
+     * pool_km_close_session stopped this thread, it shuts the socket down
+     * itself after its CLOSE: an abort here first would reset the
+     * connection and could lose that CLOSE. */
+    if (InterlockedCompareExchange(&sess->stop_rx, 0, 0) != 0)
+        ;
+    else if (graceful)
         pool_wsk_shutdown(sock);
     else
         pool_wsk_abort(sock);
@@ -2833,14 +2841,24 @@ static int32_t pool_km_close_code_to_err(const uint8_t *p, uint32_t plen)
     return POOL_WIN_ERR_CONNRESET;
 }
 
-int32_t pool_km_connect(const struct pool_win_connect_req *req)
+/*
+ * Connects over external_sock when it is given (a stream the caller already
+ * has, such as an intercepted TCP flow, pool_km_flow.c) or else over a new
+ * WSK connection. external_sock is consumed either way. With
+ * POOL_KM_CONNECT_EPHEMERAL_OK and no identity loaded, the client is an
+ * ephemeral one (spec 5): a fresh static key C for this connection and the
+ * type-2 address made from it, as the browser extension does.
+ */
+int32_t pool_km_connect_ex(const struct pool_win_connect_req *req,
+                           POOL_KM_SOCKET *external_sock, uint32_t flags)
 {
+    const uint8_t *c_priv = NULL, *c_pub = NULL;
     struct pool_km_hs_client *c;
     struct pool_hs2_init in;
     struct pool_hs2_resp r;
     struct pool_header hdr;
     POOL_KM_SESSION *sess = NULL;
-    POOL_KM_SOCKET *sock = NULL;
+    POOL_KM_SOCKET *sock = external_sock;
     uint8_t sid[POOL_SESSION_ID_SIZE];
     uint32_t have = 0, init_len = POOL_HS_INIT_LEN, kel_total = 0;
     uint64_t init_ts = 0, nonce = 0;
@@ -2849,38 +2867,64 @@ int32_t pool_km_connect(const struct pool_win_connect_req *req)
     int round;
     int32_t ret, sess_idx = -1;
 
-    if (!req)
+    if (!req || (req->pool_version != 0 && req->pool_version != POOL_VERSION)) {
+        if (sock)
+            pool_wsk_close(sock);
         return POOL_WIN_ERR_INVAL;
-    if (req->pool_version != 0 && req->pool_version != POOL_VERSION)
-        return POOL_WIN_ERR_INVAL;
-    if (!pool_km_integrity_ok())
+    }
+    if (!pool_km_integrity_ok()) {
+        if (sock)
+            pool_wsk_close(sock);
         return POOL_WIN_ERR_IO;         /* T8: no new sessions */
-    if (!pool_km_session_slot_free())
+    }
+    if (!pool_km_session_slot_free()) {
+        if (sock)
+            pool_wsk_close(sock);
         return POOL_WIN_ERR_NOSPC;      /* nothing to install it in */
+    }
 
     c = (struct pool_km_hs_client *)pool_km_zalloc(sizeof(*c));
-    if (!c)
+    if (!c) {
+        if (sock)
+            pool_wsk_close(sock);
         return POOL_WIN_ERR_GENERIC;
+    }
 
     ret = pool_km_ident_snapshot(c->me_addr, &c->me_sn, c->me_cert,
                                  &c->me_kel_len, c->me_kel, 0,
                                  POOL_KEL_MAX_LEN, NULL);
-    if (ret != 0)
+    if (ret == POOL_WIN_ERR_ENOKEY && (flags & POOL_KM_CONNECT_EPHEMERAL_OK)) {
+        if (pool_km_x25519_keypair(c->c_priv, c->c_pub) != 0 ||
+            pool_addr_ephemeral(c->c_pub, c->me_addr) != 0) {
+            ret = POOL_WIN_ERR_GENERIC;
+            goto out;
+        }
+        c->me_kel_len = 0;
+        c_priv = c->c_priv;
+        c_pub = c->c_pub;
+        ret = 0;
+    } else if (ret != 0) {
         goto out;
+    } else {
+        c_priv = g_pool.node_privkey;
+        c_pub = g_pool.node_pubkey;
+    }
 
     if (pool_km_x25519_keypair(c->k.e_priv, c->k.e_pub) != 0) {
         ret = POOL_WIN_ERR_GENERIC;
         goto out;
     }
 
-    ret = pool_wsk_connect(req->peer_addr, req->addr_family, req->peer_port,
-                           &sock);
-    if (ret != 0)
-        goto out;
+    if (!sock) {
+        ret = pool_wsk_connect(req->peer_addr, req->addr_family, req->peer_port,
+                               &sock);
+        if (ret != 0)
+            goto out;
+    }
 
     RtlZeroMemory(&in, sizeof(in));
     memcpy(in.e_c, c->k.e_pub, 32);
-    memcpy(in.c, g_pool.node_pubkey, 32);
+    memcpy(in.c, c_pub, 32);
     memcpy(in.addr_c, c->me_addr, POOL_ADDR_SIZE);
 
     for (round = 0; round < POOL_HS_MAX_PACKETS - 1; round++) {
@@ -2987,7 +3031,7 @@ int32_t pool_km_connect(const struct pool_win_connect_req *req)
     }
 
     if (pool_km_solve_puzzle(c->k.seed, c->ch.difficulty, &nonce) != 0 ||
-        pool_km_x25519_shared(g_pool.node_privkey, c->ch.s, c->k.ss) != 0 ||
+        pool_km_x25519_shared(c_priv, c->ch.s, c->k.ss) != 0 ||
         pool_hs2_th1(c->k.th0, c->k.seed, nonce, c->k.th1) != 0 ||
         pool_hs2_client_proof(c->k.th1, c->k.es, c->k.ss, c->k.proof) != 0) {
         ret = POOL_WIN_ERR_GENERIC;
@@ -3036,7 +3080,7 @@ int32_t pool_km_connect(const struct pool_win_connect_req *req)
     memcpy(sid, hdr.session_id, POOL_SESSION_ID_SIZE);
     if (pool_hs2_th2(c->k.th1, c->k.proof, c->rx, sid, c->k.th2) != 0 ||
         pool_km_x25519_shared(c->k.e_priv, c->rx, c->k.ee) != 0 ||
-        pool_km_x25519_shared(g_pool.node_privkey, c->rx, c->k.se) != 0 ||
+        pool_km_x25519_shared(c_priv, c->rx, c->k.se) != 0 ||
         pool_hs2_master(c->k.th2, c->k.es, c->k.ss, c->k.ee, c->k.se,
                         c->k.master) != 0 ||
         pool_hs2_confirm(c->k.th2, c->k.master, c->k.confirm) != 0 ||
@@ -3069,6 +3113,11 @@ out:
     RtlSecureZeroMemory(c, sizeof(*c));
     pool_km_free(c);
     return ret;
+}
+
+int32_t pool_km_connect(const struct pool_win_connect_req *req)
+{
+    return pool_km_connect_ex(req, NULL, 0);
 }
 
 /* ---- IOCTL Data & Status API ---- */

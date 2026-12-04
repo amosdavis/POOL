@@ -308,7 +308,18 @@ static __inline int pool_km_is_v4mapped(const uint8_t addr[16])
     return memcmp(addr, prefix, 12) == 0;
 }
 
-/* ---- WSK wrapper socket ---- */
+/* ---- WSK wrapper socket, or a stream the caller supplies ---- */
+
+/* A socket can also run over a stream that is not a WSK/Winsock connection
+ * of the engine's own: an intercepted TCP flow (pool_km_flow.c). The
+ * pool_wsk_* calls then go to these. */
+typedef struct _POOL_KM_STREAM_OPS {
+    int  (*send_all)(void *ctx, const void *buf, uint32_t len, uint32_t timeout_ms);
+    int  (*recv_all)(void *ctx, void *buf, uint32_t len, uint32_t timeout_ms);
+    void (*shutdown)(void *ctx);
+    void (*abort)(void *ctx);
+    void (*release)(void *ctx);
+} POOL_KM_STREAM_OPS;
 
 #ifdef POOL_KM_USERMODE
 typedef struct _POOL_KM_SOCKET {
@@ -317,6 +328,8 @@ typedef struct _POOL_KM_SOCKET {
     BOOLEAN has_peer;
     BOOLEAN is_listen;
     volatile LONG closed;
+    const POOL_KM_STREAM_OPS *stream_ops;
+    void *stream_ctx;
 } POOL_KM_SOCKET;
 #else
 /*
@@ -333,6 +346,8 @@ typedef struct _POOL_KM_SOCKET {
     BOOLEAN has_peer;
     BOOLEAN is_listen;
     volatile LONG closed;
+    const POOL_KM_STREAM_OPS *stream_ops;
+    void *stream_ctx;
 } POOL_KM_SOCKET;
 #endif
 
@@ -671,8 +686,15 @@ void     pool_wsk_shutdown(POOL_KM_SOCKET *sock);
 void     pool_wsk_close(POOL_KM_SOCKET *sock);
 /* frees a socket already passed to pool_wsk_abort, once no thread uses it */
 void     pool_wsk_release(POOL_KM_SOCKET *sock);
+POOL_KM_SOCKET *pool_km_socket_from_stream(const POOL_KM_STREAM_OPS *ops,
+                                           void *ctx,
+                                           const uint8_t peer_addr[16],
+                                           uint8_t addr_family,
+                                           uint16_t port);
 
 /* ---- pool_km_session.c ---- */
+int32_t  pool_km_spawn_thread(PKSTART_ROUTINE fn, PVOID ctx,
+                              PKTHREAD *out_thr);
 int32_t  pool_km_sessions_init(void);
 void     pool_km_sessions_cleanup(void);
 int32_t  pool_km_get_hskey(uint8_t pub[POOL_KEY_SIZE]);
@@ -681,6 +703,10 @@ int32_t  pool_km_set_identity(const uint8_t cert_sig[64],
 int32_t  pool_km_listen(uint16_t port);
 int32_t  pool_km_stop_listen(void);
 int32_t  pool_km_connect(const struct pool_win_connect_req *req);
+/* pool_km_connect_ex flags */
+#define POOL_KM_CONNECT_EPHEMERAL_OK 0x1u   /* no identity: ephemeral client */
+int32_t  pool_km_connect_ex(const struct pool_win_connect_req *req,
+                            POOL_KM_SOCKET *external_sock, uint32_t flags);
 int32_t  pool_km_send(uint32_t idx, uint8_t channel, uint8_t flags,
                       const uint8_t *data, uint32_t len);
 int32_t  pool_km_recv(uint32_t idx, uint8_t channel, uint8_t *out,
@@ -694,6 +720,83 @@ void     pool_km_alert(const char *msg);
 void     pool_km_integrity_fail(const char *reason);
 int      pool_km_integrity_ok(void);
 void     pool_km_journal_add(uint16_t change_type, const char *detail);
+
+/* ---- pool_km_flow.c: POOL on an intercepted TCP connection ---- */
+
+#define POOL_KM_MAX_FLOWS         64
+#define POOL_KM_FLOW_GRACE_MS     250     /* wait for the app's first bytes */
+#define POOL_KM_FLOW_RX_DEFER     (256u * 1024u)   /* peer bytes queued, then DEFER */
+#define POOL_KM_FLOW_TX_MAX       (8u * 1024u * 1024u)  /* app bytes queued per flow */
+#define POOL_KM_FLOW_MEM_MAX      (64ULL * 1024u * 1024u) /* queued, all flows */
+#define POOL_KM_FLOW_INFLIGHT_MAX (1024u * 1024u) /* injected, not completed */
+#define POOL_KM_FLOW_MSG_MAX      16384u  /* app bytes per POOL message */
+
+/* what the transport does with an indication (pool_km_flow_on_send/_recv) */
+#define POOL_KM_FLOW_ABSORB  0  /* take it out of the stream */
+#define POOL_KM_FLOW_PERMIT  1  /* let it through as it is (pass-through flow) */
+#define POOL_KM_FLOW_DEFER   2  /* inbound only: leave it in the stack for now */
+#define POOL_KM_FLOW_DROP    3  /* reset the connection */
+
+/* injection directions */
+#define POOL_KM_FLOW_TO_WIRE 0  /* toward the remote peer */
+#define POOL_KM_FLOW_TO_APP  1  /* toward the local application */
+
+typedef struct _POOL_KM_FLOW POOL_KM_FLOW;
+
+/* copies the first len bytes of an indication (src is the transport's) */
+typedef void (*pool_km_flow_copy_fn)(void *dst, const void *src, size_t len);
+
+typedef struct _POOL_KM_FLOW_IO {
+    /* Queues len bytes (len 0 with fin: only the FIN) and returns 0, or a
+     * negative value. When len > 0 and it returned 0, the transport calls
+     * pool_km_flow_injected once the stack has taken the bytes. Called at
+     * PASSIVE_LEVEL, one call at a time per flow. */
+    int  (*inject)(void *io_ctx, int dir, const uint8_t *data, uint32_t len,
+                   int fin);
+    /* resumes inbound data left in the stack by POOL_KM_FLOW_DEFER */
+    void (*resume_rx)(void *io_ctx);
+    /* resets the connection both ways */
+    void (*abort)(void *io_ctx);
+} POOL_KM_FLOW_IO;
+
+int32_t       pool_km_flows_init(void);
+/* resets every POOL flow and waits for their threads */
+void          pool_km_flows_cleanup(void);
+/* io_ctx_size bytes of transport state live inside the flow (*io_ctx) */
+POOL_KM_FLOW *pool_km_flow_create(const struct pool_win_connect_req *req,
+                                  const POOL_KM_FLOW_IO *io,
+                                  size_t io_ctx_size, void **io_ctx);
+/* PASSIVE_LEVEL: starts the flow's thread */
+int32_t       pool_km_flow_start(POOL_KM_FLOW *flow);
+/* any IRQL <= DISPATCH_LEVEL: the stack's indications */
+int           pool_km_flow_on_send(POOL_KM_FLOW *flow, size_t len, int fin,
+                                   int abort, pool_km_flow_copy_fn copy,
+                                   const void *src);
+int           pool_km_flow_on_recv(POOL_KM_FLOW *flow, size_t len, int fin,
+                                   int abort, pool_km_flow_copy_fn copy,
+                                   const void *src);
+void          pool_km_flow_injected(POOL_KM_FLOW *flow, int dir, uint32_t len,
+                                    int ok);
+/* the stack deleted the flow: drops the transport's reference */
+void          pool_km_flow_on_delete(POOL_KM_FLOW *flow);
+/* PASSIVE_LEVEL: resets the connection; _fail also journals and counts it
+ * (for a flow the transport could not start) */
+void          pool_km_flow_reset(POOL_KM_FLOW *flow, const char *why);
+void          pool_km_flow_fail(POOL_KM_FLOW *flow, const char *why);
+int           pool_km_flow_is_pool(POOL_KM_FLOW *flow);
+void          pool_km_flow_addref(POOL_KM_FLOW *flow);
+void          pool_km_flow_release(POOL_KM_FLOW *flow);
+/* 1 if these first bytes of a connection are a POOL INIT header */
+int           pool_km_flow_looks_like_pool(const uint8_t *p, size_t n);
+void          pool_km_flows_stats(uint32_t *active, uint64_t *total,
+                                  uint64_t *failed);
+
+#ifndef POOL_KM_USERMODE
+/* ---- pool_km_wfp.c: WFP callouts that hand flows to pool_km_flow.c ---- */
+NTSTATUS pool_km_wfp_init(PDRIVER_OBJECT drv, PDEVICE_OBJECT dev);
+void     pool_km_wfp_cleanup(void);
+void     pool_km_wfp_intercept(struct pool_win_intercept *req);
+#endif
 
 #ifdef POOL_KM_USERMODE
 /* tests: shorten the timers (0 keeps a default) */

@@ -203,7 +203,18 @@ static void pool_wsk_teardown(POOL_KM_SOCKET *sock, ULONG disconnect_flags)
 {
     PWSK_SOCKET ws;
 
-    if (!sock || !sock->sock)
+    if (!sock)
+        return;
+    if (sock->stream_ops) {
+        if (InterlockedCompareExchange(&sock->closed, 1, 0) != 0)
+            return;
+        if (disconnect_flags == 0 && sock->stream_ops->shutdown)
+            sock->stream_ops->shutdown(sock->stream_ctx);
+        else if (sock->stream_ops->abort)
+            sock->stream_ops->abort(sock->stream_ctx);
+        return;
+    }
+    if (!sock->sock)
         return;
     if (InterlockedCompareExchange(&sock->closed, 1, 0) != 0)
         return;
@@ -243,7 +254,43 @@ void pool_wsk_release(POOL_KM_SOCKET *sock)
     if (!sock)
         return;
     pool_wsk_abort(sock);
+    if (sock->stream_ops && sock->stream_ops->release)
+        sock->stream_ops->release(sock->stream_ctx);
     pool_km_free(sock);
+}
+
+POOL_KM_SOCKET *pool_km_socket_from_stream(const POOL_KM_STREAM_OPS *ops,
+                                           void *ctx,
+                                           const uint8_t peer_addr[16],
+                                           uint8_t addr_family,
+                                           uint16_t port)
+{
+    POOL_KM_SOCKET *kms;
+
+    if (!ops)
+        return NULL;
+    kms = (POOL_KM_SOCKET *)pool_km_zalloc(sizeof(*kms));
+    if (!kms)
+        return NULL;
+    ExInitializeRundownProtection(&kms->rundown);
+    kms->stream_ops = ops;
+    kms->stream_ctx = ctx;
+    if (peer_addr) {
+        if ((addr_family == AF_INET6 || addr_family == 10) &&
+            !pool_km_is_v4mapped(peer_addr)) {
+            SOCKADDR_IN6 *r6 = (SOCKADDR_IN6 *)&kms->peer_addr;
+            r6->sin6_family = AF_INET6;
+            memcpy(&r6->sin6_addr, peer_addr, 16);
+            r6->sin6_port = pool_km_be16(port);
+        } else {
+            SOCKADDR_IN *r4 = (SOCKADDR_IN *)&kms->peer_addr;
+            r4->sin_family = AF_INET;
+            r4->sin_addr.S_un.S_addr = pool_km_be32(pool_km_mapped_to_ipv4(peer_addr));
+            r4->sin_port = pool_km_be16(port);
+        }
+        kms->has_peer = TRUE;
+    }
+    return kms;
 }
 
 void pool_wsk_close(POOL_KM_SOCKET *sock)
@@ -587,6 +634,10 @@ int pool_wsk_send_all(POOL_KM_SOCKET *sock, const void *buf, uint32_t len,
 
     if (!sock || InterlockedCompareExchange(&sock->closed, 0, 0) != 0)
         return POOL_WIN_ERR_NOTCONN;
+    if (sock->stream_ops)
+        return sock->stream_ops->send_all
+               ? sock->stream_ops->send_all(sock->stream_ctx, buf, len, timeout_ms)
+               : POOL_WIN_ERR_NOTCONN;
     if (len == 0)
         return 0;
 
@@ -656,6 +707,10 @@ int pool_wsk_recv_all(POOL_KM_SOCKET *sock, void *buf, uint32_t len,
 
     if (!sock || InterlockedCompareExchange(&sock->closed, 0, 0) != 0)
         return POOL_WIN_ERR_NOTCONN;
+    if (sock->stream_ops)
+        return sock->stream_ops->recv_all
+               ? sock->stream_ops->recv_all(sock->stream_ctx, buf, len, timeout_ms)
+               : POOL_WIN_ERR_NOTCONN;
     if (len == 0)
         return 0;
 
