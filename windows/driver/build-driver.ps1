@@ -10,7 +10,8 @@ param(
     [string]$CacheDir = $(if ($env:RUNNER_TEMP) { Join-Path $env:RUNNER_TEMP 'pool-wdk-cache' } else { Join-Path $env:TEMP 'pool-wdk-cache' }),
     [string]$OutDir = $PSScriptRoot,
     # Build and check pool.sys without signing it (local builds; CI signs)
-    [switch]$SkipSign
+    [switch]$SkipSign,
+    [switch]$AllowUnpinnedWdk
 )
 
 Set-StrictMode -Version Latest
@@ -53,26 +54,60 @@ foreach ($tool in $requiredTools) {
     }
 }
 
-# 2. Download & unpack Microsoft.Windows.WDK.x64 and Microsoft.Windows.SDK.CPP from NuGet
+# 2. Download, SHA-256 verify, & unpack Microsoft.Windows.WDK.x64 and Microsoft.Windows.SDK.CPP from NuGet
 New-Item -ItemType Directory -Force -Path $CacheDir | Out-Null
+
+$PinnedNugetSha256 = @{
+    'microsoft.windows.wdk.x64@10.0.28000.3231' = '47bba11323e1b3a5e2d3b2f1b055fd3baffb6d9a8f1055c325b714fb0a744666'
+    'microsoft.windows.sdk.cpp@10.0.28000.3231' = 'bd4d044d4ebde9841fcb89572f803ecf617f13740c433a87a5c1bab6e275fece'
+}
+$script:VerifiedNugetPackages = @()
 
 function Ensure-NugetPackage([string]$PkgId, [string]$PkgVer) {
     $lowerId = $PkgId.ToLowerInvariant()
     $lowerVer = $PkgVer.ToLowerInvariant()
+    $pkgKey = "$lowerId@$lowerVer"
+    $expectedHash = $PinnedNugetSha256[$pkgKey]
+    if (-not $expectedHash -and -not $AllowUnpinnedWdk) {
+        throw "Refusing unpinned NuGet package $pkgKey (pass -AllowUnpinnedWdk to override)"
+    }
     $pkgDir = Join-Path $CacheDir "$lowerId.$lowerVer"
     $marker = Join-Path $pkgDir '.unpacked'
-    if (-not (Test-Path $marker)) {
+    $shaFile = Join-Path $pkgDir '.sha256'
+    $needDownload = -not (Test-Path $marker) -or -not (Test-Path $shaFile)
+    if (-not $needDownload -and $expectedHash) {
+        $cachedHash = (Get-Content -Path $shaFile -Raw -ErrorAction SilentlyContinue).Trim().ToLowerInvariant()
+        if ($cachedHash -ne $expectedHash) {
+            Write-Warning "Cached SHA-256 mismatch for $pkgKey; re-downloading..."
+            $needDownload = $true
+        }
+    }
+    if ($needDownload) {
         $nupkg = Join-Path $CacheDir "$lowerId.$lowerVer.nupkg"
         $zipFile = Join-Path $CacheDir "$lowerId.$lowerVer.zip"
         $url = "https://api.nuget.org/v3-flatcontainer/$lowerId/$lowerVer/$lowerId.$lowerVer.nupkg"
         Write-Host "Downloading $PkgId ($PkgVer) from NuGet..."
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         Invoke-WebRequest -Uri $url -OutFile $nupkg -UseBasicParsing
+        $actualHash = (Get-FileHash -Path $nupkg -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($expectedHash -and $actualHash -ne $expectedHash) {
+            Remove-Item -Force -ErrorAction SilentlyContinue $nupkg
+            throw "SHA-256 mismatch for ${pkgKey}: expected $expectedHash, got $actualHash"
+        }
+        Write-Host "Verified $pkgKey SHA-256: $actualHash"
         if (Test-Path $pkgDir) { Remove-Item -Recurse -Force $pkgDir }
         Copy-Item $nupkg $zipFile -Force
         Expand-Archive -Path $zipFile -DestinationPath $pkgDir -Force
         Remove-Item -Force $zipFile, $nupkg
+        [System.IO.File]::WriteAllText($shaFile, "$actualHash`n", (New-Object System.Text.UTF8Encoding($false)))
         New-Item -ItemType File -Path $marker -Force | Out-Null
+    }
+    $verifiedHash = (Get-Content -Path $shaFile -Raw).Trim().ToLowerInvariant()
+    $script:VerifiedNugetPackages += [ordered]@{
+        name    = $PkgId
+        version = $PkgVer
+        sha256  = $verifiedHash
+        purl    = "pkg:nuget/$PkgId@$PkgVer"
     }
     return $pkgDir
 }
@@ -240,6 +275,25 @@ if (($dllChars -band 0x0080) -eq 0) { throw "pool.sys missing IMAGE_DLLCHARACTER
 if (($dllChars -band 0x0040) -eq 0) { throw "pool.sys missing IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE" }
 if (($dllChars -band 0x0100) -eq 0) { throw "pool.sys missing IMAGE_DLLCHARACTERISTICS_NX_COMPAT" }
 if (($dllChars -band 0x4000) -eq 0) { throw "pool.sys missing IMAGE_DLLCHARACTERISTICS_GUARD_CF" }
+
+# 6b. Record verified WDK/SDK NuGet packages and linked kernel .lib hashes for CycloneDX SBOM
+$linkedLibs = @('BufferOverflowFastFailK.lib', 'ntoskrnl.lib', 'hal.lib', 'netio.lib', $cryptoLib, 'wdmsec.lib', 'libcntpr.lib')
+$wdkMeta = [ordered]@{
+    nuget_packages = @($script:VerifiedNugetPackages)
+    static_libs    = @(
+        foreach ($libName in $linkedLibs) {
+            $libPath = Join-Path $wdkKmLib $libName
+            [ordered]@{
+                name   = $libName
+                path   = $libPath
+                sha256 = (Get-FileHash -Path $libPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            }
+        }
+    )
+}
+$wdkManifestPath = Join-Path $OutDir 'wdk-libs.json'
+[System.IO.File]::WriteAllText($wdkManifestPath, ($wdkMeta | ConvertTo-Json -Depth 4) + "`n", (New-Object System.Text.UTF8Encoding($false)))
+Write-Host "Wrote WDK library integrity manifest: $wdkManifestPath"
 
 if ($SkipSign) {
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $objDir

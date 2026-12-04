@@ -208,18 +208,26 @@ jobs:
               --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
           done
 
-          cosign attest-blob \
-            --yes \
-            --type cyclonedx \
-            --predicate dist/sbom-extension.cdx.json \
-            --bundle dist/pool-extension.zip.cyclonedx.sigstore.json \
-            dist/pool-extension.zip >/dev/null
-          cosign verify-blob-attestation \
-            --type cyclonedx \
-            --bundle dist/pool-extension.zip.cyclonedx.sigstore.json \
-            --certificate-identity "$CERT_ID" \
-            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-            dist/pool-extension.zip >/dev/null
+          for target in \
+            "dist/pool-extension-edge.crx" \
+            "dist/pool-extension-firefox.xpi" \
+            "dist/pool-extension.zip" \
+            "dist/pool-extension-${EXT_VERSION}-edge.crx" \
+            "dist/pool-extension-${EXT_VERSION}-firefox.xpi" \
+            "dist/pool-extension-${EXT_VERSION}.zip"; do
+            cosign attest-blob \
+              --yes \
+              --type cyclonedx \
+              --predicate dist/sbom-extension.cdx.json \
+              --bundle "${target}.cyclonedx.sigstore.json" \
+              "$target" >/dev/null
+            cosign verify-blob-attestation \
+              --type cyclonedx \
+              --bundle "${target}.cyclonedx.sigstore.json" \
+              --certificate-identity "$CERT_ID" \
+              --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+              "$target" >/dev/null
+          done
 
       - name: Publish GitHub Release
         if: github.event_name != 'pull_request'

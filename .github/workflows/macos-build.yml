@@ -76,7 +76,7 @@ jobs:
             "pool-${VERSION}.pkg"
 
           rm -rf "$STAGE"
-          python3 scripts/generate-sbom.py macos --version "${VERSION}" --out sbom-macos.cdx.json
+          python3 scripts/generate-sbom.py macos --version "${VERSION}" --require-bundled-libs --out sbom-macos.cdx.json
           shasum -a 256 "pool-${VERSION}.pkg" sbom-macos.cdx.json > SHA256SUMS-macos.txt
 
       - name: Upload artifacts

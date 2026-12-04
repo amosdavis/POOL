@@ -14,3 +14,5 @@ windows/driver/*.cer
 windows/driver/*.pfx
 windows/driver/*.cat
 windows/*.exe
+windows/mingw-libs.json
+windows/driver/wdk-libs.json
