@@ -26,6 +26,8 @@ static int32_t pool_km_send_packet(POOL_KM_SESSION *sess, uint8_t type,
                                    const void *payload, uint32_t plen);
 static int  pool_km_credit_take(POOL_KM_SESSION *sess, uint8_t ch, uint32_t len);
 static void pool_km_credit_used(POOL_KM_SESSION *sess, uint8_t ch, uint32_t len);
+static void pool_km_proto_error(POOL_KM_SESSION *sess, uint8_t pkt_type,
+                                const char *what);
 
 struct pool_km_hs_keys {
     uint8_t secret[32], seed[32], th0[32], th1[32], th2[32];
@@ -215,8 +217,11 @@ static void pool_km_frag_drop(POOL_KM_SESSION *sess, struct pool_km_frag *f)
     int counted = f->data != NULL;
 
     pool_km_frag_free(f);
-    if (counted)
+    if (counted) {
+        pool_km_proto_error(sess, POOL_PKT_DATA, "fragment dropped");
+        pool_km_journal_add(POOL_JOURNAL_ERROR, "frag-drop");
         pool_km_credit_used(sess, ch, total);
+    }
 }
 
 /*
@@ -780,16 +785,17 @@ static int32_t pool_km_send_heartbeat(POOL_KM_SESSION *sess,
                                       const struct pool_credit_entry *e,
                                       unsigned n)
 {
-    uint8_t buf[sizeof(struct pool_telemetry) + POOL_CREDIT_BLOCK_MAX];
+    uint8_t buf[POOL_TELEMETRY_WIRE_LEN + POOL_CREDIT_BLOCK_MAX];
     struct pool_telemetry t = sess->telemetry;
     size_t blen;
 
-    memcpy(buf, &t, sizeof(t));
-    blen = pool_credit_encode(buf + sizeof(t), sizeof(buf) - sizeof(t), e, n);
+    pool_telemetry_encode(buf, &t);
+    blen = pool_credit_encode(buf + POOL_TELEMETRY_WIRE_LEN,
+                              sizeof(buf) - POOL_TELEMETRY_WIRE_LEN, e, n);
     if (blen == 0)
         return POOL_WIN_ERR_INVAL;
     return pool_km_send_packet(sess, POOL_PKT_HEARTBEAT, POOL_FLAG_TELEMETRY,
-                               0, buf, (uint32_t)(sizeof(t) + blen));
+                               0, buf, (uint32_t)(POOL_TELEMETRY_WIRE_LEN + blen));
 }
 
 /* Spec 14.4 rule 1 (and 14.2 when the session is established): grants
@@ -969,13 +975,14 @@ static int pool_km_rx_heartbeat(POOL_KM_SESSION *sess, const uint8_t *payload,
     int n, i, raised = 0;
     KIRQL irql;
 
-    if (plen < sizeof(t) ||
-        (n = pool_credit_decode(payload + sizeof(t), plen - sizeof(t), e,
+    if (plen < POOL_TELEMETRY_WIRE_LEN ||
+        (n = pool_credit_decode(payload + POOL_TELEMETRY_WIRE_LEN,
+                                plen - POOL_TELEMETRY_WIRE_LEN, e,
                                 POOL_CREDIT_MAX_ENTRIES)) < 0) {
         pool_km_proto_error(sess, POOL_PKT_HEARTBEAT, "malformed HEARTBEAT");
         return -1;
     }
-    memcpy(&t, payload, sizeof(t));
+    pool_telemetry_decode(payload, &t);
     /* T7: keep the peer's journal head. Its RTT, jitter and loss are its
      * own measurements, not this end's. */
     sess->peer_journal_head = t.journal_head;
@@ -1084,6 +1091,7 @@ int32_t pool_km_sessions_init(void)
         InitializeListHead(&s->rx_queue);
         InitializeListHead(&s->credit_waiters);
         pool_km_mutex_init(&s->send_lock);
+        pool_km_mutex_init(&s->frag_send_lock);
         pool_km_mutex_init(&s->crypto_lock);
         pool_km_mutex_init(&s->state_lock);
         pool_km_mutex_init(&s->close_lock);
@@ -1614,8 +1622,12 @@ int32_t pool_km_close_session(uint32_t idx)
     s->sock = NULL;
     pool_km_mutex_unlock(&s->send_lock);
 
-    if (sock)
-        pool_wsk_abort(sock);
+    if (sock) {
+        if (send_close)
+            pool_wsk_shutdown(sock);
+        else
+            pool_wsk_abort(sock);
+    }
 
     KeSetEvent(&s->rx_event, IO_NO_INCREMENT, FALSE);
 
@@ -2293,6 +2305,7 @@ static VOID pool_km_rx_thread_fn(PVOID ctx)
     POOL_KM_SOCKET *sock = sess->sock;
     uint8_t *pkt_buf = (uint8_t *)pool_km_alloc(POOL_KM_PKT_BUF_SIZE);
     struct pool_header hdr;
+    int graceful = 0;
 
     if (!pkt_buf) {
         sess->state = POOL_STATE_CLOSING;
@@ -2326,6 +2339,7 @@ static VOID pool_km_rx_thread_fn(PVOID ctx)
             if (pool_km_rx_data(sess, &hdr, payload, plen) < 0) {
                 uint8_t code = POOL_ERR_OVERLOAD;      /* spec 14.5 */
                 (void)pool_km_send_packet(sess, POOL_PKT_CLOSE, 0, 0, &code, 1);
+                graceful = 1;
                 break;
             }
         } else if (pkt_type == POOL_PKT_HEARTBEAT) {
@@ -2340,6 +2354,7 @@ static VOID pool_km_rx_thread_fn(PVOID ctx)
         } else if (pkt_type == POOL_PKT_CLOSE) {
             sess->state = pool_state_transition(sess->state, POOL_PKT_CLOSE);
             pool_km_journal_add(POOL_JOURNAL_DISCONNECT, "peer-close");
+            graceful = 1;
             break;
         }
         /* ACK: RTT was taken in recv_packet. CONFIG and ROLLBACK (this
@@ -2349,11 +2364,15 @@ static VOID pool_km_rx_thread_fn(PVOID ctx)
     }
 
     sess->state = POOL_STATE_CLOSING;
-    /* Nothing more can be received: reset the connection so the peer
-     * learns at once rather than at its dead-peer timeout. (After
-     * pool_km_close_session's own abort this does nothing; the socket is
-     * freed only once this thread has ended.) */
-    pool_wsk_abort(sock);
+    /* Nothing more can be received: shut the connection down so the peer
+     * learns at once rather than at its dead-peer timeout. Graceful on CLOSE
+     * so the packet flushes; abortive otherwise. (After
+     * pool_km_close_session's own shutdown/abort this does nothing; the
+     * socket is freed only once this thread has ended.) */
+    if (graceful)
+        pool_wsk_shutdown(sock);
+    else
+        pool_wsk_abort(sock);
     KeSetEvent(&sess->rx_event, IO_NO_INCREMENT, FALSE);
     pool_km_credit_end(sess);
     pool_km_free(pkt_buf);
@@ -3100,6 +3119,7 @@ int32_t pool_km_send(uint32_t idx, uint8_t channel, uint8_t flags,
     frag = (uint8_t *)pool_km_alloc(POOL_KM_FRAG_HDR + POOL_KM_FRAG_CHUNK);
     if (!frag)
         return POOL_WIN_ERR_GENERIC;
+    pool_km_mutex_lock(&s->frag_send_lock);
     msg_id = (uint32_t)InterlockedIncrement(&s->next_msg_id);
     while (off < len) {
         uint32_t chunk = len - off;
@@ -3124,6 +3144,7 @@ int32_t pool_km_send(uint32_t idx, uint8_t channel, uint8_t flags,
             break;
         off += chunk;
     }
+    pool_km_mutex_unlock(&s->frag_send_lock);
     RtlSecureZeroMemory(frag, POOL_KM_FRAG_HDR + POOL_KM_FRAG_CHUNK);
     pool_km_free(frag);
     return (rc == 0) ? (int32_t)len : rc;
@@ -3143,16 +3164,17 @@ int32_t pool_km_recv(uint32_t idx, uint8_t channel, uint8_t *out,
     PLIST_ENTRY entry;
     KIRQL irql;
     LARGE_INTEGER timeout;
+    uint64_t deadline, now;
     uint32_t len;
     uint8_t ch;
-    int attempt;
 
     *out_len = 0;
     if (idx >= POOL_MAX_SESSIONS)
         return POOL_WIN_ERR_INVAL;
     s = &g_pool.sessions[idx];
+    deadline = pool_km_mono_ns() + 500ULL * 1000000ULL;
 
-    for (attempt = 0; attempt < 2; attempt++) {
+    for (;;) {
         KeAcquireSpinLock(&s->rx_lock, &irql);
         for (entry = s->rx_queue.Flink; entry != &s->rx_queue; entry = entry->Flink) {
             POOL_KM_RX_ITEM *item = CONTAINING_RECORD(entry, POOL_KM_RX_ITEM, link);
@@ -3180,10 +3202,16 @@ int32_t pool_km_recv(uint32_t idx, uint8_t channel, uint8_t *out,
             s->state != POOL_STATE_ESTABLISHED)
             return POOL_WIN_ERR_NOTCONN;
 
-        if (attempt > 0)
+        now = pool_km_mono_ns();
+        if (now >= deadline)
             return POOL_WIN_ERR_TIMEDOUT;
 
-        timeout.QuadPart = -500LL * 10000LL; /* 500 ms */
+        {
+            uint64_t rem_100ns = (deadline - now + 99ULL) / 100ULL;
+            if (rem_100ns == 0)
+                rem_100ns = 1;
+            timeout.QuadPart = -(LONGLONG)rem_100ns;
+        }
         (void)KeWaitForSingleObject(&s->rx_event, Executive, KernelMode,
                                     FALSE, &timeout);
     }

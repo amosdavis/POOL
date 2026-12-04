@@ -632,20 +632,28 @@ ssize_t recv(int fd, void *buf, size_t len, int flags)
     if (!validate_session(sf))
         return real_recv(fd, buf, len, flags);
 
-    if (sf->nonblocking) {
-        /* Non-blocking mode: if ioctl would block, return EAGAIN */
-    }
-
     memset(&req, 0, sizeof(req));
     req.session_idx = sf->session_idx;
     req.channel = 0;
     req.len = (uint32_t)len;
     req.data_ptr = (uint64_t)(unsigned long)buf;
 
-    if (ioctl(sf->pool_fd, POOL_IOC_RECV, &req) < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK)
+    /* POOL_IOC_RECV times out after 5 s while idle; an idle connection is
+     * still alive, so blocking callers keep waiting and non-blocking callers
+     * get EAGAIN instead of falling back to unencrypted TCP. */
+    while (ioctl(sf->pool_fd, POOL_IOC_RECV, &req) < 0) {
+        if (errno == ETIMEDOUT) {
+            if (sf->nonblocking || (flags & MSG_DONTWAIT)) {
+                errno = EAGAIN;
+                return -1;
+            }
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
             return -1;
-        if (shim_fallback) {
+        if (errno == ECONNRESET || errno == ENOTCONN)
+            return 0;
+        if (shim_fallback && !sf->fallback_tcp) {
             sf->fallback_tcp = 1;
             return real_recv(fd, buf, len, flags);
         }

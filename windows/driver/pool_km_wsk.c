@@ -199,7 +199,7 @@ static NTSTATUS pool_wsk_close_raw(PWSK_SOCKET ws)
  * cancels the IRPs still pending, which wakes their waiters. The
  * POOL_KM_SOCKET itself stays allocated until pool_wsk_release().
  */
-void pool_wsk_abort(POOL_KM_SOCKET *sock)
+static void pool_wsk_teardown(POOL_KM_SOCKET *sock, ULONG disconnect_flags)
 {
     PWSK_SOCKET ws;
 
@@ -216,7 +216,7 @@ void pool_wsk_abort(POOL_KM_SOCKET *sock)
             KEVENT ev;
             NTSTATUS st;
             pool_wsk_prepare_irp(irp, &ev);
-            st = conn->WskDisconnect(sock->sock, NULL, WSK_FLAG_ABORTIVE, irp);
+            st = conn->WskDisconnect(sock->sock, NULL, disconnect_flags, irp);
             (void)pool_wsk_wait_irp(irp, &ev, st, 1500, NULL);
             IoFreeIrp(irp);
         }
@@ -226,6 +226,16 @@ void pool_wsk_abort(POOL_KM_SOCKET *sock)
     ws = sock->sock;
     sock->sock = NULL;
     (void)pool_wsk_close_raw(ws);
+}
+
+void pool_wsk_abort(POOL_KM_SOCKET *sock)
+{
+    pool_wsk_teardown(sock, WSK_FLAG_ABORTIVE);
+}
+
+void pool_wsk_shutdown(POOL_KM_SOCKET *sock)
+{
+    pool_wsk_teardown(sock, 0);
 }
 
 void pool_wsk_release(POOL_KM_SOCKET *sock)

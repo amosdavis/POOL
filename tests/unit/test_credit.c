@@ -112,6 +112,47 @@ static void test_block(void)
     CHECK(n == 2 && pool_credit_decode(buf, n, d, 3) == 0, "empty block");
 }
 
+static void test_telemetry(void)
+{
+    struct pool_telemetry t, d;
+    uint8_t wire[POOL_TELEMETRY_WIRE_LEN];
+
+    memset(&t, 0, sizeof(t));
+    t.rtt_ns         = 0x0102030405060708ull;
+    t.jitter_ns      = 0x1112131415161718ull;
+    t.loss_rate_ppm  = 0x21222324u;
+    t.throughput_bps = 0x31323334u;
+    t.mtu_current    = 0x4142u;
+    t.queue_depth    = 0x5152u;
+    t.uptime_ns      = 0x6162636465666768ull;
+    t.rekey_count    = 0x71727374u;
+    t.config_version = 0x81828384u;
+    t.state_digest   = 0x91929394u;
+    t.journal_head   = 0xa1a2a3a4a5a6a7a8ull;
+
+    pool_telemetry_encode(wire, &t);
+    CHECK(wire[0] == 0x01 && wire[7] == 0x08 &&
+          wire[24] == 0x41 && wire[25] == 0x42 &&
+          wire[26] == 0x51 && wire[27] == 0x52 &&
+          wire[48] == 0xa1 && wire[55] == 0xa8,
+          "7: telemetry wire bytes are big-endian");
+
+    memset(&d, 0, sizeof(d));
+    pool_telemetry_decode(wire, &d);
+    CHECK(d.rtt_ns == t.rtt_ns &&
+          d.jitter_ns == t.jitter_ns &&
+          d.loss_rate_ppm == t.loss_rate_ppm &&
+          d.throughput_bps == t.throughput_bps &&
+          d.mtu_current == t.mtu_current &&
+          d.queue_depth == t.queue_depth &&
+          d.uptime_ns == t.uptime_ns &&
+          d.rekey_count == t.rekey_count &&
+          d.config_version == t.config_version &&
+          d.state_digest == t.state_digest &&
+          d.journal_head == t.journal_head,
+          "7: telemetry encode/decode round-trip");
+}
+
 static void test_window(void)
 {
     struct pool_credit_rx c;
@@ -275,6 +316,7 @@ int main(void)
     test_receiver();
     test_tell();
     test_block();
+    test_telemetry();
     test_window();
     test_subscribe_busy();
     test_simulation();

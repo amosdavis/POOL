@@ -171,6 +171,7 @@ struct pool_session {
     uint64_t last_integrity_challenge; /* ktime_get_ns() of last challenge */
 
     struct mutex send_lock;/* protects send_packet (seq, HMAC, socket write) */
+    struct mutex frag_send_lock; /* serializes fragmented sends and next_msg_id */
     struct mutex crypto_lock; /* protects per-session crypto transforms */
     struct mutex lock;
 

@@ -267,7 +267,7 @@ client's per-connection static key C, and organization and segment are zero.
 ### 7. Built-in Telemetry (Self-Monitoring)
 
 Every HEARTBEAT packet (sent every 5 seconds by default) starts with this
-56-byte telemetry block:
+56-byte big-endian telemetry block:
 
 ```
 struct pool_telemetry {

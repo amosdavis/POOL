@@ -74,11 +74,14 @@ int pool_data_send_fragmented(struct pool_session *sess, uint8_t channel,
                               const void *data, uint32_t len)
 {
     uint32_t offset = 0;
-    uint32_t msg_id = sess->next_msg_id++;
-    int ret;
+    uint32_t msg_id;
+    int ret = 0;
 
     if (len > 0xFFFF)
         return -EMSGSIZE;
+
+    mutex_lock(&sess->frag_send_lock);
+    msg_id = sess->next_msg_id++;
 
     while (offset < len) {
         uint32_t chunk = len - offset;
@@ -99,8 +102,10 @@ int pool_data_send_fragmented(struct pool_session *sess, uint8_t channel,
 
         pkt_len = sizeof(fhdr) + chunk;
         pkt_data = kmalloc(pkt_len, GFP_KERNEL);
-        if (!pkt_data)
-            return -ENOMEM;
+        if (!pkt_data) {
+            ret = -ENOMEM;
+            break;
+        }
 
         memcpy(pkt_data, &fhdr, sizeof(fhdr));
         memcpy(pkt_data + sizeof(fhdr), (const char *)data + offset, chunk);
@@ -109,13 +114,14 @@ int pool_data_send_fragmented(struct pool_session *sess, uint8_t channel,
                                    channel, pkt_data, pkt_len);
         kfree(pkt_data);
         if (ret)
-            return ret;
+            break;
 
         pool_telemetry_record_send(sess, chunk);
         offset += chunk;
     }
 
-    return 0;
+    mutex_unlock(&sess->frag_send_lock);
+    return ret;
 }
 
 /*
@@ -184,6 +190,7 @@ int pool_data_handle_fragment(struct pool_session *sess,
                 kfree(sess->frags[oldest_slot].data);
                 memset(&sess->frags[oldest_slot], 0,
                        sizeof(sess->frags[oldest_slot]));
+                pool_journal_add(POOL_JOURNAL_ERROR, 0, 0, "frag-drop", 9);
                 pool_credit_used(sess, ech, etot);
                 free_slot = oldest_slot;
             } else {
@@ -252,6 +259,22 @@ int pool_data_handle_fragment(struct pool_session *sess,
     return 0;
 }
 
+static int pool_rx_has_match(struct pool_session *sess, uint8_t channel)
+{
+    struct pool_rx_entry *e;
+    int match = 0;
+
+    spin_lock(&sess->rx_lock);
+    list_for_each_entry(e, &sess->rx_queue, list) {
+        if (channel == 0 || e->channel == channel) {
+            match = 1;
+            break;
+        }
+    }
+    spin_unlock(&sess->rx_lock);
+    return match;
+}
+
 /*
  * Receive data from session RX queue.
  * Blocks up to timeout_ms milliseconds.
@@ -260,59 +283,57 @@ int pool_data_recv(struct pool_session *sess, uint8_t channel,
                    void *buf, uint32_t *len, int timeout_ms)
 {
     struct pool_rx_entry *entry;
-    unsigned long timeout;
-    int ret;
+    unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
+    long ret;
 
     if (!sess->active)
         return -ENOTCONN;
 
-    timeout = msecs_to_jiffies(timeout_ms);
-
-    ret = wait_event_interruptible_timeout(
-        sess->rx_wait,
-        !list_empty(&sess->rx_queue) || !sess->active ||
-            sess->state == POOL_STATE_CLOSING,
-        timeout);
-
-    if (!sess->active || sess->state == POOL_STATE_CLOSING)
-        return -ECONNRESET;
-    if (ret == 0)
-        return -ETIMEDOUT;
-    if (ret < 0)
-        return ret;
-
-    spin_lock(&sess->rx_lock);
-    if (list_empty(&sess->rx_queue)) {
-        spin_unlock(&sess->rx_lock);
-        return -EAGAIN;
-    }
-
-    /* Find first entry matching channel (0 = any) */
-    entry = NULL;
-    {
-        struct pool_rx_entry *e;
-        list_for_each_entry(e, &sess->rx_queue, list) {
-            if (channel == 0 || e->channel == channel) {
-                entry = e;
-                break;
+    for (;;) {
+        /* Deliver already-queued messages on this channel even if the
+         * peer has already closed (CLOSING). */
+        spin_lock(&sess->rx_lock);
+        entry = NULL;
+        {
+            struct pool_rx_entry *e;
+            list_for_each_entry(e, &sess->rx_queue, list) {
+                if (channel == 0 || e->channel == channel) {
+                    entry = e;
+                    break;
+                }
             }
         }
-    }
-
-    if (!entry) {
+        if (entry) {
+            if (entry->len > *len) {
+                /* Buffer too small — report required size, leave entry in queue */
+                *len = entry->len;
+                spin_unlock(&sess->rx_lock);
+                return -EMSGSIZE;
+            }
+            list_del(&entry->list);
+            spin_unlock(&sess->rx_lock);
+            break;
+        }
         spin_unlock(&sess->rx_lock);
-        return -EAGAIN;
-    }
 
-    if (entry->len > *len) {
-        /* Buffer too small — report required size, leave entry in queue */
-        *len = entry->len;
-        spin_unlock(&sess->rx_lock);
-        return -EMSGSIZE;
-    }
+        if (!sess->active)
+            return -ENOTCONN;
+        if (sess->state == POOL_STATE_CLOSING)
+            return -ECONNRESET;
 
-    list_del(&entry->list);
-    spin_unlock(&sess->rx_lock);
+        {
+            long rem = (long)(deadline - jiffies);
+            if (rem <= 0)
+                return -ETIMEDOUT;
+            ret = wait_event_interruptible_timeout(
+                sess->rx_wait,
+                pool_rx_has_match(sess, channel) || !sess->active ||
+                    sess->state == POOL_STATE_CLOSING,
+                rem);
+        }
+        if (ret < 0)
+            return (int)ret;
+    }
 
     memcpy(buf, entry->data, entry->len);
     *len = entry->len;
@@ -424,7 +445,7 @@ static int pool_credit_send_heartbeat(struct pool_session *sess,
 
     if (!buf)
         return -ENOMEM;
-    memcpy(buf, &sess->telemetry, tl);
+    pool_telemetry_encode(buf, &sess->telemetry);
     blen = pool_credit_encode(buf + tl, POOL_CREDIT_BLOCK_MAX, e, n);
     if (blen)
         ret = pool_net_send_packet(sess, POOL_PKT_HEARTBEAT,

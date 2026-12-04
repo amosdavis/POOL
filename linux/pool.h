@@ -228,7 +228,7 @@ struct pool_send_req {
 /* Receive data from a session */
 struct pool_recv_req {
     uint32_t session_idx;
-    uint8_t  channel;
+    uint8_t  channel;   /* 0 = any channel */
     uint8_t  flags;
     uint16_t reserved;
     uint32_t len;       /* in: buffer size, out: bytes received */

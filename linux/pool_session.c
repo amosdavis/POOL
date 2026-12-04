@@ -36,6 +36,7 @@ int pool_session_init(void)
         memset(s, 0, sizeof(*s));
         mutex_init(&s->lock);
         mutex_init(&s->send_lock);
+        mutex_init(&s->frag_send_lock);
         mutex_init(&s->crypto_lock);
         spin_lock_init(&s->rx_lock);
         init_waitqueue_head(&s->rx_wait);
@@ -237,6 +238,7 @@ static int pool_rx_thread_fn(void *data)
                     pool_rx_fatal(sess, "rx-no-memory");
                 } else if (fret < 0) {
                     pr_warn("POOL: fragment handling error %d\n", fret);
+                    pool_journal_add(POOL_JOURNAL_ERROR, 0, 0, "frag-drop", 9);
                 }
                 /* fret == 0 means more fragments needed, nothing to queue */
             } else {
@@ -286,16 +288,17 @@ static int pool_rx_thread_fn(void *data)
                 break;
             }
             /* Update peer telemetry */
-            if (plen >= sizeof(struct pool_telemetry)) {
-                struct pool_telemetry *t = (struct pool_telemetry *)payload;
-                sess->telemetry.rtt_ns = t->rtt_ns;
-                sess->telemetry.jitter_ns = t->jitter_ns;
-                sess->telemetry.loss_rate_ppm = t->loss_rate_ppm;
+            if (plen >= POOL_TELEMETRY_WIRE_LEN) {
+                struct pool_telemetry t;
+                pool_telemetry_decode(payload, &t);
+                sess->telemetry.rtt_ns = t.rtt_ns;
+                sess->telemetry.jitter_ns = t.jitter_ns;
+                sess->telemetry.loss_rate_ppm = t.loss_rate_ppm;
                 /* T7: replicate the peer's journal chain head commitment.
                  * Exposed via /proc/pool/attestation so an external
                  * verifier can cross-check it against the peer's own
                  * journal — divergence means someone rewrote history. */
-                sess->peer_journal_head = t->journal_head;
+                sess->peer_journal_head = t.journal_head;
             }
             sess->last_heartbeat = ktime_get_ns();
             /* Send ACK back */
@@ -415,6 +418,7 @@ static int pool_rx_thread_fn(void *data)
                             fb->msg_id, fi, fb->received, fb->total_len);
                     kfree(fb->data);
                     memset(fb, 0, sizeof(*fb));
+                    pool_journal_add(POOL_JOURNAL_ERROR, 0, 0, "frag-drop", 9);
                     /* spec 14.1: a dropped message's credit comes back */
                     pool_credit_used(sess, fch, ftot);
                 }
@@ -434,6 +438,8 @@ static int pool_rx_thread_fn(void *data)
     }
 
     sess->state = POOL_STATE_CLOSING;
+    if (sess->sock)
+        kernel_sock_shutdown(sess->sock, SHUT_RDWR);
     wake_up_interruptible(&sess->rx_wait);
     pool_credit_wake(sess);
     kfree(payload);

@@ -31,6 +31,31 @@ static uint64_t pc_get64(const uint8_t *p)
     return v;
 }
 
+static void pc_put32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)v;
+}
+
+static uint32_t pc_get32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static void pc_put16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)v;
+}
+
+static uint16_t pc_get16(const uint8_t *p)
+{
+    return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+}
+
 void pool_credit_tx_init(struct pool_credit_tx *tx)
 {
     unsigned i;
@@ -233,4 +258,36 @@ int pool_credit_decode(const uint8_t *p, size_t len,
         off += 8;
     }
     return (int)n;
+}
+
+void pool_telemetry_encode(uint8_t out[POOL_TELEMETRY_WIRE_LEN],
+                           const struct pool_telemetry *t)
+{
+    pc_put64(out + 0,  t->rtt_ns);
+    pc_put64(out + 8,  t->jitter_ns);
+    pc_put32(out + 16, t->loss_rate_ppm);
+    pc_put32(out + 20, t->throughput_bps);
+    pc_put16(out + 24, t->mtu_current);
+    pc_put16(out + 26, t->queue_depth);
+    pc_put64(out + 28, t->uptime_ns);
+    pc_put32(out + 36, t->rekey_count);
+    pc_put32(out + 40, t->config_version);
+    pc_put32(out + 44, t->state_digest);
+    pc_put64(out + 48, t->journal_head);
+}
+
+void pool_telemetry_decode(const uint8_t in[POOL_TELEMETRY_WIRE_LEN],
+                           struct pool_telemetry *t)
+{
+    t->rtt_ns         = pc_get64(in + 0);
+    t->jitter_ns      = pc_get64(in + 8);
+    t->loss_rate_ppm  = pc_get32(in + 16);
+    t->throughput_bps = pc_get32(in + 20);
+    t->mtu_current    = pc_get16(in + 24);
+    t->queue_depth    = pc_get16(in + 26);
+    t->uptime_ns      = pc_get64(in + 28);
+    t->rekey_count    = pc_get32(in + 36);
+    t->config_version = pc_get32(in + 40);
+    t->state_digest   = pc_get32(in + 44);
+    t->journal_head   = pc_get64(in + 48);
 }

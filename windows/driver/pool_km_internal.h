@@ -480,6 +480,7 @@ typedef struct _POOL_KM_SESSION {
     LIST_ENTRY credit_waiters;
 
     POOL_KM_MUTEX send_lock;
+    POOL_KM_MUTEX frag_send_lock; /* serializes fragmented sends */
     POOL_KM_MUTEX crypto_lock;
     POOL_KM_MUTEX state_lock;
     POOL_KM_MUTEX close_lock;    /* serializes pool_km_close_session */
@@ -666,6 +667,7 @@ int      pool_wsk_send_all(POOL_KM_SOCKET *sock, const void *buf, uint32_t len,
 int      pool_wsk_recv_all(POOL_KM_SOCKET *sock, void *buf, uint32_t len,
                            uint32_t timeout_ms);
 void     pool_wsk_abort(POOL_KM_SOCKET *sock);
+void     pool_wsk_shutdown(POOL_KM_SOCKET *sock);
 void     pool_wsk_close(POOL_KM_SOCKET *sock);
 /* frees a socket already passed to pool_wsk_abort, once no thread uses it */
 void     pool_wsk_release(POOL_KM_SOCKET *sock);

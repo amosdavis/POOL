@@ -35,6 +35,7 @@
 #define POOL_CREDIT_MAX_ENTRIES  64
 #define POOL_CREDIT_ENTRY_LEN    17   /* u8 channel, be64 max_msgs, be64 max_bytes */
 #define POOL_CREDIT_BLOCK_MAX    (2 + POOL_CREDIT_MAX_ENTRIES * POOL_CREDIT_ENTRY_LEN)
+#define POOL_TELEMETRY_WIRE_LEN  56   /* spec section 7 (big-endian) */
 
 struct pool_credit_entry {
     uint8_t  channel;
@@ -116,5 +117,11 @@ size_t pool_credit_encode(uint8_t *out, size_t cap,
                           const struct pool_credit_entry *e, unsigned n);
 int    pool_credit_decode(const uint8_t *p, size_t len,
                           struct pool_credit_entry *out, unsigned max_n);
+
+/* Telemetry wire codec (spec section 7, 56 bytes big-endian). */
+void pool_telemetry_encode(uint8_t out[POOL_TELEMETRY_WIRE_LEN],
+                           const struct pool_telemetry *t);
+void pool_telemetry_decode(const uint8_t in[POOL_TELEMETRY_WIRE_LEN],
+                           struct pool_telemetry *t);
 
 #endif /* POOL_CREDIT_H */
