@@ -30,7 +30,7 @@ Running the MSI wizard interactively displays a feature tree where **POOL Native
   ```
 - **Skip `pool_bridge.exe`** (`POOLProtocol` service only):
   ```cmd
-  msiexec /i pool-windows-amd64.msi /qn REMOVE=PoolBridgeFeature
+  msiexec /i pool-windows-amd64.msi /qn ADDLOCAL=PoolServiceFeature
   ```
 - **Install with auto-starting `POOLBridge` background service**:
   ```cmd

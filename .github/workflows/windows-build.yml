@@ -219,15 +219,15 @@ jobs:
             throw 'POOLProtocol still present after default uninstall'
           }
 
-          # 2. MSI Skip Bridge (REMOVE=PoolBridgeFeature)
+          # 2. MSI Skip Bridge (ADDLOCAL=PoolServiceFeature)
           Write-Host '=== Case 2: MSI install skipping POOL Bridge ==='
-          Assert-MsiExec @('/i', $msiPath, '/qn', '/norestart', 'REMOVE=PoolBridgeFeature') 'msi-nobridge-install.log'
+          Assert-MsiExec @('/i', $msiPath, '/qn', '/norestart', 'ADDLOCAL=PoolServiceFeature') 'msi-nobridge-install.log'
           if (-not (Test-Path $installedExe)) { throw "Missing $installedExe" }
-          if (Test-Path $installedBridge) { throw "$installedBridge should not be installed when REMOVE=PoolBridgeFeature is set" }
+          if (Test-Path $installedBridge) { throw "$installedBridge should not be installed when ADDLOCAL=PoolServiceFeature is set" }
           $svc = Get-Service -Name 'POOLProtocol' -ErrorAction Stop
           $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
           if (Get-Service -Name 'POOLBridge' -ErrorAction SilentlyContinue) {
-            throw 'POOLBridge should not be installed when REMOVE=PoolBridgeFeature is set'
+            throw 'POOLBridge should not be installed when ADDLOCAL=PoolServiceFeature is set'
           }
           Assert-MsiExec @('/x', $msiPath, '/qn', '/norestart') 'msi-nobridge-uninstall.log'
           if (Get-Service -Name 'POOLProtocol' -ErrorAction SilentlyContinue) {
