@@ -27,7 +27,7 @@ if ($existing) {
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 Copy-Item -Path $SourceExe -Destination (Join-Path $InstallDir 'pool_service.exe') -Force
-foreach ($extra in @('README.md', 'install.ps1', 'uninstall.ps1')) {
+foreach ($extra in @('pool_bridge.exe', 'README.md', 'install.ps1', 'uninstall.ps1')) {
     $src = Join-Path $PSScriptRoot $extra
     if (Test-Path $src) {
         Copy-Item -Path $src -Destination (Join-Path $InstallDir $extra) -Force

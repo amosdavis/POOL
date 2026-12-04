@@ -25,6 +25,15 @@ cl /O2 /W4 pool_win_service.c pool_win_platform.c ^
 
 ## Usage
 
+### Native POOL v2 bridge (no browser extension required)
+Use `pool_bridge.exe` (installed in `C:\Program Files\POOL\` and added to `PATH`) to browse POOL-backed web apps natively without installing a browser extension or WebSocket gateway:
+
+```powershell
+pool_bridge.exe tcp2pool 8787 pool.twilightparadox.com 9253
+```
+
+Then open `http://127.0.0.1:8787` in any browser. `pool_bridge.exe` verifies the server's KERI/Ed25519 identity and tunnels local HTTP traffic over POOL v2 (`X25519` + `ChaCha20-Poly1305` + `HMAC-SHA256`) directly to port `9253`.
+
 ### Install as a Windows service
 ```cmd
 pool_service.exe --install

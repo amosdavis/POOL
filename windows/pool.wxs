@@ -48,6 +48,9 @@
                          Action="set"
                          System="yes" />
           </Component>
+          <Component Id="PoolBridgeComponent" Guid="E4C9E4F2-7A8D-4C2B-9E12-4F5A8D1C2006" Win64="yes">
+            <File Id="PoolBridgeExe" Name="pool_bridge.exe" DiskId="1" Source="windows/pool_bridge.exe" KeyPath="yes" />
+          </Component>
           <Component Id="PoolInstallPs1" Guid="E4C9E4F2-7A8D-4C2B-9E12-4F5A8D1C2003" Win64="yes">
             <File Id="InstallPs1File" Name="install.ps1" DiskId="1" Source="windows/install.ps1" KeyPath="yes" />
           </Component>
@@ -63,6 +66,7 @@
 
     <Feature Id="ProductFeature" Title="POOL Windows Service" Level="1">
       <ComponentRef Id="PoolServiceComponent" />
+      <ComponentRef Id="PoolBridgeComponent" />
       <ComponentRef Id="PoolInstallPs1" />
       <ComponentRef Id="PoolUninstallPs1" />
       <ComponentRef Id="PoolReadme" />
