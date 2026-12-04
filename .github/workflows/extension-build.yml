@@ -25,6 +25,7 @@ on:
 
 permissions:
   contents: write
+  id-token: write
 
 jobs:
   build-extension:
@@ -156,6 +157,33 @@ jobs:
             dist/SHA256SUMS.txt
           if-no-files-found: error
 
+      - name: Install Cosign
+        if: github.event_name != 'pull_request'
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign and verify extension release artifacts with Cosign
+        if: github.event_name != 'pull_request'
+        env:
+          EXT_VERSION: ${{ steps.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          CERT_ID="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/extension-build.yml@${GITHUB_REF}"
+          for f in \
+            "dist/pool-extension-edge.crx" \
+            "dist/pool-extension-firefox.xpi" \
+            "dist/pool-extension.zip" \
+            "dist/pool-extension-${EXT_VERSION}-edge.crx" \
+            "dist/pool-extension-${EXT_VERSION}-firefox.xpi" \
+            "dist/pool-extension-${EXT_VERSION}.zip" \
+            "dist/pool-extension-updates.xml" \
+            "dist/SHA256SUMS.txt"; do
+            cosign sign-blob --yes --bundle "${f}.sigstore.json" "$f"
+            cosign verify-blob "$f" \
+              --bundle "${f}.sigstore.json" \
+              --certificate-identity "$CERT_ID" \
+              --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
+          done
+
       - name: Publish GitHub Release
         if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v2
@@ -182,6 +210,15 @@ jobs:
             - **Edge Policy Update Manifest:** `pool-extension-updates.xml`
             - **Checksums:** `SHA256SUMS.txt`
 
+            ### Verifying Releases with Cosign (Sigstore)
+            Every release artifact and `SHA256SUMS*.txt` file includes a matching `.sigstore.json` bundle generated via keyless OIDC signing:
+            ```bash
+            cosign verify-blob <file> \
+              --bundle <file>.sigstore.json \
+              --certificate-identity-regexp '^https://github\.com/amosdavis/POOL/\.github/workflows/.*@refs/(tags/v|heads/master)' \
+              --certificate-oidc-issuer 'https://token.actions.githubusercontent.com'
+            ```
+
             ### Trusting the CRX in Microsoft Edge
             Edge turns off `.crx` files that don't come from the Edge Add-ons store ("This extension is not from any known source"). On Windows, run `scripts/edge-trust-pool.ps1` from a checkout of this repo, reload `edge://policy`, then click `pool-extension-edge.crx` on this page. Every release is signed with the same key, so the extension ID stays `${{ steps.build.outputs.edge_extension_id }}`.
           files: |
@@ -193,3 +230,4 @@ jobs:
             dist/pool-extension-${{ steps.build.outputs.version }}.zip
             dist/pool-extension-updates.xml
             dist/SHA256SUMS.txt
+            dist/*.sigstore.json

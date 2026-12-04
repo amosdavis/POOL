@@ -55,6 +55,17 @@ Run `install.ps1` from an elevated (Administrator) PowerShell prompt. Without sw
 .\uninstall.ps1
 ```
 
+### Verifying Downloads (Cosign)
+
+Every release binary, MSI/ZIP archive, and `SHA256SUMS-windows.txt` on GitHub Releases is signed with keyless Sigstore Cosign (`.sigstore.json` bundle):
+
+```powershell
+cosign verify-blob pool-windows-amd64.msi `
+  --bundle pool-windows-amd64.msi.sigstore.json `
+  --certificate-identity-regexp "^https://github\.com/amosdavis/POOL/\.github/workflows/.*@refs/(tags/v|heads/master)" `
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
+```
+
 ## Building
 
 Requires Visual Studio 2019+ or Windows SDK with CL compiler (for `pool_service.exe`) and Go 1.22+ (for `pool_bridge.exe`):
