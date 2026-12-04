@@ -64,6 +64,13 @@ cosign verify-blob pool-windows-amd64.msi `
   --bundle pool-windows-amd64.msi.sigstore.json `
   --certificate-identity-regexp "^https://github\.com/amosdavis/POOL/\.github/workflows/.*@refs/(tags/v|heads/master)" `
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
+
+cosign verify-blob-attestation `
+  --type cyclonedx `
+  --bundle pool-windows-amd64.msi.cyclonedx.sigstore.json `
+  --certificate-identity-regexp "^https://github\.com/amosdavis/POOL/\.github/workflows/.*@refs/(tags/v|heads/master)" `
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" `
+  pool-windows-amd64.msi
 ```
 
 ## Building

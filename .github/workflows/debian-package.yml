@@ -14,6 +14,7 @@ on:
       - 'vault/**'
       - 'tools/**'
       - 'debian/**'
+      - 'scripts/generate-sbom.py'
       - '.github/workflows/debian-package.yml'
   pull_request:
     branches: [master]
@@ -26,6 +27,7 @@ on:
       - 'vault/**'
       - 'tools/**'
       - 'debian/**'
+      - 'scripts/generate-sbom.py'
       - '.github/workflows/debian-package.yml'
   workflow_dispatch:
 
@@ -88,7 +90,10 @@ jobs:
 
           tar -C dist/stage -czf "dist/pool-${VERSION}-linux-amd64.tar.gz" "pool-${VERSION}-linux-amd64"
           cp "dist/pool-${VERSION}-linux-amd64.tar.gz" dist/pool-linux-amd64.tar.gz
+          cp shim/libpool_shim.so dist/libpool_shim.so
           rm -rf dist/stage
+
+          python3 scripts/generate-sbom.py linux --version "${VERSION}" --verify --out dist/sbom-linux.cdx.json
 
           (
             cd dist
@@ -98,7 +103,9 @@ jobs:
               "pool-dkms.deb" \
               "pool-tools-amd64.deb" \
               "pool-${VERSION}-linux-amd64.tar.gz" \
-              "pool-linux-amd64.tar.gz" > SHA256SUMS-linux.txt
+              "pool-linux-amd64.tar.gz" \
+              "libpool_shim.so" \
+              "sbom-linux.cdx.json" > SHA256SUMS-linux.txt
           )
           ls -lh dist/
           cat dist/SHA256SUMS-linux.txt
@@ -129,6 +136,8 @@ jobs:
           path: |
             dist/*.deb
             dist/*.tar.gz
+            dist/libpool_shim.so
+            dist/sbom-linux.cdx.json
             dist/SHA256SUMS-linux.txt
           if-no-files-found: error
 
@@ -247,12 +256,32 @@ jobs:
             "dist/pool-tools-amd64.deb" \
             "dist/pool-${VERSION}-linux-amd64.tar.gz" \
             "dist/pool-linux-amd64.tar.gz" \
+            "dist/libpool_shim.so" \
+            "dist/sbom-linux.cdx.json" \
             "dist/SHA256SUMS-linux.txt"; do
             cosign sign-blob --yes --bundle "${f}.sigstore.json" "$f"
             cosign verify-blob "$f" \
               --bundle "${f}.sigstore.json" \
               --certificate-identity "$CERT_ID" \
               --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
+          done
+
+          for target in \
+            "dist/libpool_shim.so" \
+            "dist/pool-tools-amd64.deb" \
+            "dist/pool-linux-amd64.tar.gz"; do
+            cosign attest-blob \
+              --yes \
+              --type cyclonedx \
+              --predicate dist/sbom-linux.cdx.json \
+              --bundle "${target}.cyclonedx.sigstore.json" \
+              "$target" >/dev/null
+            cosign verify-blob-attestation \
+              --type cyclonedx \
+              --bundle "${target}.cyclonedx.sigstore.json" \
+              --certificate-identity "$CERT_ID" \
+              --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+              "$target" >/dev/null
           done
 
       - name: Attach Linux packages to GitHub Release
@@ -269,5 +298,7 @@ jobs:
             dist/pool-tools-amd64.deb
             dist/pool-${{ steps.version.outputs.dkms }}-linux-amd64.tar.gz
             dist/pool-linux-amd64.tar.gz
+            dist/libpool_shim.so
+            dist/sbom-linux.cdx.json
             dist/SHA256SUMS-linux.txt
             dist/*.sigstore.json

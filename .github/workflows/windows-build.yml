@@ -10,6 +10,7 @@ on:
       - 'common/**'
       - 'tools/pool_bridge/**'
       - 'linux/packaging/dkms.conf'
+      - 'scripts/generate-sbom.py'
       - '.github/workflows/windows-build.yml'
   pull_request:
     branches: [master]
@@ -18,6 +19,7 @@ on:
       - 'common/**'
       - 'tools/pool_bridge/**'
       - 'linux/packaging/dkms.conf'
+      - 'scripts/generate-sbom.py'
       - '.github/workflows/windows-build.yml'
   workflow_dispatch:
 
@@ -78,11 +80,17 @@ jobs:
           go-version: '1.22'
           cache: false
 
-      - name: Test and build pool_bridge.exe
+      - name: Verify Go dependencies, test, and build pool_bridge.exe
         working-directory: tools/pool_bridge
+        env:
+          GOSUMDB: sum.golang.org
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          go mod download
+          if ($LASTEXITCODE -ne 0) { throw "go mod download exited with code $LASTEXITCODE" }
+          go mod verify
+          if ($LASTEXITCODE -ne 0) { throw "go mod verify exited with code $LASTEXITCODE" }
           go test -v ./...
           if ($LASTEXITCODE -ne 0) { throw "go test exited with code $LASTEXITCODE" }
           $env:CGO_ENABLED = '0'
@@ -131,13 +139,17 @@ jobs:
           Copy-Item $verZip $aliasZip -Force
           Remove-Item -Recurse -Force 'dist\stage'
 
+          python scripts\generate-sbom.py windows --version "$ver" --out 'dist\sbom-windows.cdx.json'
+          if ($LASTEXITCODE -ne 0) { throw "generate-sbom.py windows exited with code $LASTEXITCODE" }
+
           $filesToHash = @(
             "pool-$ver-windows-amd64.msi",
             'pool-windows-amd64.msi',
             "pool-$ver-windows-amd64.zip",
             'pool-windows-amd64.zip',
             'pool_service.exe',
-            'pool_bridge.exe'
+            'pool_bridge.exe',
+            'sbom-windows.cdx.json'
           )
           $lines = foreach ($name in $filesToHash) {
             $h = (Get-FileHash -Path (Join-Path 'dist' $name) -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -298,6 +310,7 @@ jobs:
             dist/*.zip
             dist/pool_service.exe
             dist/pool_bridge.exe
+            dist/sbom-windows.cdx.json
             dist/SHA256SUMS-windows.txt
           if-no-files-found: error
 
@@ -328,12 +341,31 @@ jobs:
             "dist/pool-windows-amd64.zip" \
             "dist/pool_service.exe" \
             "dist/pool_bridge.exe" \
+            "dist/sbom-windows.cdx.json" \
             "dist/SHA256SUMS-windows.txt"; do
             cosign sign-blob --yes --bundle "${f}.sigstore.json" "$f"
             cosign verify-blob "$f" \
               --bundle "${f}.sigstore.json" \
               --certificate-identity "$CERT_ID" \
               --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
+          done
+
+          for target in \
+            "dist/pool-windows-amd64.msi" \
+            "dist/pool_bridge.exe" \
+            "dist/pool_service.exe"; do
+            cosign attest-blob \
+              --yes \
+              --type cyclonedx \
+              --predicate dist/sbom-windows.cdx.json \
+              --bundle "${target}.cyclonedx.sigstore.json" \
+              "$target" >/dev/null
+            cosign verify-blob-attestation \
+              --type cyclonedx \
+              --bundle "${target}.cyclonedx.sigstore.json" \
+              --certificate-identity "$CERT_ID" \
+              --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+              "$target" >/dev/null
           done
 
       - name: Attach Windows packages to GitHub Release
@@ -349,5 +381,6 @@ jobs:
             dist/pool-windows-amd64.zip
             dist/pool_service.exe
             dist/pool_bridge.exe
+            dist/sbom-windows.cdx.json
             dist/SHA256SUMS-windows.txt
             dist/*.sigstore.json

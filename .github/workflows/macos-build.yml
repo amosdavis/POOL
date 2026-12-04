@@ -11,6 +11,7 @@ on:
       - 'bridge/**'
       - 'vault/**'
       - 'relay/**'
+      - 'scripts/generate-sbom.py'
       - '.github/workflows/macos-build.yml'
   pull_request:
     branches: [master]
@@ -20,6 +21,7 @@ on:
       - 'bridge/**'
       - 'vault/**'
       - 'relay/**'
+      - 'scripts/generate-sbom.py'
       - '.github/workflows/macos-build.yml'
   workflow_dispatch:
 
@@ -74,7 +76,8 @@ jobs:
             "pool-${VERSION}.pkg"
 
           rm -rf "$STAGE"
-          shasum -a 256 "pool-${VERSION}.pkg" > SHA256SUMS-macos.txt
+          python3 scripts/generate-sbom.py macos --version "${VERSION}" --out sbom-macos.cdx.json
+          shasum -a 256 "pool-${VERSION}.pkg" sbom-macos.cdx.json > SHA256SUMS-macos.txt
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -87,6 +90,7 @@ jobs:
             vault/pool_vault
             relay/pool_relay
             pool-*.pkg
+            sbom-macos.cdx.json
             SHA256SUMS-macos.txt
 
       - name: Install Cosign
@@ -102,6 +106,7 @@ jobs:
           CERT_ID="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/macos-build.yml@${GITHUB_REF}"
           for f in \
             "pool-${VERSION}.pkg" \
+            "sbom-macos.cdx.json" \
             "SHA256SUMS-macos.txt"; do
             cosign sign-blob --yes --bundle "${f}.sigstore.json" "$f"
             cosign verify-blob "$f" \
@@ -110,6 +115,19 @@ jobs:
               --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
           done
 
+          cosign attest-blob \
+            --yes \
+            --type cyclonedx \
+            --predicate sbom-macos.cdx.json \
+            --bundle "pool-${VERSION}.pkg.cyclonedx.sigstore.json" \
+            "pool-${VERSION}.pkg" >/dev/null
+          cosign verify-blob-attestation \
+            --type cyclonedx \
+            --bundle "pool-${VERSION}.pkg.cyclonedx.sigstore.json" \
+            --certificate-identity "$CERT_ID" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "pool-${VERSION}.pkg" >/dev/null
+
       - name: Attach to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
@@ -117,5 +135,6 @@ jobs:
           name: POOL v${{ steps.pkg.outputs.version }}
           files: |
             pool-*.pkg
+            sbom-macos.cdx.json
             SHA256SUMS-macos.txt
             *.sigstore.json

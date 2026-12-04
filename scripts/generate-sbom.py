@@ -1,0 +1,588 @@
+#!/usr/bin/env python3
+"""
+Zero-dependency CycloneDX 1.5 SBOM generator and library integrity verifier
+for POOL release builds (linux, windows, macos, extension).
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def run_cmd(cmd: list[str]) -> tuple[int, str, str]:
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def make_component(
+    comp_type: str,
+    name: str,
+    version: str | None = None,
+    purl: str | None = None,
+    sha256: str | None = None,
+    properties: list[tuple[str, str]] | None = None,
+    bom_ref: str | None = None,
+) -> dict:
+    comp: dict = {
+        "type": comp_type,
+        "bom-ref": bom_ref or f"{comp_type}:{name}@{version or 'unknown'}",
+        "name": name,
+    }
+    if version:
+        comp["version"] = version
+    if purl:
+        comp["purl"] = purl
+    if sha256:
+        comp["hashes"] = [{"alg": "SHA-256", "content": sha256}]
+    if properties:
+        comp["properties"] = [{"name": k, "value": v} for k, v in properties]
+    return comp
+
+
+def build_bom(
+    platform_name: str,
+    version: str,
+    components: list[dict],
+    extra_meta_props: list[tuple[str, str]] | None = None,
+) -> dict:
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    props = [("pool:platform", platform_name)]
+    if extra_meta_props:
+        props.extend(extra_meta_props)
+    dedup: dict[str, dict] = {}
+    for c in components:
+        dedup[c["bom-ref"]] = c
+    sorted_components = sorted(
+        dedup.values(), key=lambda c: (c["type"], c["name"].lower(), c.get("version", ""))
+    )
+    return {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "serialNumber": f"urn:uuid:{uuid.uuid4()}",
+        "version": 1,
+        "metadata": {
+            "timestamp": ts,
+            "tools": [
+                {
+                    "vendor": "POOL Protocol Maintainers",
+                    "name": "scripts/generate-sbom.py",
+                    "version": version,
+                }
+            ],
+            "component": {
+                "type": "application",
+                "bom-ref": f"pkg:generic/pool-{platform_name}@{version}",
+                "name": f"pool-{platform_name}",
+                "version": version,
+            },
+            "properties": [{"name": k, "value": v} for k, v in props],
+        },
+        "components": sorted_components,
+    }
+
+
+def parse_pe_imports(path: Path) -> list[str]:
+    """Extract imported DLL names from a PE32 or PE32+ executable."""
+    data = path.read_bytes()
+    if len(data) < 64 or data[0:2] != b"MZ":
+        return []
+    e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+    if e_lfanew + 24 > len(data) or data[e_lfanew : e_lfanew + 4] != b"PE\x00\x00":
+        return []
+
+    coff_off = e_lfanew + 4
+    num_sections = struct.unpack_from("<H", data, coff_off + 2)[0]
+    size_opt = struct.unpack_from("<H", data, coff_off + 16)[0]
+    opt_off = coff_off + 20
+    if opt_off + size_opt > len(data) or size_opt < 96:
+        return []
+
+    magic = struct.unpack_from("<H", data, opt_off)[0]
+    if magic == 0x10B:  # PE32
+        rva_count_off = opt_off + 92
+        data_dir_off = opt_off + 96
+    elif magic == 0x20B:  # PE32+
+        rva_count_off = opt_off + 108
+        data_dir_off = opt_off + 112
+    else:
+        return []
+
+    num_dirs = struct.unpack_from("<I", data, rva_count_off)[0]
+    if num_dirs < 2 or data_dir_off + 16 > opt_off + size_opt:
+        return []
+
+    import_rva, import_size = struct.unpack_from("<II", data, data_dir_off + 8)
+    if import_rva == 0 or import_size == 0:
+        return []
+
+    sec_off = opt_off + size_opt
+    sections: list[tuple[int, int, int]] = []
+    for i in range(num_sections):
+        off = sec_off + i * 40
+        if off + 40 > len(data):
+            break
+        vsize, va, raw_size, raw_ptr = struct.unpack_from("<IIII", data, off + 8)
+        span = max(vsize, raw_size)
+        sections.append((va, span, raw_ptr))
+
+    def rva_to_offset(rva: int) -> int | None:
+        for va, span, raw_ptr in sections:
+            if va <= rva < va + span:
+                off = raw_ptr + (rva - va)
+                return off if 0 <= off < len(data) else None
+        return None
+
+    desc_off = rva_to_offset(import_rva)
+    if desc_off is None:
+        return []
+
+    dlls: list[str] = []
+    seen: set[str] = set()
+    while desc_off + 20 <= len(data):
+        fields = struct.unpack_from("<IIIII", data, desc_off)
+        if all(v == 0 for v in fields):
+            break
+        name_rva = fields[3]
+        if name_rva != 0:
+            name_off = rva_to_offset(name_rva)
+            if name_off is not None:
+                end = data.find(b"\x00", name_off)
+                if end != -1:
+                    dll = data[name_off:end].decode("ascii", errors="replace").strip()
+                    key = dll.lower()
+                    if dll and key not in seen:
+                        seen.add(key)
+                        dlls.append(dll)
+        desc_off += 20
+    return dlls
+
+
+def _path_candidates_usr_merged(path_str: str) -> list[str]:
+    resolved = os.path.realpath(path_str)
+    candidates: list[str] = []
+    for p in (path_str, resolved):
+        for cand in (
+            p,
+            f"/usr{p}" if not p.startswith("/usr/") else p[4:],
+        ):
+            if cand and cand not in candidates:
+                candidates.append(cand)
+    return candidates
+
+
+def _dpkg_lookup_pkg(lib_path: str) -> tuple[str, str, str] | None:
+    pkg_name: str | None = None
+    for cand in _path_candidates_usr_merged(lib_path):
+        rc, out, _ = run_cmd(["dpkg-query", "-S", cand])
+        if rc == 0 and out.strip():
+            first = out.strip().splitlines()[0]
+            if ":" in first:
+                left = first.split(": ", 1)[0]
+                pkg_name = left.split(",", 1)[0].split(":", 1)[0].strip()
+                break
+    if not pkg_name:
+        return None
+    rc, out, _ = run_cmd(
+        ["dpkg-query", "-W", "-f=${Package}\t${Version}\t${Architecture}\n", pkg_name]
+    )
+    if rc != 0 or not out.strip():
+        return None
+    parts = out.strip().splitlines()[0].split("\t")
+    if len(parts) == 3:
+        return parts[0], parts[1], parts[2]
+    return None
+
+
+def _verify_dpkg_package(pkg: str) -> list[str]:
+    rc, out, err = run_cmd(["dpkg", "--verify", pkg])
+    failures: list[str] = []
+    if rc == 0:
+        return failures
+    for line in out.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        # Format: "<status-9-chars> [attr] <path>" or "missing     <path>"
+        parts = s.split()
+        if len(parts) >= 2 and parts[1] == "c":
+            continue
+        flags = parts[0]
+        if flags.startswith("missing") or "5" in flags:
+            failures.append(f"{pkg}: {s}")
+    if rc != 0 and not failures and err.strip():
+        failures.append(f"{pkg}: dpkg --verify failed ({rc}): {err.strip()}")
+    return failures
+
+
+def collect_linux(version: str, verify: bool) -> dict:
+    components: list[dict] = []
+
+    pool_artifacts = [
+        ("library", Path("shim/libpool_shim.so")),
+        ("application", Path("linux/poolctl")),
+        ("application", Path("linux/poold")),
+        ("application", Path("bridge/pool_bridge")),
+        ("application", Path("bridge/pool_migrate")),
+        ("application", Path("relay/pool_relay")),
+        ("application", Path("vault/pool_vault")),
+        ("application", Path("tools/pool_exporter.py")),
+        ("file", Path(f"dist/pool-dkms_{version}-1_all.deb")),
+        ("file", Path(f"dist/pool-tools_{version}-1_amd64.deb")),
+        ("file", Path(f"dist/pool-{version}-linux-amd64.tar.gz")),
+    ]
+    ldd_targets = [
+        Path("shim/libpool_shim.so"),
+        Path("linux/poolctl"),
+        Path("linux/poold"),
+        Path("bridge/pool_bridge"),
+        Path("relay/pool_relay"),
+        Path("vault/pool_vault"),
+    ]
+
+    for comp_type, p in pool_artifacts:
+        if p.is_file():
+            components.append(
+                make_component(
+                    comp_type,
+                    p.name,
+                    version=version,
+                    purl=f"pkg:generic/{p.name}@{version}",
+                    sha256=sha256_file(p),
+                    properties=[("pool:path", p.as_posix())],
+                    bom_ref=f"pool:{p.as_posix()}@{version}",
+                )
+            )
+
+    libs_by_real: dict[str, set[str]] = {}
+    for target in ldd_targets:
+        if not target.is_file():
+            continue
+        rc, out, _ = run_cmd(["ldd", str(target)])
+        if rc != 0:
+            continue
+        for line in out.splitlines():
+            line = line.strip()
+            if not line or "not a dynamic executable" in line or line.startswith("linux-vdso"):
+                continue
+            m = re.search(r"=>\s+(\S+)\s+\(0x", line)
+            if m:
+                lib_path = m.group(1)
+            elif line.startswith("/"):
+                lib_path = line.split()[0]
+            else:
+                continue
+            if os.path.isfile(lib_path):
+                libs_by_real.setdefault(os.path.realpath(lib_path), set()).add(target.as_posix())
+
+    pkg_meta_cache: dict[str, tuple[str, str, str] | None] = {}
+    verified_pkgs: set[str] = set()
+    verify_errors: list[str] = []
+
+    for real_lib, used_by in sorted(libs_by_real.items()):
+        digest = sha256_file(Path(real_lib))
+        if real_lib not in pkg_meta_cache:
+            pkg_meta_cache[real_lib] = _dpkg_lookup_pkg(real_lib)
+        pkg_info = pkg_meta_cache[real_lib]
+        props = [
+            ("pool:soname", os.path.basename(real_lib)),
+            ("pool:path", real_lib),
+            ("pool:linked-by", ",".join(sorted(used_by))),
+        ]
+        if pkg_info:
+            pkg_name, pkg_ver, pkg_arch = pkg_info
+            if verify and pkg_name not in verified_pkgs:
+                verify_errors.extend(_verify_dpkg_package(pkg_name))
+                verified_pkgs.add(pkg_name)
+            props.append(("pool:deb-package", f"{pkg_name}={pkg_ver}"))
+            props.append(("pool:integrity", "dpkg-verify" if verify else "dpkg-query"))
+            purl = f"pkg:deb/ubuntu/{pkg_name}@{pkg_ver}?arch={pkg_arch}"
+            comp_name = os.path.basename(real_lib)
+            comp_ver = pkg_ver
+        else:
+            props.append(("pool:integrity", "sha256-only"))
+            purl = None
+            comp_name = os.path.basename(real_lib)
+            comp_ver = "unknown"
+
+        components.append(
+            make_component(
+                "library",
+                comp_name,
+                version=comp_ver,
+                purl=purl,
+                sha256=digest,
+                properties=props,
+                bom_ref=f"deb-lib:{real_lib}@{comp_ver}",
+            )
+        )
+
+    if verify_errors:
+        raise RuntimeError("Debian library verification failed:\n" + "\n".join(verify_errors))
+
+    return build_bom(
+        "linux",
+        version,
+        components,
+        extra_meta_props=[("pool:dpkg-verified-packages", str(len(verified_pkgs)))],
+    )
+
+
+def collect_windows(version: str) -> dict:
+    components: list[dict] = []
+
+    candidates = [
+        ("application", Path("windows/pool_service.exe")),
+        ("application", Path("windows/pool_bridge.exe")),
+        ("file", Path(f"dist/pool-{version}-windows-amd64.msi")),
+        ("file", Path(f"dist/pool-{version}-windows-amd64.zip")),
+    ]
+    for comp_type, p in candidates:
+        if p.is_file():
+            components.append(
+                make_component(
+                    comp_type,
+                    p.name,
+                    version=version,
+                    purl=f"pkg:generic/{p.name}@{version}",
+                    sha256=sha256_file(p),
+                    properties=[("pool:path", p.as_posix())],
+                    bom_ref=f"pool:{p.as_posix()}@{version}",
+                )
+            )
+
+    bridge_exe = Path("windows/pool_bridge.exe")
+    if bridge_exe.is_file():
+        rc, out, _ = run_cmd(["go", "version", "-m", str(bridge_exe)])
+        if rc == 0:
+            lines = out.splitlines()
+            if lines:
+                m_go = re.search(r"\b(go\d+\.\d+(?:\.\d+)?)\b", lines[0])
+                if m_go:
+                    go_ver = m_go.group(1)
+                    components.append(
+                        make_component(
+                            "library",
+                            "go-stdlib",
+                            version=go_ver,
+                            purl=f"pkg:golang/stdlib@{go_ver}",
+                            properties=[("pool:integrity", "go-toolchain")],
+                            bom_ref=f"golang:stdlib@{go_ver}",
+                        )
+                    )
+            for line in lines:
+                m_dep = re.match(r"^\s+dep\s+(\S+)\s+(\S+)\s+(\S+)", line)
+                if m_dep:
+                    mod_path, mod_ver, h1_hash = m_dep.groups()
+                    components.append(
+                        make_component(
+                            "library",
+                            mod_path,
+                            version=mod_ver,
+                            purl=f"pkg:golang/{mod_path}@{mod_ver}",
+                            properties=[
+                                ("pool:go-h1", h1_hash),
+                                ("pool:integrity", "go-mod-verify:sum.golang.org"),
+                            ],
+                            bom_ref=f"golang:{mod_path}@{mod_ver}",
+                        )
+                    )
+
+    dll_users: dict[str, tuple[str, set[str]]] = {}
+    for exe in (Path("windows/pool_service.exe"), Path("windows/pool_bridge.exe")):
+        if not exe.is_file():
+            continue
+        for dll in parse_pe_imports(exe):
+            key = dll.lower()
+            canon, users = dll_users.get(key, (dll, set()))
+            users.add(exe.name)
+            dll_users[key] = (canon, users)
+
+    for key, (dll_name, users) in sorted(dll_users.items()):
+        components.append(
+            make_component(
+                "library",
+                dll_name,
+                purl=f"pkg:generic/windows-{key}",
+                properties=[
+                    ("pool:integrity", "pe-import"),
+                    ("pool:imported-by", ",".join(sorted(users))),
+                ],
+                bom_ref=f"win-dll:{key}",
+            )
+        )
+
+    return build_bom("windows", version, components)
+
+
+def collect_macos(version: str) -> dict:
+    components: list[dict] = []
+    targets = [
+        ("application", Path("macos/poold_darwin")),
+        ("application", Path("bridge/pool_bridge")),
+        ("application", Path("bridge/pool_migrate")),
+        ("application", Path("vault/pool_vault")),
+        ("application", Path("relay/pool_relay")),
+        ("file", Path(f"pool-{version}.pkg")),
+    ]
+
+    for comp_type, p in targets:
+        if p.is_file():
+            components.append(
+                make_component(
+                    comp_type,
+                    p.name,
+                    version=version,
+                    purl=f"pkg:generic/{p.name}@{version}",
+                    sha256=sha256_file(p),
+                    properties=[("pool:path", p.as_posix())],
+                    bom_ref=f"pool:{p.as_posix()}@{version}",
+                )
+            )
+
+    brew_openssl_ver: str | None = None
+    rc, brew_out, _ = run_cmd(["brew", "list", "--versions", "openssl@3"])
+    if rc == 0 and brew_out.strip():
+        parts = brew_out.strip().split()
+        if len(parts) >= 2:
+            brew_openssl_ver = parts[1]
+
+    dylib_users: dict[str, set[str]] = {}
+    for comp_type, target in targets:
+        if comp_type != "application" or not target.is_file():
+            continue
+        rc, out, _ = run_cmd(["otool", "-L", str(target)])
+        if rc != 0:
+            continue
+        lines = out.splitlines()
+        for line in lines[1:]:
+            s = line.strip()
+            if not s:
+                continue
+            dylib_path = s.split(" (", 1)[0].strip()
+            if dylib_path:
+                dylib_users.setdefault(dylib_path, set()).add(target.name)
+
+    for dylib_path, users in sorted(dylib_users.items()):
+        digest = sha256_file(Path(dylib_path)) if os.path.isfile(dylib_path) else None
+        is_openssl = "openssl" in dylib_path.lower() or os.path.basename(dylib_path).startswith(("libcrypto", "libssl"))
+        ver = brew_openssl_ver if (is_openssl and brew_openssl_ver) else None
+        props = [
+            ("pool:path", dylib_path),
+            ("pool:linked-by", ",".join(sorted(users))),
+            ("pool:integrity", "otool-dylib" if digest else "dyld-shared-cache"),
+        ]
+        purl = (
+            f"pkg:brew/openssl@3@{ver}"
+            if (is_openssl and ver)
+            else f"pkg:generic/{os.path.basename(dylib_path)}"
+        )
+        components.append(
+            make_component(
+                "library",
+                os.path.basename(dylib_path),
+                version=ver,
+                purl=purl,
+                sha256=digest,
+                properties=props,
+                bom_ref=f"macos-dylib:{dylib_path}",
+            )
+        )
+
+    return build_bom("macos", version, components)
+
+
+def collect_extension(version: str) -> dict:
+    components: list[dict] = []
+    ext_dir = Path("extension")
+    if ext_dir.is_dir():
+        for file_path in sorted(p for p in ext_dir.rglob("*") if p.is_file()):
+            rel = file_path.as_posix()
+            components.append(
+                make_component(
+                    "file",
+                    file_path.name,
+                    version=version,
+                    sha256=sha256_file(file_path),
+                    properties=[("pool:path", rel)],
+                    bom_ref=f"ext-src:{rel}@{version}",
+                )
+            )
+
+    dist_files = [
+        Path(f"dist/pool-extension-{version}-edge.crx"),
+        Path(f"dist/pool-extension-{version}-firefox.xpi"),
+        Path(f"dist/pool-extension-{version}.zip"),
+        Path("dist/pool-extension-updates.xml"),
+    ]
+    for p in dist_files:
+        if p.is_file():
+            components.append(
+                make_component(
+                    "application" if p.suffix in (".crx", ".xpi", ".zip") else "file",
+                    p.name,
+                    version=version,
+                    purl=f"pkg:generic/{p.name}@{version}",
+                    sha256=sha256_file(p),
+                    properties=[("pool:path", p.as_posix())],
+                    bom_ref=f"pool:{p.as_posix()}@{version}",
+                )
+            )
+
+    return build_bom(
+        "extension",
+        version,
+        components,
+        extra_meta_props=[("pool:runtime-dependencies", "none (pure MV3 WebCrypto)")],
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Generate POOL CycloneDX 1.5 SBOM.")
+    parser.add_argument("platform", choices=["linux", "windows", "macos", "extension"])
+    parser.add_argument("--version", required=True, help="POOL release version (e.g. 2.0.2)")
+    parser.add_argument("--out", required=True, help="Output JSON path")
+    parser.add_argument(
+        "--verify",
+        action="store_true",
+        help="Verify system packages owning linked shared libraries (linux: dpkg --verify)",
+    )
+    args = parser.parse_args(argv)
+
+    if args.platform == "linux":
+        bom = collect_linux(args.version, verify=args.verify)
+    elif args.platform == "windows":
+        bom = collect_windows(args.version)
+    elif args.platform == "macos":
+        bom = collect_macos(args.version)
+    elif args.platform == "extension":
+        bom = collect_extension(args.version)
+    else:
+        raise ValueError(f"Unsupported platform: {args.platform}")
+
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(bom, indent=2) + "\n", encoding="utf-8")
+    print(f"Generated {out_path} ({len(bom['components'])} components)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

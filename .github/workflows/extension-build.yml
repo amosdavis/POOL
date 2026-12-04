@@ -11,6 +11,7 @@ on:
       - 'scripts/edge-extension-id.txt'
       - 'tests/extension-test-harness.mjs'
       - 'tests/vectors/**'
+      - 'scripts/generate-sbom.py'
       - '.github/workflows/extension-build.yml'
   pull_request:
     branches: [master]
@@ -20,6 +21,7 @@ on:
       - 'scripts/edge-extension-id.txt'
       - 'tests/extension-test-harness.mjs'
       - 'tests/vectors/**'
+      - 'scripts/generate-sbom.py'
       - '.github/workflows/extension-build.yml'
   workflow_dispatch:
 
@@ -109,6 +111,25 @@ jobs:
             echo "firefox_signed=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Generate CycloneDX SBOM and update checksums
+        env:
+          EXT_VERSION: ${{ steps.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 scripts/generate-sbom.py extension --version "${EXT_VERSION}" --out dist/sbom-extension.cdx.json
+          (
+            cd dist
+            sha256sum \
+              "pool-extension-${EXT_VERSION}-edge.crx" \
+              "pool-extension-${EXT_VERSION}-firefox.xpi" \
+              "pool-extension-${EXT_VERSION}.zip" \
+              "pool-extension-edge.crx" \
+              "pool-extension-firefox.xpi" \
+              "pool-extension.zip" \
+              "pool-extension-updates.xml" \
+              "sbom-extension.cdx.json" > SHA256SUMS.txt
+          )
+
       - name: Verify packaged outputs
         env:
           EXT_VERSION: ${{ steps.build.outputs.version }}
@@ -126,6 +147,7 @@ jobs:
             "dist/pool-extension-${EXT_VERSION}-firefox.xpi" \
             "dist/pool-extension-${EXT_VERSION}.zip" \
             "dist/pool-extension-updates.xml" \
+            "dist/sbom-extension.cdx.json" \
             "dist/SHA256SUMS.txt"; do
             test -s "$f"
           done
@@ -154,6 +176,7 @@ jobs:
             dist/pool-extension-*.xpi
             dist/pool-extension-*.zip
             dist/pool-extension-updates.xml
+            dist/sbom-extension.cdx.json
             dist/SHA256SUMS.txt
           if-no-files-found: error
 
@@ -176,6 +199,7 @@ jobs:
             "dist/pool-extension-${EXT_VERSION}-firefox.xpi" \
             "dist/pool-extension-${EXT_VERSION}.zip" \
             "dist/pool-extension-updates.xml" \
+            "dist/sbom-extension.cdx.json" \
             "dist/SHA256SUMS.txt"; do
             cosign sign-blob --yes --bundle "${f}.sigstore.json" "$f"
             cosign verify-blob "$f" \
@@ -183,6 +207,19 @@ jobs:
               --certificate-identity "$CERT_ID" \
               --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
           done
+
+          cosign attest-blob \
+            --yes \
+            --type cyclonedx \
+            --predicate dist/sbom-extension.cdx.json \
+            --bundle dist/pool-extension.zip.cyclonedx.sigstore.json \
+            dist/pool-extension.zip >/dev/null
+          cosign verify-blob-attestation \
+            --type cyclonedx \
+            --bundle dist/pool-extension.zip.cyclonedx.sigstore.json \
+            --certificate-identity "$CERT_ID" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            dist/pool-extension.zip >/dev/null
 
       - name: Publish GitHub Release
         if: github.event_name != 'pull_request'
@@ -211,12 +248,21 @@ jobs:
             - **Checksums:** `SHA256SUMS.txt`
 
             ### Verifying Releases with Cosign (Sigstore)
-            Every release artifact and `SHA256SUMS*.txt` file includes a matching `.sigstore.json` bundle generated via keyless OIDC signing:
+            Every release artifact, `SHA256SUMS*.txt`, and CycloneDX library SBOM (`sbom-*.cdx.json`) includes a matching `.sigstore.json` bundle generated via keyless OIDC signing, plus `.cyclonedx.sigstore.json` SBOM attestations:
             ```bash
+            # Verify any release artifact or SBOM signature
             cosign verify-blob <file> \
               --bundle <file>.sigstore.json \
               --certificate-identity-regexp '^https://github\.com/amosdavis/POOL/\.github/workflows/.*@refs/(tags/v|heads/master)' \
               --certificate-oidc-issuer 'https://token.actions.githubusercontent.com'
+
+            # Verify a library SBOM attestation against an artifact
+            cosign verify-blob-attestation \
+              --type cyclonedx \
+              --bundle <file>.cyclonedx.sigstore.json \
+              --certificate-identity-regexp '^https://github\.com/amosdavis/POOL/\.github/workflows/.*@refs/(tags/v|heads/master)' \
+              --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+              <file>
             ```
 
             ### Trusting the CRX in Microsoft Edge
@@ -229,5 +275,6 @@ jobs:
             dist/pool-extension-${{ steps.build.outputs.version }}-firefox.xpi
             dist/pool-extension-${{ steps.build.outputs.version }}.zip
             dist/pool-extension-updates.xml
+            dist/sbom-extension.cdx.json
             dist/SHA256SUMS.txt
             dist/*.sigstore.json

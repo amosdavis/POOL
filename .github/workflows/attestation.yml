@@ -32,6 +32,14 @@ jobs:
           go-version: "1.22"
           cache: false
 
+      - name: Verify Go module checksums (sum.golang.org)
+        working-directory: tools/pool_behavioral_number
+        env:
+          GOSUMDB: sum.golang.org
+        run: |
+          go mod download
+          go mod verify
+
       - name: Build behavioral number tool
         working-directory: tools/pool_behavioral_number
         run: go build -o pool_behavioral_number .
