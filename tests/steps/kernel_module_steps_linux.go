@@ -50,7 +50,7 @@ func (k *kernelCtx) thePoolKernelModuleIsLoaded() error {
 func (k *kernelCtx) aPoolListenerIsStartedOnPort(port int) error {
 	k.ListenerPort = uint16(port)
 	p := uint16(port)
-	listen := func() (int, uintptr, uintptr) {
+	listen := func() (int, uintptr, uintptr, syscall.Errno) {
 		return k.poolIoctl(poolIOCListen,
 			iow(poolIOCMagic, poolIOCListen, unsafe.Sizeof(p)),
 			unsafe.Pointer(&p))
