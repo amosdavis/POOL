@@ -55,6 +55,7 @@ frame      = { rank = 4, description = "Foundational primitives: state machine, 
 "linux/pool_pqc.c"         = "component"
 "linux/pool_session.c"     = "component"
 "linux/pool_sysinfo.c"     = "component"
+"linux/pool_takeover.c"    = "component"
 "linux/pool_telemetry.c"   = "component"
 "linux/pool_test.c"        = "component"
 "linux/pool_tpm.c"         = "component"

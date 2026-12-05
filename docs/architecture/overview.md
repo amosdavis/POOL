@@ -54,6 +54,7 @@ in CI (RT-X01).
 | Wire format, packet types, error codes | `common/pool_proto.h`, `linux/pool.h` | interface |
 | Crypto dispatch (X25519/AEAD/HMAC/HKDF) | `linux/pool_crypto.c` | component (adapter to Entity policy) |
 | Packet send/recv, anti-replay | `linux/pool_net.c` | component |
+| POOL on any TCP port a userspace listener owns ([docs](../linux-any-port.md)) | `linux/pool_takeover.c` | component |
 | Audit journal (Merkle-chained) | `linux/pool_journal.c` | component |
 | Module lifecycle | `linux/pool_main.c` | container |
 | Userspace CLI | `linux/poolctl.c`, `linux/poold.c` | interface / container |

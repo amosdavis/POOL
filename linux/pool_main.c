@@ -100,6 +100,9 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         if (req.session_idx >= POOL_MAX_SESSIONS) {
             ret = -EINVAL; goto out_put;
         }
+        if (pool.sessions[req.session_idx].takeover) {
+            ret = -EBUSY; goto out_put;   /* an application socket owns it */
+        }
         kdata = kvmalloc(req.len, GFP_KERNEL);
         if (!kdata) {
             ret = -ENOMEM; goto out_put;
@@ -125,6 +128,9 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         }
         if (req.session_idx >= POOL_MAX_SESSIONS) {
             ret = -EINVAL; goto out_put;
+        }
+        if (pool.sessions[req.session_idx].takeover) {
+            ret = -EBUSY; goto out_put;   /* an application socket owns it */
         }
         kdata = kvmalloc(req.len, GFP_KERNEL);
         if (!kdata) {
@@ -163,7 +169,11 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         mutex_lock(&pool.sessions_lock);
         for (i = 0; i < POOL_MAX_SESSIONS && count < list.max_sessions; i++) {
             struct pool_session *s = &pool.sessions[i];
-            if (!s->active)
+            /* an application socket owns a takeover session (any-port,
+             * pool_takeover.c): /dev/pool cannot drive it, so programs
+             * that adopt listed sessions never see it; /proc/pool/sessions
+             * still lists it */
+            if (!s->active || s->takeover)
                 continue;
             infos[count].index = i;
             memcpy(infos[count].peer_addr, s->peer_addr, 16);
@@ -259,6 +269,9 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
             ret = -EINVAL; goto out_put;
         }
         s = &pool.sessions[creq.session_idx];
+        if (s->takeover) {
+            ret = -EBUSY; goto out_put;   /* an application socket owns it */
+        }
         if (!s->active) {
             ret = -ENOENT; goto out_put;
         }
@@ -403,6 +416,7 @@ static int __init pool_init(void)
 
     pool_config_init();
     pool_discover_init();
+    pool_takeover_init();   /* POOL on any TCP port (pool_takeover.c) */
 
     pr_info("POOL: initialized, /dev/pool created (major=%d)\n", pool.major);
     return 0;
@@ -434,6 +448,9 @@ static void __exit pool_exit(void)
 
     pr_info("POOL: shutting down\n");
 
+    /* No application socket holds the module now (it would have kept
+     * it loaded); stop watching new ones before anything else goes */
+    pool_takeover_exit();
     pool_discover_stop();
     pool_net_stop_listen();
     pool_net_raw_cleanup();

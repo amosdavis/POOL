@@ -30,6 +30,7 @@
 #include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <poll.h>
@@ -39,6 +40,16 @@
 #include "../common/pool_win_compat.h"
 #include "../linux/pool.h"
 #include "../common/pool_integrity.h"
+
+/* Nagle off on the bridge's TCP side, as the kernel module does on the POOL
+ * side: the bridge forwards each message as it arrives, and holding a small
+ * one back until the previous segment is acknowledged only adds the peer's
+ * delayed-ACK time (up to ~40 ms) to every small exchange. */
+static void bridge_tcp_nodelay(int fd)
+{
+    int one = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
+}
 
 #define BRIDGE_BUF_SIZE   POOL_MAX_PAYLOAD
 #define MAX_BRIDGES       256
@@ -268,6 +279,7 @@ static int run_tcp_to_pool(uint16_t tcp_port,
         clen = sizeof(client_addr);
         client_fd = accept(listen_fd, (struct sockaddr *)&client_addr, &clen);
         if (client_fd < 0) continue;
+        bridge_tcp_nodelay(client_fd);
 
         bc = alloc_bridge();
         if (!bc) {
@@ -422,6 +434,7 @@ static int run_pool_to_tcp(uint16_t pool_port,
             /* Connect to TCP dest */
             bc->tcp_fd = socket(tcp_dest->ss_family, SOCK_STREAM, 0);
             if (bc->tcp_fd < 0) { bc->active = 0; continue; }
+            bridge_tcp_nodelay(bc->tcp_fd);
 
             if (tcp_dest->ss_family == AF_INET6) {
                 struct sockaddr_in6 dest6;

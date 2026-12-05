@@ -114,6 +114,8 @@ struct pool_rx_entry {
 
 /* ---- Per-session state ---- */
 
+struct pool_tko;      /* pool_takeover.c */
+
 struct pool_session {
     int      active;
     uint8_t  state;
@@ -124,6 +126,8 @@ struct pool_session {
     uint8_t  addr_family;   /* AF_INET or AF_INET6 */
 
     struct socket *sock;
+    struct pool_tko *takeover; /* an application socket carries it (pool_takeover.c) */
+    uint8_t  peer_closed;      /* the peer ended the session with CLOSE */
 
     struct pool_crypto_state crypto;
 
@@ -432,6 +436,7 @@ int pool_net_recv_plain(struct socket *sock, struct pool_header *hdr,
                         uint8_t *buf, int cap, int *payload_len);
 void pool_net_set_sock_rcvtimeo(struct socket *sock, int seconds);
 int pool_net_send_raw(struct socket *sock, void *buf, int len);
+void pool_net_set_nodelay(struct socket *sock);
 int pool_net_recv_raw(struct socket *sock, void *buf, int len);
 int pool_net_send_packet(struct pool_session *sess, uint8_t type,
                          uint16_t flags, uint8_t channel,
@@ -468,7 +473,16 @@ int pool_ident_loaded(void);
 void pool_ident_status(int *loaded, uint64_t *sn,
                        uint8_t addr[POOL_ADDR_SIZE], uint8_t aid[32]);
 void pool_session_close(struct pool_session *sess);
+int pool_session_accept_now(struct socket *client_sock);
+void pool_session_close_takeover(struct pool_session *sess, struct pool_tko *t);
 int pool_session_rekey(struct pool_session *sess);
+
+/* pool_takeover.c */
+int pool_takeover_init(void);
+void pool_takeover_exit(void);
+bool pool_takeover_set_rcvtimeo(struct socket *sock, int seconds);
+struct pool_tko *pool_takeover_of(struct socket *sock);
+void pool_takeover_wake(struct pool_session *sess);
 
 /* pool_data.c */
 int pool_data_send(struct pool_session *sess, uint8_t channel,

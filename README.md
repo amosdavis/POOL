@@ -107,6 +107,26 @@ poolctl connect <ip> 9253
 poolctl send 0 "Hello, POOL"     # session 0
 ```
 
+### POOL on any port
+With an identity loaded, POOL clients can also reach any TCP service on the
+host on its own port (nginx on 80, ...): the module answers the handshake and
+the service reads plain bytes. Plain TCP clients are unaffected. See
+[docs/linux-any-port.md](docs/linux-any-port.md).
+
+### Nagle is off
+The kernel module turns Nagle's algorithm off (`TCP_NODELAY`) on every TCP
+connection that carries POOL: those its listener accepts, those it opens, and
+any-port ones. It writes each POOL packet's header and payload as one segment
+(`MSG_MORE`), so a small message goes out at once instead of waiting for the
+previous segment's ACK (up to the peer's ~40 ms delayed ACK). `pool_bridge`
+turns it off on its plain-TCP side as well (the connections it accepts in
+`tcp2pool` mode and those it opens in `pool2tcp` mode). Small request/response
+exchanges through `pool_bridge` went from 45-130 ms per round trip to 4-20 ms
+in a test VM (direct TCP there: 2-3 ms). On Windows both the user-mode engine
+in `pool_service.exe` and the kernel driver `pool.sys` set `TCP_NODELAY` on
+the connections they accept and open (in `pool.sys` best effort: if the TCP
+transport refused it, that connection would keep Nagle on, as before).
+
 ### 500 MB benchmark
 ```bash
 # Node 2 (server):

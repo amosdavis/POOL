@@ -31,10 +31,13 @@ static void pool_net_set_keepalive(struct socket *sock);
 
 /* ---- Raw socket helpers ---- */
 
-int pool_net_send_raw(struct socket *sock, void *buf, int len)
+/* more: another part of the same POOL packet follows at once (MSG_MORE),
+ * so TCP sends the parts as one segment rather than a short one each */
+static int pool_net_send_part(struct socket *sock, void *buf, int len,
+                              bool more)
 {
     struct kvec iov = { .iov_base = buf, .iov_len = len };
-    struct msghdr msg = { .msg_flags = MSG_NOSIGNAL };
+    struct msghdr msg = { .msg_flags = MSG_NOSIGNAL | (more ? MSG_MORE : 0) };
     int sent = 0, ret;
 
     while (sent < len) {
@@ -46,6 +49,11 @@ int pool_net_send_raw(struct socket *sock, void *buf, int len)
         sent += ret;
     }
     return sent;
+}
+
+int pool_net_send_raw(struct socket *sock, void *buf, int len)
+{
+    return pool_net_send_part(sock, buf, len, false);
 }
 
 int pool_net_recv_raw(struct socket *sock, void *buf, int len)
@@ -163,9 +171,10 @@ int pool_net_send_packet(struct pool_session *sess, uint8_t type,
     }
     kfree(hmac_buf);
 
-    /* Send header */
+    /* Send header; when a payload follows, with MSG_MORE so header and
+     * payload leave as one segment (Nagle is off: pool_net_set_nodelay) */
     sess->last_send_ts = ktime_get_ns();
-    ret = pool_net_send_raw(sess->sock, &hdr, sizeof(hdr));
+    ret = pool_net_send_part(sess->sock, &hdr, sizeof(hdr), enc_len > 0);
     if (ret < 0) {
         kfree(enc_payload);
         goto out_unlock;
@@ -332,6 +341,7 @@ static int pool_listen_thread_fn(void *data)
         }
 
         pr_debug("POOL: accepted incoming connection\n");
+        pool_net_set_nodelay(new_sock);
         /* The handshake runs on the workqueue (pool_session_accept) */
         ret = pool_session_accept_async(new_sock);
         if (ret < 0) {
@@ -470,6 +480,7 @@ int pool_net_tcp_connect(const uint8_t addr[16], uint8_t addr_family,
     }
 
     pool_net_set_keepalive(sock);
+    pool_net_set_nodelay(sock);
 
     memset(&saddr, 0, sizeof(saddr));
     if (family == AF_INET6) {
@@ -626,7 +637,23 @@ static void pool_net_set_rcvtimeo(struct socket *sock, int seconds)
 
 void pool_net_set_sock_rcvtimeo(struct socket *sock, int seconds)
 {
+    /* an application socket's SO_RCVTIMEO stays the application's */
+    if (pool_takeover_set_rcvtimeo(sock, seconds))
+        return;
     pool_net_set_rcvtimeo(sock, seconds);
+}
+
+/*
+ * Nagle off (TCP_NODELAY) on every TCP connection that carries POOL: the
+ * listener's, outgoing ones and any-port ones (pool_takeover.c). A POOL
+ * packet leaves as one segment (pool_net_send_part), so holding a small
+ * one back until the previous segment is acknowledged only adds the
+ * peer's delayed-ACK time (up to ~40 ms) to each small message.
+ */
+void pool_net_set_nodelay(struct socket *sock)
+{
+    if (sock && sock->sk)
+        tcp_sock_set_nodelay(sock->sk);
 }
 
 /* Enable TCP keepalive: detect dead peers within ~90 seconds */
