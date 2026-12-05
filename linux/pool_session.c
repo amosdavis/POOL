@@ -1748,8 +1748,34 @@ static void pool_session_stop_rx(struct pool_session *sess)
     sess->rx_thread = NULL;
 }
 
+/*
+ * SESS-05: send_lock is never taken under sess->lock, and sess->lock is
+ * never taken under sessions_lock.
+ *
+ * pool_net_send_packet() writes the socket, so it blocks for as long as the
+ * peer takes to read — and the buffer is bounded, so a peer that stops
+ * reading parks the caller inside kernel_sendmsg indefinitely. Two threads
+ * reach it from opposite sides of the same pair of locks:
+ *
+ *   pool_heartbeat_fn    sessions_lock -> send_lock   (pool_telemetry.c)
+ *   pool_session_close   sess->lock    -> send_lock
+ *
+ * so an rx thread or the heartbeat thread holding send_lock on a stalled
+ * socket makes every later CLOSE wait on a lock it cannot have, and every
+ * later connect wait on sessions_lock behind it. POOL_IOC_CLOSE_SESS then
+ * never returns: the BDD suite ran 660 s and the runner's own 10-minute
+ * watchdog fired with closeSessionsOnDevice blocked in kthread_stop.
+ *
+ * The state test moves out from under the lock rather than the send moving
+ * under it, because the two threads above are the ones that cannot be
+ * reordered — the heartbeat sweep needs sessions_lock held across the whole
+ * sweep (SESS-02) and pool_session_close is the caller that must not hold
+ * sess->lock while it stops the receiver (SESS-03).
+ */
 void pool_session_close(struct pool_session *sess)
 {
+    uint8_t established;
+
     if (!sess->active)
         return;
 
@@ -1759,14 +1785,16 @@ void pool_session_close(struct pool_session *sess)
          * the slot stays the application's until it closes the socket
          * (pool_session_close_takeover), so it never sees another
          * session's data. */
-        if (sess->state == POOL_STATE_ESTABLISHED) {
-            pool_net_send_packet(sess, POOL_PKT_CLOSE, 0, 0, NULL, 0);
-            pool_journal_add(POOL_JOURNAL_DISCONNECT, 0, 0, "close", 5);
+        established = sess->state == POOL_STATE_ESTABLISHED;
+        if (established)
             sess->state = POOL_STATE_CLOSING;
-        }
         if (sess->sock)
             kernel_sock_shutdown(sess->sock, SHUT_RDWR);
         mutex_unlock(&sess->lock);
+        if (established) {
+            pool_net_send_packet(sess, POOL_PKT_CLOSE, 0, 0, NULL, 0);
+            pool_journal_add(POOL_JOURNAL_DISCONNECT, 0, 0, "close", 5);
+        }
         pool_takeover_wake(sess);
         return;
     }
@@ -1774,13 +1802,16 @@ void pool_session_close(struct pool_session *sess)
 
     pool_session_stop_rx(sess);
 
-    mutex_lock(&sess->lock);
+    /* SESS-05: read the state under the lock, send without it. The receiver
+     * is already stopped, so nothing else can move this session out of
+     * ESTABLISHED between the two. */
     if (sess->state == POOL_STATE_ESTABLISHED) {
         /* Send CLOSE packet (best effort) */
         pool_net_send_packet(sess, POOL_PKT_CLOSE, 0, 0, NULL, 0);
         pool_journal_add(POOL_JOURNAL_DISCONNECT, 0, 0, "close", 5);
     }
 
+    mutex_lock(&sess->lock);
     pool_session_free(sess);
     mutex_unlock(&sess->lock);
 }
@@ -1789,14 +1820,19 @@ void pool_session_close(struct pool_session *sess)
 void pool_session_close_takeover(struct pool_session *sess, struct pool_tko *t)
 {
     bool free_it;
+    uint8_t established;
 
     mutex_lock(&sess->lock);
     free_it = sess->active && sess->takeover == t;
-    if (free_it && sess->state == POOL_STATE_ESTABLISHED) {
+    established = free_it && sess->state == POOL_STATE_ESTABLISHED;
+    mutex_unlock(&sess->lock);
+
+    /* SESS-05: the CLOSE packet goes out without sess->lock held, for the
+     * reason given at pool_session_close(). */
+    if (established) {
         pool_net_send_packet(sess, POOL_PKT_CLOSE, 0, 0, NULL, 0);
         pool_journal_add(POOL_JOURNAL_DISCONNECT, 0, 0, "close", 5);
     }
-    mutex_unlock(&sess->lock);
 
     if (free_it) {
         pool_session_stop_rx(sess);
