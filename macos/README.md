@@ -55,9 +55,22 @@ cc -O2 pool_darwin_daemon.c pool_darwin_platform.c \
 
 ### macOS (launchd)
 
+The plist execs `/usr/local/sbin/poold_darwin`, so that is the path and name
+both installers must use (`make install` and the `.pkg` do). The job also needs
+`/var/pool` (its `WorkingDirectory`) and `/var/log/pool` (its stdout/stderr) to
+exist, or launchd retries a job that can never exec forever.
+
 ```sh
-sudo cp poold /usr/local/bin/
-sudo cp com.pool.protocol.plist /Library/LaunchDaemons/
+make install DESTDIR=/                       # sbin/ + LaunchDaemons/ + var dirs
+sudo launchctl load /Library/LaunchDaemons/com.pool.protocol.plist
+```
+
+Or by hand, creating the runtime directories first:
+
+```sh
+sudo install -d /var/pool /var/log/pool
+sudo install -m 755 poold_darwin /usr/local/sbin/poold_darwin
+sudo install -m 644 com.pool.protocol.plist /Library/LaunchDaemons/
 sudo launchctl load /Library/LaunchDaemons/com.pool.protocol.plist
 ```
 

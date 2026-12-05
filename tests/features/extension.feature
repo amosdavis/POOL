@@ -31,11 +31,16 @@ Feature: POOL Browser Extension
     And the field layout matches linux/pool.h
 
   @extension
+  # L3-09 removed the third HKDF expansion ("pool-seq-key") from the kernel,
+  # so the extension must derive exactly the two labels the kernel derives.
+  # The step asserts against the harness's own derived labels, not against a
+  # grep of the source: the previous form matched the string inside the
+  # comment explaining the removal, so it stayed green while asserting nothing.
   Scenario: HKDF key derivation matches the kernel labels
     Given the extension crypto module is loaded
     When keys are derived from a known shared secret
     Then the session, HMAC and sequence keys match the kernel derivation
-    And the kernel labels "pool-session-key", "pool-hmac-key" and "pool-seq-key" are used
+    And the extension derives exactly the kernel's HKDF labels
 
   @extension
   Scenario: AEAD nonce construction matches the kernel C01 rule

@@ -16,6 +16,9 @@
 #include <linux/crypto.h>
 #include <linux/module.h>
 #include <linux/version.h>
+#include <linux/list.h>      /* pool_internal.h needs list_head before struct pool_* */
+#include <linux/atomic.h>
+#include <linux/wait.h>
 #include <crypto/hash.h>
 #include <crypto/skcipher.h>
 #include <crypto/aead.h>
@@ -61,7 +64,6 @@ struct pool_crypto_state {
     uint8_t  shared_secret[POOL_KEY_SIZE];   /* ECDH result */
     uint8_t  session_key[POOL_KEY_SIZE];     /* derived data encryption key */
     uint8_t  hmac_key[POOL_KEY_SIZE];        /* derived HMAC key */
-    uint8_t  seq_key[POOL_KEY_SIZE];         /* derived sequence encryption key */
     uint64_t local_seq;                      /* our next sequence number */
     uint64_t remote_seq;                     /* highest peer seq we've seen */
     uint32_t packets_since_rekey;
@@ -103,6 +105,20 @@ struct pool_credit_state {
     uint32_t subscribed;   /* channels with rx[].subscribed set */
 };
 
+/* ---- N02: 64-sequence anti-replay window (spec 13.12) ----
+ *
+ * A range check alone admits a duplicate anywhere inside the window again
+ * and again. Mirrors struct pool_km_replay of the Windows engine so the
+ * two stay comparable.
+ */
+#define POOL_REPLAY_WINDOW  64
+
+struct pool_replay_window {
+    int      seen;    /* 0 until the first packet under these keys */
+    uint64_t top;     /* highest sequence accepted */
+    uint64_t bitmap;  /* bit i: sequence (top - i) accepted */
+};
+
 /* ---- Receive queue entry ---- */
 
 struct pool_rx_entry {
@@ -114,6 +130,8 @@ struct pool_rx_entry {
 
 /* ---- Per-session state ---- */
 
+struct pool_tko;      /* pool_takeover.c */
+
 struct pool_session {
     int      active;
     uint8_t  state;
@@ -124,6 +142,8 @@ struct pool_session {
     uint8_t  addr_family;   /* AF_INET or AF_INET6 */
 
     struct socket *sock;
+    struct pool_tko *takeover; /* an application socket carries it (pool_takeover.c) */
+    uint8_t  peer_closed;      /* the peer ended the session with CLOSE */
 
     struct pool_crypto_state crypto;
 
@@ -144,6 +164,12 @@ struct pool_session {
     uint64_t packets_recv;
     uint64_t expected_remote_seq; /* next expected remote seq for loss detection */
     uint64_t packets_lost;        /* estimated lost packets (seq gaps) */
+
+    /* N02: anti-replay window for the peer's sequence numbers. Guarded by
+     * crypto_lock, which the receive path holds across HMAC verification,
+     * decryption and this window, and which pool_session_install_keys()
+     * takes to reset it whenever new traffic keys are installed. */
+    struct pool_replay_window rx_replay;
 
     /* Fragment reassembly */
     struct pool_frag_buf frags[16]; /* up to 16 concurrent fragmented msgs */
@@ -261,9 +287,16 @@ struct pool_state {
 
     /* Journal */
     struct pool_journal_entry *journal;
-    int journal_count;
+    /* MISC-04: written under journal_lock, read by the procfs adapter from
+     * any context. atomic_t keeps the reader's copy well defined without
+     * making it take the lock it does not otherwise need. */
+    atomic_t journal_count;
     int journal_max;
     struct mutex journal_lock;
+    /* MISC-01: set when an entry could not be hashed, so the T7 chain head
+     * is no longer a commitment to anything. Read-mostly; a torn write is
+     * harmless (0 or 1). */
+    int journal_degraded;
 
     /* Handshake key: X25519, made at every module load, RAM only (RT-C03).
      * The node identity's current signing key certifies it. */
@@ -399,7 +432,9 @@ int pool_crypto_spot_check(void);
 int pool_crypto_bn_digest_check(void);
 int pool_crypto_rng(void *buf, size_t len);          /* RT-C06: health-tested RNG */
 uint32_t pool_crypto_rng_failures(void);
-uint64_t pool_crypto_next_seq(struct pool_crypto_state *cs);
+/* C04: returns the new sequence number and reports whether the rekey
+ * threshold has been reached (needs_rekey may be NULL). */
+uint64_t pool_crypto_next_seq(struct pool_crypto_state *cs, bool *needs_rekey);
 int pool_crypto_hkdf_salted(const uint8_t *salt, int salt_len,
                             const uint8_t *ikm, int ikm_len,
                             const uint8_t *info, int info_len,
@@ -432,6 +467,7 @@ int pool_net_recv_plain(struct socket *sock, struct pool_header *hdr,
                         uint8_t *buf, int cap, int *payload_len);
 void pool_net_set_sock_rcvtimeo(struct socket *sock, int seconds);
 int pool_net_send_raw(struct socket *sock, void *buf, int len);
+void pool_net_set_nodelay(struct socket *sock);
 int pool_net_recv_raw(struct socket *sock, void *buf, int len);
 int pool_net_send_packet(struct pool_session *sess, uint8_t type,
                          uint16_t flags, uint8_t channel,
@@ -454,6 +490,13 @@ int pool_session_init(void);
 void pool_session_cleanup(void);
 struct pool_session *pool_session_alloc(void);
 void pool_session_free(struct pool_session *sess);
+/* SESS-04: install fresh traffic keys. Takes crypto_lock, re-randomises
+ * the sequence start, resets the anti-replay window (L1-02) and resyncs
+ * the T2 shadow counter (RT-S02), then marks the session REKEYING while
+ * the peer's half of the exchange is still outstanding. */
+int pool_session_install_keys(struct pool_session *sess);
+/* SESS-04: the peer sends under new keys — the rekey has settled */
+void pool_session_rekey_settled(struct pool_session *sess);
 int pool_session_connect(const uint8_t peer_addr[16], uint8_t addr_family,
                          uint16_t port,
                          const uint8_t expect_addr[POOL_ADDR_SIZE]);
@@ -468,7 +511,20 @@ int pool_ident_loaded(void);
 void pool_ident_status(int *loaded, uint64_t *sn,
                        uint8_t addr[POOL_ADDR_SIZE], uint8_t aid[32]);
 void pool_session_close(struct pool_session *sess);
+/* SESS-01/TKO-11: close every takeover slot, the only way a takeover
+ * session is ever freed (pool_session_close leaves the slot alone).
+ * Safe to call twice: the second walk finds nothing left. */
+void pool_session_close_takeover_all(void);
+int pool_session_accept_now(struct socket *client_sock);
+void pool_session_close_takeover(struct pool_session *sess, struct pool_tko *t);
 int pool_session_rekey(struct pool_session *sess);
+
+/* pool_takeover.c */
+int pool_takeover_init(void);
+void pool_takeover_exit(void);
+bool pool_takeover_set_rcvtimeo(struct socket *sock, int seconds);
+struct pool_tko *pool_takeover_of(struct socket *sock);
+void pool_takeover_wake(struct pool_session *sess);
 
 /* pool_data.c */
 int pool_data_send(struct pool_session *sess, uint8_t channel,
@@ -520,6 +576,9 @@ void pool_journal_cleanup(void);
 void pool_journal_add(uint16_t change_type, uint32_t ver_before,
                       uint32_t ver_after, const void *detail, int detail_len);
 void pool_journal_head(uint8_t out[32]);   /* T7: Merkle chain head */
+/* MISC-01: non-zero once an entry could not be hashed, so the published
+ * chain head is a sentinel rather than a commitment (RT-A02). */
+int pool_journal_degraded(void);
 
 /* pool_config.c */
 void pool_config_init(void);

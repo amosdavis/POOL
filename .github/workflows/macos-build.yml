@@ -34,7 +34,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install OpenSSL
         run: brew install openssl@3
@@ -56,10 +56,17 @@ jobs:
           VERSION=$(grep '^PACKAGE_VERSION=' linux/packaging/dkms.conf | cut -d'"' -f2)
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-          # Stage install layout
+          # Stage install layout. /var/pool and /var/log/pool are part of the
+          # payload because the launchd job sets WorkingDirectory=/var/pool and
+          # writes its stdout/stderr to /var/log/pool; without them the job
+          # fails to exec and launchd retries it forever. Library/Scripts is
+          # picked up by pkgbuild as the --scripts directory.
           STAGE=$(mktemp -d)
           mkdir -p "$STAGE/usr/local/sbin"
           mkdir -p "$STAGE/Library/LaunchDaemons"
+          mkdir -p "$STAGE/Library/Scripts"
+          mkdir -p "$STAGE/var/pool"
+          mkdir -p "$STAGE/var/log/pool"
 
           cp macos/poold_darwin "$STAGE/usr/local/sbin/"
           cp bridge/pool_bridge "$STAGE/usr/local/sbin/"
@@ -67,11 +74,14 @@ jobs:
           cp vault/pool_vault "$STAGE/usr/local/sbin/"
           cp relay/pool_relay "$STAGE/usr/local/sbin/"
           cp macos/com.pool.protocol.plist "$STAGE/Library/LaunchDaemons/"
+          cp macos/postinstall "$STAGE/Library/Scripts/postinstall"
+          chmod 755 "$STAGE/Library/Scripts/postinstall"
 
           pkgbuild \
             --root "$STAGE" \
             --identifier com.pool.protocol \
             --version "$VERSION" \
+            --scripts "$STAGE/Library/Scripts" \
             --install-location / \
             "pool-${VERSION}.pkg"
 
@@ -80,7 +90,7 @@ jobs:
           shasum -a 256 "pool-${VERSION}.pkg" sbom-macos.cdx.json > SHA256SUMS-macos.txt
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: pool-macos
           path: |
@@ -95,7 +105,7 @@ jobs:
 
       - name: Install Cosign
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: sigstore/cosign-installer@v3
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
 
       - name: Sign and verify macOS release artifacts with Cosign
         if: startsWith(github.ref, 'refs/tags/v')
@@ -130,7 +140,7 @@ jobs:
 
       - name: Attach to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           name: POOL v${{ steps.pkg.outputs.version }}
           files: |

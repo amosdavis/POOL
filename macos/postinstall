@@ -1,0 +1,34 @@
+#!/bin/sh
+#
+# POOL macOS pkg(5) postinstall — creates the runtime directories the launchd
+# job needs before it is loaded.
+#
+# Without these, com.pool.protocol fails on three counts and launchd retries a
+# job that can never exec: RunAtLoad + KeepAlive.SuccessfulExit=false keeps
+# rescheduling it forever, and both the WorkingDirectory (/var/pool) and the
+# StandardOut/ErrPath directory (/var/log/pool) have to exist for the exec.
+#
+# This is wired into pkgbuild via --scripts so the .pkg installer creates them
+# at install time (macos-build.yml); `make install` creates them directly.
+#
+# $PKG_INSTALL_ROOT is set by installer(8); empty for a bare install.
+
+set -e
+
+POOL_PREFIX=${POOL_PREFIX:-/usr/local}
+
+install -d -m 755 "$PKG_INSTALL_ROOT${POOL_PREFIX}/sbin"
+install -d -m 755 "$PKG_INSTALL_ROOT/var/pool"
+install -d -m 755 "$PKG_INSTALL_ROOT/var/log/pool"
+
+# Point launchd at the daemon it was actually installed as. The plist and the
+# installer must agree; the Makefile and the .pkg both use sbin/poold_darwin.
+if [ -n "$PKG_INSTALL_ROOT" ]; then
+    PLIST="$PKG_INSTALL_ROOT/Library/LaunchDaemons/com.pool.protocol.plist"
+    if [ -f "$PLIST" ] && [ ! -f "$PKG_INSTALL_ROOT${POOL_PREFIX}/sbin/poold_darwin" ]; then
+        echo "pool: warning: $PLIST expects $POOL_PREFIX/sbin/poold_darwin," \
+             "which was not installed" >&2
+    fi
+fi
+
+exit 0

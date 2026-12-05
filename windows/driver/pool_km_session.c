@@ -1056,10 +1056,44 @@ static int pool_km_session_slot_free(void)
 
 /* ---- Session Initialization & Cleanup ---- */
 
+/*
+ * W-D: what pool_km_sessions_init got as far as, it gives back. Every
+ * failure there goes through here, so the journal it allocated and the six
+ * KMUTEXes it initialised are gone by the time it returns, and its caller
+ * can call pool_km_sessions_cleanup() unconditionally — as the other two
+ * failure paths in DriverEntry already do.
+ */
+static void pool_km_sessions_init_fail(void)
+{
+    int i;
+
+    if (g_pool.journal) {
+        pool_km_free(g_pool.journal);
+        g_pool.journal = NULL;
+    }
+    pool_km_mutex_destroy(&g_pool.listen_lock);
+    pool_km_mutex_destroy(&g_pool.sessions_lock);
+    pool_km_mutex_destroy(&g_pool.ident_lock);
+    pool_km_mutex_destroy(&g_pool.hs_lock);
+    pool_km_mutex_destroy(&g_pool.hs_socks_lock);
+    pool_km_mutex_destroy(&g_pool.journal_lock);
+    /* the table's locks are initialised only once the journal is in hand */
+    for (i = 0; i < (g_pool.sessions_ready ? POOL_MAX_SESSIONS : 0); i++) {
+        POOL_KM_SESSION *s = &g_pool.sessions[i];
+        pool_km_mutex_destroy(&s->send_lock);
+        pool_km_mutex_destroy(&s->frag_send_lock);
+        pool_km_mutex_destroy(&s->crypto_lock);
+        pool_km_mutex_destroy(&s->state_lock);
+        pool_km_mutex_destroy(&s->close_lock);
+    }
+    g_pool.sessions_ready = 0;   /* credit_lock is a spin lock: nothing to free */
+}
+
 int32_t pool_km_sessions_init(void)
 {
     int i;
 
+    /* W-D: every failure below unwinds through pool_km_sessions_init_fail */
     pool_km_mutex_init(&g_pool.listen_lock);
     pool_km_mutex_init(&g_pool.sessions_lock);
     pool_km_mutex_init(&g_pool.ident_lock);
@@ -1073,7 +1107,7 @@ int32_t pool_km_sessions_init(void)
     g_pool.journal = (struct pool_km_journal_entry *)pool_km_zalloc(
         sizeof(struct pool_km_journal_entry) * POOL_KM_JOURNAL_MAX);
     if (!g_pool.journal)
-        return POOL_WIN_ERR_GENERIC;
+        goto fail;
     g_pool.hs_tokens = POOL_HS_CHAL_BURST;
     g_pool.hs_refill_ns = pool_km_mono_ns();
 
@@ -1099,6 +1133,7 @@ int32_t pool_km_sessions_init(void)
         pool_km_mutex_init(&s->state_lock);
         pool_km_mutex_init(&s->close_lock);
     }
+    g_pool.sessions_ready = 1;
 
     g_pool.hb_interval_ns = (uint64_t)POOL_HEARTBEAT_SEC * POOL_KM_HS_NSEC;
     g_pool.dead_peer_ns = (uint64_t)POOL_KM_DEAD_PEER_SEC * POOL_KM_HS_NSEC;
@@ -1106,14 +1141,18 @@ int32_t pool_km_sessions_init(void)
     g_pool.rekey_server_ns = (uint64_t)POOL_KM_REKEY_SERVER_SEC * POOL_KM_HS_NSEC;
 
     if (pool_km_x25519_keypair(g_pool.node_privkey, g_pool.node_pubkey) != 0)
-        return POOL_WIN_ERR_GENERIC;
+        goto fail;
 
     KeInitializeEvent(&g_pool.hb_event, SynchronizationEvent, FALSE);
     InterlockedExchange(&g_pool.hb_stop, 0);
     if (pool_km_spawn_thread(pool_km_heartbeat_fn, NULL, &g_pool.hb_thread) != 0)
-        return POOL_WIN_ERR_GENERIC;
+        goto fail;
 
     return 0;
+
+fail:
+    pool_km_sessions_init_fail();
+    return POOL_WIN_ERR_GENERIC;
 }
 
 static void pool_km_heartbeat_stop(void)
@@ -2014,7 +2053,6 @@ static void pool_km_rekey_install(POOL_KM_SESSION *sess, const POOL_KM_CRYPTO *n
     memcpy(c->shared_secret, nk->shared_secret, POOL_KEY_SIZE);
     memcpy(c->session_key, nk->session_key, POOL_KEY_SIZE);
     memcpy(c->hmac_key, nk->hmac_key, POOL_KEY_SIZE);
-    memcpy(c->seq_key, nk->seq_key, POOL_KEY_SIZE);
     c->packets_since_rekey = 0;
     RtlZeroMemory(&sess->rx_win, sizeof(sess->rx_win));
     sess->pkts_since_rekey = 0;

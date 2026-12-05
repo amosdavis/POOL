@@ -41,11 +41,24 @@ static int pool_release(struct inode *inode, struct file *filp)
 
 static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
+    /* IOC-01: everything that changes node or session state, and
+     * SET_IDENTITY. HSKEY and SESSIONS are reads and stay open; so does
+     * CLOSE_SESS, which only retires this module's own session and whose
+     * takeover slots answer -EBUSY anyway. The device is 0640 root:pool
+     * (pool_devnode), so an unprivileged process reaches none of it
+     * without a group membership an operator granted deliberately. */
+    bool admin = cmd != POOL_IOC_HSKEY && cmd != POOL_IOC_SESSIONS &&
+                 cmd != POOL_IOC_CLOSE_SESS;
     int ret = 0;
 
     /* M03: Prevent ioctl during module unload */
     if (!try_module_get(THIS_MODULE))
         return -ENODEV;
+
+    if (admin && !capable(CAP_NET_ADMIN)) {
+        module_put(THIS_MODULE);
+        return -EPERM;
+    }
 
     switch (cmd) {
     case POOL_IOC_LISTEN: {
@@ -100,6 +113,9 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         if (req.session_idx >= POOL_MAX_SESSIONS) {
             ret = -EINVAL; goto out_put;
         }
+        if (pool.sessions[req.session_idx].takeover) {
+            ret = -EBUSY; goto out_put;   /* an application socket owns it */
+        }
         kdata = kvmalloc(req.len, GFP_KERNEL);
         if (!kdata) {
             ret = -ENOMEM; goto out_put;
@@ -125,6 +141,9 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         }
         if (req.session_idx >= POOL_MAX_SESSIONS) {
             ret = -EINVAL; goto out_put;
+        }
+        if (pool.sessions[req.session_idx].takeover) {
+            ret = -EBUSY; goto out_put;   /* an application socket owns it */
         }
         kdata = kvmalloc(req.len, GFP_KERNEL);
         if (!kdata) {
@@ -163,7 +182,11 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         mutex_lock(&pool.sessions_lock);
         for (i = 0; i < POOL_MAX_SESSIONS && count < list.max_sessions; i++) {
             struct pool_session *s = &pool.sessions[i];
-            if (!s->active)
+            /* an application socket owns a takeover session (any-port,
+             * pool_takeover.c): /dev/pool cannot drive it, so programs
+             * that adopt listed sessions never see it; /proc/pool/sessions
+             * still lists it */
+            if (!s->active || s->takeover)
                 continue;
             infos[count].index = i;
             memcpy(infos[count].peer_addr, s->peer_addr, 16);
@@ -202,6 +225,11 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         if (idx >= POOL_MAX_SESSIONS) {
             ret = -EINVAL; goto out_put;
         }
+        /* TKO-10: as SEND and RECV, not the silent success SESSIONS
+         * skips — an application socket owns a takeover session */
+        if (pool.sessions[idx].takeover) {
+            ret = -EBUSY; goto out_put;
+        }
         pool_session_close(&pool.sessions[idx]);
         break;
     }
@@ -220,9 +248,6 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
     case POOL_IOC_SET_IDENTITY: {
         struct pool_identity_req ireq;
         uint8_t *kel;
-        if (!capable(CAP_NET_ADMIN)) {
-            ret = -EPERM; goto out_put;
-        }
         if (copy_from_user(&ireq, (void __user *)arg, sizeof(ireq))) {
             ret = -EFAULT; goto out_put;
         }
@@ -259,6 +284,9 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
             ret = -EINVAL; goto out_put;
         }
         s = &pool.sessions[creq.session_idx];
+        if (s->takeover) {
+            ret = -EBUSY; goto out_put;   /* an application socket owns it */
+        }
         if (!s->active) {
             ret = -ENOENT; goto out_put;
         }
@@ -298,11 +326,260 @@ out_put:
     return ret;
 }
 
+/* IOC-01: the mode the driver wants, rather than the 0600 devtmpfs would
+ * give it. 0640 root:pool leaves it readable by any local process and
+ * writable by root and the pool group, which is what a `poolctl sessions`
+ * needs; returning NULL keeps the group so a distribution's udev rule can
+ * still override both.
+ *
+ * Assigned to class->devnode (pool_init), NOT to cdev.devnode -- there is no
+ * struct cdev here, the driver registers through register_chrdev() and lets
+ * devtmpfs create the node from the class. The `dev` parameter is unused: the
+ * class is POOL's alone, so the mode is a property of the driver, not of the
+ * device. */
+static char *pool_devnode(const struct device *dev, umode_t *mode)
+{
+    if (mode)
+        *mode = 0640;
+    return NULL;
+}
+
+/* IOC-02: a 32-bit consumer. Every POOL_IOC_ number encodes sizeof(t),
+ * which differs here, so the native numbers simply do not match and a
+ * compat call would get ENOTTY: each request is renumbered from the
+ * direction and index the caller sent, and copied through a compat-sized
+ * body. Only the five that hold a raw user pointer need translating;
+ * LISTEN, CONNECT, CLOSE_SESS, STOP and HSKEY are renumbered alone. */
+#ifdef CONFIG_COMPAT
+/* The numbers differ only in the size field, so rebuild them from the
+ * direction and index the caller sent, with this build's sizeof.
+ *
+ * _IOC/_IOC_DIR/_IOC_TYPE/_IOC_NR, not POOL_IOC_ENC: the latter is defined
+ * only under _WIN32 (pool.h), so a CONFIG_COMPAT build of the module -- which
+ * is every x86-64 and arm64 kernel -- would not have compiled. The bit layout
+ * is the same either way (NR 0/8, TYPE 8/8, SIZE 16/14, DIR 30/2), which is
+ * what makes recovering the number from the parts safe; verified for all ten
+ * requests, plus that _WIN32's POOL_IOC_ENC agrees with the Linux encoding.
+ *
+ * ...0 keeps the native size field, for the requests that carry no argument.
+ * pool_ioctl() switches on the whole number, so a renumbered STOP must come
+ * back with size 0 or it matches no case and answers -ENOTTY. */
+#define POOL_IOC_COMPAT_NUM(c, t) \
+    _IOC(_IOC_DIR(c), _IOC_TYPE(c), _IOC_NR(c), sizeof(t))
+#define POOL_IOC_COMPAT_NUM0(c) \
+    _IOC(_IOC_DIR(c), _IOC_TYPE(c), _IOC_NR(c), 0)
+
+/* The five requests that carry a raw user pointer. Their layouts are the
+ * native ones with a 32-bit pointer, so the body is a straight copy and
+ * only the pointer field needs translating.
+ *
+ * The native bodies are WIDER, not the same size: a 64-bit pointer drags the
+ * struct's alignment to 8, so dropping to 32 bits drops both the pointer (4
+ * bytes) and the padding that followed it. Measured: send/recv/channel 24 ->
+ * 16, session_list 16 -> 12, identity 80 -> 76. That is why the return path
+ * copies back through the COMPAT body, field by field -- the original
+ * `copy_to_user(uarg, &req, sizeof(req))` wrote 8 bytes past the end of a
+ * 32-bit caller's buffer. */
+struct pool_compat_send_req {
+    uint32_t session_idx;
+    uint8_t  channel;
+    uint8_t  flags;
+    uint16_t reserved;
+    uint32_t len;
+    uint32_t data_ptr;
+};
+
+struct pool_compat_recv_req {
+    uint32_t session_idx;
+    uint8_t  channel;
+    uint8_t  flags;
+    uint16_t reserved;
+    uint32_t len;
+    uint32_t data_ptr;
+};
+
+struct pool_compat_session_list {
+    uint32_t count;
+    uint32_t max_sessions;
+    uint32_t info_ptr;
+};
+
+struct pool_compat_channel_req {
+    uint32_t session_idx;
+    uint8_t  channel;
+    uint8_t  operation;
+    uint16_t reserved;
+    uint32_t result;
+    uint32_t data_ptr;
+};
+
+struct pool_compat_identity_req {
+    uint32_t kel_len;
+    uint32_t reserved;
+    uint32_t kel_ptr;
+    uint8_t  cert_sig[64];
+};
+
+static long pool_compat_ioctl(struct file *filp, unsigned int cmd,
+                              unsigned long arg)
+{
+    void __user *uarg = (void __user *)arg;
+
+    /* Re-dispatch on the native request: pool_ioctl takes its argument as
+     * a pointer to a struct of the size the native number encodes, so the
+     * compat body is copied onto the stack and handed over by address.
+     *
+     * Dispatch is on _IOC_NR only. A compat call arrives with the NATIVE
+     * number (the 32-bit caller used the same header as a 64-bit one), and
+     * every one of the ten requests keeps its index across the renumbering --
+     * only the size field moves -- so the index is the one part that is safe
+     * to switch on. */
+    switch (_IOC_NR(cmd)) {
+    case 1:  /* LISTEN: a uint16_t, nothing to translate. sizeof matches the
+              * native one, so the number is unchanged. */
+        return pool_ioctl(filp, POOL_IOC_COMPAT_NUM(cmd, uint16_t), arg);
+    case 2:  /* CONNECT: no pointer field, and every field is <=32 bits, so
+              * the native and compat layouts are identical -- the number
+              * comes back unchanged and pool_ioctl() reads the caller's
+              * struct directly. */
+        return pool_ioctl(filp,
+                          POOL_IOC_COMPAT_NUM(cmd, struct pool_connect_req),
+                          arg);
+    case 3: {
+        struct pool_compat_send_req sreq;
+        struct pool_send_req req;
+        long r;
+        if (copy_from_user(&sreq, uarg, sizeof(sreq)))
+            return -EFAULT;
+        req.session_idx = sreq.session_idx;
+        req.channel = sreq.channel;
+        req.flags = sreq.flags;
+        req.len = sreq.len;
+        req.data_ptr = sreq.data_ptr;
+        r = pool_ioctl(filp, POOL_IOC_COMPAT_NUM(cmd, struct pool_send_req),
+                       (unsigned long)&req);
+        /* SEND's len is in-only, so the native handler never writes it back;
+         * the copy is unconditional anyway because the compat body is the one
+         * the caller allocated -- copying the native struct overruns it by
+         * 8 bytes (24 vs 16), which is the defect this replaces. */
+        sreq.len = req.len;
+        if (copy_to_user(uarg, &sreq, sizeof(sreq)))
+            return -EFAULT;
+        return r;
+    }
+    case 4: {
+        struct pool_compat_recv_req rreq;
+        struct pool_recv_req req;
+        long r;
+        if (copy_from_user(&rreq, uarg, sizeof(rreq)))
+            return -EFAULT;
+        req.session_idx = rreq.session_idx;
+        req.channel = rreq.channel;
+        req.flags = rreq.flags;
+        req.len = rreq.len;
+        req.data_ptr = rreq.data_ptr;
+        r = pool_ioctl(filp, POOL_IOC_COMPAT_NUM(cmd, struct pool_recv_req),
+                       (unsigned long)&req);
+        /* len is in: buffer size, out: bytes received. The native handler
+         * writes it back only on success, so gate the copy on r the same way
+         * -- but copy through the compat body, which is 8 bytes narrower. */
+        if (r == 0) {
+            rreq.len = req.len;
+            if (copy_to_user(uarg, &rreq, sizeof(rreq)))
+                return -EFAULT;
+        }
+        return r;
+    }
+    case 5: {
+        struct pool_compat_session_list lreq;
+        struct pool_session_list list;
+        long r;
+        if (copy_from_user(&lreq, uarg, sizeof(lreq)))
+            return -EFAULT;
+        list.max_sessions = lreq.max_sessions;
+        list.info_ptr = lreq.info_ptr;
+        r = pool_ioctl(filp,
+                       POOL_IOC_COMPAT_NUM(cmd, struct pool_session_list),
+                       (unsigned long)&list);
+        /* count is out-only, so it is only meaningful on success; the copy
+         * goes through the compat body, which is 4 bytes narrower. */
+        if (r == 0) {
+            lreq.count = list.count;
+            if (copy_to_user(uarg, &lreq, sizeof(lreq)))
+                return -EFAULT;
+        }
+        return r;
+    }
+    case 6:  /* CLOSE_SESS: a uint32_t. sizeof matches, number unchanged. */
+        return pool_ioctl(filp, POOL_IOC_COMPAT_NUM(cmd, uint32_t), arg);
+    case 7:  /* STOP: _IO(), so its size field is 0. POOL_IOC_COMPAT_NUM would
+              * put sizeof(t) there and pool_ioctl()'s switch would miss it,
+              * answering -ENOTTY to a 32-bit `poolctl stop`. */
+        return pool_ioctl(filp, POOL_IOC_COMPAT_NUM0(cmd), arg);
+    case 8: {
+        struct pool_compat_channel_req creq;
+        struct pool_channel_req req;
+        long r;
+        if (copy_from_user(&creq, uarg, sizeof(creq)))
+            return -EFAULT;
+        req.session_idx = creq.session_idx;
+        req.channel = creq.channel;
+        req.operation = creq.operation;
+        req.result = creq.result;
+        req.data_ptr = creq.data_ptr;
+        r = pool_ioctl(filp,
+                       POOL_IOC_COMPAT_NUM(cmd, struct pool_channel_req),
+                       (unsigned long)&req);
+        /* result is out-only (POOL_CHAN_LIST), so gate on success; the copy
+         * goes through the compat body, 8 bytes narrower. */
+        if (r == 0) {
+            creq.result = req.result;
+            if (copy_to_user(uarg, &creq, sizeof(creq)))
+                return -EFAULT;
+        }
+        return r;
+    }
+    case 9:  /* HSKEY: pool_hskey_req holds no pointer and is R-only, so the
+              * number is handed over as-is. */
+        return pool_ioctl(filp,
+                          POOL_IOC_COMPAT_NUM(cmd, struct pool_hskey_req),
+                          arg);
+    case 10: {
+        struct pool_compat_identity_req ireq;
+        struct pool_identity_req req;
+        long r;
+        if (copy_from_user(&ireq, uarg, sizeof(ireq)))
+            return -EFAULT;
+        req.kel_len = ireq.kel_len;
+        req.kel_ptr = ireq.kel_ptr;
+        memcpy(req.cert_sig, ireq.cert_sig, sizeof(req.cert_sig));
+        r = pool_ioctl(filp,
+                       POOL_IOC_COMPAT_NUM(cmd, struct pool_identity_req),
+                       (unsigned long)&req);
+        /* SET_IDENTITY is W-only: the handler reads the struct and never
+         * writes it. The copy back is kept so the round trip stays honest if
+         * the request ever grows an out field -- and it must go through the
+         * compat body, which is 4 bytes narrower than the native one. */
+        memcpy(ireq.cert_sig, req.cert_sig, sizeof(ireq.cert_sig));
+        if (copy_to_user(uarg, &ireq, sizeof(ireq)))
+            return -EFAULT;
+        return r;
+    }
+    default:
+        return -ENOTTY;
+    }
+}
+
+#endif /* CONFIG_COMPAT */
+
 static const struct file_operations pool_fops = {
     .owner = THIS_MODULE,
     .open = pool_open,
     .release = pool_release,
     .unlocked_ioctl = pool_ioctl,
+#ifdef CONFIG_COMPAT
+    .compat_ioctl = pool_compat_ioctl,
+#endif
 };
 
 /* ---- Module init/exit ---- */
@@ -336,6 +613,10 @@ static int __init pool_init(void)
         ret = PTR_ERR(pool.dev_class);
         goto err_class;
     }
+    /* IOC-01: must be set BEFORE device_create() -- devtmpfs calls devnode()
+     * while it creates the node, so anything assigned afterwards lands too
+     * late to affect the mode of /dev/pool. */
+    pool.dev_class->devnode = pool_devnode;   /* IOC-01: 0640 root:pool */
 
     pool.dev_device = device_create(pool.dev_class, NULL,
                                     MKDEV(pool.major, 0),
@@ -403,6 +684,7 @@ static int __init pool_init(void)
 
     pool_config_init();
     pool_discover_init();
+    pool_takeover_init();   /* POOL on any TCP port (pool_takeover.c) */
 
     pr_info("POOL: initialized, /dev/pool created (major=%d)\n", pool.major);
     return 0;
@@ -434,6 +716,9 @@ static void __exit pool_exit(void)
 
     pr_info("POOL: shutting down\n");
 
+    /* No application socket holds the module now (it would have kept
+     * it loaded); stop watching new ones before anything else goes */
+    pool_takeover_exit();
     pool_discover_stop();
     pool_net_stop_listen();
     pool_net_raw_cleanup();
@@ -444,6 +729,11 @@ static void __exit pool_exit(void)
      * sessions are about to be freed. Close sessions first so no
      * new work is generated, then flush remaining work safely.
      */
+    /* SESS-01/TKO-11: takeover slots first, while the ULP has quiesced
+     * and t is still live. pool_session_close leaves them active, so
+     * without this walk their slot, credit state and rx thread outlive
+     * the module. */
+    pool_session_close_takeover_all();
     for (i = 0; i < POOL_MAX_SESSIONS; i++) {
         if (pool.sessions[i].active)
             pool_session_close(&pool.sessions[i]);

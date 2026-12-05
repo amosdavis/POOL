@@ -135,7 +135,9 @@ static void cmd_sessions(void)
     printf("Active sessions: %u\n", list.count);
     printf("%-4s %-40s %-6s %-12s %-12s %-12s %-10s\n",
            "IDX", "PEER", "PORT", "STATE", "SENT", "RECV", "RTT(us)");
-    for (i = 0; i < list.count; i++) {
+    /* MISC-09: `list.count` is peer/module-supplied, so bound the loop by the
+     * size of `infos` as well — pool_test.c already does. */
+    for (i = 0; i < list.count && i < POOL_MAX_SESSIONS; i++) {
         struct pool_session_info *s = &infos[i];
         char addr_str[INET6_ADDRSTRLEN];
         if (pool_addr_is_v4mapped(s->peer_addr)) {
@@ -723,6 +725,10 @@ new_out:
         if (ident_read(path, &id) < 0)
             return 1;
         if (id.kel_len + POOL_KEL_EVENT_LEN > POOL_KEL_MAX_LEN) {
+            /* MISC-11: POOL_KEL_MAX_LEN is the largest log the maker and the
+             * verifier agree on — POOL_KEL_MAX_EVENTS events, serials 0 to
+             * MAX-1 — so report the count the producer enforces. Deriving it
+             * from kel_len would understate it on a short log. */
             fprintf(stderr, "The key event log is full (%d events)\n",
                     POOL_KEL_MAX_EVENTS);
             goto rot_out;
@@ -817,8 +823,13 @@ static void usage(void)
 
 int main(int argc, char **argv)
 {
-    /* T8/RT-U01: refuse to run if tampered with or intercepted */
-    if (pool_integrity_selfcheck("poolctl") < 0)
+    /* T8/RT-U01: refuse to run if tampered with or intercepted.
+     *
+     * argv[0] is passed so the sidecar pin (poolctl.sha256, written beside the
+     * binary by scripts/stamp-pin.sh) is found. The executable itself is still
+     * hashed through /proc/self/exe, so a symlinked install path cannot
+     * substitute a different file — argv[0] only says where to look. */
+    if (pool_integrity_selfcheck_ex("poolctl", argv[0]) < 0)
         return 1;
 
     if (argc < 2) {

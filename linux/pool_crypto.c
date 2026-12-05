@@ -951,7 +951,6 @@ int pool_crypto_derive_keys(struct pool_crypto_state *cs)
 {
     static const uint8_t enc_label[] = "pool-session-key";
     static const uint8_t hmac_label[] = "pool-hmac-key";
-    static const uint8_t seq_label[] = "pool-seq-key";
     int ret;
 
     ret = pool_crypto_hkdf(cs->shared_secret, POOL_KEY_SIZE,
@@ -966,11 +965,25 @@ int pool_crypto_derive_keys(struct pool_crypto_state *cs)
     if (ret)
         return ret;
 
-    ret = pool_crypto_hkdf(cs->shared_secret, POOL_KEY_SIZE,
-                           seq_label, sizeof(seq_label) - 1,
-                           cs->seq_key, POOL_KEY_SIZE);
-    if (ret)
-        return ret;
+    /* L3-09: the third HKDF expansion ("pool-seq-key") was derived into
+     * cs->seq_key and never read by anything — 32 bytes of live secret
+     * per session protecting nothing, widening the RT-C04 exfiltration
+     * surface. The sequence number comes from the CSPRNG instead
+     * (PROTOCOL.md 4.5), so the expansion and its field are gone.
+     * extension/src/pool-crypto.js and its test harness dropped it with
+     * us; windows/driver/pool_km_crypto.c still derives it and is being
+     * routed to the same removal.
+     *
+     * L3-02: the AEAD key is NOT split into per-direction halves. A
+     * direction bit in the nonce would leave nonce[0:3] = hmac_key[0:4]
+     * XOR DIR and break spec 13.1 (P01) word for word, which the Windows
+     * engine and pool_bridge are built against; and one shared secret
+     * gives both ends the same key, so "client→server"/"server→client"
+     * halves would need a role negotiation v1 does not have. The
+     * two-time-pad the audit found was already closed by the C01 nonce
+     * construction: the header carries the sequence number the AEAD used
+     * in both directions, so an outbound and an inbound packet at the
+     * same seq can no longer meet at one (key, nonce) pair. */
 
     /* Initialize CSPRNG sequence number (RT-C06: health-tested) */
     ret = pool_crypto_rng((uint8_t *)&cs->local_seq, sizeof(cs->local_seq));
@@ -1027,7 +1040,6 @@ void pool_crypto_cleanup_session(struct pool_crypto_state *cs)
     memzero_explicit(cs->shared_secret, POOL_KEY_SIZE);
     memzero_explicit(cs->session_key, POOL_KEY_SIZE);
     memzero_explicit(cs->hmac_key, POOL_KEY_SIZE);
-    memzero_explicit(cs->seq_key, POOL_KEY_SIZE);
     memzero_explicit(cs->local_privkey, POOL_KEY_SIZE);
 }
 
@@ -1052,6 +1064,13 @@ int pool_crypto_encrypt(struct pool_crypto_state *cs,
      * hmac_key (unique per session) for bytes 0-3, then 8 bytes of
      * big-endian sequence number — canonical byte order so both peers
      * derive identical nonces regardless of host endianness.
+     *
+     * L3-02: both directions build this identically and that is correct,
+     * because the sequence number in the header is the one the AEAD used
+     * in both directions: a peer's outbound packet and ours carry the
+     * same seq under the same shared secret, and two peers never send at
+     * one seq. See pool_crypto_derive_keys() for why no direction bit and
+     * no per-direction key were added.
      */
     memcpy(nonce, cs->hmac_key, 4);
     {
@@ -1197,20 +1216,20 @@ int pool_crypto_hmac_verify(struct pool_crypto_state *cs,
 }
 
 /*
- * Generate next encrypted sequence number.
- * Returns the new sequence number. Sets *needs_rekey to 1 if the
- * packet count threshold has been reached (C04).
+ * Generate the next sequence number.
+ * Returns the new sequence number. Sets *needs_rekey when the packet
+ * count threshold has been reached (C04); NULL is allowed.
  */
-uint64_t pool_crypto_next_seq(struct pool_crypto_state *cs)
+uint64_t pool_crypto_next_seq(struct pool_crypto_state *cs, bool *needs_rekey)
 {
     cs->local_seq++;
     cs->packets_since_rekey++;
 
-    /* C04: Check rekey threshold on every packet, not just heartbeat */
-    if (cs->packets_since_rekey >= POOL_REKEY_PACKETS) {
-        pr_info_ratelimited("POOL: rekey threshold reached (%u packets)\n",
-                            cs->packets_since_rekey);
-    }
+    /* C04: the threshold is checked on every packet, not just at the
+     * heartbeat. The caller owns the rekey decision, because only it
+     * knows whether this end may start one. */
+    if (needs_rekey)
+        *needs_rekey = cs->packets_since_rekey >= POOL_REKEY_PACKETS;
 
     return cs->local_seq;
 }

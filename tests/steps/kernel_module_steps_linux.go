@@ -1,12 +1,11 @@
+//go:build linux
+
 package steps
 
 import (
 	"context"
 	"fmt"
-	"net"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -15,95 +14,27 @@ import (
 	"github.com/cucumber/godog"
 )
 
-const (
-	poolDevPath      = "/dev/pool"
-	poolIOCMagic     = 'P'
-	poolIOCListen    = 1
-	poolIOCConnect   = 2
-	poolIOCSend      = 3
-	poolIOCRecv      = 4
-	poolIOCSessions  = 5
-	poolIOCCloseSess = 6
-	poolIOCStop      = 7
-	errnoENOKEY      = syscall.Errno(126) // Linux ENOKEY
-)
+/*
+poolIoctl issues one device ioctl on the module's /dev/pool fd and reports
 
-// poolConnectReq matches struct pool_connect_req in linux/pool.h (56 bytes).
-type poolConnectReq struct {
-	PeerAddr    [16]byte
-	PeerPort    uint16
-	AddrFamily  uint8
-	PoolVersion uint8
-	Reserved    [4]byte
-	ExpectAddr  [32]byte
-}
-
-func newPoolConnectReq(ipStr string, port uint16) (poolConnectReq, error) {
-	ip := net.ParseIP(ipStr)
-	if ip == nil {
-		return poolConnectReq{}, fmt.Errorf("invalid IP: %s", ipStr)
-	}
-	req := poolConnectReq{PeerPort: port}
-	if ip4 := ip.To4(); ip4 != nil {
-		req.AddrFamily = syscall.AF_INET
-		req.PeerAddr[10] = 0xff
-		req.PeerAddr[11] = 0xff
-		copy(req.PeerAddr[12:], ip4)
-	} else {
-		req.AddrFamily = syscall.AF_INET6
-		copy(req.PeerAddr[:], ip.To16())
-	}
-	return req, nil
-}
-
-func findPoolctl() (string, error) {
-	for _, rel := range []string{filepath.Join("..", "linux", "poolctl"), filepath.Join("..", "..", "linux", "poolctl")} {
-		if info, err := os.Stat(rel); err == nil && !info.IsDir() {
-			return rel, nil
+	the errno separately, so a step that expects a failure does not have to
+	treat it as a step failure. It also opens the fd on first use: the Linux
+	steps open it lazily because the identity the connect needs is generated
+	on demand (ensureTestIdentityLoaded).
+*/
+func (k *kernelCtx) poolIoctl(nr, cmd uintptr, arg unsafe.Pointer) (int, uintptr, uintptr, syscall.Errno) {
+	fd := k.PoolFD
+	if fd < 0 {
+		opened, err := syscall.Open(poolDevPath, syscall.O_RDWR, 0)
+		if err != nil {
+			return -1, 0, 0, errnoOf(err)
 		}
+		fd = opened
+		k.PoolFD = fd
 	}
-	return exec.LookPath("poolctl")
-}
-
-// ensureTestIdentityLoaded generates a disposable v2 node identity in a
-// temporary directory and loads it into the running pool.ko module.
-func ensureTestIdentityLoaded() error {
-	poolctl, err := findPoolctl()
-	if err != nil {
-		return fmt.Errorf("poolctl not found for identity setup: %w", err)
-	}
-	dir, err := os.MkdirTemp("", "pool-bdd-id-*")
-	if err != nil {
-		return fmt.Errorf("create temp identity dir: %w", err)
-	}
-	defer os.RemoveAll(dir)
-
-	env := append(os.Environ(), "POOL_IDENTITY_FILE="+filepath.Join(dir, "identity"))
-	nextKey := filepath.Join(dir, "next.key")
-
-	for _, args := range [][]string{
-		{"identity", "new", "--next-out", nextKey},
-		{"identity", "load"},
-	} {
-		cmd := exec.Command(poolctl, args...)
-		cmd.Env = env
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("%s %s failed: %w: %s", poolctl, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
-		}
-	}
-	return nil
-}
-
-func iow(magic, nr, size uintptr) uintptr {
-	return (1 << 30) | (magic << 8) | nr | (size << 16)
-}
-
-func io(magic, nr uintptr) uintptr {
-	return (magic << 8) | nr
-}
-
-type kernelCtx struct {
-	*PoolTestContext
+	r1, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), cmd,
+		uintptr(arg))
+	return fd, r1, uintptr(r1), errno
 }
 
 func (k *kernelCtx) thePoolKernelModuleIsLoaded() error {
@@ -118,26 +49,15 @@ func (k *kernelCtx) thePoolKernelModuleIsLoaded() error {
 
 func (k *kernelCtx) aPoolListenerIsStartedOnPort(port int) error {
 	k.ListenerPort = uint16(port)
-	fd, err := syscall.Open(poolDevPath, syscall.O_RDWR, 0)
-	if err != nil {
-		return fmt.Errorf("cannot open %s: %w", poolDevPath, err)
+	p := uint16(port)
+	fd, _, ret, errno := k.poolIoctl(poolIOCListen,
+		iow(poolIOCMagic, poolIOCListen, unsafe.Sizeof(p)),
+		unsafe.Pointer(&p))
+	if errno != 0 {
+		return fmt.Errorf("listen on port %d failed: %v", port, errno)
 	}
 	k.PoolFD = fd
-	p := uint16(port)
-	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
-		iow(poolIOCMagic, poolIOCListen, unsafe.Sizeof(p)),
-		uintptr(unsafe.Pointer(&p)))
-	if errno == errnoENOKEY {
-		if idErr := ensureTestIdentityLoaded(); idErr != nil {
-			return fmt.Errorf("POOL_IOC_LISTEN needed identity: %w", idErr)
-		}
-		_, _, errno = syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
-			iow(poolIOCMagic, poolIOCListen, unsafe.Sizeof(p)),
-			uintptr(unsafe.Pointer(&p)))
-	}
-	if errno != 0 {
-		return fmt.Errorf("POOL_IOC_LISTEN failed: %v", errno)
-	}
+	k.SessionIdx = int(ret)
 	return nil
 }
 
@@ -146,28 +66,22 @@ func (k *kernelCtx) aPoolSessionIsEstablishedToPort(ip string, port int) error {
 	if err != nil {
 		return err
 	}
-	fd, err := syscall.Open(poolDevPath, syscall.O_RDWR, 0)
-	if err != nil {
-		return fmt.Errorf("cannot open %s: %w", poolDevPath, err)
-	}
-
-	ret, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
+	fd, _, ret, errno := k.poolIoctl(poolIOCConnect,
 		iow(poolIOCMagic, poolIOCConnect, unsafe.Sizeof(req)),
-		uintptr(unsafe.Pointer(&req)))
+		unsafe.Pointer(&req))
 	if errno == errnoENOKEY {
 		if idErr := ensureTestIdentityLoaded(); idErr != nil {
-			syscall.Close(fd)
-			return fmt.Errorf("POOL_IOC_CONNECT needed identity: %w", idErr)
+			return fmt.Errorf("connect needed identity: %w", idErr)
 		}
-		ret, _, errno = syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
+		_, _, ret, errno = k.poolIoctl(poolIOCConnect,
 			iow(poolIOCMagic, poolIOCConnect, unsafe.Sizeof(req)),
-			uintptr(unsafe.Pointer(&req)))
+			unsafe.Pointer(&req))
 	}
 	if errno != 0 {
-		syscall.Close(fd)
 		k.LastErrno = errno
-		return nil // error is expected in some scenarios
+		return nil
 	}
+	k.PoolFD = fd
 	k.SessionIdx = int(ret)
 	return nil
 }
@@ -210,41 +124,32 @@ func (k *kernelCtx) iAttemptToSendBytesOnTheSession(numBytes int) error {
 		return fmt.Errorf("no pool FD open")
 	}
 
-	type sendReq struct {
-		SessionIdx uint32
-		Channel    uint8
-		Flags      uint8
-		Reserved   uint16
-		Len        uint32
-		DataPtr    uint64
-	}
-
 	data := make([]byte, numBytes)
 	for i := range data {
 		data[i] = byte(i % 256)
 	}
+	k.SendData = data
 
-	req := sendReq{
+	req := poolSendReq{
 		SessionIdx: uint32(k.SessionIdx),
 		Channel:    0,
 		Len:        uint32(numBytes),
 		DataPtr:    uint64(uintptr(unsafe.Pointer(&data[0]))),
 	}
-
-	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(k.PoolFD),
+	_, _, ret, errno := k.poolIoctl(poolIOCSend,
 		iow(poolIOCMagic, poolIOCSend, unsafe.Sizeof(req)),
-		uintptr(unsafe.Pointer(&req)))
-	if errno != 0 {
-		k.LastErrno = errno
+		unsafe.Pointer(&req))
+	k.LastErrno = errno
+	if errno == 0 {
+		k.LastResult = int(ret)
 	}
 	return nil
 }
 
 func (k *kernelCtx) theSendReturnsErrorCode(errName string) error {
 	var expected syscall.Errno
+
 	switch errName {
-	case "EMSGSIZE":
-		expected = syscall.EMSGSIZE
 	case "ENOSPC":
 		expected = syscall.ENOSPC
 	default:
@@ -364,31 +269,21 @@ func (k *kernelCtx) allNBytesAreReceivedIntact(numBytes int) error {
 		return fmt.Errorf("no pool FD open")
 	}
 
-	type recvReq struct {
-		SessionIdx uint32
-		Channel    uint8
-		Flags      uint8
-		Reserved   uint16
-		Len        uint32
-		DataPtr    uint64
-	}
-
 	buf := make([]byte, numBytes)
-	req := recvReq{
+	req := poolRecvReq{
 		SessionIdx: uint32(k.SessionIdx),
 		Channel:    0,
 		Len:        uint32(numBytes),
 		DataPtr:    uint64(uintptr(unsafe.Pointer(&buf[0]))),
 	}
-
-	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(k.PoolFD),
+	_, _, _, errno := k.poolIoctl(poolIOCRecv,
 		iow(poolIOCMagic, poolIOCRecv, unsafe.Sizeof(req)),
-		uintptr(unsafe.Pointer(&req)))
+		unsafe.Pointer(&req))
 	if errno != 0 {
-		return fmt.Errorf("recv failed with errno %d", errno)
+		return fmt.Errorf("recv failed: %v", errno)
 	}
+	k.RecvLen = int(req.Len)
 
-	/* Verify pattern: each byte should be i % 256, matching what was sent */
 	for i := 0; i < numBytes; i++ {
 		if buf[i] != byte(i%256) {
 			return fmt.Errorf("data mismatch at byte %d: expected %d, got %d",
@@ -407,34 +302,22 @@ func (k *kernelCtx) thePeerSendsTheFirstFragmentButNoSubsequentFragments() error
 		return fmt.Errorf("no pool FD open")
 	}
 
-	type sendReq struct {
-		SessionIdx uint32
-		Channel    uint8
-		Flags      uint8
-		Reserved   uint16
-		Len        uint32
-		DataPtr    uint64
-	}
-
 	data := make([]byte, 100)
 	for i := range data {
 		data[i] = byte(i % 256)
 	}
 
-	req := sendReq{
+	req := poolSendReq{
 		SessionIdx: uint32(k.SessionIdx),
 		Channel:    0,
 		Flags:      0x02, // POOL_FLAG_FRAG only, not LAST_FRAG
 		Len:        uint32(len(data)),
 		DataPtr:    uint64(uintptr(unsafe.Pointer(&data[0]))),
 	}
-
-	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(k.PoolFD),
+	_, _, _, errno := k.poolIoctl(poolIOCSend,
 		iow(poolIOCMagic, poolIOCSend, unsafe.Sizeof(req)),
-		uintptr(unsafe.Pointer(&req)))
-	if errno != 0 {
-		k.LastErrno = errno
-	}
+		unsafe.Pointer(&req))
+	k.LastErrno = errno
 	return nil
 }
 
@@ -482,32 +365,23 @@ func (k *kernelCtx) iAttemptToReceiveIntoANByteBuffer(bufSize int) error {
 		return fmt.Errorf("no pool FD open")
 	}
 
-	type recvReq struct {
-		SessionIdx uint32
-		Channel    uint8
-		Flags      uint8
-		Reserved   uint16
-		Len        uint32
-		DataPtr    uint64
-	}
-
 	buf := make([]byte, bufSize)
-	reqLen := uint32(bufSize)
-	req := recvReq{
+	req := poolRecvReq{
 		SessionIdx: uint32(k.SessionIdx),
 		Channel:    0,
-		Len:        reqLen,
+		Len:        uint32(bufSize),
 		DataPtr:    uint64(uintptr(unsafe.Pointer(&buf[0]))),
 	}
-
-	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(k.PoolFD),
+	_, _, ret, errno := k.poolIoctl(poolIOCRecv,
 		iow(poolIOCMagic, poolIOCRecv, unsafe.Sizeof(req)),
-		uintptr(unsafe.Pointer(&req)))
+		unsafe.Pointer(&req))
+	k.LastErrno = errno
+	k.RecvBuf = buf
 	if errno != 0 {
-		k.LastErrno = errno
+		/* The kernel reports the size the message needs in req.Len */
 		k.RequiredSize = int(req.Len)
 	}
-	k.ReceivedData = buf[:reqLen]
+	_ = ret
 	return nil
 }
 
@@ -567,7 +441,6 @@ func (k *kernelCtx) thePeerProcessIsKilledWithoutSendingClose() error {
 	/* If no bridge, close the FD abruptly without sending CLOSE packet */
 	if k.PoolFD >= 0 {
 		syscall.Close(k.PoolFD)
-		k.PoolFD = -1
 	}
 	return nil
 }
@@ -604,30 +477,23 @@ func (k *kernelCtx) nPacketsAreSentOnTheSession(count int) error {
 		return fmt.Errorf("no pool FD open")
 	}
 
-	type sendReq struct {
-		SessionIdx uint32
-		Channel    uint8
-		Flags      uint8
-		Reserved   uint16
-		Len        uint32
-		DataPtr    uint64
-	}
-
 	data := make([]byte, 64)
 	for i := 0; i < count; i++ {
-		req := sendReq{
+		req := poolSendReq{
 			SessionIdx: uint32(k.SessionIdx),
 			Channel:    0,
 			Len:        uint32(len(data)),
 			DataPtr:    uint64(uintptr(unsafe.Pointer(&data[0]))),
 		}
-		_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(k.PoolFD),
+		_, _, _, errno := k.poolIoctl(poolIOCSend,
 			iow(poolIOCMagic, poolIOCSend, unsafe.Sizeof(req)),
-			uintptr(unsafe.Pointer(&req)))
+			unsafe.Pointer(&req))
 		if errno != 0 {
-			return fmt.Errorf("send %d failed: %v", i, errno)
+			k.LastErrno = errno
+			return fmt.Errorf("send %d failed at packet %d: %v", len(data), i, errno)
 		}
 	}
+	k.SentPackets = count
 	return nil
 }
 
@@ -858,6 +724,7 @@ func (k *kernelCtx) bothSidesDeriveTheSameSharedSecret() error {
 func (k *kernelCtx) cleanup() {
 	if k.PoolFD >= 0 {
 		syscall.Close(k.PoolFD)
+		k.PoolFD = -1
 	}
 	if k.BridgeProcess != nil {
 		k.BridgeProcess.Kill()

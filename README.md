@@ -107,6 +107,26 @@ poolctl connect <ip> 9253
 poolctl send 0 "Hello, POOL"     # session 0
 ```
 
+### POOL on any port
+With an identity loaded, POOL clients can also reach any TCP service on the
+host on its own port (nginx on 80, ...): the module answers the handshake and
+the service reads plain bytes. Plain TCP clients are unaffected. See
+[docs/linux-any-port.md](docs/linux-any-port.md).
+
+### Nagle is off
+The kernel module turns Nagle's algorithm off (`TCP_NODELAY`) on every TCP
+connection that carries POOL: those its listener accepts, those it opens, and
+any-port ones. It writes each POOL packet's header and payload as one segment
+(`MSG_MORE`), so a small message goes out at once instead of waiting for the
+previous segment's ACK (up to the peer's ~40 ms delayed ACK). `pool_bridge`
+turns it off on its plain-TCP side as well (the connections it accepts in
+`tcp2pool` mode and those it opens in `pool2tcp` mode). Small request/response
+exchanges through `pool_bridge` went from 45-130 ms per round trip to 4-20 ms
+in a test VM (direct TCP there: 2-3 ms). On Windows both the user-mode engine
+in `pool_service.exe` and the kernel driver `pool.sys` set `TCP_NODELAY` on
+the connections they accept and open (in `pool.sys` best effort: if the TCP
+transport refused it, that connection would keep Nagle on, as before).
+
 ### 500 MB benchmark
 ```bash
 # Node 2 (server):
@@ -123,6 +143,24 @@ cat /proc/pool/sessions
 cat /proc/pool/telemetry
 cat /proc/pool/journal
 ```
+
+`/proc/pool/sessions` is one line per active session, eight whitespace-separated
+columns: `IDX PEER PORT STATE SENT RECV PKTS_SENT REKEYS`
+(`linux/pool_sysinfo.c:155-157`), the values being `bytes_sent bytes_recv
+packets_sent packets_since_rekey` (`:163-168`). `tools/pool_exporter.py`
+parses it **positionally** — `SESSION_COLUMNS` at `:36-45` is the single
+table of column names, zipped against the split fields (`:78`), with an
+arity check that names a mismatch on stderr and skips the row (`:65-77`) —
+so an inserted, dropped or reordered kernel column silently mislabels an
+exporter metric rather than failing to parse. Two names already mislabel:
+`packets_recv` is fed `bytes_recv`, because the file carries no received
+packet count (`:90`), and `pool_session_rtt_microseconds` is emitted as a
+constant `0` because there is no per-session RTT column (`:185-192`).
+`/proc/pool/telemetry` is positionally coupled too — the exporter looks for
+`key: value` lines (`parse_telemetry()`, `:100-119`) — but the kernel prints
+a *positional* header row for it instead
+(`IDX RTT(us) JITTER(us) LOSS(ppm) THRU(Mbps) MTU UPTIME(s)`,
+`linux/pool_sysinfo.c:192-194`), so no telemetry value is ever parsed today.
 
 ## Handshake Flow
 

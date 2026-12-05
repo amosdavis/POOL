@@ -32,6 +32,48 @@ def run_cmd(cmd: list[str]) -> tuple[int, str, str]:
     return proc.returncode, proc.stdout, proc.stderr
 
 
+def build_timestamp() -> str:
+    """UTC timestamp for the SBOM metadata, reproducible when SOURCE_DATE_EPOCH is set.
+
+    SOURCE_DATE_EPOCH is the de-facto reproducible-builds convention (used by
+    dpkg-buildpackage, coreutils, cmake and the CycloneDX tooling): an integer
+    Unix epoch seconds. When it is present two builds of identical inputs emit
+    an identical document, so Cosign's attest-blob attests the same bytes each
+    run instead of a fresh one. Falls back to wall-clock time when unset.
+    """
+    raw = os.environ.get("SOURCE_DATE_EPOCH", "").strip()
+    if raw:
+        try:
+            dt = datetime.datetime.fromtimestamp(int(raw), datetime.timezone.utc)
+        except (ValueError, OSError, OverflowError):
+            print(
+                f"generate-sbom.py: ignoring malformed SOURCE_DATE_EPOCH={raw!r}",
+                file=sys.stderr,
+            )
+        else:
+            return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def bom_serial_number(platform_name: str, version: str, components: list[dict]) -> str:
+    """Deterministic urn:uuid for the BOM, derived from the component set.
+
+    uuid4() made every run produce a different serialNumber, so two builds of
+    byte-identical inputs still differed. uuid5 over a SHA-256 of the sorted,
+    de-duplicated component set plus the platform/version gives a stable,
+    collision-free-enough identifier: same inputs -> same UUID.
+    """
+    digest = hashlib.sha256()
+    digest.update(f"{platform_name}\n{version}\n".encode("utf-8"))
+    for c in components:
+        digest.update(
+            json.dumps(c, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        )
+        digest.update(b"\n")
+    ns = uuid.uuid5(uuid.NAMESPACE_URL, f"pool-sbom:{digest.hexdigest()}")
+    return f"urn:uuid:{ns}"
+
+
 def make_component(
     comp_type: str,
     name: str,
@@ -63,7 +105,7 @@ def build_bom(
     components: list[dict],
     extra_meta_props: list[tuple[str, str]] | None = None,
 ) -> dict:
-    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ts = build_timestamp()
     props = [("pool:platform", platform_name)]
     if extra_meta_props:
         props.extend(extra_meta_props)
@@ -76,7 +118,7 @@ def build_bom(
     return {
         "bomFormat": "CycloneDX",
         "specVersion": "1.5",
-        "serialNumber": f"urn:uuid:{uuid.uuid4()}",
+        "serialNumber": bom_serial_number(platform_name, version, sorted_components),
         "version": 1,
         "metadata": {
             "timestamp": ts,

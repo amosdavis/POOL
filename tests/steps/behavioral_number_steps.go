@@ -38,32 +38,30 @@ func newBehavioralNumberCtx() *behavioralNumberCtx {
 // ---- tool location ----
 
 func (b *behavioralNumberCtx) toolIsBuilt() error {
-	// Look for the pre-built binary in the tool directory.
-	// Resolve relative to this file's package root (two levels up from tests/steps).
-	candidates := []string{
-		filepath.Join("..", "..", "tools", "pool_behavioral_number", "pool_behavioral_number"),
-		filepath.Join("..", "..", "tools", "pool_behavioral_number", "pool_behavioral_number.exe"),
-	}
-	for _, c := range candidates {
-		if _, err := os.Stat(c); err == nil {
-			b.toolPath = c
-			return nil
-		}
+	// Look for the pre-built binary in the tool directory, then build it.
+	// The old code was relative-only ("../.."), which resolved correctly from
+	// tests/ and not at all from tests/steps/ — go test's CWD — so the suite
+	// reported "executable file not found in %PATH%" for a tool that was
+	// sitting right there.
+	b.toolPath = repoExe("tools/pool_behavioral_number/pool_behavioral_number")
+	if info, err := os.Stat(b.toolPath); err == nil && !info.IsDir() {
+		return nil
 	}
 
-	// Fall back: try to build it now.
-	buildDir := filepath.Join("..", "..", "tools", "pool_behavioral_number")
+	buildDir := repoPath("tools", "pool_behavioral_number")
 	gobin, err := findGo()
 	if err != nil {
 		return fmt.Errorf("pool_behavioral_number not found and go not available: %w", err)
 	}
-	cmd := exec.Command(gobin, "build", "-o", "pool_behavioral_number", ".")
-	cmd.Dir = buildDir
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("failed to build pool_behavioral_number: %w\n%s", err, out)
+	for _, out := range []string{"pool_behavioral_number", "pool_behavioral_number.exe"} {
+		cmd := exec.Command(gobin, "build", "-o", out, ".")
+		cmd.Dir = buildDir
+		if err := cmd.Run(); err == nil {
+			b.toolPath = filepath.Join(buildDir, out)
+			return nil
+		}
 	}
-	b.toolPath = filepath.Join(buildDir, "pool_behavioral_number")
-	return nil
+	return fmt.Errorf("failed to build pool_behavioral_number in %s", buildDir)
 }
 
 func findGo() (string, error) {

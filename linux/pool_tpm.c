@@ -125,13 +125,20 @@ void pool_tpm_cleanup(void)
  *
  * May sleep (allocates crypto transform). Must not be called from atomic
  * or interrupt context.
+ *
+ * L3-07: the lock is held across the hashing, not just around the copy.
+ * A TPM PCR is a strict chain — reading the old value, hashing outside
+ * the lock and storing afterwards lets two concurrent extends read the
+ * same PCR_old and one of them is lost, so the register silently diverges
+ * from the expected chain that an external verifier recomputes. Serial
+ * extends are the point; the transform is allocated outside so the sleep
+ * it may take is not held while other extends queue.
  */
 void pool_tpm_extend(const uint8_t *data, size_t len)
 {
     struct crypto_shash *sha256;
     SHASH_DESC_ON_STACK(desc, NULL);
     uint8_t new_pcr[32];
-    uint8_t old_pcr[32];
     int ret;
 
     sha256 = crypto_alloc_shash("sha256", 0, 0);
@@ -142,36 +149,31 @@ void pool_tpm_extend(const uint8_t *data, size_t len)
     }
 
     mutex_lock(&pool_pcr_mutex);
-    memcpy(old_pcr, pool_pcr, sizeof(old_pcr));
-    mutex_unlock(&pool_pcr_mutex);
 
     desc->tfm = sha256;
     ret = crypto_shash_init(desc);
-    if (ret)
-        goto out;
-    ret = crypto_shash_update(desc, old_pcr, sizeof(old_pcr));
-    if (ret)
-        goto out;
-    if (data && len > 0) {
+    if (!ret)
+        ret = crypto_shash_update(desc, pool_pcr, sizeof(pool_pcr));
+    if (!ret && data && len > 0)
         ret = crypto_shash_update(desc, data, len);
-        if (ret)
-            goto out;
+    if (!ret)
+        ret = crypto_shash_final(desc, new_pcr);
+    if (!ret) {
+        memcpy(pool_pcr, new_pcr, sizeof(pool_pcr));
+        pool_pcr_extend_count++;
     }
-    ret = crypto_shash_final(desc, new_pcr);
-    if (ret)
-        goto out;
 
-    mutex_lock(&pool_pcr_mutex);
-    memcpy(pool_pcr, new_pcr, sizeof(pool_pcr));
-    pool_pcr_extend_count++;
     mutex_unlock(&pool_pcr_mutex);
 
+    if (ret) {
+        pr_warn_ratelimited("POOL: TPM extend failed (%d)\n", ret);
+    } else {
 #if IS_ENABLED(CONFIG_TCG_TPM)
-    /* T3: mirror the measurement into the hardware TPM when present */
-    pool_tpm_hw_extend(new_pcr);
+        /* T3: mirror the measurement into the hardware TPM when present */
+        pool_tpm_hw_extend(new_pcr);
 #endif
+    }
 
-out:
     crypto_free_shash(sha256);
 }
 

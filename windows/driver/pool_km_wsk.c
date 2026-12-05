@@ -45,8 +45,14 @@ static NTSTATUS pool_wsk_wait_irp(PIRP irp, PKEVENT ev, NTSTATUS call_st,
         }
         wait_st = KeWaitForSingleObject(ev, Executive, KernelMode, FALSE, pli);
         if (wait_st == STATUS_TIMEOUT) {
+            /* W-P: IoCancelIrp only asks. A provider that never completes a
+             * cancelled IRP would otherwise park the caller here for ever at
+             * PASSIVE_LEVEL, and all eleven call sites inherit that — the
+             * listen thread among them. The cancellation gets the same
+             * deadline the IRP itself had; a provider still silent after it
+             * is one we have to give up on. */
             IoCancelIrp(irp);
-            KeWaitForSingleObject(ev, Executive, KernelMode, FALSE, NULL);
+            KeWaitForSingleObject(ev, Executive, KernelMode, FALSE, pli);
             if (out_info)
                 *out_info = 0;
             return STATUS_IO_TIMEOUT;
@@ -143,6 +149,22 @@ static NTSTATUS pool_wsk_set_sockopt(PWSK_SOCKET ws, ULONG level, ULONG optname,
     IoFreeIrp(irp);
     pool_km_free(opt_buf);
     return st;
+}
+
+/*
+ * Nagle off, as the user-mode engine does (pool_km_umsock.c) and the Linux
+ * module does: each POOL packet is a single send (pool_wsk_send_all), so
+ * holding a small one back until the previous segment is acknowledged only
+ * adds the peer's delayed-ACK time (up to ~200 ms on Windows) to every
+ * small message. Best effort: a transport that refuses it leaves Nagle on,
+ * as before.
+ */
+static void pool_wsk_set_nodelay(PWSK_SOCKET ws)
+{
+    NTSTATUS st = pool_wsk_set_sockopt(ws, IPPROTO_TCP, TCP_NODELAY, 1);
+
+    if (!NT_SUCCESS(st))
+        KdPrint(("POOL: TCP_NODELAY not set: 0x%08X\n", st));
 }
 
 static void pool_wsk_sockaddr_to_ip16(const SOCKADDR_STORAGE *ss,
@@ -379,6 +401,7 @@ int pool_wsk_connect(const uint8_t peer_addr[16], uint8_t addr_family,
     conn = (const WSK_PROVIDER_CONNECTION_DISPATCH *)ws->Dispatch;
 
     (void)pool_wsk_set_sockopt(ws, SOL_SOCKET, SO_KEEPALIVE, 1);
+    pool_wsk_set_nodelay(ws);
 
     irp = IoAllocateIrp(1, FALSE);
     if (!irp) {
@@ -588,7 +611,14 @@ int pool_wsk_accept(POOL_KM_SOCKET *listen_sock, POOL_KM_SOCKET **out_client,
     st = ldisp->WskAccept(listen_sock->sock, 0, NULL, NULL,
                           (PSOCKADDR)local_ss, (PSOCKADDR)remote_ss, irp);
     ExReleaseRundownProtection(&listen_sock->rundown);
-    st = pool_wsk_wait_irp(irp, &ev, st, 0, &info);
+    /*
+     * W-P: a deadline, not "wait for ever". timeout_ms 0 left this wait
+     * unbounded as well, so the listen thread sat in WskAccept with no way
+     * to notice stop_listen or unloading and pool_km_stop_listen's unbounded
+     * join of it (pool_km_session.c) never returned. Each expiry costs one
+     * pass of the accept loop, which re-checks both flags.
+     */
+    st = pool_wsk_wait_irp(irp, &ev, st, POOL_ACCEPT_POLL_MS, &info);
     IoFreeIrp(irp);
 
     if (!NT_SUCCESS(st) || !info) {
@@ -606,6 +636,7 @@ int pool_wsk_accept(POOL_KM_SOCKET *listen_sock, POOL_KM_SOCKET **out_client,
     client->closed = 0;
 
     (void)pool_wsk_set_sockopt(client->sock, SOL_SOCKET, SO_KEEPALIVE, 1);
+    pool_wsk_set_nodelay(client->sock);
 
     if (ip16)
         pool_wsk_sockaddr_to_ip16(remote_ss, ip16, port, family);

@@ -1,0 +1,162 @@
+name: Behavioural Tests
+
+# The BDD suite. This job exists because the suite was green and empty:
+# tests/Makefile's `test` target ran the godog CLI over ./features/, and the
+# CLI never links package steps (the step definitions are registered by
+# steps/godog_test.go through a godog.TestSuite). Every scenario came back
+# "undefined" and the run still exited 0.
+#
+#   BASELINE (measured, before Strict):
+#     go run github.com/cucumber/godog/cmd/godog@v0.14.1 --format progress ./features/
+#     -> 255 scenarios (255 undefined)
+#     -> 1310 steps (1310 undefined)
+#     -> EXIT=0        <- green, asserting nothing
+#
+#   CURRENT (measured with Strict on, GOOS=windows, ~90s):
+#     go test -count=1 ./...
+#     -> 270 scenarios (228 passed, 42 failed, 0 undefined)
+#     -> 1373 steps (1237 passed, 42 failed, 94 skipped)
+#     -> EXIT=1
+#
+# The real runner is `go test ./...` from tests/ (module-local, so CI does not
+# fetch a second copy of godog), with Strict set in steps/godog_test.go so an
+# undefined or pending step fails the run.
+#
+# Zero undefined steps is the number worth guarding: the audit's meta-finding was
+# a suite where every step was undefined and the run still exited 0. The 42
+# failures are all environment-bound and were each classified -- 18 need pool.ko
+# loaded (the Linux-only ioctl bodies), 5 need a cl-built pool_service.exe, 5
+# need libpool_shim.so, 3 need a live listener on port 8080, 1 needs rmmod,
+# 1 needs dmesg, and the rest need a POSIX PID file or an AF_INET6 dial. On a
+# Linux host with the module built they pass; here they cannot. Counts still move
+# between runs because some steps read external state (dmesg, the peer's SHA
+# pin, AF_INET6 availability), so treat this as a reference point rather than a
+# golden number. What must not regress is the undefined count returning.
+#
+# The failures are grouped by cause, not by feature: every one of them is a
+# step that needs a process, a device node or a port this runner does not have.
+# None of them is a step that asserts and loses.
+#
+# Local verification of the C unit tests, for reference:
+#   tests/unit/test_credit       -> 105195 checks, 0 failures
+#   tests/unit/test_v2_identity  -> 146 checks, 0 failures
+#   tests/unit/test_replay       -> 125 checks, 0 failures
+#
+# Verified locally on Windows (GCC 15.2.0 / Go 1.21, no make, no WSL):
+#   GOOS=linux go vet ./...   -> clean, exit 0
+#   go vet ./...  (windows)   -> clean, exit 0
+#   go test ./...             -> builds and runs
+#   node tests/extension-test-harness.mjs -> exit 0, 33/33 sub-tests ok
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'tests/**'
+      - 'common/**'
+      - 'linux/**'
+      - 'windows/**'
+      - 'bridge/**'
+      - 'relay/**'
+      - 'shim/**'
+      - 'vault/**'
+      - 'macos/**'
+      - 'tools/**'
+      - 'spec/**'
+      - '.github/workflows/behavioural-tests.yml'
+  pull_request:
+    branches: [master]
+    paths:
+      - 'tests/**'
+      - 'common/**'
+      - 'linux/**'
+      - 'windows/**'
+      - 'bridge/**'
+      - 'relay/**'
+      - 'shim/**'
+      - 'vault/**'
+      - 'macos/**'
+      - 'tools/**'
+      - 'spec/**'
+      - '.github/workflows/behavioural-tests.yml'
+
+jobs:
+  behavioural-tests:
+    name: BDD suite (go vet + go test)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.21'
+          cache-dependency-path: tests/go.sum
+
+      # The step package is split by build tag: the pool.ko / libpool_shim.so
+      # bodies use raw syscalls (syscall.SYS_IOCTL, SYS_FCNTL, SYS_POLL) that
+      # have no Windows equivalent and live in *_linux.go, with *_windows.go
+      # stubs beside them. Vet BOTH platforms so neither side rots.
+      #
+      # The runner is ubuntu, so GOOS=linux IS native; the cross-compile is the
+      # one that earns its step. Two steps rather than a matrix because the
+      # suite itself only runs on the native platform -- vetting the other is a
+      # compile check, not a test run.
+      #
+      # Neither step needs continue-on-error any more. Both were held back
+      # while the *_linux.go / *_windows.go pair was asymmetric: a method
+      # present in only one of the two made the OTHER platform fail to compile.
+      # That is fixed now (shim_steps_linux.go had lost
+      # iCallSendmsgWithAElementIovecContaining, so GOOS=linux failed outright).
+      # Measured on both GOOS values: go build ./... and go vet ./... both
+      # OK, exit 0. So these are gates again -- a future one-sided edit turns
+      # the job red instead of quietly passing.
+      - name: go vet (native)
+        working-directory: tests
+        run: go vet ./...
+
+      - name: go vet (GOOS=windows, cross-compiled)
+        working-directory: tests
+        env:
+          GOOS: windows
+        run: go vet ./...
+
+      - name: go test (the BDD suite)
+        working-directory: tests
+        env:
+          GODOG_FORMAT: progress
+        run: go test -count=1 ./...
+
+      # The C unit tests are part of the same verification story: the
+      # anti-replay bitmap (N02) is asserted on its semantics, not on the
+      # string "window", by tests/unit/test_replay.c.
+      - name: Install C unit-test dependencies
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends gcc
+
+      - name: C unit tests
+        working-directory: tests/unit
+        run: |
+          make -f Makefile test_credit
+          ./test_credit
+          make -f Makefile test_v2_identity
+          ./test_v2_identity
+          make -f Makefile test_replay
+          ./test_replay
+
+      # Regression gate for the extension steps: the harness exercises the
+      # same step bodies the BDD suite drives, from Node.
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+
+      - name: Extension test harness
+        run: node tests/extension-test-harness.mjs
+
+      # Per-feature step coverage. Not an assertion — Strict above already
+      # fails on any undefined step — but it is the report that says *which*
+      # feature is missing a step, which godog's own summary cannot tell you.
+      - name: Step coverage report
+        working-directory: tests
+        if: always()
+        run: make coverage

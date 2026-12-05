@@ -1,30 +1,64 @@
-.PHONY: test deps clean
+.PHONY: test deps clean coverage kstub-syntax
+.PHONY: test-kernel test-bridge test-shim test-vault test-relay test-extension
 
-GODOG := go run github.com/cucumber/godog/cmd/godog@v0.14.1
+# The runner is `go test`, not the godog CLI.
+#
+# The steps live in package steps and are registered by steps/godog_test.go
+# through a godog.TestSuite, so only `go test` links them. The old target ran
+# `go run github.com/cucumber/godog/cmd/godog@v0.14.1 --format pretty
+# ./features/`, which never links package steps: it found 255 scenarios and
+# 1310 steps, called every one of them undefined, and still exited 0 — a job
+# that asserts nothing.
+#
+# steps/godog_test.go now sets Strict, so an undefined or pending step fails
+# the run instead of being counted and reported green.
+#
+# Known baseline, measured before Strict was turned on:
+#   255 scenarios (255 undefined)   1310 steps (1310 undefined)   EXIT=0
+#
+# Set GODOG_FORMAT=progress for the compact summary; the default pretty
+# formatter prints every step, which buries the summary a red run needs to
+# explain itself.
+GODOG := go test -count=1 ./steps/
 
 deps:
 	go mod tidy
 
 test: deps
-	$(GODOG) --format pretty ./features/
+	$(GODOG)
 
+# Per-suite runs select scenarios with a cucumber tag expression via
+# GODOG_TAGS. They still run `go test`, so they still link package steps.
 test-kernel:
-	$(GODOG) --format pretty --tags @kernel ./features/
+	GODOG_TAGS="@kernel" $(GODOG)
 
 test-bridge:
-	$(GODOG) --format pretty --tags @bridge ./features/
+	GODOG_TAGS="@bridge or @bridge_version" $(GODOG)
 
 test-shim:
-	$(GODOG) --format pretty --tags @shim ./features/
+	GODOG_TAGS="@shim" $(GODOG)
 
 test-vault:
-	$(GODOG) --format pretty --tags @vault ./features/
+	GODOG_TAGS="@vault" $(GODOG)
 
 test-relay:
-	$(GODOG) --format pretty --tags @relay ./features/
+	GODOG_TAGS="@relay" $(GODOG)
 
 test-extension:
-	$(GODOG) --format pretty --tags @extension ./features/
+	GODOG_TAGS="@extension" $(GODOG)
+
+# Per-feature step coverage: how many of each feature's step lines have a
+# registered step definition. This is the report behind the "0 undefined"
+# target — godog's own summary counts pickle steps, so it cannot say which
+# feature a step belongs to.
+coverage:
+	GODOG_COVERAGE=1 go test -count=1 -run TestStepCoverage -v ./steps/
+
+# Syntax-check the module's translation units against the approximated kernel
+# API in unit/kstub.h. See the kstub-syntax target in unit/Makefile for why
+# this is not part of `make test`.
+kstub-syntax:
+	$(MAKE) -C unit kstub-syntax
 
 clean:
 	go clean -testcache

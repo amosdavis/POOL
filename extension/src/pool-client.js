@@ -146,7 +146,6 @@ export class PoolClient {
         this.sharedSecret = null;
         this.sessionKey = null;
         this.hmacKey = null;
-        this.seqKey = null;
 
         /* session */
         this.sessionId = new Uint8Array(P.POOL_SESSION_ID_SIZE);
@@ -343,7 +342,6 @@ export class PoolClient {
         this.sharedSecret = master;
         this.sessionKey = keys.session_key;
         this.hmacKey = keys.hmac_key;
-        this.seqKey = keys.seq_key;
         this.localSeq = randomSeq();
         this.sessionId = sid;
         this.peer = peer;
@@ -816,7 +814,6 @@ export class PoolClient {
         const keys = await deriveKeys(this.sharedSecret);
         this.sessionKey = keys.session_key;
         this.hmacKey = keys.hmac_key;
-        this.seqKey = keys.seq_key;
         this.rekeyCount++;
         this.packetsSinceRekey = 0;
         this._emit('state', this.state);
@@ -1108,12 +1105,10 @@ export class PoolClient {
             this._gateway = null;
         }
         /* zeroize secrets (T6 / RT-C03) */
-        zeroize(this.sharedSecret, this.sessionKey, this.hmacKey,
-                this.seqKey);
+        zeroize(this.sharedSecret, this.sessionKey, this.hmacKey);
         this.sharedSecret = null;
         this.sessionKey = null;
         this.hmacKey = null;
-        this.seqKey = null;
         this._creditFailAll('session torn down: ' + why);
         this._credit = null;
         this._hsFail(new Error('session torn down: ' + why));

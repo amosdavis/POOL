@@ -1,0 +1,322 @@
+package steps
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"syscall"
+	"time"
+)
+
+/*
+ * Declarations shared by the platform-specific step files.
+ *
+ * kernel_module_steps_linux.go / kernel_module_steps_windows.go and
+ * shim_steps_linux.go / shim_steps_windows.go are split because the Linux
+ * bodies talk to pool.ko through raw syscalls (syscall.SYS_IOCTL,
+ * syscall.SYS_FCNTL, syscall.SYS_POLL, syscall.Handle) that have no Windows
+ * equivalent. Everything below is portable, so it lives here once and both
+ * builds link against it.
+ */
+
+const (
+	poolDevPath      = "/dev/pool"
+	poolIOCMagic     = 'P'
+	poolIOCListen    = 1
+	poolIOCConnect   = 2
+	poolIOCSend      = 3
+	poolIOCRecv      = 4
+	poolIOCSessions  = 5
+	poolIOCCloseSess = 6
+	poolIOCStop      = 7
+	errnoENOKEY      = syscall.Errno(126) // Linux ENOKEY
+)
+
+// poolConnectReq matches struct pool_connect_req in linux/pool.h (56 bytes).
+type poolConnectReq struct {
+	PeerAddr    [16]byte
+	PeerPort    uint16
+	AddrFamily  uint8
+	PoolVersion uint8
+	Reserved    [4]byte
+	ExpectAddr  [32]byte
+}
+
+func newPoolConnectReq(ipStr string, port uint16) (poolConnectReq, error) {
+	ip := net.ParseIP(ipStr)
+	if ip == nil {
+		return poolConnectReq{}, fmt.Errorf("invalid IP: %s", ipStr)
+	}
+	req := poolConnectReq{PeerPort: port}
+	if ip4 := ip.To4(); ip4 != nil {
+		req.AddrFamily = syscall.AF_INET
+		req.PeerAddr[10] = 0xff
+		req.PeerAddr[11] = 0xff
+		copy(req.PeerAddr[12:], ip4)
+	} else {
+		req.AddrFamily = syscall.AF_INET6
+		copy(req.PeerAddr[:], ip.To16())
+	}
+	return req, nil
+}
+
+func findPoolctl() (string, error) {
+	p := repoFile("linux/poolctl")
+	if info, err := os.Stat(p); err == nil && !info.IsDir() {
+		return p, nil
+	}
+	return exec.LookPath("poolctl")
+}
+
+// ensureTestIdentityLoaded generates a disposable v2 node identity in a
+// temporary directory and loads it into the running pool.ko module.
+func ensureTestIdentityLoaded() error {
+	poolctl, err := findPoolctl()
+	if err != nil {
+		return fmt.Errorf("poolctl not found for identity setup: %w", err)
+	}
+	dir, err := os.MkdirTemp("", "pool-bdd-id-*")
+	if err != nil {
+		return fmt.Errorf("create temp identity dir: %w", err)
+	}
+	defer os.RemoveAll(dir)
+
+	env := append(os.Environ(), "POOL_IDENTITY_FILE="+filepath.Join(dir, "identity"))
+	nextKey := filepath.Join(dir, "next.key")
+
+	for _, args := range [][]string{
+		{"identity", "new", "--next-out", nextKey},
+		{"identity", "load"},
+	} {
+		cmd := exec.Command(poolctl, args...)
+		cmd.Env = env
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("%s %s failed: %w: %s", poolctl, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		}
+	}
+	return nil
+}
+
+func iow(magic, nr, size uintptr) uintptr {
+	return (1 << 30) | (magic << 8) | nr | (size << 16)
+}
+
+func io(magic, nr uintptr) uintptr {
+	return (magic << 8) | nr
+}
+
+// poolSendReq matches struct pool_send_req in linux/pool.h (24 bytes).
+type poolSendReq struct {
+	SessionIdx uint32
+	Channel    uint8
+	Flags      uint8
+	Reserved   uint16
+	Len        uint32
+	DataPtr    uint64
+}
+
+// poolRecvReq matches struct pool_recv_req in linux/pool.h (24 bytes). Len is
+// in: buffer size, out: bytes received — the same layout the shim uses.
+type poolRecvReq struct {
+	SessionIdx uint32
+	Channel    uint8
+	Flags      uint8
+	Reserved   uint16
+	Len        uint32
+	DataPtr    uint64
+}
+
+type kernelCtx struct {
+	*PoolTestContext
+}
+
+type shimCtx struct {
+	*PoolTestContext
+	shimCmd      *exec.Cmd
+	serverCmd    *exec.Cmd
+	serverConn   net.Conn
+	shimSockFD   int
+	sendData     []byte
+	recvData     []byte
+	pollResult   int
+	pollRevents  int16
+	callDuration time.Duration
+
+	// shimSourceOnly is set when libpool_shim.so could not be found but its
+	// source could: the scenario then asserts on shim/pool_shim.c rather than
+	// on a loaded object, and says so in the failure text.
+	shimSourceOnly bool
+}
+
+// shimLibPath resolves libpool_shim.so. POOL_SHIM_PATH wins; otherwise the
+// in-tree build (shim/libpool_shim.so, or .dll on Windows) is used, because
+// that is what `make -C shim` produces and what the steps actually exercise.
+// /usr/lib/libpool_shim.so is the installed location and is the last resort:
+// reporting it as "not found" on a host that has simply never run `make install`
+// said nothing about the tree.
+func shimLibPath() string {
+	if p := os.Getenv("POOL_SHIM_PATH"); p != "" {
+		return p
+	}
+	names := []string{"shim/libpool_shim.so"}
+	if runtime.GOOS == "windows" {
+		names = []string{"shim/libpool_shim.dll", "shim/libpool_shim.so"}
+	}
+	for _, n := range names {
+		if p := repoFile(n); fileExists(p) {
+			return p
+		}
+	}
+	return "/usr/lib/libpool_shim.so"
+}
+
+/*
+shimSourcePath locates the shim's *source*. The binary needs a toolchain the
+
+	BDD host may not have (libpool_shim.so links dlfcn.h, which MinGW does not
+	ship), so the steps that only need to know what the shim *does* read
+	shim/pool_shim.c instead of reporting "shim not found".
+*/
+func shimSourcePath() string {
+	for _, n := range []string{"shim/pool_shim.c", "common/pool_shim.c"} {
+		if p := repoFile(n); fileExists(p) {
+			return p
+		}
+	}
+	return "shim/pool_shim.c"
+}
+
+// shimIsBuilt reports whether the shared object actually exists. It is the
+// difference between "the shim is wired up" and "the shim could be wired up".
+func shimIsBuilt() bool {
+	p := shimLibPath()
+	return p != "/usr/lib/libpool_shim.so" && fileExists(p)
+}
+
+func fileExists(p string) bool {
+	info, err := os.Stat(p)
+	return err == nil && !info.IsDir()
+}
+
+/* The source files a step may assert against, resolved once.
+ *
+ * Several steps name a list of candidate files because the same behaviour is
+ * implemented in more than one place (the shim, the kernel, the bridge).
+ * assertAnySourceContains returns an error only when *none* of them matches,
+ * so a list carrying paths that do not exist is harmless — until every
+ * remaining path is also wrong, and then the message blames the wrong thing.
+ *
+ * linux/pool_sock.c and common/pool_shim.c were both removed from the tree and
+ * every step that named them failed with "none of [...] contains X" as though
+ * the implementation were missing. The lists below are the corrected ones. */
+var (
+	// shimSources are the files that implement the LD_PRELOAD shim.
+	shimSources = []string{"shim/pool_shim.c"}
+
+	// sockSources are the files that resolve and route socket addresses.
+	sockSources = []string{
+		"linux/pool_net.c",
+		"linux/pool_session.c",
+		"linux/pool_internal.h",
+		"bridge/pool_bridge.c",
+		"windows/pool_win_platform.c",
+	}
+
+	// addrHelperSources are the files that define the v4-mapped helpers.
+	addrHelperSources = []string{
+		"linux/pool.h",
+		"linux/pool_net.c",
+		"common/pool_proto.h",
+	}
+)
+
+// existingSources filters a candidate list down to the files that are actually
+// present, so a failure message names the files that were checked.
+func existingSources(cands []string) []string {
+	var out []string
+	for _, c := range cands {
+		if fileExists(repoFile(c)) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// shimSourceBody returns the shim's source text, or an error naming what was
+// looked for.
+func shimSourceBody() (string, error) {
+	for _, c := range shimSources {
+		if p := repoFile(c); fileExists(p) {
+			data, err := repoReadFileNL(p)
+			if err != nil {
+				return "", err
+			}
+			return string(data), nil
+		}
+	}
+	return "", fmt.Errorf("no shim source found (looked for %s)",
+		strings.Join(shimSources, ", "))
+}
+
+/*
+splitIOVecList splits the quoted list a `... containing "A", "B", and "C"` step
+spells into its parts, preserving each part verbatim.
+
+strings.Fields is not enough: the middle element of
+`"Hello", ", ", and "POOL"` is itself punctuation, and splitting on whitespace
+then trimming `",` turns it into the empty string and drops it — so a 3-element
+iovec was reported as 2 parts and the arity check failed on a scenario that had
+spelled three. Quoted runs are matched first, in order; anything between them (a
+comma, the word "and") is a separator.
+*/
+func splitIOVecList(list string) []string {
+	var parts []string
+	for _, m := range regexp.MustCompile(`"((?:[^"\\]|\\.)*)"`).
+		FindAllStringSubmatch(list, -1) {
+		parts = append(parts, m[1])
+	}
+	if len(parts) > 0 {
+		return parts
+	}
+	// No quoted form: fall back to whitespace-separated bare words.
+	for _, f := range strings.Fields(list) {
+		f = strings.Trim(f, `",`)
+		if f != "" && f != "and" {
+			parts = append(parts, f)
+		}
+	}
+	return parts
+}
+
+func errnoOf(err error) syscall.Errno {
+	if e, ok := err.(syscall.Errno); ok {
+		return e
+	}
+	return syscall.Errno(0)
+}
+
+/*
+sharedIPv6TestContext is the IPv6 context InitializeIPv6Scenario publishes, so
+the shim initialiser can hand it the session context it creates.
+
+The two contexts are built in different initialisers. Sharing the pointer is
+what makes `I call writev() with N iovec segments` and `all data is transmitted
+over POOL` describe one session instead of two. It is assigned once, at
+initialisation, before the ScenarioInitializer runs — the shim initialiser runs
+first and would otherwise read a nil.
+*/
+var sharedIPv6TestContext = NewIPv6TestContext()
+
+// withSharedShimCtx publishes s on the godog context for any step that takes a
+// context.Context as its first argument.
+func withSharedShimCtx(c context.Context, s *shimCtx) context.Context {
+	return context.WithValue(c, shimCtxKey{}, s)
+}
+
+type shimCtxKey struct{}

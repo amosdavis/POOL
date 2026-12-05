@@ -13,7 +13,8 @@ that replaces TCP/IP's trust-by-default model with:
 
 - **Mandatory mutual authentication** — X25519 ECDH on every session.
 - **Always-on encryption** — ChaCha20-Poly1305 AEAD, no plaintext path.
-- **Cryptographic sequence numbers** — HKDF-derived, anti-replay protected.
+- **Cryptographic sequence numbers** — drawn from the CSPRNG per session,
+  anti-replay protected by a 64-packet bitmap window.
 - **Fixed cipher suite, no negotiation** — fail-hard if a primitive is
   unavailable. Cross-version interop is the bridge's job, never endpoint
   negotiation.
@@ -43,7 +44,9 @@ The Dependency Rule (Clean Architecture): source-code dependencies may
 only point inward. Outer layers depend on inner layers, never the
 reverse. Boundaries are crossed via Dependency-Inversion ports declared
 in `model.toml`. The linter `scripts/check-architecture.sh` enforces this
-in CI (RT-X01).
+in CI (RT-X01): `kernel-build.yml` runs it as an "Architecture layering
+check" step, and it exits 2 on linter misconfiguration so an include it
+could not resolve fails the job too.
 
 ## Where the protocol lives (intent-first map)
 
@@ -54,6 +57,7 @@ in CI (RT-X01).
 | Wire format, packet types, error codes | `common/pool_proto.h`, `linux/pool.h` | interface |
 | Crypto dispatch (X25519/AEAD/HMAC/HKDF) | `linux/pool_crypto.c` | component (adapter to Entity policy) |
 | Packet send/recv, anti-replay | `linux/pool_net.c` | component |
+| POOL on any TCP port a userspace listener owns ([docs](../linux-any-port.md)) | `linux/pool_takeover.c` | component |
 | Audit journal (Merkle-chained) | `linux/pool_journal.c` | component |
 | Module lifecycle | `linux/pool_main.c` | container |
 | Userspace CLI | `linux/poolctl.c`, `linux/poold.c` | interface / container |

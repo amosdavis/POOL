@@ -31,10 +31,13 @@ static void pool_net_set_keepalive(struct socket *sock);
 
 /* ---- Raw socket helpers ---- */
 
-int pool_net_send_raw(struct socket *sock, void *buf, int len)
+/* more: another part of the same POOL packet follows at once (MSG_MORE),
+ * so TCP sends the parts as one segment rather than a short one each */
+static int pool_net_send_part(struct socket *sock, void *buf, int len,
+                              bool more)
 {
     struct kvec iov = { .iov_base = buf, .iov_len = len };
-    struct msghdr msg = { .msg_flags = MSG_NOSIGNAL };
+    struct msghdr msg = { .msg_flags = MSG_NOSIGNAL | (more ? MSG_MORE : 0) };
     int sent = 0, ret;
 
     while (sent < len) {
@@ -46,6 +49,11 @@ int pool_net_send_raw(struct socket *sock, void *buf, int len)
         sent += ret;
     }
     return sent;
+}
+
+int pool_net_send_raw(struct socket *sock, void *buf, int len)
+{
+    return pool_net_send_part(sock, buf, len, false);
 }
 
 int pool_net_recv_raw(struct socket *sock, void *buf, int len)
@@ -84,9 +92,20 @@ int pool_net_send_packet(struct pool_session *sess, uint8_t type,
     int ret;
     void *hmac_buf;
     int hmac_buf_len;
+    bool rekey_due;
 
     if (!sess->sock)
         return -ENOTCONN;
+
+    /* L1-03: payload_len travels in a 16-bit wire field and the
+     * encrypted path adds POOL_TAG_SIZE to it before cpu_to_be16, so
+     * 65535 would truncate to 65551 -> 15 and the peer would then read
+     * a short body under a long header. Refuse what cannot be expressed
+     * before the sequence counter is advanced for a packet that cannot
+     * go out. POOL_SEND_NONBLOCK is an ioctl-level flag and never
+     * reaches here. */
+    if (payload_len > POOL_MAX_PAYLOAD - POOL_TAG_SIZE)
+        return -EMSGSIZE;
 
     mutex_lock(&sess->send_lock);
 
@@ -97,7 +116,12 @@ int pool_net_send_packet(struct pool_session *sess, uint8_t type,
     hdr.timestamp = cpu_to_be64(ktime_get_ns());
     hdr.channel = channel;
 
-    seq = pool_crypto_next_seq(&sess->crypto);
+    /* C04: the threshold is reported here and acted on by the sender that
+     * owns the rekey trigger (pool_telemetry.c's heartbeat). */
+    seq = pool_crypto_next_seq(&sess->crypto, &rekey_due);
+    if (rekey_due)
+        pr_info_ratelimited("POOL: rekey threshold reached (%u packets)\n",
+                            sess->crypto.packets_since_rekey);
     hdr.seq = cpu_to_be64(seq);
     hdr.ack = cpu_to_be64(sess->crypto.remote_seq);
 
@@ -127,11 +151,23 @@ int pool_net_send_packet(struct pool_session *sess, uint8_t type,
             kfree(enc_payload);
             goto out_unlock;
         }
+        /* L1-03: enc_len = payload_len + POOL_TAG_SIZE. The entry guard
+         * bounds payload_len, but keep the bound at the cpu_to_be16 that
+         * would silently truncate it (65559 -> 23). */
+        if (enc_len > 0xFFFF) {
+            kfree(enc_payload);
+            ret = -EMSGSIZE;
+            goto out_unlock;
+        }
         hdr.payload_len = cpu_to_be16(enc_len);
         flags |= POOL_FLAG_ENCRYPTED;
         hdr.flags = cpu_to_be16(flags);
     } else if (payload && payload_len > 0) {
         /* Pre-establishment: send plaintext */
+        if (payload_len > 0xFFFF) {
+            ret = -EMSGSIZE;
+            goto out_unlock;
+        }
         hdr.payload_len = cpu_to_be16(payload_len);
         enc_len = payload_len;
     } else {
@@ -163,9 +199,10 @@ int pool_net_send_packet(struct pool_session *sess, uint8_t type,
     }
     kfree(hmac_buf);
 
-    /* Send header */
+    /* Send header; when a payload follows, with MSG_MORE so header and
+     * payload leave as one segment (Nagle is off: pool_net_set_nodelay) */
     sess->last_send_ts = ktime_get_ns();
-    ret = pool_net_send_raw(sess->sock, &hdr, sizeof(hdr));
+    ret = pool_net_send_part(sess->sock, &hdr, sizeof(hdr), enc_len > 0);
     if (ret < 0) {
         kfree(enc_payload);
         goto out_unlock;
@@ -193,6 +230,43 @@ out_unlock:
     return ret;
 }
 
+/* ---- N02: 64-packet anti-replay window (spec 13.12) ---- */
+
+/*
+ * 0 if seq is acceptable (unseen and inside the window), -1 if it is a
+ * duplicate or has fallen out of the window. Mirrors
+ * pool_km_replay_check() of the Windows engine so the two engines stay
+ * comparable (windows/driver/pool_km_session.c).
+ */
+static int pool_replay_check(const struct pool_replay_window *w, uint64_t seq)
+{
+    uint64_t d;
+
+    if (!w->seen || seq > w->top)
+        return 0;
+    d = w->top - seq;
+    if (d >= POOL_REPLAY_WINDOW)
+        return -1;
+    return (w->bitmap & (1ULL << d)) ? -1 : 0;
+}
+
+/* records seq; only after the packet has been authenticated */
+static void pool_replay_commit(struct pool_replay_window *w, uint64_t seq)
+{
+    if (!w->seen) {
+        w->seen = 1;
+        w->top = seq;
+        w->bitmap = 1;
+    } else if (seq > w->top) {
+        uint64_t shift = seq - w->top;
+        w->bitmap = (shift >= POOL_REPLAY_WINDOW) ? 0 : (w->bitmap << shift);
+        w->bitmap |= 1;
+        w->top = seq;
+    } else {
+        w->bitmap |= 1ULL << (w->top - seq);
+    }
+}
+
 /*
  * Receive a POOL packet from a session.
  * Verifies HMAC, decrypts if needed.
@@ -205,6 +279,7 @@ int pool_net_recv_packet(struct pool_session *sess,
     uint8_t saved_hmac[POOL_HMAC_SIZE];
     void *hmac_buf;
     int hmac_buf_len;
+    bool replay_seen = false;
 
     if (!sess->sock)
         return -ENOTCONN;
@@ -213,6 +288,13 @@ int pool_net_recv_packet(struct pool_session *sess,
     ret = pool_net_recv_raw(sess->sock, hdr, sizeof(*hdr));
     if (ret < 0)
         return ret;
+
+    /* L1-05 / P13: every end refuses a packet of any other version. The
+     * handshake refuses it with CLOSE VERSION_MISMATCH; on an established
+     * session there is nothing left to negotiate, so refuse it here the
+     * way the raw transport already does. */
+    if (((hdr->ver_type >> 4) & 0x0F) != POOL_VERSION)
+        return -EPROTOTYPE;
 
     plen = be16_to_cpu(hdr->payload_len);
     if (plen > POOL_MAX_PAYLOAD + POOL_TAG_SIZE)
@@ -230,8 +312,6 @@ int pool_net_recv_packet(struct pool_session *sess,
      * exists (pool_net_send_plain/recv_plain), so no packet type here is
      * exempt. */
     if (sess->state == POOL_STATE_ESTABLISHED) {
-        uint8_t pkt_type = hdr->ver_type & 0x0F;
-
         memcpy(saved_hmac, hdr->hmac, POOL_HMAC_SIZE);
         memset(hdr->hmac, 0, POOL_HMAC_SIZE);
         hmac_buf_len = sizeof(*hdr) + plen;
@@ -281,22 +361,38 @@ int pool_net_recv_packet(struct pool_session *sess,
     {
         uint64_t remote_seq = be64_to_cpu(hdr->seq);
 
-        /* N02: Anti-replay window — reject duplicates and out-of-window */
-        if (remote_seq < sess->expected_remote_seq &&
-            sess->expected_remote_seq - remote_seq > 64) {
-            /* Packet too old — outside replay window, discard */
-            return -EINVAL;
+        mutex_lock(&sess->crypto_lock);
+
+        /* N02: a sequence already inside the window is a duplicate; one
+         * below it is too old. Both are discarded silently (spec 13.12)
+         * before any credit is charged or entry queued. */
+        replay_seen = pool_replay_check(&sess->rx_replay, remote_seq) != 0;
+
+        if (!replay_seen) {
+            uint64_t gap;
+
+            /* MISC-03: one forward jump must not inflate the loss rate
+             * without bound — a gap counts as the window it exceeds at
+             * most, exactly as the Windows engine bounds it. */
+            if (remote_seq > sess->expected_remote_seq) {
+                gap = remote_seq - sess->expected_remote_seq;
+                sess->packets_lost += gap > POOL_REPLAY_WINDOW
+                                    ? POOL_REPLAY_WINDOW : gap;
+            }
+            if (remote_seq >= sess->expected_remote_seq)
+                sess->expected_remote_seq = remote_seq + 1;
+            sess->crypto.remote_seq = remote_seq;
+
+            /* T2: the shadow counter is only resynced when new keys are
+             * installed (pool_session_install_keys); here it tracks the
+             * live counter so RT-S02 still has something to compare. */
+            pool_replay_commit(&sess->rx_replay, remote_seq);
         }
 
-        if (sess->expected_remote_seq > 0 &&
-            remote_seq > sess->expected_remote_seq) {
-            /* Sequence gap detected — count skipped seqs as lost */
-            sess->packets_lost +=
-                remote_seq - sess->expected_remote_seq;
-        }
-        if (remote_seq >= sess->expected_remote_seq)
-            sess->expected_remote_seq = remote_seq + 1;
-        sess->crypto.remote_seq = remote_seq;
+        mutex_unlock(&sess->crypto_lock);
+
+        if (replay_seen)
+            return 0;
     }
 
     /* Update RTT from timestamp */
@@ -332,6 +428,7 @@ static int pool_listen_thread_fn(void *data)
         }
 
         pr_debug("POOL: accepted incoming connection\n");
+        pool_net_set_nodelay(new_sock);
         /* The handshake runs on the workqueue (pool_session_accept) */
         ret = pool_session_accept_async(new_sock);
         if (ret < 0) {
@@ -470,6 +567,7 @@ int pool_net_tcp_connect(const uint8_t addr[16], uint8_t addr_family,
     }
 
     pool_net_set_keepalive(sock);
+    pool_net_set_nodelay(sock);
 
     memset(&saddr, 0, sizeof(saddr));
     if (family == AF_INET6) {
@@ -626,7 +724,23 @@ static void pool_net_set_rcvtimeo(struct socket *sock, int seconds)
 
 void pool_net_set_sock_rcvtimeo(struct socket *sock, int seconds)
 {
+    /* an application socket's SO_RCVTIMEO stays the application's */
+    if (pool_takeover_set_rcvtimeo(sock, seconds))
+        return;
     pool_net_set_rcvtimeo(sock, seconds);
+}
+
+/*
+ * Nagle off (TCP_NODELAY) on every TCP connection that carries POOL: the
+ * listener's, outgoing ones and any-port ones (pool_takeover.c). A POOL
+ * packet leaves as one segment (pool_net_send_part), so holding a small
+ * one back until the previous segment is acknowledged only adds the
+ * peer's delayed-ACK time (up to ~40 ms) to each small message.
+ */
+void pool_net_set_nodelay(struct socket *sock)
+{
+    if (sock && sock->sk)
+        tcp_sock_set_nodelay(sock->sk);
 }
 
 /* Enable TCP keepalive: detect dead peers within ~90 seconds */

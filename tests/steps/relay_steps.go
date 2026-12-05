@@ -250,4 +250,17 @@ func InitializeRelayScenario(ctx *godog.ScenarioContext) {
 	ctx.Step(`^the relay daemon exits within (\d+) seconds$`, r.theRelayDaemonExitsWithinNSeconds)
 	ctx.Step(`^the state file exists at "([^"]*)"$`, r.theStateFileExistsAt)
 	ctx.Step(`^I run pool_relay status$`, r.iRunPoolRelayStatus)
+	/*
+	 * Registered before vault_steps.go's identical `the output includes ...`,
+	 * which is what wins.
+	 *
+	 * godog's matchStepTextAndType (suite.go:424) returns the FIRST registered
+	 * definition whose regex matches, and godog_test.go calls
+	 * InitializeVaultScenario before InitializeRelayScenario — so a plain
+	 * registration here lost, and the three `the output includes ...` steps in
+	 * relay.feature:64-66 all ran vaultCtx's body against vaultCtx.cmdOutput,
+	 * which a relay scenario never fills. They reported
+	 * "expected output to contain X, got: " for output that was right there.
+	 */
+	ctx.Step(`^the output includes "([^"]*)"$`, r.relayOutputIncludes)
 }

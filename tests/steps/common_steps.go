@@ -1,10 +1,12 @@
 package steps
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -23,6 +25,14 @@ type PoolTestContext struct {
 	ReceivedData  []byte
 	RequiredSize  int
 	StartTime     time.Time
+
+	/* What the last send/recv step actually did, so the Then-steps can
+	   assert on the outcome instead of on prose. */
+	SendData    []byte
+	SentPackets int
+	RecvLen     int
+	RecvBuf     []byte
+	LastResult  int
 }
 
 // NewPoolTestContext creates a fresh test context.
@@ -33,15 +43,119 @@ func NewPoolTestContext() *PoolTestContext {
 	}
 }
 
+// repoRoot walks up from the working directory to the directory holding linux/,
+// and returns it. Walking up (rather than trying a fixed list) means the answer
+// is right for any CWD: `go test` runs a package with CWD = the package
+// directory, two levels down, while the godog CLI runs with CWD = tests/, one
+// level down. Every relative path a step resolves has to go through here, or
+// the suite passes under one runner and fails under the other — which is
+// exactly how the extension steps came to report "missing extension file" for a
+// file that was there.
+func repoRoot() string {
+	dir, err := os.Getwd()
+	if err != nil {
+		return ".."
+	}
+	for i := 0; i < 8; i++ {
+		if _, err := os.Stat(filepath.Join(dir, "linux")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return ".."
+}
+
+// repoPath joins the repository root with a relative path.
+func repoPath(parts ...string) string {
+	return filepath.Join(append([]string{repoRoot()}, parts...)...)
+}
+
 // repoReadFile reads a file given repo-root-relative path parts, resolving
 // from either tests/ or tests/steps/ as the working directory (go test runs
 // packages with CWD = package dir, so both layouts occur in practice).
+//
+// Line endings are normalised to LF. .gitattributes pins LF only for shell,
+// Make and Go files; C sources are checked out native, so on a Windows box
+// every one of them is CRLF. Assertions that slice a function body out with
+// strings.Index(body, "\n}\n") then silently find nothing, which reads as a
+// missing implementation rather than a platform artefact.
 func repoReadFile(parts ...string) ([]byte, error) {
-	p := filepath.Join(append([]string{".."}, parts...)...)
-	if data, err := os.ReadFile(p); err == nil {
-		return data, nil
+	return repoReadFileNL(repoPath(parts...))
+}
+
+// repoReadFileNL is repoReadFile for callers that hold a full path already.
+// It does NOT re-anchor the path at the repo root: doing so turns an absolute
+// input into "<root>\<root>\<rel>", which no longer resolves, and the failure
+// then reads as a missing file rather than a doubled prefix.
+func repoReadFileNL(full string) ([]byte, error) {
+	data, err := os.ReadFile(full)
+	if err != nil {
+		return nil, err
 	}
-	return os.ReadFile(filepath.Join(append([]string{"..", ".."}, parts...)...))
+	return normaliseNewlines(data), nil
+}
+
+// repoReadRepoFile reads a repo-root-relative path (slash separated) with
+// newline normalisation. This is the form the ipv6/extension/version step files
+// use, because they name files as "linux/pool.h" rather than building the path
+// themselves.
+func repoReadRepoFile(rel string) ([]byte, error) {
+	return repoReadFile(strings.Split(rel, "/")...)
+}
+
+// normaliseNewlines rewrites CRLF and lone CR to LF.
+func normaliseNewlines(data []byte) []byte {
+	if !bytes.ContainsRune(data, '\r') {
+		return data
+	}
+	out := make([]byte, 0, len(data))
+	for i := 0; i < len(data); i++ {
+		if data[i] == '\r' {
+			if i+1 < len(data) && data[i+1] == '\n' {
+				i++ // consumed the LF too
+			}
+			out = append(out, '\n')
+			continue
+		}
+		out = append(out, data[i])
+	}
+	return out
+}
+
+// repoFile resolves a repo-root-relative path.
+func repoFile(rel string) string {
+	return repoPath(strings.Split(rel, "/")...)
+}
+
+// repoFileUp resolves a path relative to the tests/ directory, which holds the
+// feature files and the extension harness. It exists for the things that live
+// in tests/ itself, so they resolve from whichever CWD the runner uses.
+func repoFileUp(rel string) string {
+	p := []string{repoFile("tests")}
+	p = append(p, strings.Split(rel, "/")...)
+	return filepath.Join(p...)
+}
+
+// repoExe appends the platform's executable suffix and returns the first
+// candidate that exists. It resolves from either layout, because a built
+// binary is only found by an absolute-ish path that does not depend on the
+// runner's CWD.
+func repoExe(rel string) string {
+	cands := []string{rel}
+	if filepath.Separator == '\\' || runtime.GOOS == "windows" {
+		cands = append(cands, rel+".exe")
+	}
+	for _, c := range cands {
+		p := repoFile(c)
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			return p
+		}
+	}
+	return repoFile(cands[len(cands)-1])
 }
 
 // RunCommand executes a shell command and returns combined output.
