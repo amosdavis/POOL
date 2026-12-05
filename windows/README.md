@@ -51,7 +51,7 @@ With the kernel driver loaded, outbound TCP connections to a POOL port (9253 by 
 
 The setup wizard offers:
 - **POOL Windows Service** (required): `pool_service.exe` (`POOLProtocol`), and adds `C:\Program Files\POOL` to `PATH`.
-- **POOL Kernel Driver (`pool.sys`)** (selected by default): installs `driver\pool.sys`, `pool.inf`, `pool-test.cer` and `install-driver.ps1`, and registers `POOLDriver` as a demand-start kernel driver. It does not start the driver; see below.
+- **POOL Kernel Driver (`pool.sys`)** (selected by default): installs `driver\pool.sys`, `pool.inf`, `pool-test.cer` and `install-driver.ps1`, and registers `POOLDriver` as an auto-start kernel driver, so Windows loads it at every boot. The installer does not load it itself; see below.
 - **POOL CLI Tools** (selected by default): `poolctl.exe`, `pool_migrate.exe`, `pool_vault.exe`, `pool_relay.exe`, `pool_test.exe`, `pool_behavioral_number.exe` and `pool_exporter.py`.
 - **POOL TCP-to-POOL Bridge** (selected by default): `pool_bridge.exe`.
 
@@ -76,14 +76,16 @@ Read this before starting `pool.sys`:
 
 - **How release builds are signed.** The release `pool.sys` is signed with a test certificate created during that CI build (shipped as `driver\pool-test.cer`; each release has its own, and its private key is discarded after signing). It is not signed by Microsoft.
 - **What Windows needs to load it.** With Secure Boot on, 64-bit Windows 10 (1607 and later) and Windows 11 load only kernel drivers signed by Microsoft: attestation signing through the Partner Center hardware program (which needs an EV code-signing certificate) or WHQL. `pool.sys` has been through neither. A test-signed driver loads only in **Test Signing mode**, which needs Secure Boot turned off.
-- **Status.** `pool.sys` builds with `/kernel`, `/GS` and `/guard:cf`, and its session engine is tested as `pool_service.exe`, but the driver itself has not yet been run on a test machine. A fault in a kernel driver stops Windows with a blue screen: use a lab machine.
+- **Status.** `pool.sys` builds with `/kernel`, `/GS` and `/guard:cf`, and its session engine is tested as `pool_service.exe`. The driver has been loaded on one test machine (Windows 11, Memory integrity on), where it carried HTTP over POOL to a v4 server. A fault in a kernel driver stops Windows with a blue screen: use a lab machine.
+- **It starts at every boot.** `POOLDriver` is registered as auto-start, so once Windows can load it (Test Signing on and the certificate trusted), it loads at each boot. A fault while it loads would then repeat on every boot: start Windows in Safe Mode, which does not load it, and run `sc.exe config POOLDriver start= disabled`. Where Windows cannot load it, each boot only logs that it did not load.
 
 On a lab machine:
 
 ```powershell
 # Elevated PowerShell, Secure Boot already turned off in the UEFI settings:
 bcdedit /set testsigning on
-# Reboot, then trust the bundled test certificate and start POOLDriver:
+# Reboot, then trust the bundled test certificate and start POOLDriver now
+# (from then on it loads at every boot):
 cd "C:\Program Files\POOL\driver"
 .\install-driver.ps1 -InstallTestCert -Start
 ```
@@ -100,7 +102,7 @@ Run `install.ps1` from an elevated (Administrator) PowerShell prompt. Without sw
 # Interactive prompts
 .\install.ps1
 
-# Silent install with all components (registers POOLDriver as demand-start)
+# Silent install with all components (registers POOLDriver as auto-start)
 .\install.ps1 -NonInteractive
 
 # Also trust the bundled test certificate and try to start POOLDriver (Test Signing mode only)
