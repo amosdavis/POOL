@@ -15,6 +15,7 @@
 #include <linux/kthread.h>
 #include <linux/slab.h>
 #include <linux/delay.h>
+#include <linux/mutex.h>
 #include <net/sock.h>
 #include <net/tcp.h>
 #include <linux/ipv6.h>
@@ -352,6 +353,17 @@ static int pool_listen_thread_fn(void *data)
     return 0;
 }
 
+/*
+ * Serializes starting and stopping the listener. Two LISTENs at once (a
+ * bridge and poold starting together) could otherwise both pass the
+ * "already listening" check and both start a listener: the socket and
+ * thread of the one overwritten would leak, and that thread would outlive
+ * module unload.
+ */
+static DEFINE_MUTEX(pool_listen_lock);
+
+static void pool_net_stop_listen_locked(void);
+
 int pool_net_listen(uint16_t port)
 {
     struct sockaddr_in6 addr6;
@@ -359,9 +371,12 @@ int pool_net_listen(uint16_t port)
     sockptr_t optval = KERNEL_SOCKPTR(&opt);
     sockptr_t v6optval = KERNEL_SOCKPTR(&v6only);
 
+    mutex_lock(&pool_listen_lock);
+
     if (pool.listening) {
         pr_info("POOL: already listening\n");
-        return 0;
+        ret = 0;
+        goto out_unlock;
     }
 
     /* Create AF_INET6 dual-stack listener (accepts both IPv4 and IPv6) */
@@ -369,7 +384,7 @@ int pool_net_listen(uint16_t port)
                            IPPROTO_TCP, &pool.listen_sock);
     if (ret) {
         pr_err("POOL: failed to create listen socket: %d\n", ret);
-        return ret;
+        goto out_unlock;
     }
 
     ret = sock_setsockopt(pool.listen_sock, SOL_SOCKET, SO_REUSEADDR,
@@ -394,7 +409,7 @@ int pool_net_listen(uint16_t port)
         pr_err("POOL: bind to port %d failed: %d\n", port, ret);
         sock_release(pool.listen_sock);
         pool.listen_sock = NULL;
-        return ret;
+        goto out_unlock;
     }
 
     ret = kernel_listen(pool.listen_sock, POOL_LISTEN_BACKLOG);
@@ -402,7 +417,7 @@ int pool_net_listen(uint16_t port)
         pr_err("POOL: listen failed: %d\n", ret);
         sock_release(pool.listen_sock);
         pool.listen_sock = NULL;
-        return ret;
+        goto out_unlock;
     }
 
     pool.listen_port = port;
@@ -416,7 +431,7 @@ int pool_net_listen(uint16_t port)
         pool.listening = 0;
         sock_release(pool.listen_sock);
         pool.listen_sock = NULL;
-        return ret;
+        goto out_unlock;
     }
 
     pr_info("POOL: listening on port %d\n", port);
@@ -428,16 +443,21 @@ int pool_net_listen(uint16_t port)
         int raw_ret = pool_net_raw_listen();
         if (raw_ret && pool.transport_mode == POOL_TRANSPORT_RAW) {
             pr_err("POOL: raw transport required but failed: %d\n", raw_ret);
-            pool_net_stop_listen();
-            return raw_ret;
+            pool_net_stop_listen_locked();
+            ret = raw_ret;
+            goto out_unlock;
         }
         /* AUTO mode: raw failure is non-fatal, TCP still works */
     }
 
-    return 0;
+    ret = 0;
+out_unlock:
+    mutex_unlock(&pool_listen_lock);
+    return ret;
 }
 
-void pool_net_stop_listen(void)
+/* Stop the listener. Caller holds pool_listen_lock. */
+static void pool_net_stop_listen_locked(void)
 {
     pool_net_raw_stop_listen();
     if (pool.listen_thread) {
@@ -452,6 +472,13 @@ void pool_net_stop_listen(void)
         pool.listen_sock = NULL;
     }
     pool.listening = 0;
+}
+
+void pool_net_stop_listen(void)
+{
+    mutex_lock(&pool_listen_lock);
+    pool_net_stop_listen_locked();
+    mutex_unlock(&pool_listen_lock);
 }
 
 /*

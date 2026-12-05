@@ -217,6 +217,9 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
     }
     case POOL_IOC_STOP:
         pool_net_stop_listen();
+        /* Discovery announces the listener, so it stops with it; the
+         * next LISTEN starts it afresh */
+        pool_discover_stop();
         break;
     case POOL_IOC_HSKEY: {
         /* The RAM-only handshake key made at load, for poold to certify */

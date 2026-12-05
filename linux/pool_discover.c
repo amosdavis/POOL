@@ -20,6 +20,9 @@
 #include <linux/kernel.h>
 #include <linux/kthread.h>
 #include <linux/delay.h>
+#include <linux/mutex.h>
+#include <linux/sched.h>
+#include <linux/sched/task.h>
 #include <linux/slab.h>
 #include <linux/net.h>
 #include <linux/in.h>
@@ -72,6 +75,13 @@ struct pool_peer_exchange {
 /* Module-level peer table */
 static struct pool_peer peer_table[POOL_MAX_PEERS];
 static struct mutex peer_lock;
+
+/*
+ * The discovery thread and its socket. discover_lock serializes starting and
+ * stopping them, and the module holds a reference to the thread's task, so
+ * kthread_stop() is safe even if the thread has already ended.
+ */
+static DEFINE_MUTEX(discover_lock);
 static struct socket *mcast_sock;
 static struct task_struct *discover_thread;
 
@@ -141,7 +151,7 @@ static void peer_expire_stale(void)
 }
 
 /* Send a multicast announce */
-static int pool_discover_send_announce(void)
+static int pool_discover_send_announce(struct socket *sock)
 {
     struct pool_announce ann;
     struct sockaddr_in dst;
@@ -149,7 +159,7 @@ static int pool_discover_send_announce(void)
     struct kvec iov;
     int ret, i, count = 0;
 
-    if (!mcast_sock)
+    if (!sock)
         return -ENOTCONN;
 
     memcpy(ann.pubkey, pool.node_pubkey, POOL_KEY_SIZE);
@@ -179,7 +189,7 @@ static int pool_discover_send_announce(void)
     msg.msg_namelen = sizeof(dst);
     msg.msg_flags = MSG_NOSIGNAL;
 
-    ret = kernel_sendmsg(mcast_sock, &msg, &iov, 1, sizeof(ann));
+    ret = kernel_sendmsg(sock, &msg, &iov, 1, sizeof(ann));
     return ret < 0 ? ret : 0;
 }
 
@@ -295,27 +305,37 @@ int pool_discover_peer_count(void)
     return count;
 }
 
-/* Discovery thread: periodic announce + receive + expire */
+/*
+ * Discovery thread: periodic announce + receive + expire. @data is its
+ * socket, which pool_discover_start/stop own and release only after this
+ * thread has exited.
+ */
 static int pool_discover_thread_fn(void *data)
 {
+    struct socket *sock = data;
     uint8_t *recv_buf;
+    int ret;
 
     recv_buf = kmalloc(1024, GFP_KERNEL);
-    if (!recv_buf)
+    if (!recv_buf) {
+        /* safe to end early: the task reference outlives this thread */
+        pr_warn("POOL: peer discovery stopped: out of memory\n");
         return -ENOMEM;
+    }
+
+    pool_net_set_sock_rcvtimeo(sock, 1);
 
     while (!kthread_should_stop()) {
         /* Send announce */
-        pool_discover_send_announce();
+        ret = pool_discover_send_announce(sock);
+        if (ret)
+            pr_debug("POOL: discover announce failed: %d\n", ret);
 
         /* Receive announces (non-blocking, poll for 1 second) */
         {
             struct sockaddr_in src;
             struct msghdr msg;
             struct kvec iov;
-            int ret;
-
-            pool_net_set_sock_rcvtimeo(mcast_sock, 1);
 
             iov.iov_base = recv_buf;
             iov.iov_len = 1024;
@@ -323,7 +343,7 @@ static int pool_discover_thread_fn(void *data)
             msg.msg_name = &src;
             msg.msg_namelen = sizeof(src);
 
-            ret = kernel_recvmsg(mcast_sock, &msg, &iov, 1, 1024,
+            ret = kernel_recvmsg(sock, &msg, &iov, 1, 1024,
                                  MSG_NOSIGNAL);
             if (ret >= (int)sizeof(struct pool_announce)) {
                 pool_discover_handle_announce(
@@ -358,31 +378,73 @@ static int pool_discover_thread_fn(void *data)
             }
         }
 
-        msleep(POOL_DISCOVER_INTERVAL * 1000);
+        /* Sleep until the next round; kthread_stop() wakes this at once,
+         * so a stop, restart or unload does not wait out the interval */
+        set_current_state(TASK_INTERRUPTIBLE);
+        if (!kthread_should_stop())
+            schedule_timeout(POOL_DISCOVER_INTERVAL * HZ);
+        __set_current_state(TASK_RUNNING);
     }
 
     kfree(recv_buf);
     return 0;
 }
 
+/*
+ * Stop the discovery thread and release its socket. Caller holds
+ * discover_lock. kthread_stop() waits for the thread to exit, so the socket
+ * is released only once nothing uses it.
+ */
+static void pool_discover_stop_locked(void)
+{
+    if (discover_thread) {
+        int ret = kthread_stop(discover_thread);
+
+        if (ret && ret != -EINTR)
+            pr_warn("POOL: peer discovery thread ended with %d\n", ret);
+        put_task_struct(discover_thread);
+        discover_thread = NULL;
+    }
+    if (mcast_sock) {
+        sock_release(mcast_sock);
+        mcast_sock = NULL;
+    }
+}
+
 int pool_discover_start(void)
 {
     struct sockaddr_in addr;
     struct ip_mreqn mreq;
+    struct socket *sock = NULL;
+    struct task_struct *thread;
     int ret, opt = 1;
     sockptr_t optval;
 
+    mutex_lock(&discover_lock);
+
+    /*
+     * A LISTEN while discovery runs (a bridge or daemon restart: they send
+     * STOP on exit and LISTEN on start) restarts it: the running thread is
+     * stopped and its socket released before a fresh pair starts. Starting
+     * a second thread beside it would orphan the first, and an orphaned
+     * thread outlives module unload and runs freed code.
+     */
+    if (discover_thread || mcast_sock) {
+        pr_info("POOL: restarting peer discovery\n");
+        pool_discover_stop_locked();
+    }
+
     /* Create UDP socket for multicast */
     ret = sock_create_kern(&init_net, AF_INET, SOCK_DGRAM,
-                           IPPROTO_UDP, &mcast_sock);
+                           IPPROTO_UDP, &sock);
     if (ret) {
         pr_warn("POOL: failed to create discover socket: %d\n", ret);
-        return ret;
+        goto out_unlock;
     }
 
     /* Allow address reuse */
     optval = KERNEL_SOCKPTR(&opt);
-    sock_setsockopt(mcast_sock, SOL_SOCKET, SO_REUSEADDR,
+    sock_setsockopt(sock, SOL_SOCKET, SO_REUSEADDR,
                     optval, sizeof(opt));
 
     /* Bind to discover port */
@@ -391,12 +453,10 @@ int pool_discover_start(void)
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
     addr.sin_port = htons(POOL_DISCOVER_PORT);
 
-    ret = kernel_bind(mcast_sock, pool_sockaddr(&addr), sizeof(addr));
+    ret = kernel_bind(sock, pool_sockaddr(&addr), sizeof(addr));
     if (ret) {
         pr_warn("POOL: discover bind failed: %d\n", ret);
-        sock_release(mcast_sock);
-        mcast_sock = NULL;
-        return ret;
+        goto out_release;
     }
 
     /* Join multicast group */
@@ -405,7 +465,7 @@ int pool_discover_start(void)
     mreq.imr_ifindex = 0;
 
     optval = KERNEL_SOCKPTR(&mreq);
-    ret = sock_setsockopt(mcast_sock, SOL_IP, IP_ADD_MEMBERSHIP,
+    ret = sock_setsockopt(sock, SOL_IP, IP_ADD_MEMBERSHIP,
                           optval, sizeof(mreq));
     if (ret)
         pr_warn("POOL: multicast join failed: %d (discovery limited)\n", ret);
@@ -414,34 +474,41 @@ int pool_discover_start(void)
     {
         int ttl = 1;
         sockptr_t ttl_opt = KERNEL_SOCKPTR(&ttl);
-        sock_setsockopt(mcast_sock, SOL_IP, IP_MULTICAST_TTL,
+        sock_setsockopt(sock, SOL_IP, IP_MULTICAST_TTL,
                         ttl_opt, sizeof(ttl));
     }
 
-    /* Start discovery thread */
-    discover_thread = kthread_run(pool_discover_thread_fn, NULL,
-                                  "pool_discover");
-    if (IS_ERR(discover_thread)) {
-        ret = PTR_ERR(discover_thread);
-        discover_thread = NULL;
-        sock_release(mcast_sock);
-        mcast_sock = NULL;
-        return ret;
+    /*
+     * Start the thread. The reference taken on its task is dropped only
+     * after kthread_stop(), which therefore stays safe even if the thread
+     * ends on its own first. Nothing is published until it exists.
+     */
+    thread = kthread_create(pool_discover_thread_fn, sock, "pool_discover");
+    if (IS_ERR(thread)) {
+        ret = PTR_ERR(thread);
+        pr_warn("POOL: discover thread not started: %d\n", ret);
+        goto out_release;
     }
+    get_task_struct(thread);
+    mcast_sock = sock;
+    discover_thread = thread;
+    wake_up_process(thread);
+    mutex_unlock(&discover_lock);
 
     pr_info("POOL: peer discovery started (mcast 239.253.0.1:%d)\n",
             POOL_DISCOVER_PORT);
     return 0;
+
+out_release:
+    sock_release(sock);
+out_unlock:
+    mutex_unlock(&discover_lock);
+    return ret;
 }
 
 void pool_discover_stop(void)
 {
-    if (discover_thread) {
-        kthread_stop(discover_thread);
-        discover_thread = NULL;
-    }
-    if (mcast_sock) {
-        sock_release(mcast_sock);
-        mcast_sock = NULL;
-    }
+    mutex_lock(&discover_lock);
+    pool_discover_stop_locked();
+    mutex_unlock(&discover_lock);
 }

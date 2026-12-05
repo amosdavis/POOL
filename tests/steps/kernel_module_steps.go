@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -121,6 +122,11 @@ func (k *kernelCtx) aPoolListenerIsStartedOnPort(port int) error {
 	fd, err := syscall.Open(poolDevPath, syscall.O_RDWR, 0)
 	if err != nil {
 		return fmt.Errorf("cannot open %s: %w", poolDevPath, err)
+	}
+	// A scenario may start the listener again: close the descriptor this one
+	// replaces, or that open file would keep the module from unloading
+	if k.PoolFD >= 0 {
+		syscall.Close(k.PoolFD)
 	}
 	k.PoolFD = fd
 	p := uint16(port)
@@ -855,6 +861,134 @@ func (k *kernelCtx) bothSidesDeriveTheSameSharedSecret() error {
 	return nil
 }
 
+// countKernelThreads counts the kernel threads with the given name (a
+// kernel thread's name is its /proc/<pid>/comm).
+func countKernelThreads(name string) (int, error) {
+	comms, err := filepath.Glob("/proc/[0-9]*/comm")
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, p := range comms {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			continue // the task ended while we looked
+		}
+		if strings.TrimSpace(string(b)) == name {
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (k *kernelCtx) nPeerDiscoveryThreadsAreRunning(want int) error {
+	got, err := countKernelThreads("pool_discover")
+	if err != nil {
+		return err
+	}
+	if got != want {
+		return fmt.Errorf("%d pool_discover threads are running, want %d", got, want)
+	}
+	return nil
+}
+
+// listenOnce sends one POOL_IOC_LISTEN on a /dev/pool descriptor of its own.
+func listenOnce(port uint16) error {
+	fd, err := syscall.Open(poolDevPath, syscall.O_RDWR, 0)
+	if err != nil {
+		return fmt.Errorf("cannot open %s: %w", poolDevPath, err)
+	}
+	defer syscall.Close(fd)
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
+		iow(poolIOCMagic, poolIOCListen, unsafe.Sizeof(port)),
+		uintptr(unsafe.Pointer(&port)))
+	if errno != 0 {
+		return fmt.Errorf("POOL_IOC_LISTEN failed: %v", errno)
+	}
+	return nil
+}
+
+// nPoolListenersAreStartedAtOnce sends count LISTENs together, the way a
+// bridge and poold starting at the same moment do.
+func (k *kernelCtx) nPoolListenersAreStartedAtOnce(count, port int) error {
+	errs := make(chan error, count)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < count; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			errs <- listenOnce(uint16(port))
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (k *kernelCtx) thePoolListenerIsStopped() error {
+	fd, err := syscall.Open(poolDevPath, syscall.O_RDWR, 0)
+	if err != nil {
+		return fmt.Errorf("cannot open %s: %w", poolDevPath, err)
+	}
+	defer syscall.Close(fd)
+	k.StartTime = time.Now()
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
+		io(poolIOCMagic, poolIOCStop), 0)
+	if errno != 0 {
+		return fmt.Errorf("POOL_IOC_STOP failed: %v", errno)
+	}
+	return nil
+}
+
+func (k *kernelCtx) theListenerStopCompletesWithinSeconds(seconds int) error {
+	if took := time.Since(k.StartTime); took > time.Duration(seconds)*time.Second {
+		return fmt.Errorf("POOL_IOC_STOP took %v (limit: %ds)", took, seconds)
+	}
+	return nil
+}
+
+func (k *kernelCtx) theDevPoolDescriptorIsClosed() error {
+	if k.PoolFD >= 0 {
+		if err := syscall.Close(k.PoolFD); err != nil {
+			return fmt.Errorf("close %s: %w", poolDevPath, err)
+		}
+		k.PoolFD = -1
+	}
+	return nil
+}
+
+// kernelFaultMarkers start the lines the kernel logs when it faults.
+var kernelFaultMarkers = []string{
+	"Oops", "BUG:", "general protection fault", "invalid opcode", "Kernel panic",
+}
+
+// noKernelFaultIsLoggedWithinSeconds waits, then reads the kernel log: a
+// thread the module left behind faults only when it next wakes, which for
+// the discovery thread can be its whole 30-second interval later.
+func (k *kernelCtx) noKernelFaultIsLoggedWithinSeconds(seconds int) error {
+	time.Sleep(time.Duration(seconds) * time.Second)
+	out, err := RunCommand("dmesg")
+	if err != nil {
+		return fmt.Errorf("dmesg: %w", err)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		for _, m := range kernelFaultMarkers {
+			if strings.Contains(line, m) {
+				return fmt.Errorf("the kernel logged a fault: %s", strings.TrimSpace(line))
+			}
+		}
+	}
+	return nil
+}
+
 func (k *kernelCtx) cleanup() {
 	if k.PoolFD >= 0 {
 		syscall.Close(k.PoolFD)
@@ -940,4 +1074,10 @@ func InitializeKernelScenario(ctx *godog.ScenarioContext) {
 	ctx.Step(`^encapsulation is performed with the public key$`, k.encapsulationIsPerformedWithThePublicKey)
 	ctx.Step(`^decapsulation is performed with the secret key$`, k.decapsulationIsPerformedWithTheSecretKey)
 	ctx.Step(`^both sides derive the same shared secret$`, k.bothSidesDeriveTheSameSharedSecret)
+	ctx.Step(`^(\d+) peer discovery threads? (?:is|are) running$`, k.nPeerDiscoveryThreadsAreRunning)
+	ctx.Step(`^(\d+) POOL listeners are started on port (\d+) at once$`, k.nPoolListenersAreStartedAtOnce)
+	ctx.Step(`^the POOL listener is stopped$`, k.thePoolListenerIsStopped)
+	ctx.Step(`^the listener stop completes within (\d+) seconds$`, k.theListenerStopCompletesWithinSeconds)
+	ctx.Step(`^the /dev/pool descriptor is closed$`, k.theDevPoolDescriptorIsClosed)
+	ctx.Step(`^no kernel fault is logged within (\d+) seconds$`, k.noKernelFaultIsLoggedWithinSeconds)
 }
