@@ -145,6 +145,22 @@ static NTSTATUS pool_wsk_set_sockopt(PWSK_SOCKET ws, ULONG level, ULONG optname,
     return st;
 }
 
+/*
+ * Nagle off, as the user-mode engine does (pool_km_umsock.c) and the Linux
+ * module does: each POOL packet is a single send (pool_wsk_send_all), so
+ * holding a small one back until the previous segment is acknowledged only
+ * adds the peer's delayed-ACK time (up to ~200 ms on Windows) to every
+ * small message. Best effort: a transport that refuses it leaves Nagle on,
+ * as before.
+ */
+static void pool_wsk_set_nodelay(PWSK_SOCKET ws)
+{
+    NTSTATUS st = pool_wsk_set_sockopt(ws, IPPROTO_TCP, TCP_NODELAY, 1);
+
+    if (!NT_SUCCESS(st))
+        KdPrint(("POOL: TCP_NODELAY not set: 0x%08X\n", st));
+}
+
 static void pool_wsk_sockaddr_to_ip16(const SOCKADDR_STORAGE *ss,
                                       uint8_t ip16[16], uint16_t *port,
                                       uint8_t *family)
@@ -379,6 +395,7 @@ int pool_wsk_connect(const uint8_t peer_addr[16], uint8_t addr_family,
     conn = (const WSK_PROVIDER_CONNECTION_DISPATCH *)ws->Dispatch;
 
     (void)pool_wsk_set_sockopt(ws, SOL_SOCKET, SO_KEEPALIVE, 1);
+    pool_wsk_set_nodelay(ws);
 
     irp = IoAllocateIrp(1, FALSE);
     if (!irp) {
@@ -606,6 +623,7 @@ int pool_wsk_accept(POOL_KM_SOCKET *listen_sock, POOL_KM_SOCKET **out_client,
     client->closed = 0;
 
     (void)pool_wsk_set_sockopt(client->sock, SOL_SOCKET, SO_KEEPALIVE, 1);
+    pool_wsk_set_nodelay(client->sock);
 
     if (ip16)
         pool_wsk_sockaddr_to_ip16(remote_ss, ip16, port, family);

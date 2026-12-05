@@ -132,6 +132,8 @@ void pool_session_free(struct pool_session *sess)
     }
     spin_unlock(&sess->rx_lock);
 
+    sess->takeover = NULL;
+    sess->peer_closed = 0;
     sess->active = 0;
     sess->state = POOL_STATE_IDLE;
     wake_up_interruptible(&sess->rx_wait);
@@ -230,6 +232,7 @@ static int pool_rx_thread_fn(void *data)
                     list_add_tail(&entry->list, &sess->rx_queue);
                     spin_unlock(&sess->rx_lock);
                     wake_up_interruptible(&sess->rx_wait);
+                    pool_takeover_wake(sess);
 
                     pool_telemetry_record_recv(sess, assembled_len);
                 } else if (fret == -EDQUOT) {
@@ -269,6 +272,7 @@ static int pool_rx_thread_fn(void *data)
                 list_add_tail(&entry->list, &sess->rx_queue);
                 spin_unlock(&sess->rx_lock);
                 wake_up_interruptible(&sess->rx_wait);
+                pool_takeover_wake(sess);
             }
             break;
         }
@@ -329,6 +333,7 @@ static int pool_rx_thread_fn(void *data)
         case POOL_PKT_CLOSE:
             pr_info("POOL: peer sent CLOSE\n");
             pool_journal_add(POOL_JOURNAL_DISCONNECT, 0, 0, "peer-close", 10);
+            sess->peer_closed = 1;
             sess->state = pool_state_transition(sess->state, POOL_PKT_CLOSE);
             break;
 
@@ -441,6 +446,7 @@ static int pool_rx_thread_fn(void *data)
     if (sess->sock)
         kernel_sock_shutdown(sess->sock, SHUT_RDWR);
     wake_up_interruptible(&sess->rx_wait);
+    pool_takeover_wake(sess);
     pool_credit_wake(sess);
     kfree(payload);
     return 0;
@@ -880,6 +886,7 @@ static int pool_hs_install(struct pool_session *sess, struct socket *sock,
     int ret;
 
     sess->sock = sock;
+    sess->takeover = pool_takeover_of(sock);   /* any-port: NULL otherwise */
     sess->transport = POOL_TRANSPORT_TCP;
 
     ret = pool_crypto_init_session(&sess->crypto);
@@ -1349,6 +1356,28 @@ int pool_session_accept_async(struct socket *client_sock)
     return 0;
 }
 
+/*
+ * The handshake on a connection a userspace listener accepted
+ * (pool_takeover.c), run by the caller on pool.wq. Counted with the
+ * listener's against POOL_HS_MAX_INFLIGHT. Owns client_sock.
+ */
+int pool_session_accept_now(struct socket *client_sock)
+{
+    int ret;
+
+    if (atomic_inc_return(&pool.hs_inflight) > POOL_HS_MAX_INFLIGHT) {
+        atomic_dec(&pool.hs_inflight);
+        pr_warn_ratelimited("POOL: %d handshakes in flight, refusing connection\n",
+                            POOL_HS_MAX_INFLIGHT);
+        pool_hs_send_close(client_sock, POOL_ERR_OVERLOAD);
+        sock_release(client_sock);
+        return -EBUSY;
+    }
+    ret = pool_session_accept(client_sock);
+    atomic_dec(&pool.hs_inflight);
+    return ret;
+}
+
 /* ---- Client-initiated handshake (INIT/CHALLENGE ... RESPONSE/ACK) ---- */
 
 struct pool_hs_client {
@@ -1645,6 +1674,22 @@ void pool_session_close(struct pool_session *sess)
         return;
 
     mutex_lock(&sess->lock);
+    if (sess->takeover) {
+        /* An application's socket reads this slot: the session ends now,
+         * the slot stays the application's until it closes the socket
+         * (pool_session_close_takeover), so it never sees another
+         * session's data. */
+        if (sess->state == POOL_STATE_ESTABLISHED) {
+            pool_net_send_packet(sess, POOL_PKT_CLOSE, 0, 0, NULL, 0);
+            pool_journal_add(POOL_JOURNAL_DISCONNECT, 0, 0, "close", 5);
+            sess->state = POOL_STATE_CLOSING;
+        }
+        if (sess->sock)
+            kernel_sock_shutdown(sess->sock, SHUT_RDWR);
+        mutex_unlock(&sess->lock);
+        pool_takeover_wake(sess);
+        return;
+    }
     if (sess->state == POOL_STATE_ESTABLISHED) {
         /* Send CLOSE packet (best effort) */
         pool_net_send_packet(sess, POOL_PKT_CLOSE, 0, 0, NULL, 0);
@@ -1652,6 +1697,20 @@ void pool_session_close(struct pool_session *sess)
     }
 
     pool_session_free(sess);
+    mutex_unlock(&sess->lock);
+}
+
+/* The application closed the socket that carried the session */
+void pool_session_close_takeover(struct pool_session *sess, struct pool_tko *t)
+{
+    mutex_lock(&sess->lock);
+    if (sess->active && sess->takeover == t) {
+        if (sess->state == POOL_STATE_ESTABLISHED) {
+            pool_net_send_packet(sess, POOL_PKT_CLOSE, 0, 0, NULL, 0);
+            pool_journal_add(POOL_JOURNAL_DISCONNECT, 0, 0, "close", 5);
+        }
+        pool_session_free(sess);
+    }
     mutex_unlock(&sess->lock);
 }
 

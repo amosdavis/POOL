@@ -524,6 +524,7 @@ void pool_credit_close(struct pool_session *sess)
 void pool_credit_wake(struct pool_session *sess)
 {
     wake_up_all(&sess->credit_wait);
+    pool_takeover_wake(sess);
 }
 
 /* Spec 14.5: counts a message of len bytes on channel ch against what
@@ -652,8 +653,10 @@ int pool_credit_rx_heartbeat(struct pool_session *sess,
     }
     spin_unlock(&pool.credit_lock);
     kfree(e);
-    if (raised)
+    if (raised) {
         wake_up_all(&sess->credit_wait);
+        pool_takeover_wake(sess);
+    }
     return 0;
 }
 

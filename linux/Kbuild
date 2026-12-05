@@ -5,9 +5,22 @@ obj-m := pool.o
 # canonical implementation instead of each call site open-coding it.
 pool-y := pool_main.o pool_crypto.o pool_net.o pool_net_raw.o pool_session.o \
           pool_data.o pool_telemetry.o pool_sysinfo.o pool_journal.o \
-          pool_mtu.o pool_config.o pool_discover.o pool_pqc.o pool_tpm.o \
+          pool_mtu.o pool_config.o pool_discover.o pool_pqc.o pool_tpm.o pool_takeover.o \
           ../common/pool_state.o ../common/pool_ed25519.o \
           ../common/pool_ident.o ../common/pool_hs2.o ../common/pool_credit.o
+
+# pool_takeover.c: struct proto's recvmsg has no addr_len argument in some
+# 7.0 kernels (Ubuntu 26.04's) though upstream 7.0 keeps it, so the kernel
+# version cannot tell; the headers being built against can.
+POOL_SOCK_H := $(firstword $(wildcard $(srctree)/include/net/sock.h $(objtree)/include/net/sock.h))
+ifneq ($(POOL_SOCK_H),)
+POOL_RECV_ADDR_LEN := $(shell grep -A3 'recvmsg..struct sock .sk,' $(POOL_SOCK_H) | grep -c addr_len)
+ifneq ($(POOL_RECV_ADDR_LEN),0)
+ccflags-y += -DPOOL_PROTO_RECVMSG_ADDR_LEN
+endif
+else
+ccflags-y += -DPOOL_PROTO_RECVMSG_ADDR_LEN
+endif
 
 # T6: Security hardening flags
 ccflags-y += -Wformat -Wformat-security
