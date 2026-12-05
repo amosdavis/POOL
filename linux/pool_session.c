@@ -393,6 +393,10 @@ static int pool_rx_thread_fn(void *data)
                 mutex_lock(&sess->send_lock);
                 mutex_lock(&sess->crypto_lock);
                 inner_seq = sess->crypto.local_seq + 1;
+                pr_info("POOL: answering challenge inner_seq=%llu "
+                        "local_seq=%llu plen=%d\n",
+                        (unsigned long long)inner_seq,
+                        (unsigned long long)sess->crypto.local_seq, plen);
                 rc = pool_crypto_encrypt(&sess->crypto,
                                          payload, 16,
                                          response, &resp_len,
@@ -412,7 +416,11 @@ static int pool_rx_thread_fn(void *data)
                 if (plen != 16 ||
                     crypto_memneq(payload, sess->integrity_challenge, 16)) {
                     pr_crit("POOL: peer integrity challenge failed — "
-                            "crypto behavior mismatch\n");
+                            "crypto behavior mismatch (plen=%d, "
+                            "wire_seq=%llu, local_seq=%llu)\n",
+                            plen,
+                            (unsigned long long)be64_to_cpu(hdr.seq),
+                            (unsigned long long)sess->crypto.local_seq);
                     pool.integrity_compromised = 1;
                 }
             }
