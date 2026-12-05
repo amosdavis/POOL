@@ -35,6 +35,9 @@ const (
 	poolIOCSessions  = 5
 	poolIOCCloseSess = 6
 	poolIOCStop      = 7
+	/* POOL_MAX_SESSIONS, common/pool_proto.h and linux/pool.h. The harness
+	   iterates it to drain the module's table; see closeSessionsOnDevice. */
+	poolMaxSessions = 64
 	errnoENOKEY      = syscall.Errno(126) // Linux ENOKEY
 )
 

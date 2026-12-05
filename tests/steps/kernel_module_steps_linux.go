@@ -786,6 +786,9 @@ func (k *kernelCtx) bothSidesDeriveTheSameSharedSecret() error {
 }
 
 func (k *kernelCtx) cleanup() {
+	/* Retire the sessions before closing the device: the module's table is
+	   64 slots and nothing else in the suite ever freed one. */
+	closeSessionsOnDevice(k.PoolFD)
 	if k.PoolFD >= 0 {
 		syscall.Close(k.PoolFD)
 		k.PoolFD = -1
@@ -795,6 +798,39 @@ func (k *kernelCtx) cleanup() {
 	}
 	if k.ShimProcess != nil {
 		k.ShimProcess.Kill()
+	}
+}
+
+/* closeSessionsOnDevice retires every session the module still holds.
+ *
+ * The module's table is 64 slots (POOL_MAX_SESSIONS) and nothing in the
+ * harness closed a session: pool_release returns 0 without freeing anything,
+ * and poolIOCCloseSess was declared and never called. Sessions therefore
+ * accumulated for the whole run, and once 64 had been taken every later
+ * scenario found the table full. Two symptoms came from that and neither
+ * mentioned it:
+ *
+ *   - "Exceeding session limit returns ENOSPC" got EBUSY, because the 65th
+ *     connect was refused by a server whose own table was already full, and
+ *     the refusal reaches the client as CLOSE OVERLOAD -> -EBUSY. The step
+ *     asked for 65 sessions on a module that had been running for minutes.
+ *   - the vault's push got "Device or resource busy" from POOL_IOC_CONNECT.
+ *
+ * The takeover slots answer -EBUSY to CLOSE_SESS by design (an application
+ * socket owns them; pool_main.c TKO-10), so those are skipped, not retried.
+ * fd < 0 means no device is open.
+ *
+ * Lives here rather than in pool_steps_common.go because syscall.SYS_IOCTL
+ * has no Windows equivalent and this package builds on both. */
+func closeSessionsOnDevice(fd int) {
+	if fd < 0 {
+		return
+	}
+	for i := 0; i < poolMaxSessions; i++ {
+		idx := uint32(i)
+		syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
+			iow(poolIOCMagic, poolIOCCloseSess, unsafe.Sizeof(idx)),
+			uintptr(unsafe.Pointer(&idx)))
 	}
 }
 
