@@ -20,6 +20,18 @@
 #include <crypto/algapi.h>
 #if IS_ENABLED(CONFIG_CRYPTO_LIB_CURVE25519)
 #include <crypto/curve25519.h>
+
+/* IS_ENABLED(CONFIG_CRYPTO_LIB_CURVE25519) is true for =m as well as =y. In the
+ * =m case both symbols live in a module nothing has loaded, so pool.ko builds
+ * and then fails at insmod with "Unknown symbol curve25519". Declaring them
+ * weak turns that into a NULL, which the call sites route into the KPP-API path
+ * they already had -- the same primitive by a different route, not a
+ * substitute. Signatures match crypto/curve25519.h. */
+__attribute__((weak)) extern int curve25519(uint8_t *digest,
+                                            const uint8_t *scalar,
+                                            const uint8_t *base);
+__attribute__((weak)) extern int curve25519_generate_public(uint8_t *pub,
+                                                            const uint8_t *priv);
 #endif
 #include <linux/string.h>
 #include <linux/mutex.h>
@@ -702,12 +714,21 @@ int pool_crypto_gen_keypair(uint8_t *privkey, uint8_t *pubkey)
     privkey[31] |= 64;
 
 #if IS_ENABLED(CONFIG_CRYPTO_LIB_CURVE25519)
-    if (!curve25519_generate_public(pubkey, privkey)) {
-        pr_err("POOL: curve25519_generate_public failed\n");
-        return -EIO;
+    /* IS_ENABLED is true for =m as well as =y, and in the =m case curve25519()
+     * lives in a separate module that nothing has loaded -- pool.ko then builds
+     * clean and fails at insmod with "Unknown symbol curve25519". The weak
+     * declarations below turn "not linked in" into a NULL, and the KPP-API path
+     * in the #else branch is the fallback that already existed. This is the
+     * crypto suite's own rule: no substitution, but a different route to the
+     * same primitive is fine. */
+    if (curve25519_generate_public) {
+        if (!curve25519_generate_public(pubkey, privkey)) {
+            pr_err("POOL: curve25519_generate_public failed\n");
+            return -EIO;
+        }
+        return 0;
     }
-    return 0;
-#else
+#endif
     {
         struct crypto_kpp *kpp;
         struct kpp_request *req;
@@ -760,7 +781,6 @@ int pool_crypto_gen_keypair(uint8_t *privkey, uint8_t *pubkey)
         crypto_free_kpp(kpp);
         return ret;
     }
-#endif
 }
 
 /*
@@ -774,12 +794,18 @@ int pool_crypto_ecdh(const uint8_t *privkey, const uint8_t *peer_pubkey,
                      uint8_t *shared_secret)
 {
 #if IS_ENABLED(CONFIG_CRYPTO_LIB_CURVE25519)
-    if (!curve25519(shared_secret, privkey, peer_pubkey)) {
-        pr_err("POOL: curve25519 ECDH produced low-order point\n");
-        return -EINVAL;
+    /* Weak for the same reason as pool_crypto_generate_keypair above: =m means
+     * the symbol is in a module nothing has loaded, and a NULL routes into the
+     * KPP path rather than failing the insmod. */
+    if (curve25519) {
+        if (!curve25519(shared_secret, privkey, peer_pubkey)) {
+            pr_err("POOL: curve25519 ECDH produced low-order point\n");
+            return -EINVAL;
+        }
+        return 0;
     }
-    return 0;
-#else
+#endif
+    {
     struct crypto_kpp *kpp;
     struct kpp_request *req;
     struct scatterlist sg_in, sg_out;
@@ -839,7 +865,7 @@ int pool_crypto_ecdh(const uint8_t *privkey, const uint8_t *peer_pubkey,
     kpp_request_free(req);
     crypto_free_kpp(kpp);
     return ret;
-#endif
+    }
 }
 
 /*
