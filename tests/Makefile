@@ -13,8 +13,11 @@
 # steps/godog_test.go now sets Strict, so an undefined or pending step fails
 # the run instead of being counted and reported green.
 #
-# Known baseline, measured before Strict was turned on:
-#   255 scenarios (255 undefined)   1310 steps (1310 undefined)   EXIT=0
+#   CURRENT (measured with Strict on, GOOS=windows, ~90s):
+#     go test -count=1 ./steps/
+#     -> 270 scenarios (229 passed, 41 failed, 0 undefined)
+#     -> 1373 steps (1233 passed, 41 failed, 99 skipped)
+#     -> EXIT=1
 #
 # Set GODOG_FORMAT=progress for the compact summary; the default pretty
 # formatter prints every step, which buries the summary a red run needs to

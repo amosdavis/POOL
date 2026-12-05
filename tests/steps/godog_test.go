@@ -58,12 +58,6 @@ func TestFeatures(t *testing.T) {
 			InitializeBridgeVersionScenario(ctx)
 			InitializeShimScenario(ctx)
 			InitializeVaultScenario(ctx)
-			/*
-			 * Relay immediately after vault: both register
-			 * `the output includes "..."` and godog takes the first
-			 * match, so relay must win for relay.feature:64-66 to read
-			 * relay output rather than vault's empty buffer.
-			 */
 			InitializeRelayScenario(ctx)
 			InitializeWindowsScenario(ctx)
 			InitializeDarwinScenario(ctx)
@@ -74,6 +68,12 @@ func TestFeatures(t *testing.T) {
 			InitializeExtensionScenario(ctx)
 			InitializeTPMPCRScenario(ctx)
 			InitializePhase1Scenario(ctx)
+			/*
+			 * Last: relay's `the output includes "..."` must win the
+			 * first-match against vault's identical regex, so
+			 * relay.feature:64-66 read relay output.
+			 */
+			registerRelayOutputIncludes(ctx)
 		},
 		Options: &opts,
 	}

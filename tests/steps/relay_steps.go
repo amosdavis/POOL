@@ -224,6 +224,7 @@ func (r *relayCtx) cleanup() {
 // InitializeRelayScenario registers relay step definitions.
 func InitializeRelayScenario(ctx *godog.ScenarioContext) {
 	r := &relayCtx{PoolTestContext: NewPoolTestContext(), stateFile: "/var/lib/pool/relay_state.dat"}
+	lastRelayCtx = r
 
 	ctx.After(func(c context.Context, sc *godog.Scenario, err error) (context.Context, error) {
 		r.cleanup()
@@ -251,16 +252,39 @@ func InitializeRelayScenario(ctx *godog.ScenarioContext) {
 	ctx.Step(`^the state file exists at "([^"]*)"$`, r.theStateFileExistsAt)
 	ctx.Step(`^I run pool_relay status$`, r.iRunPoolRelayStatus)
 	/*
-	 * Registered before vault_steps.go's identical `the output includes ...`,
-	 * which is what wins.
+	 * `the output includes "..."` is deliberately NOT registered here.
 	 *
 	 * godog's matchStepTextAndType (suite.go:424) returns the FIRST registered
 	 * definition whose regex matches, and godog_test.go calls
 	 * InitializeVaultScenario before InitializeRelayScenario — so a plain
-	 * registration here lost, and the three `the output includes ...` steps in
-	 * relay.feature:64-66 all ran vaultCtx's body against vaultCtx.cmdOutput,
-	 * which a relay scenario never fills. They reported
-	 * "expected output to contain X, got: " for output that was right there.
+	 * registration here loses to vault's identical one, and the three
+	 * `the output includes ...` steps in relay.feature:64-66 end up running
+	 * vaultCtx's body against vaultCtx.cmdOutput, which a relay scenario never
+	 * fills. They reported "expected output to contain X, got: " for output
+	 * that was right there. godog_test.go therefore registers this body last,
+	 * through registerRelayOutputIncludes, once every other initializer has run.
 	 */
-	ctx.Step(`^the output includes "([^"]*)"$`, r.relayOutputIncludes)
+}
+
+/*
+lastRelayCtx is the context InitializeRelayScenario just built, published so
+godog_test.go can register `the output includes "..."` against it after every
+other initializer has run. See registerRelayOutputIncludes for why the order
+matters.
+*/
+var lastRelayCtx *relayCtx
+
+/*
+registerRelayOutputIncludes registers `the output includes "..."` against the
+relay body.
+
+It is called from godog_test.go's ScenarioInitializer AFTER every other
+initializer, because godog's matchStepTextAndType (suite.go:424) returns the
+FIRST registered definition whose regex matches. Vault registers the same regex
+from its own initializer; registering this one last makes the relay scenario's
+three `the output includes ...` steps read relay output rather than an empty
+vault buffer.
+*/
+func registerRelayOutputIncludes(ctx *godog.ScenarioContext) {
+	ctx.Step(`^the output includes "([^"]*)"$`, lastRelayCtx.relayOutputIncludes)
 }
