@@ -305,7 +305,7 @@ jobs:
           $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
           if (-not (Test-Path $sysDrv)) { throw "Missing $sysDrv after default MSI install" }
           $qcOut = (& sc.exe qc POOLDriver | Out-String)
-          if ($LASTEXITCODE -ne 0 -or $qcOut -notmatch 'KERNEL_DRIVER' -or $qcOut -notmatch 'DEMAND_START' -or $qcOut -notmatch 'drivers\\pool\.sys') {
+          if ($LASTEXITCODE -ne 0 -or $qcOut -notmatch 'KERNEL_DRIVER' -or $qcOut -notmatch 'AUTO_START' -or $qcOut -notmatch 'drivers\\pool\.sys') {
             throw "POOLDriver service not properly registered after default MSI install: $qcOut"
           }
           Assert-MsiExec @('/x', $msiPath, '/qn', '/norestart') 'msi-default-uninstall.log'
@@ -362,7 +362,7 @@ jobs:
           }
           if (-not (Test-Path $sysDrv)) { throw "Missing $sysDrv after install.ps1" }
           $qcZipOut = (& sc.exe qc POOLDriver | Out-String)
-          if ($LASTEXITCODE -ne 0 -or $qcZipOut -notmatch 'KERNEL_DRIVER' -or $qcZipOut -notmatch 'DEMAND_START') {
+          if ($LASTEXITCODE -ne 0 -or $qcZipOut -notmatch 'KERNEL_DRIVER' -or $qcZipOut -notmatch 'AUTO_START') {
             throw "POOLDriver not properly registered after install.ps1: $qcZipOut"
           }
           $svc = Get-Service -Name 'POOLProtocol' -ErrorAction Stop
