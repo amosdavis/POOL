@@ -376,6 +376,12 @@ static int pool_rx_thread_fn(void *data)
              * rest of the module's life. The verifier half is the mirror
              * image: it already holds plaintext, so it must not decrypt
              * again.
+             *
+             * send_lock is held across both, not just the encryption:
+             * pool_credit_heartbeat and the peer's own INTEGRITY challenge
+             * send on this session from the heartbeat thread, and either
+             * could take the seq in between, leaving the response stamped
+             * one higher than the nonce it was sealed under.
              */
             if (plen == 16) {
                 /* Incoming challenge: encrypt nonce and return */
@@ -384,6 +390,7 @@ static int pool_rx_thread_fn(void *data)
                 int rc;
                 uint64_t inner_seq;
 
+                mutex_lock(&sess->send_lock);
                 mutex_lock(&sess->crypto_lock);
                 inner_seq = sess->crypto.local_seq + 1;
                 rc = pool_crypto_encrypt(&sess->crypto,
@@ -392,10 +399,11 @@ static int pool_rx_thread_fn(void *data)
                                          inner_seq);
                 mutex_unlock(&sess->crypto_lock);
                 if (!rc) {
-                    pool_net_send_packet(sess, POOL_PKT_INTEGRITY,
-                                         POOL_FLAG_REQUIRE_ACK, 0,
-                                         response, resp_len);
+                    pool_net_send_packet_locked(sess, POOL_PKT_INTEGRITY,
+                                                POOL_FLAG_REQUIRE_ACK, 0,
+                                                response, resp_len);
                 }
+                mutex_unlock(&sess->send_lock);
             } else if (plen > 16 && sess->integrity_challenge_pending) {
                 /* Incoming response: verify against our pending challenge.
                  * pool_net_recv_packet already decrypted this packet, so

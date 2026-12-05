@@ -81,10 +81,16 @@ int pool_net_recv_raw(struct socket *sock, void *buf, int len)
  * Send a POOL packet on an established session.
  * Encrypts payload if session is established.
  * Computes and embeds HMAC over header+payload.
+ *
+ * Caller holds send_lock. Needed by a sender that has to fix the sequence
+ * number before the packet is sealed — the INTEGRITY challenge response
+ * encrypts its own inner layer under the seq this function will stamp —
+ * because releasing the lock in between lets the heartbeat thread take
+ * the seq first.
  */
-int pool_net_send_packet(struct pool_session *sess, uint8_t type,
-                         uint16_t flags, uint8_t channel,
-                         const void *payload, int payload_len)
+int pool_net_send_packet_locked(struct pool_session *sess, uint8_t type,
+                                uint16_t flags, uint8_t channel,
+                                const void *payload, int payload_len)
 {
     struct pool_header hdr;
     uint8_t *enc_payload = NULL;
@@ -96,8 +102,6 @@ int pool_net_send_packet(struct pool_session *sess, uint8_t type,
 
     if (!sess->sock)
         return -ENOTCONN;
-
-    mutex_lock(&sess->send_lock);
 
     memset(&hdr, 0, sizeof(hdr));
     hdr.ver_type = (POOL_VERSION << 4) | (type & 0x0F);
@@ -199,6 +203,18 @@ int pool_net_send_packet(struct pool_session *sess, uint8_t type,
     ret = 0;
 
 out_unlock:
+    return ret;
+}
+
+int pool_net_send_packet(struct pool_session *sess, uint8_t type,
+                         uint16_t flags, uint8_t channel,
+                         const void *payload, int payload_len)
+{
+    int ret;
+
+    mutex_lock(&sess->send_lock);
+    ret = pool_net_send_packet_locked(sess, type, flags, channel,
+                                      payload, payload_len);
     mutex_unlock(&sess->send_lock);
     return ret;
 }

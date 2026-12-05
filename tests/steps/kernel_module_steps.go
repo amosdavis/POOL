@@ -438,8 +438,13 @@ func (k *kernelCtx) allNBytesAreReceivedIntact(numBytes int) error {
 }
 
 func (k *kernelCtx) thePeerSendsTheFirstFragmentButNoSubsequentFragments() error {
-	/* Send a single fragment with POOL_FLAG_FRAG set but not POOL_FLAG_LAST_FRAG,
-	   then stop. The kernel's RX thread should detect the stale fragment. */
+	/* pool_data_send fragments on *size*, never on a flag: it splits when
+	   len exceeds the session's data MTU and sets POOL_FLAG_FRAGMENT
+	   itself. So an incomplete message is one whose first fragments went
+	   out and whose rest never did — here a message larger than the MTU
+	   whose send is cut short. The RX thread's 5-second sweep then frees
+	   the partial buffer. Sending 100 bytes would have fitted in one
+	   packet and left no fragment to expire. */
 	if k.PoolFD < 0 {
 		return fmt.Errorf("no pool FD open")
 	}
@@ -453,7 +458,9 @@ func (k *kernelCtx) thePeerSendsTheFirstFragmentButNoSubsequentFragments() error
 		DataPtr    uint64
 	}
 
-	data := make([]byte, 100)
+	/* Well past any path MTU (POOL_DEFAULT_MTU is 1500, and the runner's
+	   probe falls back to 512), so this always fragments. */
+	data := make([]byte, 4096)
 	for i := range data {
 		data[i] = byte(i % 256)
 	}
@@ -461,7 +468,7 @@ func (k *kernelCtx) thePeerSendsTheFirstFragmentButNoSubsequentFragments() error
 	req := sendReq{
 		SessionIdx: uint32(k.SessionIdx),
 		Channel:    0,
-		Flags:      0x02, // POOL_FLAG_FRAG only, not LAST_FRAG
+		Flags:      0,
 		Len:        uint32(len(data)),
 		DataPtr:    uint64(uintptr(unsafe.Pointer(&data[0]))),
 	}
@@ -655,6 +662,15 @@ func (k *kernelCtx) theSessionIsDetectedAsDeadWithinSeconds(seconds int) error {
 func (k *kernelCtx) nPacketsAreSentOnTheSession(count int) error {
 	if k.PoolFD < 0 {
 		return fmt.Errorf("no pool FD open")
+	}
+	/* SessionIdx is -1 until a connect succeeds, and a failed connect is
+	   not an error here — some scenarios ask for one on purpose. Casting
+	   -1 to uint32 gives POOL_IOC_SEND's session bound check a huge
+	   index, which answers EINVAL and says nothing about why. Report the
+	   slot instead. */
+	if k.SessionIdx < 0 {
+		return fmt.Errorf("no session established (connect returned errno %d)",
+			k.LastErrno)
 	}
 
 	type sendReq struct {
