@@ -448,6 +448,32 @@ static int pool_discover_pick_ifaddr(void)
     return chosen >= 0 ? chosen : fallback;
 }
 
+/*
+ * Discovery is running when both halves exist: the thread announcing and
+ * the socket it announces from. One without the other is a half-start or
+ * a half-stop, and either is worth completing rather than keeping.
+ */
+static bool pool_discover_running_locked(void)
+{
+    return discover_thread != NULL && mcast_sock != NULL;
+}
+
+/*
+ * Start discovery.
+ *
+ * A LISTEN while discovery runs (a bridge or daemon restart: they send
+ * STOP on exit and LISTEN on start) restarts it: the running thread is
+ * stopped and its socket released before a fresh pair starts. Starting
+ * a second thread beside it would orphan the first, and an orphaned
+ * thread outlives module unload and runs freed code.
+ *
+ * A LISTEN that changes nothing must not tear anything down, though. The
+ * ioctl calls this on every POOL_IOC_LISTEN, including the ones that find
+ * a listener already up, and each such call used to stop the thread,
+ * release the socket — dropping the IGMP membership with it — and re-join
+ * a moment later. A reader of /proc/net/igmp in that gap sees the group
+ * missing while discovery is in fact running.
+ */
 int pool_discover_start(void)
 {
     struct sockaddr_in addr;
@@ -460,14 +486,11 @@ int pool_discover_start(void)
 
     mutex_lock(&discover_lock);
 
-    /*
-     * A LISTEN while discovery runs (a bridge or daemon restart: they send
-     * STOP on exit and LISTEN on start) restarts it: the running thread is
-     * stopped and its socket released before a fresh pair starts. Starting
-     * a second thread beside it would orphan the first, and an orphaned
-     * thread outlives module unload and runs freed code.
-     */
     if (discover_thread || mcast_sock) {
+        if (pool_discover_running_locked()) {
+            mutex_unlock(&discover_lock);
+            return 0;
+        }
         pr_info("POOL: restarting peer discovery\n");
         pool_discover_stop_locked();
     }
