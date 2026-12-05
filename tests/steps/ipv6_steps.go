@@ -761,6 +761,12 @@ func (tc *IPv6TestContext) tcpDestinationIs(dest string) error {
 	if err != nil {
 		return fmt.Errorf("port %q in %q: %w", portStr, dest, err)
 	}
+	/* ListenerPort is uint16 and Atoi returns an int: 65536 would silently
+	   become 0 and the scenario would then connect to the wrong port while
+	   reporting success. CodeQL caught the narrowing; this is the bound. */
+	if p < 1 || p > 65535 {
+		return fmt.Errorf("port %d in %q: not a uint16 port number", p, dest)
+	}
 	tc.ListenerPort = uint16(p)
 	tc.PeerAddr = [16]byte{}
 	if ip := net.ParseIP(host); ip != nil {
