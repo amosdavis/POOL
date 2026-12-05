@@ -57,11 +57,15 @@ Feature: Phase 1 fixes
     And load_state refuses the file unless all three agree
 
   @phase1 @linux
+  # The last step is worded for the Linux engine deliberately: the same
+  # sentence in failure_modes.feature (RT-K05) is registered against the
+  # Windows driver's window, and godog takes the first registered definition
+  # for a step text. Two engines, two step texts, both asserted.
   Scenario: SESS-04 - Both halves of a rekey run through one install helper
     Given a POOL session in the established state
     When the rekey helper installs fresh keys
     Then pool_session_install_keys derives and installs the new keys
-    And the receive window is wiped when the new keys are installed
+    And the Linux receive window is wiped with the new keys
 
   @phase1 @linux
   Scenario: L3-01 - POOL_STATE_REKEYING is a state the session reaches

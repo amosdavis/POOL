@@ -812,6 +812,22 @@ func InitializePhase1Scenario(ctx *godog.ScenarioContext) {
 
 	ctx.Step(`^pool_session_install_keys derives and installs the new keys$`,
 		p.installKeysDerivesAndRekeys)
+	/*
+	 * "the receive window is wiped when the new keys are installed" is shared
+	 * with failure_modes.feature:461 (RT-K05), which registers it against
+	 * failureModeCtx.replayWindowWipedOnInstall — and that body reads
+	 * windows/driver/pool_km_session.c, the *driver's* copy of the window.
+	 * godog's matchStepTextAndType returns the first registered definition,
+	 * and InitializeFailureModeScenario runs before InitializePhase1Scenario,
+	 * so registering it here would lose.
+	 *
+	 * phase1.feature:64 is the Linux half of the same sentence, and the Linux
+	 * engine resets the window in pool_session_install_keys() rather than in a
+	 * driver. Registering a distinctly-worded step keeps both halves asserted
+	 * on their own source without fighting the first-match rule.
+	 */
+	ctx.Step(`^the Linux receive window is wiped with the new keys$`,
+		p.rekeyResetsTheReplayWindow)
 	ctx.Step(`^the session returns to ESTABLISHED once the peer answers$`,
 		p.rekeySettlesToEstablished)
 	ctx.Step(`^a rekey is only started from an established session$`,
