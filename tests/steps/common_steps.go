@@ -144,18 +144,52 @@ func repoFileUp(rel string) string {
 // candidate that exists. It resolves from either layout, because a built
 // binary is only found by an absolute-ish path that does not depend on the
 // runner's CWD.
+//
+// On Windows the same tools are built into windows/ (windows/Makefile puts
+// poolctl.exe, pool_bridge.exe, pool_vault.exe, pool_relay.exe and
+// pool_test.exe there), so a bare name found nothing: exec.Command then
+// searched $PATH, and `go test`'s CWD is tests/. relay.feature and
+// vault.feature therefore failed 12 scenarios with "executable file not
+// found in $PATH" for a binary that was built, in the tree, next door.
+// windows/ is tried last so the in-tree Linux paths still win where both
+// exist -- a host with a stale windows/*.exe should not shadow a fresh build.
+//
+// The bare name is tried first only when it can actually be resolved: on
+// Windows exec.Command treats an argument containing a separator as a path and
+// will not search $PATH, so putting a separator-bearing candidate ahead of a
+// resolvable one turns "the tool is built and says Cannot open /dev/pool" into
+// "fork/exec: The system cannot find the file specified". The latter says
+// nothing about the code under test.
 func repoExe(rel string) string {
-	cands := []string{rel}
-	if filepath.Separator == '\\' || runtime.GOOS == "windows" {
-		cands = append(cands, rel+".exe")
+	prefixed := []string{rel}
+	bare := []string{filepath.Base(rel)}
+	if runtime.GOOS == "windows" {
+		dir, file := filepath.Split(rel)
+		prefixed = append(prefixed, rel+".exe",
+			filepath.Join("windows", dir+file+".exe"))
+		bare = append(bare, file+".exe",
+			filepath.Join("windows", file+".exe"))
 	}
-	for _, c := range cands {
-		p := repoFile(c)
-		if info, err := os.Stat(p); err == nil && !info.IsDir() {
-			return p
+	for _, group := range [][]string{prefixed, bare} {
+		for _, c := range group {
+			p := repoFile(c)
+			if info, err := os.Stat(p); err == nil && !info.IsDir() {
+				return p
+			}
+			if len(c) > 0 && c[0] != '/' && !filepath.IsAbs(c) {
+				if path, err := exec.LookPath(c); err == nil {
+					return path
+				}
+			}
 		}
 	}
-	return repoFile(cands[len(cands)-1])
+	// Nothing resolved: hand back the canonical in-tree path so the caller's
+	// error names where the binary was expected to be.
+	last := prefixed[len(prefixed)-1]
+	if i := strings.LastIndexByte(last, '/'); i >= 0 {
+		last = last[i+1:]
+	}
+	return repoFile(filepath.Join("windows", last))
 }
 
 // RunCommand executes a shell command and returns combined output.

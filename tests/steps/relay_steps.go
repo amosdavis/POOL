@@ -30,7 +30,7 @@ type relayCtx struct {
 }
 
 func (r *relayCtx) iStartPoolRelay() error {
-	r.relayCmd = exec.Command("pool_relay", "start")
+	r.relayCmd = exec.Command(repoExe("relay/pool_relay"), "start")
 	if err := r.relayCmd.Start(); err != nil {
 		return fmt.Errorf("failed to start relay: %w", err)
 	}
@@ -212,7 +212,7 @@ func (r *relayCtx) poolRelayStatusReportsAGenerosityScoreOfApproximately(expecte
 }
 
 func (r *relayCtx) aPeerRelayIsRunning() error {
-	r.peerRelayCmd = exec.Command("pool_relay", "start")
+	r.peerRelayCmd = exec.Command(repoExe("relay/pool_relay"), "start")
 	r.peerRelayCmd.Env = append(os.Environ(), "POOL_RELAY_PORT=9255")
 	if err := r.peerRelayCmd.Start(); err != nil {
 		return fmt.Errorf("failed to start peer relay: %w", err)

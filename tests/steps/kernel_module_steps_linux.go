@@ -184,9 +184,38 @@ func (k *kernelCtx) iAttemptToSendBytesOnTheSession(numBytes int) error {
 func (k *kernelCtx) theSendReturnsErrorCode(errName string) error {
 	var expected syscall.Errno
 
+	/* Every name a feature file asks for. The switch existed with ENOSPC
+	   alone, so the two EMSGSIZE scenarios in kernel_module.feature -- the
+	   70000-byte send and the undersized receive -- failed here with "unknown
+	   error name: EMSGSIZE" without the module ever being at fault. The kernel
+	   reports an over-long send as -EMSGSIZE (pool_main.c rejects req.len
+	   above POOL_MAX_PAYLOAD, and pool_net.c:107 refuses a payload that cannot
+	   fit under a tag); ENOSPC is the 65th-session case. */
 	switch errName {
 	case "ENOSPC":
 		expected = syscall.ENOSPC
+	case "EMSGSIZE":
+		expected = syscall.EMSGSIZE
+	case "EINVAL":
+		expected = syscall.EINVAL
+	case "EAGAIN":
+		expected = syscall.EAGAIN
+	case "ETIMEDOUT":
+		expected = syscall.ETIMEDOUT
+	case "ENOENT":
+		expected = syscall.ENOENT
+	case "EEXIST":
+		expected = syscall.EEXIST
+	case "EPERM":
+		expected = syscall.EPERM
+	case "EFAULT":
+		expected = syscall.EFAULT
+	case "ENOMEM":
+		expected = syscall.ENOMEM
+	case "EBUSY":
+		expected = syscall.EBUSY
+	case "EPROTO":
+		expected = syscall.EPROTO
 	default:
 		return fmt.Errorf("unknown error name: %s", errName)
 	}

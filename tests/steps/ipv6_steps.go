@@ -317,7 +317,7 @@ func (ctx *IPv6TestContext) poolMappedToIPv4Is(expected string) error {
 }
 
 func (ctx *IPv6TestContext) poolctlConnectIPv6(addr string, port int) error {
-	cmd := exec.Command("poolctl", "connect", addr, fmt.Sprintf("%d", port))
+	cmd := exec.Command(repoExe("linux/poolctl"), "connect", addr, fmt.Sprintf("%d", port))
 	out, err := cmd.CombinedOutput()
 	ctx.CommandOutput = strings.TrimSpace(string(out))
 	ctx.LastError = err
@@ -336,7 +336,7 @@ func (ctx *IPv6TestContext) poolctlConnectIPv6(addr string, port int) error {
 }
 
 func (ctx *IPv6TestContext) poolctlSessionsExecuted() error {
-	cmd := exec.Command("poolctl", "sessions")
+	cmd := exec.Command(repoExe("linux/poolctl"), "sessions")
 	out, err := cmd.CombinedOutput()
 	ctx.CommandOutput = strings.TrimSpace(string(out))
 	ctx.LastError = err

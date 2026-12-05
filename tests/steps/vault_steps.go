@@ -37,7 +37,7 @@ func (v *vaultCtx) aVaultServerIsServingDirectory(dir string) error {
 	}
 	v.serveDir = dir
 
-	v.serverCmd = exec.Command("pool_vault", "serve", dir)
+	v.serverCmd = exec.Command(repoExe("vault/pool_vault"), "serve", dir)
 	if err := v.serverCmd.Start(); err != nil {
 		return fmt.Errorf("failed to start vault server: %w", err)
 	}
