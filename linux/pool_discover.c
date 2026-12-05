@@ -27,13 +27,13 @@
 #include <linux/net.h>
 #include <linux/in.h>
 #include <linux/inet.h>
+#include <linux/ipv4.h>
 #include <linux/socket.h>
 #include <linux/netdevice.h>
+#include <linux/sockptr.h>
 #include <net/sock.h>
 #include <net/route.h>
 #include <net/ip.h>
-#include <net/ipv4.h>
-#include <net/if_inet6.h>
 #include "pool_internal.h"
 
 #define POOL_MCAST_GROUP        0xEFFD0001  /* 239.253.0.1 */
@@ -422,7 +422,7 @@ static void pool_discover_stop_locked(void)
  * this replaces. *addr_out receives that interface's primary address
  * when one was chosen.
  *
- * Walks the device list and asks each net_ipv4_dev for its primary
+ * Walks the device list and asks each device's in_device for its first
  * address, because for_each_ifaddr is gone in kernel 7.0 and the
  * in_ifaddr refcount helpers it came with are not portable either.
  */
