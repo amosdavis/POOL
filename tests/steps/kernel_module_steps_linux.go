@@ -75,14 +75,21 @@ func (k *kernelCtx) aPoolListenerIsStartedOnPort(port int) error {
 		 * failing bind/listen/kthread_run), and "no such device or
 		 * address" alone does not say which. Same reasoning as
 		 * LoadModule carrying insmod's stderr.
+		 *
+		 * dmesg can be denied on a container runner (kernel.dmesg_restrict),
+		 * so its failure is reported rather than swallowed -- otherwise
+		 * "no cause available" looks identical to "no cause found".
 		 */
-		if dm, derr := RunCommand("dmesg"); derr == nil && dm != "" {
-			if tail := lastModuleLines(dm, 8); tail != "" {
-				return fmt.Errorf("listen on port %d failed: %v\nkernel says: %s",
-					port, errno, tail)
-			}
+		dm, derr := RunCommand("dmesg")
+		if derr != nil {
+			return fmt.Errorf("listen on port %d failed: %v (dmesg unavailable: %v)",
+				port, errno, derr)
 		}
-		return fmt.Errorf("listen on port %d failed: %v", port, errno)
+		if tail := lastModuleLines(dm, 8); tail != "" {
+			return fmt.Errorf("listen on port %d failed: %v\nkernel says: %s",
+				port, errno, tail)
+		}
+		return fmt.Errorf("listen on port %d failed: %v (dmesg has no pool line)", port, errno)
 	}
 	k.PoolFD = fd
 	k.SessionIdx = int(ret)
