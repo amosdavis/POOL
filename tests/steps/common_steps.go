@@ -221,7 +221,7 @@ func LoadModule() error {
 		// distinguish a missing TPM from a missing crypto primitive from a
 		// genuinely bad reference.
 		if dm, derr := RunCommand("dmesg"); derr == nil && dm != "" {
-			if tail := lastModuleLines(dm, 6); tail != "" {
+			if tail := lastModuleLines(dm, 10); tail != "" {
 				return fmt.Errorf("insmod %s: %w: %s\nkernel says: %s", ko, err, out, tail)
 			}
 		}
@@ -233,11 +233,16 @@ func LoadModule() error {
 }
 
 // lastModuleLines returns the tail of dmesg output that mentions the module,
-// which is where the symbol resolver reports what it could not find.
+// which is where the symbol resolver reports what it could not find. Broadened
+// past "pool" because the resolver's line is "pool: Unknown symbol X" but the
+// surrounding context -- "disagrees about version of symbol", a failed crypto
+// transform, a module-dependency error -- is what actually explains it.
 func lastModuleLines(dmesg string, n int) string {
 	var hits []string
 	for _, line := range strings.Split(dmesg, "\n") {
-		if strings.Contains(line, "pool") {
+		l := strings.ToLower(line)
+		if strings.Contains(l, "pool") || strings.Contains(l, "unknown symbol") ||
+			strings.Contains(l, "disagrees about") || strings.Contains(l, "module verification") {
 			hits = append(hits, strings.TrimSpace(line))
 		}
 	}
