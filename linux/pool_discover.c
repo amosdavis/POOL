@@ -546,6 +546,8 @@ int pool_discover_start(void)
                           optval, sizeof(mreq));
     if (ret)
         pr_warn("POOL: multicast join failed: %d (discovery limited)\n", ret);
+    else
+        pr_info("POOL: joined 239.253.0.1 on if%d (rc 0)\n", ifindex);
 
     /* Set multicast TTL to 1 (LAN only) */
     {
@@ -563,8 +565,10 @@ int pool_discover_start(void)
      */
     if (ifindex >= 0) {
         sockptr_t if_opt = KERNEL_SOCKPTR(&ifindex);
-        sock_setsockopt(sock, SOL_IP, IP_MULTICAST_IF,
-                        if_opt, sizeof(ifindex));
+        int ifrc = sock_setsockopt(sock, SOL_IP, IP_MULTICAST_IF,
+                                   if_opt, sizeof(ifindex));
+        if (ifrc)
+            pr_warn("POOL: IP_MULTICAST_IF if%d failed: %d\n", ifindex, ifrc);
     }
 
     /*
