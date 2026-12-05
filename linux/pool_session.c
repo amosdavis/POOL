@@ -359,6 +359,18 @@ static int pool_rx_thread_fn(void *data)
              * If we receive a 16-byte challenge, encrypt it with session
              * key and return it. If we receive a 32-byte response (16
              * nonce + 16 tag), verify against our pending challenge.
+             *
+             * Both halves must derive the AEAD nonce from the *same*
+             * sequence number, and the nonce is hmac_key ‖ seq and
+             * nothing else (pool_crypto.c C01). The challenge arrives
+             * already decrypted under hdr.seq, so the response is
+             * encrypted under that same hdr.seq: the verifier reaches
+             * here with the response's own hdr.seq, which is the
+             * challenger's local_seq, and derives the matching nonce.
+             * Encrypting under local_seq — a value that advances on every
+             * send — instead made the nonce differ at the two ends, so
+             * every challenge failed, T8 set integrity_compromised, and
+             * every session after the first was refused.
              */
             if (plen == 16) {
                 /* Incoming challenge: encrypt nonce and return */
@@ -368,9 +380,9 @@ static int pool_rx_thread_fn(void *data)
 
                 mutex_lock(&sess->crypto_lock);
                 rc = pool_crypto_encrypt(&sess->crypto,
-                                          payload, 16,
-                                          response, &resp_len,
-                                          sess->crypto.local_seq);
+                                         payload, 16,
+                                         response, &resp_len,
+                                         be64_to_cpu(hdr.seq));
                 mutex_unlock(&sess->crypto_lock);
                 if (!rc) {
                     pool_net_send_packet(sess, POOL_PKT_INTEGRITY,
@@ -385,9 +397,9 @@ static int pool_rx_thread_fn(void *data)
 
                 mutex_lock(&sess->crypto_lock);
                 rc = pool_crypto_decrypt(&sess->crypto,
-                                          payload, plen,
-                                          decrypted, &dec_len,
-                                          sess->crypto.remote_seq);
+                                         payload, plen,
+                                         decrypted, &dec_len,
+                                         be64_to_cpu(hdr.seq));
                 mutex_unlock(&sess->crypto_lock);
                 sess->integrity_challenge_pending = 0;
                 if (rc || dec_len != 16 ||
