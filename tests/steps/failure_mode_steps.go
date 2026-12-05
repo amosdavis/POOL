@@ -1768,37 +1768,117 @@ func rtKFindBody(fn string) (string, string, error) {
 // rtKDefBody finds the definition of a C function: the occurrence whose line
 // head is a type rather than a call or a member access. A prototype in a
 // header ends in ";" and is not a body, so it is skipped.
+//
+// Every `name(` is examined, not just the first. A file that *calls* the
+// function before it defines it is the common case here — pool_km_journal_add
+// is called eleven times in pool_km_session.c above its definition, and the
+// first occurrence's `\n}` is the end of the *caller*, which is how an "the
+// journal does not hash the chain" assertion came to be about a fragment of
+// pool_km_frag_free.
+//
+// The brace is searched for *after the parameter list closes* rather than within
+// a fixed distance of the name: a WFP callout's parameters run to seven lines
+// (pool_km_wfp.c:341-349), so a distance bound reports a defined callout as
+// missing. The end is "\n}" rather than "\n}\n" so a definition at the end of a
+// file still terminates, and the body is normalised to LF because these sources
+// are CRLF and a trailing "\r" breaks whole-line contains checks.
 func rtKDefBody(src, fn string) (string, error) {
+	needle := fn + "("
+	best := ""
+	bestAt := -1
 	for i := 0; ; {
-		j := strings.Index(src[i:], fn+"(")
+		j := strings.Index(src[i:], needle)
 		if j < 0 {
-			return "", fmt.Errorf("%s is not defined", fn)
+			break
 		}
 		i += j
-		end := strings.Index(src[i:], "\n}\n")
-		if end < 0 {
-			// No closing brace on this line-run: a prototype, not a body.
-			i += len(fn) + 1
-			continue
-		}
 		ls := strings.LastIndex(src[:i], "\n") + 1
-		if !isDefHead(src[ls:i]) {
-			i += len(fn) + 1
+		/* The `{` must open its own line after the parameter list closes. A
+		   declaration split over several lines (a WFP callout takes seven) is
+		   why this is not a distance bound from the name. */
+		open := strings.Index(src[i:], "\n{")
+		if open < 0 || !isDefHead(src[ls:i]) {
+			i += len(needle)
 			continue
 		}
-		/* Require a `{` before the first `;`: a call split over several lines
-		   also ends at a `\n}\n`, and taking it would report on the caller
-		   rather than on the definition. */
-		cand := src[i : i+end]
-		if semi := strings.Index(cand, ";"); semi >= 0 {
-			if brace := strings.Index(cand, "{"); brace < 0 || brace > semi {
-				i += len(fn) + 1
-				continue
-			}
+		end := strings.Index(src[i+open:], "\n}")
+		if end < 0 {
+			i += len(needle)
+			continue
 		}
-		return cand, nil
+		/* The definition is the one where the `{` opens the line immediately
+		   after the parameter list closes: `)`, optional spaces, newline, `{`.
+		   That contiguity test is what separates a definition from a call site,
+		   and it is the cheap version of a paren matcher this file does not
+		   need.
+
+		   Neither "first" nor "longest" works. pool_km_journal_add is called
+		   eleven times in pool_km_session.c: the first call followed anywhere
+		   later by a line-initial `}` yields a 172-byte "body" beginning at the
+		   call, and an early call site whose enclosing block ends far below the
+		   definition yields a body that swallows the next two functions. The
+		   contiguity test rejects both, so the last survivor is the definition
+		   and no length comparison is needed.
+
+		   `open` is bounded at 512 bytes so the contiguity test cannot reach
+		   past a call's own `)` into the next statement. */
+		if open > 512 {
+			i += len(needle)
+			continue
+		}
+		head := src[i : i+open]
+		trimmed := strings.TrimRight(head[1:], " \t")
+		if trimmed == "" || trimmed[len(trimmed)-1] != ')' {
+			i += len(needle)
+			continue
+		}
+		/* Both braces must be alone on their line. Without the opening test the
+		   rule accepts a trailing comment between the `)` and the `{`; without
+		   the closing test it accepts `};` or an indented `    }`. Either way a
+		   call site inside a nested block reads as a definition whose body runs
+		   on to the end of the enclosing function.
+
+		   Note the "+1" throughout: both searches matched "\n{" and "\n}", so
+		   the brace is one byte *after* the offset the search returned. An
+		   earlier version read src[i+open] as the brace and compared the two
+		   closing slices at one byte off, which made every definition look
+		   like a call site and every call site look like a definition. */
+		if i+open+1 >= len(src) || src[i+open+1] != '{' {
+			i += len(needle)
+			continue
+		}
+		// The search matched "\n}", so the closing brace is at i+open+end+1 and
+		// the two bytes after it are the line terminator. They must be alone on
+		// the line: `};` or an indented `    }` both mean this offset is the end
+		// of a nested block, not the end of the definition.
+		closing := src[i+open+end+1:]
+		if len(closing) < 2 || closing[0] != '}' {
+			i += len(needle)
+			continue
+		}
+		if term := closing[1:2]; term != "\n" && term != "\r" {
+			i += len(needle)
+			continue
+		}
+		if rtKDefTrace != nil {
+			rtKDefTrace(fn, i, len(closing[:1])+end+2)
+		}
+		best = src[i : i+open+end+2]
+		bestAt = i
+		i += len(needle)
 	}
+	if best == "" {
+		return "", fmt.Errorf("%s is not defined", fn)
+	}
+	if rtKDefTrace != nil {
+		rtKDefTrace(fn, bestAt, len(best))
+	}
+	return strings.ReplaceAll(best, "\r\n", "\n"), nil
 }
+
+// rtKDefTrace is set by the probe test so a body-extraction question can be
+// answered without a debugger. nil in production.
+var rtKDefTrace func(fn string, at, length int)
 
 // isDefHead reports whether the text immediately before a function name on its
 // line is a return type rather than a call or a member access.
@@ -1822,16 +1902,17 @@ func isDefHead(prefix string) bool {
 
 // rtKBody extracts a C function body by name so an assertion can be about what
 // a function *does* rather than about a string appearing anywhere in the file.
+//
+// It is rtKFindBody over one file. rtKFindBody used to be the only definition
+// finder and the one-off rtKBody below it did not delegate, so the two disagreed
+// about what a definition was: rtKFindBody skips a call site whose `;` precedes
+// the `{`, and rtKBody took the *first* occurrence of `name(` unconditionally.
+// pool_km_journal_add is called eleven times in pool_km_session.c before it is
+// defined, so the RT-K08 step read the eleven-line fragment beginning at the
+// "fragment dropped" call and asserted on that. Every body this helper returns
+// is the body of a definition.
 func rtKBody(src, fn string) (string, error) {
-	i := strings.Index(src, fn+"(")
-	if i < 0 {
-		return "", fmt.Errorf("%s is not defined", fn)
-	}
-	j := strings.Index(src[i:], "\n}\n")
-	if j < 0 {
-		return "", fmt.Errorf("cannot find the end of %s", fn)
-	}
-	return src[i : i+j+3], nil
+	return rtKDefBody(src, fn)
 }
 
 // RT-K01: Driver lifecycle order.
@@ -1920,11 +2001,14 @@ func (f *failureModeCtx) connectionDroppedNotPassedThrough() error {
 	if err != nil {
 		return err
 	}
-	body, err := rtKBody(src, "pool_km_wfp_stream_classify")
+	/* The callout is registered as `wfp_stream_classify` (pool_km_wfp.c:703);
+	   there is no `pool_km_wfp_` prefix on it, so looking for one found nothing
+	   and the step fell back to the whole file — which passed for the wrong
+	   reason, because the file contains the tokens the step wants in places
+	   unrelated to the callout's own decision. */
+	body, err := rtKBody(src, "wfp_stream_classify")
 	if err != nil {
-		// The spec names the callout rather than the function; fall back to
-		// the whole file so the assertion is about behaviour either way.
-		body = src
+		return fmt.Errorf("RT-K02: the stream callout is not defined: %w", err)
 	}
 	if !strings.Contains(body, "FWPS_STREAM_ACTION_DROP_CONNECTION") {
 		return fmt.Errorf("RT-K02: a context-less stream is not dropped")
