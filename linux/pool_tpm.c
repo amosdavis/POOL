@@ -48,9 +48,14 @@
  */
 #include <linux/tpm.h>
 
-struct tpm_chip *tpm_default_chip(void) __attribute__((weak));
-int tpm_pcr_extend(struct tpm_chip *chip, u32 pcr_idx,
-                   const struct tpm_digest *digests) __attribute__((weak));
+/* Mark the kernel's own prototypes weak rather than redeclaring them: the real
+ * linux/tpm.h declares tpm_pcr_extend with a different parameter list than a
+ * hand-written prototype would use, and a second declaration conflicts with it.
+ * __weak_attribute on the existing declaration is what the linker needs. */
+__attribute__((weak)) extern struct tpm_chip *tpm_default_chip(void);
+__attribute__((weak)) extern int tpm_pcr_extend(struct tpm_chip *chip,
+                                                u32 pcr_idx,
+                                                const struct tpm_digest *digests);
 
 #include "pool_internal.h"
 
