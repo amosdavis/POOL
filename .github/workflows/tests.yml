@@ -86,7 +86,9 @@ jobs:
         working-directory: tests/steps
         timeout-minutes: 20
         run: |
-          sudo env "PATH=$TEST_PATH" GODOG_TAGS='~@kernel' \
+          # The macOS/BSD and Windows scenarios need their own platforms, so
+          # this Linux runner skips them rather than failing them.
+          sudo env "PATH=$TEST_PATH" GODOG_TAGS='~@kernel and ~@macos and ~@bsd and ~@windows' \
             "POOL_SHIM_PATH=$GITHUB_WORKSPACE/shim/libpool_shim.so" \
             "GOCACHE=$RUNNER_TEMP/go-cache-root" "GOPATH=$RUNNER_TEMP/go-root" \
             ./pool-bdd.test -test.v

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
@@ -76,12 +77,19 @@ func (ctx *IPv6TestContext) theSessionAddressFamilyIs(family string) error {
 	return nil
 }
 
-func (ctx *IPv6TestContext) ipv4ToMapped(ipHex uint32) error {
+// ipv4ToMapped converts a dotted-quad packed into a uint32 to its
+// ::ffff:x.x.x.x form. The parameter is a string because godog binds only
+// string and int step arguments, and the feature writes the address in hex.
+func (ctx *IPv6TestContext) ipv4ToMapped(ipHex string) error {
+	v, err := strconv.ParseUint(strings.TrimPrefix(ipHex, "0x"), 16, 32)
+	if err != nil {
+		return fmt.Errorf("cannot parse IPv4 0x%s: %w", ipHex, err)
+	}
 	var addr [16]byte
 	// ::ffff:x.x.x.x format
 	addr[10] = 0xff
 	addr[11] = 0xff
-	binary.BigEndian.PutUint32(addr[12:], ipHex)
+	binary.BigEndian.PutUint32(addr[12:], uint32(v))
 	ctx.MappedResult = addr
 	return nil
 }
@@ -117,9 +125,15 @@ func (ctx *IPv6TestContext) mappedToIPv4(ipStr string) error {
 	return nil
 }
 
-func (ctx *IPv6TestContext) theExtractedIPv4Is(expected uint32) error {
-	if ctx.ExtractedIPv4 != expected {
-		return fmt.Errorf("expected 0x%08X, got 0x%08X", expected, ctx.ExtractedIPv4)
+// theExtractedIPv4Is takes the expected value as text for the same reason
+// ipv4ToMapped does: godog binds only string and int step arguments.
+func (ctx *IPv6TestContext) theExtractedIPv4Is(expected string) error {
+	v, err := strconv.ParseUint(strings.TrimPrefix(expected, "0x"), 16, 32)
+	if err != nil {
+		return fmt.Errorf("cannot parse expected IPv4 0x%s: %w", expected, err)
+	}
+	if ctx.ExtractedIPv4 != uint32(v) {
+		return fmt.Errorf("expected 0x%08X, got 0x%08X", v, ctx.ExtractedIPv4)
 	}
 	return nil
 }

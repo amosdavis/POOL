@@ -476,6 +476,10 @@ func (s *shimCtx) noCrashOrUndefinedBehaviorOccurs() error {
 }
 
 func (s *shimCtx) cleanup() {
+	if s.SessionIdx >= 0 {
+		closeSessionSlot(s.SessionIdx)
+		s.SessionIdx = -1
+	}
 	if s.serverConn != nil {
 		s.serverConn.Close()
 	}
@@ -487,6 +491,11 @@ func (s *shimCtx) cleanup() {
 	}
 	if s.shimSockFD > 0 {
 		syscall.Close(s.shimSockFD)
+		s.shimSockFD = 0
+	}
+	if s.PoolFD >= 0 {
+		syscall.Close(s.PoolFD)
+		s.PoolFD = -1
 	}
 }
 

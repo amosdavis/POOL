@@ -989,9 +989,18 @@ func (k *kernelCtx) noKernelFaultIsLoggedWithinSeconds(seconds int) error {
 	return nil
 }
 
+// closeSession releases the session slot this scenario holds. POOL_IOC_SEND
+// and RECV refuse a slot an application socket owns, and the module has 64
+// slots, so a scenario that opens one and leaves it would starve every
+// scenario after it.
 func (k *kernelCtx) cleanup() {
 	if k.PoolFD >= 0 {
 		syscall.Close(k.PoolFD)
+		k.PoolFD = -1
+	}
+	if k.SessionIdx >= 0 {
+		closeSessionSlot(k.SessionIdx)
+		k.SessionIdx = -1
 	}
 	if k.BridgeProcess != nil {
 		k.BridgeProcess.Kill()
@@ -999,6 +1008,20 @@ func (k *kernelCtx) cleanup() {
 	if k.ShimProcess != nil {
 		k.ShimProcess.Kill()
 	}
+}
+
+// closeSessionSlot asks the module to close one session by index. It reports
+// nothing: a slot already gone is the state cleanup wants.
+func closeSessionSlot(idx int) {
+	fd, err := syscall.Open(poolDevPath, syscall.O_RDWR, 0)
+	if err != nil {
+		return
+	}
+	defer syscall.Close(fd)
+	idx32 := uint32(idx)
+	syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
+		iow(poolIOCMagic, poolIOCCloseSess, unsafe.Sizeof(idx32)),
+		uintptr(unsafe.Pointer(&idx32)))
 }
 
 // InitializeKernelScenario registers kernel module step definitions.

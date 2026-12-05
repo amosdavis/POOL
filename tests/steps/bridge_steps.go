@@ -24,7 +24,7 @@ type bridgeCtx struct {
 func (b *bridgeCtx) aPoolBridgeIsRunningInTcp2poolMode(tcpPort int, poolIP string, poolPort int) error {
 	b.bridgeCmd = exec.Command("./pool_bridge", "tcp2pool",
 		fmt.Sprintf("%d", tcpPort), poolIP, fmt.Sprintf("%d", poolPort))
-	b.bridgeCmd.Dir = "../bridge"
+	b.bridgeCmd.Dir = bridgeDir()
 	b.bridgeCmd.Stdout = os.Stdout
 	b.bridgeCmd.Stderr = os.Stderr
 	if err := b.bridgeCmd.Start(); err != nil {
@@ -38,7 +38,7 @@ func (b *bridgeCtx) aPoolBridgeIsRunningInTcp2poolMode(tcpPort int, poolIP strin
 func (b *bridgeCtx) aPoolBridgeIsRunningInPool2tcpMode(poolPort int, tcpIP string, tcpPort int) error {
 	b.bridgeCmd = exec.Command("./pool_bridge", "pool2tcp",
 		fmt.Sprintf("%d", poolPort), tcpIP, fmt.Sprintf("%d", tcpPort))
-	b.bridgeCmd.Dir = "../bridge"
+	b.bridgeCmd.Dir = bridgeDir()
 	if err := b.bridgeCmd.Start(); err != nil {
 		return fmt.Errorf("failed to start pool_bridge: %w", err)
 	}

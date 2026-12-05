@@ -94,7 +94,13 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         if (copy_from_user(&req, (void __user *)arg, sizeof(req))) {
             ret = -EFAULT; goto out_put;
         }
-        if (req.len > POOL_MAX_PAYLOAD || req.len == 0) {
+        /* One POOL message at most: reject, never send part of it. This is
+         * EMSGSIZE, not EINVAL, so an oversized message is reported the same
+         * way here as in pool_data_send and in the Windows ioctl path. */
+        if (req.len > POOL_MAX_PAYLOAD) {
+            ret = -EMSGSIZE; goto out_put;
+        }
+        if (req.len == 0) {
             ret = -EINVAL; goto out_put;
         }
         if (req.session_idx >= POOL_MAX_SESSIONS) {
