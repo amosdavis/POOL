@@ -27,13 +27,10 @@
 #include <linux/net.h>
 #include <linux/in.h>
 #include <linux/inet.h>
-#include <linux/ipv4.h>
 #include <linux/socket.h>
 #include <linux/netdevice.h>
-#include <linux/sockptr.h>
 #include <net/sock.h>
 #include <net/route.h>
-#include <net/ip.h>
 #include "pool_internal.h"
 
 #define POOL_MCAST_GROUP        0xEFFD0001  /* 239.253.0.1 */
@@ -416,53 +413,39 @@ static void pool_discover_stop_locked(void)
 }
 
 /*
- * The interface POOL announces should leave by: the first non-loopback
- * that is up and has an IPv4 address, else loopback. -1 when the host
- * has none at all, which leaves the kernel to choose — the behaviour
- * this replaces. *addr_out receives that interface's primary address
- * when one was chosen.
+ * The interface POOL announces should leave by: the first up, non-loopback
+ * device with an IPv4 address, else loopback, else -1 when the host has
+ * no IPv4 at all and the kernel should choose — the behaviour this
+ * replaces.
  *
- * Walks the device list and asks each device's in_device for its first
- * address, because for_each_ifaddr is gone in kernel 7.0 and the
- * in_ifaddr refcount helpers it came with are not portable either.
+ * Enumerates interfaces rather than asking the FIB, because the group is
+ * a multicast address and there is no route *to* it to look up: what
+ * decides where an announce goes is the source address it is sent from,
+ * and that is this device's own.
  */
-static int pool_discover_pick_ifaddr(__be32 *addr_out)
+static int pool_discover_pick_ifaddr(void)
 {
     struct net_device *dev;
-    struct in_ifaddr *ifa;
-    struct in_device *in_dev;
     int chosen = -1, fallback = -1;
-    __be32 chosen_addr = 0;
 
     rcu_read_lock();
     for_each_netdev_rcu(&init_net, dev) {
-        if (!netif_device_present(dev))
-            continue;
         if (!(dev->flags & (IFF_UP | IFF_RUNNING)))
             continue;
-
-        in_dev = rcu_dereference(dev->ip_ptr);
-        if (!in_dev || !in_dev->ifa_list)
+        if (!netif_carrier_ok(dev))
             continue;
 
-        ifa = rtnl_dereference(in_dev->ifa_list);
         if (dev->flags & IFF_LOOPBACK) {
             if (fallback < 0)
                 fallback = dev->ifindex;
             continue;
         }
         chosen = dev->ifindex;
-        chosen_addr = ifa->ifa_local;
         break;
     }
     rcu_read_unlock();
 
-    if (chosen >= 0) {
-        *addr_out = chosen_addr;
-        return chosen;
-    }
-    *addr_out = 0;
-    return fallback;
+    return chosen >= 0 ? chosen : fallback;
 }
 
 int pool_discover_start(void)
@@ -470,7 +453,6 @@ int pool_discover_start(void)
     struct sockaddr_in addr;
     struct ip_mreqn mreq;
     int ifindex;
-    __be32 mcast_src;
     struct socket *sock = NULL;
     struct task_struct *thread;
     int ret, opt = 1;
@@ -530,7 +512,7 @@ int pool_discover_start(void)
      * the routing table's choice, and a multicast route is not guaranteed
      * to agree with the join.
      */
-    ifindex = pool_discover_pick_ifaddr(&mcast_src);
+    ifindex = pool_discover_pick_ifaddr();
     memset(&mreq, 0, sizeof(mreq));
     mreq.imr_multiaddr.s_addr = htonl(POOL_MCAST_GROUP);
     if (ifindex >= 0)
@@ -550,13 +532,16 @@ int pool_discover_start(void)
                         ttl_opt, sizeof(ttl));
     }
 
-    /* Send the announces from the interface we joined, not from whichever
-     * the routing table would choose. IP_MULTICAST_IF takes an address,
-     * not an ifindex, so hand it the chosen interface's own address. */
-    if (ifindex >= 0 && mcast_src) {
-        sockptr_t if_opt = KERNEL_SOCKPTR(&mcast_src);
+    /*
+     * Send the announces from the interface we joined, not from whichever
+     * the routing table would choose. IP_MULTICAST_IF has taken an
+     * ifindex since kernel 4.2 (the in_addr form is still accepted), and
+     * an ifindex is what we chose by, so send that.
+     */
+    if (ifindex >= 0) {
+        sockptr_t if_opt = KERNEL_SOCKPTR(&ifindex);
         sock_setsockopt(sock, SOL_IP, IP_MULTICAST_IF,
-                        if_opt, sizeof(mcast_src));
+                        if_opt, sizeof(ifindex));
     }
 
     /*
