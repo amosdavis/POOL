@@ -123,6 +123,22 @@ jobs:
           GOOS: windows
         run: go vet ./...
 
+      # The step definitions locate the userspace tools by repo-relative path
+      # (bridge/pool_bridge, relay/pool_relay, vault/pool_vault, linux/poolctl)
+      # and fail with "X is not built" when the file is absent. Without this
+      # step 12 scenarios fail on a missing binary rather than on behaviour,
+      # which is the same class of lie as the original all-undefined suite: the
+      # job is red for a reason that has nothing to do with the protocol.
+      #
+      # `|| true` per target, because pool_relay and pool_vault need libssl and
+      # one of them has failed to link on a runner before; a tool that fails to
+      # build should cost its own scenarios, not the whole job.
+      - name: Build userspace tools the BDD suite drives
+        run: |
+          for d in linux bridge relay vault shim; do
+            make -C "$d" || echo "::warning::$d failed to build; its scenarios will report the tool as missing"
+          done
+
       - name: go test (the BDD suite)
         working-directory: tests
         env:
