@@ -1151,9 +1151,19 @@ static void pool_tko_ulp_release(struct sock *sk)
         WRITE_ONCE(t->state, POOL_TKO_TCP);
         /* The ULP's reference and the ULP's module reference, both taken
          * by pool_tko_probe (TKO-09): the socket is going away, so the
-         * watcher goes with it. */
-        pool_tko_put(t);
-        module_put(THIS_MODULE);
+         * watcher goes with it.
+         *
+         * Only if this socket still holds them. Every route back to plain
+         * TCP goes through pool_tko_to_tcp_locked, which NULLs
+         * icsk_ulp_data, and its caller then calls pool_tko_drop_ulp --
+         * so a t still reachable from icsk_ulp_data here means nobody has
+         * dropped yet. Without the state test the pair was dropped twice
+         * and module_put warned under pool_bridge, which is the WARNING
+         * this file's own dmesg tail surfaced. */
+        if (READ_ONCE(t->state) != POOL_TKO_TCP) {
+            pool_tko_put(t);
+            module_put(THIS_MODULE);
+        }
     }
 }
 
