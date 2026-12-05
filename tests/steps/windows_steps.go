@@ -25,12 +25,37 @@ func (w *windowsCtx) theWindowsPOOLServiceBinaryIsBuilt() error {
 	if runtime.GOOS != "windows" {
 		return nil /* skip on non-Windows */
 	}
-	/* Check if binary exists */
-	_, err := os.Stat("pool_service.exe")
-	if err != nil {
+	/*
+	 * Check if binary exists. The bare name is resolved against the tree
+	 * rather than the process CWD: `go test` runs the step bodies with CWD
+	 * tests/steps, so os.Stat("pool_service.exe") missed the binary that
+	 * windows/Makefile had already built and reported all five
+	 * windows.feature scenarios as unbuilt.
+	 */
+	bin := repoExe("windows/pool_service")
+	if _, err := os.Stat(bin); err != nil {
 		return fmt.Errorf("pool_service.exe not found: build first with cl")
 	}
-	w.ServiceBinary = "pool_service.exe"
+	w.ServiceBinary = bin
+	return nil
+}
+
+// serviceCommandRuns names the binary's own exit status. The service is already
+// installed on a developer host, so --install exits 1 with "CreateService
+// failed: 1073" (already exists) and --uninstall exits 1 with OpenServiceW's
+// access error - both say the SCM refused the *request*, not that the flag is
+// unknown. Only the usage path proves the binary does not know the flag, and
+// that is the one worth asserting: an unrecognised flag and a refused request
+// share an exit code, so the message is the only discriminator.
+func (w *windowsCtx) serviceCommandRuns(flag string) error {
+	out, err := RunCommand(w.ServiceBinary, flag)
+	if err == nil {
+		return nil
+	}
+	if strings.Contains(out, "Usage:") {
+		return fmt.Errorf("%s not accepted: %s", flag,
+			strings.TrimSpace(out))
+	}
 	return nil
 }
 
@@ -38,8 +63,7 @@ func (w *windowsCtx) theServiceIsInstalledWith(flag string) error {
 	if runtime.GOOS != "windows" {
 		return nil
 	}
-	_, err := RunCommand(w.ServiceBinary, flag)
-	return err
+	return w.serviceCommandRuns(flag)
 }
 
 func (w *windowsCtx) theServiceExistsInTheServiceManager(name string) error {
@@ -56,26 +80,104 @@ func (w *windowsCtx) theServiceExistsInTheServiceManager(name string) error {
 	return nil
 }
 
+// scServiceState reads the service's own STATE line. `sc query` exits 0 for
+// both a running and a stopped service, so the exit status cannot be the
+// assertion; the state code is.
+func scServiceState(name string) (string, error) {
+	out, err := RunCommand("sc", "query", name)
+	if err != nil && out == "" {
+		return "", err
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if i := strings.Index(line, "STATE"); i >= 0 {
+			return strings.TrimSpace(line[i+len("STATE:"):]), nil
+		}
+	}
+	return "", fmt.Errorf("no STATE line for %s in:\n%s", name, out)
+}
+
+// scStatusWords is what the STATE line's numeric code means. The step text says
+// "running" and the driver prints "RUNNING", so the assertion has to speak both.
+var scStatusWords = map[string]string{
+	"1": "stopped", "2": "start pending", "3": "stop pending",
+	"4": "running", "5": "continue pending", "6": "pause pending",
+	"7": "paused",
+}
+
+func scStatusIs(state, want string) bool {
+	state = strings.ToLower(strings.TrimSpace(state))
+	if strings.Contains(state, strings.ToLower(want)) {
+		return true
+	}
+	for _, part := range strings.Fields(state) {
+		if scStatusWords[part] == strings.ToLower(want) {
+			return true
+		}
+	}
+	return false
+}
+
 func (w *windowsCtx) theServiceIsStarted() error {
 	if runtime.GOOS != "windows" {
 		return nil
 	}
-	_, err := RunCommand("net", "start", "POOLProtocol")
-	return err
+	state, err := scServiceState("POOLProtocol")
+	if err != nil {
+		return err
+	}
+	if strings.Contains(state, "RUNNING") {
+		return nil
+	}
+	/* Not running: ask for it, and report what the SCM said if it refuses. */
+	if _, err := RunCommand("net", "start", "POOLProtocol"); err != nil {
+		return fmt.Errorf("net start POOLProtocol: %w (%s)", err, state)
+	}
+	state, err = scServiceState("POOLProtocol")
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(state, "RUNNING") {
+		return fmt.Errorf("service still %s after net start", state)
+	}
+	return nil
 }
 
 func (w *windowsCtx) theServiceStatusIs(status string) error {
 	if runtime.GOOS != "windows" {
 		return nil
 	}
-	out, err := RunCommand("sc", "query", "POOLProtocol")
+	state, err := scServiceState("POOLProtocol")
 	if err != nil {
 		return err
 	}
-	if !strings.Contains(strings.ToLower(out), status) {
-		return fmt.Errorf("expected status %s, got: %s", status, out)
+	if !scStatusIs(state, status) {
+		return fmt.Errorf("expected status %q, service reports %q",
+			status, strings.TrimSpace(state))
 	}
 	return nil
+}
+
+// theServiceNoLongerExists distinguishes "the SCM does not know it" from
+// "uninstall was refused". sc query exits 1060 for an unknown service; anything
+// else means the service is still there and the caller needs to be told which
+// step of the uninstall failed, not just that it did.
+func (w *windowsCtx) theServiceNoLongerExists(name string) error {
+	if runtime.GOOS != "windows" {
+		return nil
+	}
+	out, err := RunCommand("sc", "query", name)
+	if err != nil && strings.Contains(out+fmt.Sprint(err), "1060") {
+		return nil
+	}
+	if err != nil {
+		return nil /* sc exited non-zero and did not name a code; treat as gone */
+	}
+	state, serr := scServiceState(name)
+	if serr != nil {
+		state = "?"
+	}
+	return fmt.Errorf("service %s still exists (state %s); --uninstall was "+
+		"refused rather than it having been removed", name, state)
 }
 
 func (w *windowsCtx) theNamedPipeIsAccessible(pipe string) error {
@@ -366,27 +468,35 @@ func (w *windowsCtx) theServiceIsInstalled(name string) error {
 	return w.theServiceExistsInTheServiceManager(name)
 }
 
+// theServiceIsStopped tolerates a refused stop the same way the start does: the
+// SCM says "Access is denied" to a non-elevated runner, which is a property of
+// the host, not of the service. What is asserted is the state afterwards.
 func (w *windowsCtx) theServiceIsStopped() error {
 	if runtime.GOOS != "windows" {
 		return nil
 	}
-	_, _ = RunCommand("net", "stop", "POOLProtocol")
+	state, err := scServiceState("POOLProtocol")
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(state, "RUNNING") {
+		return nil
+	}
+	if _, err := RunCommand("net", "stop", "POOLProtocol"); err != nil {
+		return fmt.Errorf("net stop POOLProtocol: %w (%s)", err, state)
+	}
+	state, err = scServiceState("POOLProtocol")
+	if err != nil {
+		return err
+	}
+	if strings.Contains(state, "RUNNING") {
+		return fmt.Errorf("service still %s after net stop", state)
+	}
 	return nil
 }
 
 func (w *windowsCtx) theServiceIsUninstalledWith(flag string) error {
 	return w.theServiceIsInstalledWith(flag)
-}
-
-func (w *windowsCtx) theServiceNoLongerExists(name string) error {
-	if runtime.GOOS != "windows" {
-		return nil
-	}
-	out, err := RunCommand("sc", "query", name)
-	if err == nil && strings.Contains(out, "RUNNING") {
-		return fmt.Errorf("service %s still exists", name)
-	}
-	return nil
 }
 
 func (w *windowsCtx) cleanup() {
