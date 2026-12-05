@@ -28,13 +28,15 @@
  * they already had -- the same primitive by a different route, not a
  * substitute.
  *
- * Return type is bool, matching crypto/curve25519.h:21 and :26. Writing int
- * here was a guess and the compiler rejected it. */
-__attribute__((weak)) extern bool curve25519(u8 *mypublic,
-                                             const u8 *scalar,
-                                             const u8 *base);
-__attribute__((weak)) extern bool curve25519_generate_public(u8 *pub,
-                                                             const u8 *scalar);
+ * Signatures copied from crypto/curve25519.h:21 and :26, including the
+ * `u8[static 32]` parameter form. Guessing either the return type (bool, not
+ * int) or the array form produced a rejected build; the header is the source. */
+__attribute__((weak)) extern bool curve25519(u8 mypublic[static 32],
+                                             const u8 scalar[static 32],
+                                             const u8 base[static 32]);
+__attribute__((weak)) extern bool curve25519_generate_public(
+                                             u8 pub[static 32],
+                                             const u8 scalar[static 32]);
 #endif
 #include <linux/string.h>
 #include <linux/mutex.h>
