@@ -371,11 +371,7 @@ static int pool_rx_thread_fn(void *data)
              * pool_crypto_next_seq() increments before returning, so the
              * send stamps local_seq + 1. Seeding the inner encryption
              * with bare local_seq — one lower — built a different nonce
-             * at each end, every challenge failed, and T8's
-             * integrity_compromised then refused every session for the
-             * rest of the module's life. The verifier half is the mirror
-             * image: it already holds plaintext, so it must not decrypt
-             * again.
+             * at each end.
              *
              * send_lock is held across both, not just the encryption:
              * pool_credit_heartbeat and the peer's own INTEGRITY challenge
@@ -393,10 +389,6 @@ static int pool_rx_thread_fn(void *data)
                 mutex_lock(&sess->send_lock);
                 mutex_lock(&sess->crypto_lock);
                 inner_seq = sess->crypto.local_seq + 1;
-                pr_info("POOL: answering challenge inner_seq=%llu "
-                        "local_seq=%llu plen=%d\n",
-                        (unsigned long long)inner_seq,
-                        (unsigned long long)sess->crypto.local_seq, plen);
                 rc = pool_crypto_encrypt(&sess->crypto,
                                          payload, 16,
                                          response, &resp_len,
@@ -409,18 +401,35 @@ static int pool_rx_thread_fn(void *data)
                 }
                 mutex_unlock(&sess->send_lock);
             } else if (plen > 16 && sess->integrity_challenge_pending) {
-                /* Incoming response: verify against our pending challenge.
-                 * pool_net_recv_packet already decrypted this packet, so
-                 * payload is the challenger's nonce in the clear. */
+                /*
+                 * Incoming response: verify against our pending challenge.
+                 * pool_net_recv_packet stripped the *outer* layer, so
+                 * payload is the responder's inner ciphertext — it sealed
+                 * our 16-byte nonce, which is why the packet is 32 bytes
+                 * and not 16. Open that inner layer before comparing,
+                 * under the same sequence number it was sealed with.
+                 * Comparing the ciphertext against the nonce could never
+                 * match, so every challenge failed and T8 then refused
+                 * every session for the life of the module.
+                 */
+                uint8_t decrypted[16];
+                int dec_len = 0;
+                int rc;
+
+                mutex_lock(&sess->crypto_lock);
+                rc = pool_crypto_decrypt(&sess->crypto,
+                                         payload, plen,
+                                         decrypted, &dec_len,
+                                         be64_to_cpu(hdr.seq));
+                mutex_unlock(&sess->crypto_lock);
                 sess->integrity_challenge_pending = 0;
-                if (plen != 16 ||
-                    crypto_memneq(payload, sess->integrity_challenge, 16)) {
+                if (rc || dec_len != 16 ||
+                    crypto_memneq(decrypted, sess->integrity_challenge, 16)) {
                     pr_crit("POOL: peer integrity challenge failed — "
-                            "crypto behavior mismatch (plen=%d, "
-                            "wire_seq=%llu, local_seq=%llu)\n",
-                            plen,
-                            (unsigned long long)be64_to_cpu(hdr.seq),
-                            (unsigned long long)sess->crypto.local_seq);
+                            "crypto behavior mismatch (rc=%d, plen=%d, "
+                            "dec=%d, wire_seq=%llu)\n",
+                            rc, plen, dec_len,
+                            (unsigned long long)be64_to_cpu(hdr.seq));
                     pool.integrity_compromised = 1;
                 }
             }
