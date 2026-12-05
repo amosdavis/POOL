@@ -173,14 +173,19 @@ jobs:
       # transform, which is C02's no-substitution rule doing its job. Printing
       # what the kernel actually has makes that visible instead of leaving 92
       # identical "Unknown symbol" lines to infer from.
+      #
+      # The module is libcurve25519, not curve25519_generic: the runner's
+      # modules.builtin alias map reads "alias symbol:curve25519 libcurve25519".
       - name: Report the kernel's crypto and TPM support
         run: |
-          sudo modprobe curve25519_generic 2>&1 || true
-          sudo modprobe crypto_curves    2>&1 || true
-          sudo modprobe tpm              2>&1 || true
-          echo "--- CONFIG_CRYPTO_LIB_CURVE25519 / KPP transforms ---"
-          sudo modprobe --show-config 2>/dev/null | grep -i curve || echo "(no curve25519 module)"
-          cat /lib/modules/$(uname -r)/modules.builtin 2>/dev/null | grep -i curve || echo "(not builtin)"
+          for m in libcurve25519 curve25519_generic crypto_curves tpm; do
+            printf '%-20s ' "$m"
+            sudo modprobe "$m" 2>&1 && echo loaded || echo absent
+          done
+          echo "--- crypto KPP transforms the kernel registers ---"
+          grep -iE 'curve25519|^crypto' /proc/crypto 2>/dev/null | sort -u | head -20 \
+            || echo "(no /proc/crypto)"
+          sudo modprobe --show-config 2>/dev/null | grep -i curve || echo "(no curve module)"
 
       - name: go test (the BDD suite)
         working-directory: tests
