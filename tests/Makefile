@@ -19,10 +19,11 @@
 #     -> 1373 steps (1233-1242 passed, 39-41 failed, 92-99 skipped)
 #     -> EXIT=1
 #
-# The pass/fail split moves by a couple of scenarios between runs because a
-# handful of steps read state this host does not have and the count depends on
-# how far a dial or an exec gets before it gives up. The number that must not
-# move is the undefined count: 0.
+# The pass/fail split moves by a couple of scenarios between runs because two
+# steps race the environment: `a 257th TCP client attempts to connect` (the
+# bridge backlog decides) and `the output includes "Generosity score"` (the
+# relay's exit code decides, and it is empty on the runs that fail). The number
+# that must not move is the undefined count: 0.
 #
 # Set GODOG_FORMAT=progress for the compact summary; the default pretty
 # formatter prints every step, which buries the summary a red run needs to

@@ -23,17 +23,22 @@ name: Behavioural Tests
 # undefined or pending step fails the run.
 #
 # Zero undefined steps is the number worth guarding: the audit's meta-finding was
-# a suite where every step was undefined and the run still exited 0. The 39-41
-# failures are all environment-bound and were each classified -- 16 need pool.ko
-# loaded (the Linux-only ioctl bodies), 5 need a cl-built pool_service.exe, 3 are
-# pool_vault push exits, 2 are relay status/enroll exits, 2 are SIGTERM (not
-# supported by Windows), 4 need a live listener on port 8080 or an AF_INET6 dial,
-# 1 needs rmmod, 1 needs dmesg, 1 needs a POSIX PID file, and the rest are the
-# same missing-binary class. On a Linux host with the module built they pass;
-# here they cannot. Counts move by a couple of scenarios between runs because
-# some steps read external state (dmesg, the peer's SHA pin, AF_INET6
-# availability), so treat this as a reference point rather than a golden number.
-# What must not regress is the undefined count returning.
+# a suite where every step was undefined and the run still exited 0. All 39-41
+# failures are environment-bound, classified by what the step needs:
+#   33  a built-and-loaded pool.ko — 16 Linux-only ioctl bodies, 3 pool_vault
+#       push, 3 relay enroll/status, 1 vault permission check, 1 vault status
+#       check, 1 bridge listener, 1 bridge IPv6 dial, 1 v4-mapped dial,
+#       1 bridge port check, 1 relay port check, and the /dev/pool reads
+#    5  a cl-built pool_service.exe
+#    2  SIGTERM, which Windows does not have
+#    1  rmmod on PATH
+#    1  dmesg on PATH
+# On a Linux host with the module built they pass; here they cannot. Two steps
+# also race the environment and flip between runs — the 257th-client connect
+# (the bridge backlog decides) and `the output includes "Generosity score"` (the
+# relay's exit code decides, and it is empty on the runs that fail) — so treat
+# this as a reference point rather than a golden number. What must not regress
+# is the undefined count returning.
 #
 # The failures are grouped by cause, not by feature: every one of them is a
 # step that needs a process, a device node or a port this runner does not have.
