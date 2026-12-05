@@ -198,8 +198,22 @@ func IsModuleLoaded() bool {
 }
 
 // LoadModule loads pool.ko.
+//
+// The path is resolved against the repo root rather than passed bare: `insmod
+// pool.ko` only works when the CWD happens to be linux/, and go test runs the
+// package with CWD = tests/. That made every pool.ko scenario fail on a
+// "No such file" rather than on the module's behaviour -- 92 of the 93
+// remaining failures on the Linux CI job, all of them this.
+//
+// insmod also needs root, which is why the caller may still see EPERM on a
+// runner where it is not sudo'd; that error is the module's to answer to, not
+// ours to hide.
 func LoadModule() error {
-	_, err := RunCommand("insmod", "pool.ko")
+	ko := repoFile("linux/pool.ko")
+	if _, err := os.Stat(ko); err != nil {
+		return fmt.Errorf("%s not found (run `make -C linux`): %w", ko, err)
+	}
+	_, err := RunCommand("insmod", ko)
 	return err
 }
 
