@@ -143,7 +143,7 @@ without rewriting it.
 | C4 | `libpool_shim.so` | framework | `shim/pool_shim.c` | `LD_PRELOAD` interception of `socket()`/`connect()`. Env: `POOL_SHIM_ENABLE`, `POOL_SHIM_PORTS`, `POOL_SHIM_LOG`, `POOL_SHIM_LISTEN_PORT`, `POOL_SHIM_FALLBACK`. Caps: 65536 fds, 64 ports. |
 | C5 | `pool_bridge` | framework | `bridge/pool_bridge.c` | TCP↔POOL gateway: `tcp2pool` and `pool2tcp`, `--pool-version N` (default 4). Lets a plain TCP client reach a POOL peer. |
 | C6 | `pool_migrate` | framework | `bridge/pool_migrate.c` | Drives a fleet from TCP to POOL incrementally. |
-| C7 | `pool_vault` | framework | `vault/pool_vault.c` | Credential/file store over POOL: `serve`, `sync`, `push`, `pull`, `peers`, `status`. The "killer application" that makes POOL worth turning on. |
+| C7 | `pool_vault` | framework | `vault/pool_vault.c` | Credential/file store over POOL. Dispatch implements `serve`, `push`, `pull`, `status`; the usage banner also advertises `sync` and `peers`, which have no command function. The "killer application" that makes POOL worth turning on. |
 | C8 | `pool_relay` | framework | `relay/pool_relay.c` | Multi-hop relay with a generosity score = bytes contributed / bytes consumed. Score ≥ 1.0 earns priority routing; < 0.5 is deprioritised but never blocked. |
 | C9 | `pool_exporter.py` | framework | `tools/pool_exporter.py` | Prometheus exporter: reads C12 and serves metrics on `:9254/metrics`. |
 | C10 | browser extension | framework | `extension/` | MV3 extension (content-script, page-bridge, service-worker, `extension/src/*.js`). No raw TCP in a browser, so it carries the identical POOL byte stream over a binary WebSocket (`gateway.js`), and does the crypto itself in WebCrypto. |
@@ -152,7 +152,7 @@ without rewriting it.
 
 | # | Component | Layer | Source | Responsibility |
 |---|-----------|-------|--------|----------------|
-| C11 | `/dev/pool` | container | `linux/pool_main.c` | Character device (`POOL_DEV_NAME "pool"`, `register_chrdev`) carrying the ten ioctls of §12.1. Write ioctls require a loaded identity; `HSKEY` and `SESSIONS` stay open (`pool_main.c:50`). |
+| C11 | `/dev/pool` | container | `linux/pool_main.c` | Character device (`POOL_DEV_NAME "pool"`, `register_chrdev`) carrying the ten ioctls of §12.1. Every ioctl needs `CAP_NET_ADMIN` except `HSKEY`, `SESSIONS` and `CLOSE_SESS` (`pool_main.c:50`); `LISTEN` and `CONNECT` additionally refuse with `-ENOKEY` until an identity is loaded. The device is `0640 root:pool`. |
 | C12 | `/proc/pool/*` | component | `linux/pool_sysinfo.c` | `status`, `sessions`, `telemetry`, `journal`, `integrity`, `attestation`, `tpm_pcr` — all mode 0444. |
 | C13 | control pipe | framework | `windows/pool_win_ipc.h` | `\\.\pipe\pool_control` (test build: `pool_control_test`). Command codes mirror the Linux ioctls; `POOL_PIPE_MAX_DATA` is 65536 + 64 so a SEND never truncates. |
 | C14 | control socket | framework | `macos/pool_darwin_daemon.c` | `/var/run/pool.sock`, pid file `/var/run/poold.pid`. |
@@ -788,8 +788,13 @@ otherwise trip over:
 7. `common/README.md`'s platform table still marks Windows and macOS
    "Not started".
 8. `linux/pool_pqc.c` compiles but has no call site.
-9. `traceability.md` records that the nine RT-K Windows failure modes have no
-   BDD scenario yet.
+9. `pool_vault` advertises `sync` and `peers` in its usage banner, but only
+   `serve`, `push`, `pull` and `status` are dispatched.
+10. `traceability.md` records that the nine RT-K Windows failure modes have no
+    BDD scenario yet.
+
+An HTML rendering of this document, with the components as filterable cards,
+lives at [`protocol-architecture.html`](protocol-architecture.html).
 
 ---
 

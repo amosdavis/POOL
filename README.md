@@ -51,6 +51,12 @@ A secure transport protocol implemented as a Linux kernel module. POOL replaces 
 └─────────────────────────────────────────────────────┘
 ```
 
+A detailed, component-by-component explanation of the protocol and the
+diagram above — every box numbered C1–C48, with its layer, its source file and
+its responsibility — is in
+[`docs/architecture/protocol-architecture.md`](docs/architecture/protocol-architecture.md)
+([HTML edition](docs/architecture/protocol-architecture.html)).
+
 ## Protocol Specification
 
 See [`spec/PROTOCOL.md`](spec/PROTOCOL.md) for the complete protocol specification including packet format, handshake flow, crypto suite, addressing, telemetry, configuration, and journaling.

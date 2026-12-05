@@ -87,6 +87,9 @@ alone do not communicate.
 
 ## References
 
+- `docs/architecture/protocol-architecture.md` — detailed protocol and
+  architecture explanation, with every component numbered (C1–C48) and
+  defined; [HTML edition](protocol-architecture.html)
 - `docs/architecture/model.toml` — typed layer model (machine-checked)
 - `docs/architecture/traceability.md` — tenet/failure-mode → BDD scenario map
 - `spec/PROTOCOL.md` — complete v1 protocol specification
