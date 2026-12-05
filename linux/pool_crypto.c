@@ -26,12 +26,15 @@
  * and then fails at insmod with "Unknown symbol curve25519". Declaring them
  * weak turns that into a NULL, which the call sites route into the KPP-API path
  * they already had -- the same primitive by a different route, not a
- * substitute. Signatures match crypto/curve25519.h. */
-__attribute__((weak)) extern int curve25519(uint8_t *digest,
-                                            const uint8_t *scalar,
-                                            const uint8_t *base);
-__attribute__((weak)) extern int curve25519_generate_public(uint8_t *pub,
-                                                            const uint8_t *priv);
+ * substitute.
+ *
+ * Return type is bool, matching crypto/curve25519.h:21 and :26. Writing int
+ * here was a guess and the compiler rejected it. */
+__attribute__((weak)) extern bool curve25519(u8 *mypublic,
+                                             const u8 *scalar,
+                                             const u8 *base);
+__attribute__((weak)) extern bool curve25519_generate_public(u8 *pub,
+                                                             const u8 *scalar);
 #endif
 #include <linux/string.h>
 #include <linux/mutex.h>
