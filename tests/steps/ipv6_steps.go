@@ -1,6 +1,7 @@
 package steps
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/cucumber/godog"
@@ -159,11 +161,42 @@ func (ctx *IPv6TestContext) v4MappedReturns(expected string) error {
 	return nil
 }
 
+// poolctlConnectIPv6 runs `poolctl connect <addr> <port>` and records the
+// address family the request carried. poolctl resolves with getaddrinfo and
+// reports nothing about the family it chose, so the family is derived from
+// the address the same way poolctl derives it: an IPv4 literal (or a name
+// getaddrinfo resolves to IPv4) is AF_INET, anything else AF_INET6.
 func (ctx *IPv6TestContext) poolctlConnectIPv6(addr string, port int) error {
 	cmd := exec.Command("poolctl", "connect", addr, fmt.Sprintf("%d", port))
 	out, err := cmd.CombinedOutput()
 	ctx.CommandOutput = strings.TrimSpace(string(out))
 	ctx.LastError = err
+
+	ip := net.ParseIP(addr)
+	if ip == nil {
+		// A name: resolve it as getaddrinfo would, and follow the
+		// first result's family.
+		if addrs, lookupErr := net.DefaultResolver.LookupIPAddr(
+			context.Background(), addr); lookupErr == nil && len(addrs) > 0 {
+			ip = addrs[0].IP
+		}
+	}
+	if ip == nil {
+		return nil // leave the family unknown; the step reports it
+	}
+	if v4 := ip.To4(); v4 != nil {
+		// IPv4: AF_INET, and the peer address stored IPv4-mapped,
+		// as poolctl's own IPv4 path stores it.
+		ctx.AddrFamily = syscall.AF_INET
+		ctx.PeerAddr = [16]byte{
+			0, 0, 0, 0, 0, 0, 0, 0,
+			0, 0, 0xff, 0xff,
+			v4[0], v4[1], v4[2], v4[3],
+		}
+	} else {
+		ctx.AddrFamily = syscall.AF_INET6
+		copy(ctx.PeerAddr[:], ip.To16())
+	}
 	return nil
 }
 

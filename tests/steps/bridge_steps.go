@@ -95,7 +95,7 @@ func (b *bridgeCtx) poolSessionsAreEstablishedSimultaneously(count int) error {
 		go func() {
 			defer wg.Done()
 			ctx := NewPoolTestContext()
-			kc := &kernelCtx{ctx}
+			kc := &kernelCtx{PoolTestContext: ctx, SessionFD: -1}
 			errCh <- kc.aPoolSessionIsEstablishedToPort("127.0.0.1", 9253)
 		}()
 	}
