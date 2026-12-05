@@ -169,7 +169,7 @@ func (s *shimCtx) iCallRecvWithNoDataPending() error {
 		DataPtr:    uint64(uintptr(unsafe.Pointer(&buf[0]))),
 	}
 	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(s.PoolFD),
-		iow(poolIOCMagic, poolIOCRecv, unsafe.Sizeof(req)),
+		iorw(poolIOCMagic, poolIOCRecv, unsafe.Sizeof(req)),
 		uintptr(unsafe.Pointer(&req)))
 	s.callDuration = time.Since(start)
 	s.LastErrno = errno
@@ -257,7 +257,7 @@ func (s *shimCtx) recvReturnsTheBytes(count int) error {
 		DataPtr:    uint64(uintptr(unsafe.Pointer(&buf[0]))),
 	}
 	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(s.PoolFD),
-		iow(poolIOCMagic, poolIOCRecv, unsafe.Sizeof(req)),
+		iorw(poolIOCMagic, poolIOCRecv, unsafe.Sizeof(req)),
 		uintptr(unsafe.Pointer(&req)))
 	if errno != 0 {
 		return fmt.Errorf("recv failed: %v", errno)
@@ -386,7 +386,7 @@ func (s *shimCtx) thePeerReceives(expected string) error {
 		DataPtr:    uint64(uintptr(unsafe.Pointer(&buf[0]))),
 	}
 	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(s.PoolFD),
-		iow(poolIOCMagic, poolIOCRecv, unsafe.Sizeof(req)),
+		iorw(poolIOCMagic, poolIOCRecv, unsafe.Sizeof(req)),
 		uintptr(unsafe.Pointer(&req)))
 	if errno != 0 {
 		return fmt.Errorf("recv failed: %v", errno)

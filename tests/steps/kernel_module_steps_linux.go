@@ -341,7 +341,7 @@ func (k *kernelCtx) allNBytesAreReceivedIntact(numBytes int) error {
 		DataPtr:    uint64(uintptr(unsafe.Pointer(&buf[0]))),
 	}
 	_, _, _, errno := k.poolIoctl(poolIOCRecv,
-		iow(poolIOCMagic, poolIOCRecv, unsafe.Sizeof(req)),
+		iorw(poolIOCMagic, poolIOCRecv, unsafe.Sizeof(req)),
 		unsafe.Pointer(&req))
 	if errno != 0 {
 		return fmt.Errorf("recv failed: %v", errno)
@@ -437,7 +437,7 @@ func (k *kernelCtx) iAttemptToReceiveIntoANByteBuffer(bufSize int) error {
 		DataPtr:    uint64(uintptr(unsafe.Pointer(&buf[0]))),
 	}
 	_, _, ret, errno := k.poolIoctl(poolIOCRecv,
-		iow(poolIOCMagic, poolIOCRecv, unsafe.Sizeof(req)),
+		iorw(poolIOCMagic, poolIOCRecv, unsafe.Sizeof(req)),
 		unsafe.Pointer(&req))
 	k.LastErrno = errno
 	k.RecvBuf = buf

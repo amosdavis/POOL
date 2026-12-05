@@ -107,6 +107,20 @@ func iow(magic, nr, size uintptr) uintptr {
 	return (1 << 30) | (magic << 8) | nr | (size << 16)
 }
 
+/* iorw matches POOL_IOC_RW, i.e. _IOWR on Linux and POOL_IOC_ENC(3U,...) in
+   common/pool_win_compat.h's own encoding -- dir 3, not iow's 1.
+
+   Every call site used iow for POOL_IOC_RECV, so the request number the test
+   handed the ioctl was POOL_IOC_W(4, struct pool_recv_req) while the module's
+   switch matched POOL_IOC_RW(4, ...). The numbers differ only in the direction
+   field, so the switch fell through to -ENOTTY and the step reported
+   "inappropriate ioctl for device" for a request the module does implement.
+   Nothing else in the header is _IOWR except SESSIONS, CHANNEL and the two
+   identity requests, none of which the steps reach by number. */
+func iorw(magic, nr, size uintptr) uintptr {
+	return (3 << 30) | (magic << 8) | nr | (size << 16)
+}
+
 func io(magic, nr uintptr) uintptr {
 	return (magic << 8) | nr
 }
