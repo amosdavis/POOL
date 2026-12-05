@@ -15,8 +15,8 @@
 #
 #   CURRENT (measured with Strict on, GOOS=windows, ~60s):
 #     go test -count=1 ./steps/
-#     -> 271 scenarios (231 passed, 40 failed, 0 undefined)
-#     -> 1378 steps (1239 passed, 40 failed, 0 undefined, 99 skipped)
+#     -> 271 scenarios (235 passed, 36 failed, 0 undefined)
+#     -> 1378 steps (1263 passed, 36 failed, 0 undefined, 79 skipped)
 #     -> EXIT=1
 #
 # The pass/fail split moves by a scenario or two between runs because two steps
@@ -24,7 +24,7 @@
 # backlog decides) and the relay's status exit code. The number that must not
 # move is the undefined count: 0.
 #
-# None of the 40 failures is a step that asserts and loses; every one is a step
+# None of the 36 failures is a step that asserts and loses; every one is a step
 # that needs a process, a device node or a port this host does not have. See
 # the classification in .github/workflows/behavioural-tests.yml.
 #

@@ -14,8 +14,8 @@ name: Behavioural Tests
 #
 #   WINDOWS (measured with Strict on, GOOS=windows, ~60s):
 #     go test -count=1 ./...
-#     -> 271 scenarios (231 passed, 40 failed, 0 undefined)
-#     -> 1378 steps (1239 passed, 40 failed, 0 undefined, 99 skipped)
+#     -> 271 scenarios (235 passed, 36 failed, 0 undefined)
+#     -> 1378 steps (1263 passed, 36 failed, 0 undefined, 79 skipped)
 #     -> EXIT=1
 #
 #   LINUX runner (ubuntu-latest, before the sudo fix landed):
@@ -34,15 +34,14 @@ name: Behavioural Tests
 # on both platforms — 271 scenarios and 1378 steps, none undefined, on Windows
 # and on the Linux runner.
 #
-# On Windows all 40 failures are environment-bound, classified by what the
-# step needs. These counts are measured from the last run and add up to the 40
+# On Windows all 36 failures are environment-bound, classified by what the
+# step needs. These counts are measured from the last run and add up to the 36
 # exactly:
 #   22  no loaded pool.ko and no /dev/pool — 16 Linux-only ioctl bodies
 #       ("pool.ko steps need a Linux host with the module loaded"), 3 pool_vault
-#       push, 1 vault status, 1 vault permission check
-#    5  a cl-built pool_service.exe
-#    5  a process this host does not have — 3 relay enroll/status, 1 relay port
-#       check, 1 relay restart (each "exit status 1": the tool is built but
+#       push, 1 vault status, 1 vault permission check, 1 relay status
+#    4  a process this host does not have — relay enroll, relay SIGTERM,
+#       2 relay restarts (each "exit status 1": the tool is built but
 #       cannot reach /dev/pool)
 #    2  a listening server on :8080 (shim scenarios)
 #    2  SIGTERM, which Windows does not have
@@ -51,6 +50,7 @@ name: Behavioural Tests
 #    1  a v4-mapped dial
 #    1  rmmod on PATH
 #    1  dmesg on PATH
+#    1  /var/run/poold.pid on disk
 # On a Linux host with the module built they pass; here they cannot. Treat this
 # as a reference point rather than a golden number: the bridge backlog and the
 # relay's exit code both decide one scenario each between runs. What must not
