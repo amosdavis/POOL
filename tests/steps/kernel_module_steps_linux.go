@@ -50,9 +50,25 @@ func (k *kernelCtx) thePoolKernelModuleIsLoaded() error {
 func (k *kernelCtx) aPoolListenerIsStartedOnPort(port int) error {
 	k.ListenerPort = uint16(port)
 	p := uint16(port)
-	fd, _, ret, errno := k.poolIoctl(poolIOCListen,
-		iow(poolIOCMagic, poolIOCListen, unsafe.Sizeof(p)),
-		unsafe.Pointer(&p))
+	listen := func() (int, uintptr, uintptr) {
+		return k.poolIoctl(poolIOCListen,
+			iow(poolIOCMagic, poolIOCListen, unsafe.Sizeof(p)),
+			unsafe.Pointer(&p))
+	}
+	fd, _, ret, errno := listen()
+	/*
+	 * A node listens only with a verified identity loaded (pool_main.c:70), so
+	 * the module answers ENOKEY before anyone has generated one. The connect
+	 * path already does this; the listen path did not, and 79 scenarios failed
+	 * on "required key not available" -- a missing precondition the step could
+	 * have satisfied itself, not a protocol failure.
+	 */
+	if errno == errnoENOKEY {
+		if idErr := ensureTestIdentityLoaded(); idErr != nil {
+			return fmt.Errorf("listen needed identity: %w", idErr)
+		}
+		fd, _, ret, errno = listen()
+	}
 	if errno != 0 {
 		return fmt.Errorf("listen on port %d failed: %v", port, errno)
 	}
