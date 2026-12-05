@@ -360,29 +360,36 @@ static int pool_rx_thread_fn(void *data)
              * key and return it. If we receive a 32-byte response (16
              * nonce + 16 tag), verify against our pending challenge.
              *
-             * Both halves must derive the AEAD nonce from the *same*
-             * sequence number, and the nonce is hmac_key ‖ seq and
-             * nothing else (pool_crypto.c C01). The challenge arrives
-             * already decrypted under hdr.seq, so the response is
-             * encrypted under that same hdr.seq: the verifier reaches
-             * here with the response's own hdr.seq, which is the
-             * challenger's local_seq, and derives the matching nonce.
-             * Encrypting under local_seq — a value that advances on every
-             * send — instead made the nonce differ at the two ends, so
-             * every challenge failed, T8 set integrity_compromised, and
-             * every session after the first was refused.
+             * The response is one packet inside another: pool_net_send_packet
+             * encrypts the 32 bytes we hand it under the seq it stamps on
+             * the header, and pool_net_recv_packet decrypts that outer
+             * layer before we get here — so `payload` is the *inner*
+             * ciphertext, and the inner nonce has to match the seq the
+             * response will travel under. The AEAD nonce is
+             * hmac_key || seq and nothing else (pool_crypto.c C01).
+             *
+             * pool_crypto_next_seq() increments before returning, so the
+             * send stamps local_seq + 1. Seeding the inner encryption
+             * with bare local_seq — one lower — built a different nonce
+             * at each end, every challenge failed, and T8's
+             * integrity_compromised then refused every session for the
+             * rest of the module's life. The verifier half is the mirror
+             * image: it already holds plaintext, so it must not decrypt
+             * again.
              */
             if (plen == 16) {
                 /* Incoming challenge: encrypt nonce and return */
                 uint8_t response[16 + POOL_TAG_SIZE];
                 int resp_len = 0;
                 int rc;
+                uint64_t inner_seq;
 
                 mutex_lock(&sess->crypto_lock);
+                inner_seq = sess->crypto.local_seq + 1;
                 rc = pool_crypto_encrypt(&sess->crypto,
                                          payload, 16,
                                          response, &resp_len,
-                                         be64_to_cpu(hdr.seq));
+                                         inner_seq);
                 mutex_unlock(&sess->crypto_lock);
                 if (!rc) {
                     pool_net_send_packet(sess, POOL_PKT_INTEGRITY,
@@ -390,20 +397,12 @@ static int pool_rx_thread_fn(void *data)
                                          response, resp_len);
                 }
             } else if (plen > 16 && sess->integrity_challenge_pending) {
-                /* Incoming response: decrypt and verify */
-                uint8_t decrypted[16];
-                int dec_len = 0;
-                int rc;
-
-                mutex_lock(&sess->crypto_lock);
-                rc = pool_crypto_decrypt(&sess->crypto,
-                                         payload, plen,
-                                         decrypted, &dec_len,
-                                         be64_to_cpu(hdr.seq));
-                mutex_unlock(&sess->crypto_lock);
+                /* Incoming response: verify against our pending challenge.
+                 * pool_net_recv_packet already decrypted this packet, so
+                 * payload is the challenger's nonce in the clear. */
                 sess->integrity_challenge_pending = 0;
-                if (rc || dec_len != 16 ||
-                    crypto_memneq(decrypted, sess->integrity_challenge, 16)) {
+                if (plen != 16 ||
+                    crypto_memneq(payload, sess->integrity_challenge, 16)) {
                     pr_crit("POOL: peer integrity challenge failed — "
                             "crypto behavior mismatch\n");
                     pool.integrity_compromised = 1;
