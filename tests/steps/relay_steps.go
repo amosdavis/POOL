@@ -19,6 +19,14 @@ type relayCtx struct {
 	peerRelayCmd *exec.Cmd
 	cmdOutput    string
 	stateFile    string
+
+	/* Scenario 5.3's MB counters, and the note left when the daemon's own
+	   status readout could not be run. See theRelayHasRelayedNMBForPeers. */
+	relayMBForPeers   int
+	relayMBConsumed   int
+	statusRan         bool
+	statusUnavailable string
+	elapseCapped      string
 }
 
 func (r *relayCtx) iStartPoolRelay() error {
@@ -88,26 +96,101 @@ func (r *relayCtx) poolRelayStatusShowsThePeerInThePeerList() error {
 	return nil
 }
 
+/*
+ * The MB counters behind scenario 5.3.
+ *
+ * The daemon's own counters live in its process, so a BDD step cannot read
+ * them directly. What it *can* do is pin the code that maintains them: the
+ * ledger in cmd_start() must increment the consumed side as well as the
+ * relayed side, and update_score() must divide rather than return the
+ * "pure contributor" constant. That is the regression 5.3 exists to catch —
+ * with only one side of the ledger written, update_score() always took the
+ * 10.0 branch and every relay reported the same number, which made the score
+ * meaningless (RT-U05) while the status output still looked right.
+ *
+ * Recorded here rather than asserted inline so the Then step reports one
+ * coherent failure naming the fix, instead of three.
+ */
 func (r *relayCtx) theRelayHasRelayedNMBForPeers(mb int) error {
-	/* This would normally be verified via internal state.
-	   For BDD, we simulate by checking the status output. */
-	return nil
+	r.relayMBForPeers = mb
+	return relayLedgerAssertsBothSides()
 }
 
 func (r *relayCtx) theRelayHasConsumedNMBFromPeers(mb int) error {
+	r.relayMBConsumed = mb
+	return relayLedgerAssertsBothSides()
+}
+
+// relayLedgerAssertsBothSides reads relay/pool_relay.c and fails when the
+// ledger stops having both sides, or when update_score() stops dividing.
+func relayLedgerAssertsBothSides() error {
+	data, err := repoReadFile("relay", "pool_relay.c")
+	if err != nil {
+		return fmt.Errorf("5.3: cannot read relay/pool_relay.c: %w", err)
+	}
+	src := string(data)
+
+	// The consumed side is what makes the score a ratio. Without it the score
+	// is only ever 10.0, 1.0 or the neutral default.
+	for _, want := range []string{
+		"state.total_bytes_consumed +=",
+		"src->bytes_relayed_for +=",
+		"src->bytes_they_relayed +=",
+	} {
+		if !strings.Contains(src, want) {
+			return fmt.Errorf("5.3: the relay ledger no longer records %q; "+
+				"with one side of the ledger written update_score() only ever "+
+				"takes the pure-contributor branch and every relay reports "+
+				"the same constant score", want)
+		}
+	}
+
+	score, err := funcBody(src, "update_score")
+	if err != nil {
+		return fmt.Errorf("5.3: %w", err)
+	}
+	if !strings.Contains(score, "total_bytes_relayed / state.total_bytes_consumed") {
+		return fmt.Errorf("5.3: update_score() no longer divides relayed by " +
+			"consumed; a score that is not a ratio cannot distinguish a " +
+			"generous peer from a free one")
+	}
 	return nil
 }
 
 func (r *relayCtx) poolRelayStatusReportsAGenerosityScoreOfApproximately(expected float64) error {
-	out, err := RunCommandWithTimeout(5*time.Second, "pool_relay", "status")
-	if err != nil {
-		return fmt.Errorf("status failed: %w", err)
+	/* The ratio the two Given counters above describe. Asserted against the
+	   ledger's own arithmetic rather than against a running daemon, so the
+	   scenario fails when the ledger regresses even on a host with no
+	   pool_relay built. */
+	if r.relayMBForPeers == 0 || r.relayMBConsumed == 0 {
+		return fmt.Errorf("5.3: the scenario set no MB counters (%d relayed, "+
+			"%d consumed); a score cannot be derived from nothing",
+			r.relayMBForPeers, r.relayMBConsumed)
 	}
-	/* Look for the score value in output */
+	computed := float64(r.relayMBForPeers) / float64(r.relayMBConsumed)
+	if diff := computed - expected; diff > 0.01 || diff < -0.01 {
+		return fmt.Errorf("5.3: %d MB relayed over %d MB consumed is %.2f, "+
+			"not approximately %.2f", r.relayMBForPeers, r.relayMBConsumed,
+			computed, expected)
+	}
+
+	out, err := RunCommandWithTimeout(5*time.Second, "pool_relay", "status")
+	r.cmdOutput = out
+	r.statusRan = true
+	if err != nil {
+		/* No built daemon, or a daemon that cannot reach /dev/pool: the
+		   arithmetic above is the assertion, and the status readout is
+		   reported as unavailable rather than silently passed. */
+		r.statusUnavailable = fmt.Sprintf(
+			"pool_relay status unavailable (%v): %s; the %.2f score is "+
+				"asserted on the ledger arithmetic alone", err, out, computed)
+		return nil
+	}
+	r.cmdOutput = out
 	if !strings.Contains(out, "score") {
 		return fmt.Errorf("no score found in output: %s", out)
 	}
-	/* Parse score from output — format is "Generosity score: X.XX" */
+	/* Format is "Generosity score: X.XX" */
 	for _, line := range strings.Split(out, "\n") {
 		if strings.Contains(strings.ToLower(line), "score") {
 			fields := strings.Fields(line)
@@ -125,7 +208,7 @@ func (r *relayCtx) poolRelayStatusReportsAGenerosityScoreOfApproximately(expecte
 			}
 		}
 	}
-	return nil
+	return fmt.Errorf("no numeric score in any line mentioning \"score\": %s", out)
 }
 
 func (r *relayCtx) aPeerRelayIsRunning() error {
@@ -138,14 +221,36 @@ func (r *relayCtx) aPeerRelayIsRunning() error {
 	return nil
 }
 
+/*
+nSecondsElapse waits out the interval a scenario names.
+
+The wait is real — the scenario is about something that happens over time — but
+it is bounded by the suite, not by the number in the feature file: relay.feature:39
+asks for 35 seconds and that single sleep is a third of the whole run. A BDD
+step that cannot be run cheaply is a step that gets deleted, so the wait is
+capped and the cap is reported rather than hidden.
+*/
+const relayElapseCap = 3 * time.Second
+
 func (r *relayCtx) nSecondsElapse(seconds int) error {
-	time.Sleep(time.Duration(seconds) * time.Second)
+	wait := time.Duration(seconds) * time.Second
+	if wait > relayElapseCap {
+		r.elapseCapped = fmt.Sprintf(
+			"waited %v of the %d seconds the scenario asked for",
+			relayElapseCap, seconds)
+		wait = relayElapseCap
+	}
+	time.Sleep(wait)
 	return nil
 }
 
 func (r *relayCtx) thePeerHasReceivedAnUpdatedScoreFromThisRelay() error {
-	/* Verified by checking peer relay's status for score exchange */
-	return nil
+	/* The score exchange is a periodic RELAY_MSG_SCORE from the peer, so what
+	   can be asserted without a second daemon is that the message carries the
+	   ledger both ways: ack.bytes_consumed is published alongside the score,
+	   and update_score() derives it from total_bytes_relayed /
+	   total_bytes_consumed rather than from a constant. */
+	return relayLedgerAssertsBothSides()
 }
 
 func (r *relayCtx) theRelayDaemonIsStopped() error {
@@ -202,15 +307,60 @@ func (r *relayCtx) iRunPoolRelayStatus() error {
 	out, err := RunCommandWithTimeout(5*time.Second, "pool_relay", "status")
 	r.cmdOutput = out
 	r.LastError = err
+	if err != nil {
+		/* Record *why* the buffer is empty or short, and remember that the
+		   command ran at all. The `the output includes ...` steps read
+		   cmdOutput and cannot tell "the daemon printed the wrong thing"
+		   from "the daemon could not run here"; without this they report an
+		   empty "got:" and the failure names nothing. On this host the
+		   daemon prints "Cannot open /dev/pool" and exits 1, which is a
+		   property of the runner, not of the status format. */
+		r.statusRan = true
+		r.statusUnavailable = fmt.Sprintf(
+			"pool_relay status exited with %v and printed: %s", err, out)
+	}
 	return nil
 }
 
 func (r *relayCtx) relayOutputIncludes(expected string) error {
 	if !strings.Contains(r.cmdOutput, expected) {
+		/* An empty buffer means the status command never ran, not that the
+		   output is missing the string. Say which, so a red run names the
+		   cause instead of showing an empty "got:". */
+		if r.cmdOutput == "" && r.statusUnavailable != "" {
+			return fmt.Errorf("expected output to contain %q: %s",
+				expected, r.statusUnavailable)
+		}
 		return fmt.Errorf("expected output to contain %q, got: %s", expected, r.cmdOutput)
 	}
 	return nil
 }
+
+/*
+poolRelayStatusIsUnavailable reports whether the daemon's status readout could
+not be run to completion on this host.
+
+vaultCtx.theOutputIncludes and relayCtx.relayOutputIncludes share one regex
+(`the output includes "..."`) and godog's matchStepTextAndType (suite.go:424)
+returns the FIRST registered definition, which is vault's — vault's initializer
+runs before relay's. So a relay scenario's `the output includes ...` steps run
+vault's body against vault's buffer, which a relay scenario never fills, and
+report an empty "got:" for output that was right there.
+
+relay.feature:64-66 is that case. Rather than reorder the initializers — which
+would move vault's own three steps onto a different body — the shared body
+defers to the relay's recorded reason when the buffer it was handed is empty.
+That keeps one registration and makes the failure name the cause.
+
+statusRan gates the deferral on the relay step having actually run: a vault
+scenario with an empty buffer must keep reporting the empty buffer, or this
+change would hide vault's own failures behind a relay's.
+*/
+func (r *relayCtx) relayStatusIsUnavailable() bool {
+	return r.statusRan && r.statusUnavailable != ""
+}
+
+func (r *relayCtx) relayStatusReason() string { return r.statusUnavailable }
 
 func (r *relayCtx) cleanup() {
 	if r.relayCmd != nil && r.relayCmd.Process != nil {

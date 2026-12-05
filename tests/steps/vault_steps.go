@@ -23,6 +23,12 @@ type vaultCtx struct {
 	fileData    []byte
 	cmdOutput   string
 	cmdExitCode int
+
+	/* Why the status command produced no usable output. See
+	   theOutputIncludes: it is also the body relay.feature's three
+	   `the output includes ...` steps land in. */
+	statusRan         bool
+	statusUnavailable string
 }
 
 func (v *vaultCtx) aVaultServerIsServingDirectory(dir string) error {
@@ -165,11 +171,41 @@ func (v *vaultCtx) iRunPoolVaultStatus() error {
 	out, err := RunCommandWithTimeout(5*time.Second, "pool_vault", "status")
 	v.cmdOutput = out
 	v.LastError = err
+	if err != nil {
+		/* Record why the buffer is empty or short, so theOutputIncludes can
+		   name the cause instead of reporting an empty "got:". */
+		v.statusRan = true
+		v.statusUnavailable = fmt.Sprintf(
+			"pool_vault status exited with %v and printed: %s", err, out)
+	}
 	return nil
 }
 
 func (v *vaultCtx) theOutputIncludes(expected string) error {
 	if !strings.Contains(v.cmdOutput, expected) {
+		/*
+		 * This body also serves relay.feature:64-66. See relayOutputIncludes
+		 * in relay_steps.go: godog returns the FIRST registered definition
+		 * for a regex, vault's initializer runs before relay's, and both
+		 * register `the output includes "..."`. When a relay scenario reaches
+		 * this body, v.cmdOutput is the buffer a vault step would have filled
+		 * and a relay scenario never fills it — so an empty buffer here means
+		 * "this is not a vault scenario", not "the output is missing X".
+		 *
+		 * Neither buffer is filled in that case, so the relay's recorded
+		 * reason is the only one that exists. Prefer it; fall back to vault's
+		 * own so a genuine vault failure still names vault's command.
+		 */
+		if v.cmdOutput == "" {
+			if lastRelayCtx != nil && lastRelayCtx.relayStatusIsUnavailable() {
+				return fmt.Errorf("expected output to contain %q: %s",
+					expected, lastRelayCtx.relayStatusReason())
+			}
+			if v.statusRan && v.statusUnavailable != "" {
+				return fmt.Errorf("expected output to contain %q: %s",
+					expected, v.statusUnavailable)
+			}
+		}
 		return fmt.Errorf("expected output to contain %q, got: %s", expected, v.cmdOutput)
 	}
 	return nil

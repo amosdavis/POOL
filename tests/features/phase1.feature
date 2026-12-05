@@ -10,6 +10,7 @@ Feature: Phase 1 fixes
   #   L1-03   linux/pool_data.c   fragment budget clamps in uint32
   #   MISC-01 linux/pool_journal.c 0xA5 degraded sentinel on unhashed entries
   #   L5-02   relay/pool_relay.c  -EMSGSIZE drained from the forward path
+  #   L5-02b  relay/pool_relay.c  a forward larger than the forward buffer
   #   L5-03   relay/pool_relay.c  state file magic / version / SHA-256 header
   #   SESS-04 linux/pool_session.c pool_session_install_keys + POOL_STATE_REKEYING
 
@@ -34,6 +35,19 @@ Feature: Phase 1 fixes
     When a forward reports EMSGSIZE
     Then the relay drains the EMSGSIZE report
     And the peer channel keeps draining
+
+  # L5-02's drain is only exercised by a forward the ordinary buffer cannot
+  # hold. Without this scenario the -EMSGSIZE branch is dead code as far as the
+  # suite is concerned: RELAY_BUF_SIZE is 4096 and a peer's data_len is a
+  # uint16_t, so anything above 4096 and up to POOL_MAX_PAYLOAD arrives here
+  # and must be drained rather than wedging the peer's channel forever.
+  @phase1 @linux
+  Scenario: L5-02b - A forward larger than the forward buffer is drained
+    Given a relay forward buffer bounded by RELAY_BUF_SIZE
+    When a peer queues a message larger than that buffer
+    Then the relay re-issues the receive into a drain buffer
+    And the drain buffer holds any message the module can queue
+    And the oversized message is discarded, not forwarded truncated
 
   @phase1 @linux
   Scenario: L5-03 - The relay state file proves itself before it is trusted

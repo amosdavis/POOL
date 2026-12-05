@@ -2,6 +2,7 @@ package steps
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/cucumber/godog"
@@ -146,43 +147,298 @@ func (p *phase1Ctx) journalHeadIsNotAGenuineCommitment() error {
 
 /* ---- L5-02: the relay drains a forward that reports -EMSGSIZE ---- */
 
+// relayStartBody returns cmd_start()'s body, which is where the relay's
+// receive loop and its forward path live. relay_forward() does not exist as a
+// function; the forward is inlined in the receive loop, so an assertion that
+// looked for that name silently fell back to the whole file and passed for the
+// wrong reason.
+func (p *phase1Ctx) relayStartBody() (string, error) {
+	if err := p.load("relay/pool_relay.c"); err != nil {
+		return "", err
+	}
+	return funcBodyAt(p.sourceCode, "cmd_start")
+}
+
 // l502RelayDrainsEMSGSIZE asserts the relay's forward path consumes a
 // -EMSGSIZE report rather than leaving it at the head of the RX queue. The
 // wedge was a bounded forward buffer whose error was never drained, so the
 // peer channel stopped.
 func (p *phase1Ctx) theRelayDrainsTheEmsizeReport() error {
-	if err := p.load("relay/pool_relay.c"); err != nil {
+	body, err := p.relayStartBody()
+	if err != nil {
 		return err
 	}
-	if !strings.Contains(p.sourceCode, "if (errno == EMSGSIZE)") {
-		return fmt.Errorf("L5-02: the relay does not special-case EMSGSIZE; a " +
+	if !strings.Contains(body, "EMSGSIZE") {
+		return fmt.Errorf("L5-02: cmd_start() does not special-case EMSGSIZE; a " +
 			"forward buffer smaller than the message would wedge the channel")
 	}
-	if !strings.Contains(p.sourceCode, "-EMSGSIZE") &&
-		!strings.Contains(p.sourceCode, "EMSGSIZE") {
-		return fmt.Errorf("L5-02: no EMSGSIZE handling in the relay")
+	// The report must be *consumed*: the loop continues after handling it
+	// rather than propagating the error and stopping the peer's channel.
+	if !strings.Contains(body, "continue") {
+		return fmt.Errorf("L5-02: an EMSGSIZE report must be consumed and the " +
+			"receive loop continued, not propagated")
 	}
 	return nil
 }
 
 // l502ForwardBufferIsBounded asserts the forward path has a bound at all,
-// which is what makes the drain necessary.
+// which is what makes the drain necessary. The bound is a named constant, not
+// a stack array sized by a literal: the drain's size is defined relative to
+// it, so renaming the literal would silently decouple the two.
 func (p *phase1Ctx) theForwardBufferIsBounded() error {
-	if err := p.load("relay/pool_relay.c"); err != nil {
+	if _, err := p.relayStartBody(); err != nil {
 		return err
 	}
-	body, err := funcBodyAt(p.sourceCode, "relay_forward")
-	if err != nil {
-		// The function may be named differently; fall back to the file.
-		body = p.sourceCode
+	if !strings.Contains(p.sourceCode,
+		"#define RELAY_BUF_SIZE") {
+		return fmt.Errorf("L5-02: the forward buffer bound should be a named " +
+			"constant (RELAY_BUF_SIZE); the drain size is defined against it")
 	}
-	if !strings.Contains(body, "send") && !strings.Contains(body, "write") {
+	body, err := funcBodyAt(p.sourceCode, "cmd_start")
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(body, "POOL_IOC_SEND") {
 		return fmt.Errorf("L5-02: the forward path neither sends nor writes")
 	}
 	return nil
 }
 
+/* ---- L5-02b: a forward larger than the forward buffer ---- */
+
+// l502bRelayBufferBound asserts the forward buffer's bound is smaller than the
+// largest message a peer can queue. RELAY_BUF_SIZE is the forward buffer;
+// a peer's data_len is a uint16_t, so the message can be up to POOL_MAX_PAYLOAD.
+// If those two ever become equal, the drain branch is unreachable and the
+// scenario beside it asserts nothing.
+func (p *phase1Ctx) relayForwardBufferIsSmallerThanAMaxPayload() error {
+	if err := p.load("relay/pool_relay.c"); err != nil {
+		return err
+	}
+	bufSize, err := cMacroInt(p.sourceCode, "RELAY_BUF_SIZE")
+	if err != nil {
+		return fmt.Errorf("L5-02b: %w", err)
+	}
+	maxPayload, err := relayMaxPayload(p.sourceCode)
+	if err != nil {
+		return fmt.Errorf("L5-02b: %w", err)
+	}
+	if bufSize >= maxPayload {
+		return fmt.Errorf("L5-02b: RELAY_BUF_SIZE (%d) is not smaller than the "+
+			"largest message a peer can queue (%d); the drain branch would be "+
+			"unreachable and L5-02b would assert nothing", bufSize, maxPayload)
+	}
+	return nil
+}
+
+// relayMaxPayload resolves the largest message a peer can queue: the relay
+// sizes its drain buffer against RELAY_DRAIN_BUF_SIZE, which is defined as
+// POOL_MAX_PAYLOAD in linux/pool.h. Follow that indirection rather than
+// hard-coding 65535 — the literal is what would drift, and a step that pinned
+// it would keep passing after the module's payload ceiling moved.
+func relayMaxPayload(relaySrc string) (int, error) {
+	drain, _, err := cMacroValue(relaySrc, "RELAY_DRAIN_BUF_SIZE")
+	if err != nil {
+		return 0, fmt.Errorf("the relay defines no RELAY_DRAIN_BUF_SIZE: %v", err)
+	}
+	if drain > 0 {
+		return drain, nil
+	}
+	_, alias, err := cMacroValue(relaySrc, "RELAY_DRAIN_BUF_SIZE")
+	if err != nil {
+		return 0, err
+	}
+	hdr, hdrErr := repoReadFile("linux", "pool.h")
+	if hdrErr != nil {
+		return 0, fmt.Errorf("RELAY_DRAIN_BUF_SIZE is an alias for %s and "+
+			"linux/pool.h is unreadable: %v", alias, hdrErr)
+	}
+	return cMacroInt(string(hdr), alias)
+}
+
+// l502bPeerCanQueueMoreThanTheBuffer pins the premise: the RX entry a peer
+// queues is sized by a uint16_t length field, so a message larger than the
+// forward buffer genuinely arrives and genuinely reports EMSGSIZE.
+func (p *phase1Ctx) aPeerCanQueueAMessageLargerThanTheForwardBuffer() error {
+	if err := p.load("relay/pool_relay.c"); err != nil {
+		return err
+	}
+	body, err := p.relayStartBody()
+	if err != nil {
+		return err
+	}
+	// The receive must be re-issued into a buffer that is *not* the forward
+	// buffer, and the re-issue must be the thing that advances the queue.
+	if !strings.Contains(body, "drain_buf") {
+		return fmt.Errorf("L5-02b: cmd_start() has no separate drain buffer; " +
+			"an oversized message would be dropped at the forward buffer " +
+			"without the RX queue advancing")
+	}
+	return nil
+}
+
+// l502bTheRelayReissuesTheReceiveIntoADrainBuffer asserts the -EMSGSIZE branch
+// re-issues POOL_IOC_RECV into the drain buffer. This is the load-bearing
+// half of the fix: without the re-issue the oversized entry stays at the head
+// of the queue and the peer's channel wedges for the lifetime of the session.
+//
+// The search starts at the top of cmd_start(), not at the EMSGSIZE mention:
+// the re-issue happens *before* the branch that reports the drop, so scanning
+// forward from the mention would only ever find the drop's own fprintf.
+func (p *phase1Ctx) theRelayReissuesTheReceiveIntoADrainBuffer() error {
+	body, err := p.relayStartBody()
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(body, "drain_buf") {
+		return fmt.Errorf("L5-02b: cmd_start() has no separate drain buffer; " +
+			"an oversized message would be dropped at the forward buffer " +
+			"without the RX queue advancing")
+	}
+	recv := strings.Index(body, "POOL_IOC_RECV")
+	if recv < 0 {
+		return fmt.Errorf("L5-02b: cmd_start() does not receive at all")
+	}
+	window := body[recv:]
+	if !strings.Contains(window, "drain_buf") {
+		return fmt.Errorf("L5-02b: the POOL_IOC_RECV that advances the queue " +
+			"does not target drain_buf; an oversized entry stays at the head " +
+			"of the RX queue and the peer's channel wedges")
+	}
+	// The receive buffer must be the drain buffer's size, not the forward
+	// buffer's: a receive sized to the forward buffer reports EMSGSIZE for
+	// exactly the message the drain exists to consume.
+	if !strings.Contains(window, "RELAY_DRAIN_BUF_SIZE") {
+		return fmt.Errorf("L5-02b: the receive is not sized to " +
+			"RELAY_DRAIN_BUF_SIZE; a forward-buffer-sized receive reports " +
+			"EMSGSIZE for the very message the drain exists to consume")
+	}
+	if !strings.Contains(body, "EMSGSIZE") {
+		return fmt.Errorf("L5-02b: cmd_start() does not report EMSGSIZE at " +
+			"all, so the drain has nothing to be reached from")
+	}
+	return nil
+}
+
+// l502bDrainBufferHoldsAnyQueuedMessage asserts the drain buffer is sized for
+// the largest message the module can queue, so the second receive cannot report
+// EMSGSIZE a second time and re-wedge the loop.
+func (p *phase1Ctx) theDrainBufferHoldsAnyMessageTheModuleCanQueue() error {
+	if err := p.load("relay/pool_relay.c"); err != nil {
+		return err
+	}
+	drain, drainAlias, err := cMacroValue(p.sourceCode, "RELAY_DRAIN_BUF_SIZE")
+	if err != nil {
+		return fmt.Errorf("L5-02b: the relay defines no RELAY_DRAIN_BUF_SIZE: %v", err)
+	}
+	maxPayload, err := relayMaxPayload(p.sourceCode)
+	if err != nil {
+		return fmt.Errorf("L5-02b: %w", err)
+	}
+	// An alias is as good as the literal it names: RELAY_DRAIN_BUF_SIZE is
+	// `#define RELAY_DRAIN_BUF_SIZE POOL_MAX_PAYLOAD`, which *is* the ceiling.
+	// Compare resolved values, not spellings — a step that demanded a literal
+	// would fail on correct code and pass on a regression.
+	resolved := drain
+	shown := strconv.Itoa(drain)
+	if drainAlias != "" {
+		resolved = maxPayload
+		shown = drainAlias
+	}
+	if resolved < maxPayload {
+		return fmt.Errorf("L5-02b: RELAY_DRAIN_BUF_SIZE (%s) resolves to %d "+
+			"bytes, smaller than the largest queued message (%d); a message "+
+			"that big would report EMSGSIZE again on the drain and wedge the "+
+			"loop a second time", shown, resolved, maxPayload)
+	}
+	return nil
+}
+
+// l502bTheOversizedMessageIsDiscardedNotForwardedTruncated asserts the drain
+// consumes the oversized entry and the forward that follows carries only what
+// the forward buffer held. The forward is credited as relayed even when the
+// peer sent more than we could carry, which is the documented behaviour; the
+// alternative — forwarding a truncated length as if it were whole — is what
+// would corrupt the stream.
+//
+// Two independent properties, both of which can fail on their own:
+//   - the drop is *logged*, so the silent-discard bug cannot come back
+//     (the original defect had no log line and no counter);
+//   - the forward is clamped to the forward buffer, so a 65535-byte message
+//     cannot be sent as a 65535-byte forward off a 4096-byte buffer.
+func (p *phase1Ctx) theOversizedMessageIsDiscardedNotForwardedTruncated() error {
+	body, err := p.relayStartBody()
+	if err != nil {
+		return err
+	}
+	idx := strings.Index(body, "EMSGSIZE")
+	if idx < 0 {
+		return fmt.Errorf("L5-02b: cmd_start() no longer mentions EMSGSIZE")
+	}
+	after := body[idx:]
+	// The drop must say what it dropped. A silent `continue` is the bug this
+	// scenario exists for: no log, no counter, and a peer whose channel
+	// stopped being indistinguishable from a peer that had nothing to send.
+	if !strings.Contains(after, "stderr") {
+		return fmt.Errorf("L5-02b: the EMSGSIZE drop is silent; the original " +
+			"defect had no log line and no counter, so the wedge was " +
+			"indistinguishable from an idle peer")
+	}
+	// The forward is clamped to the forward buffer rather than sent at the
+	// received length, which may exceed it.
+	if !strings.Contains(after, "got_len") {
+		return fmt.Errorf("L5-02b: the post-drain forward does not carry the " +
+			"length actually received (got_len); a truncated forward would be " +
+			"presented as the whole message")
+	}
+	if !strings.Contains(after, "fwd_buf") {
+		return fmt.Errorf("L5-02b: no bounded forward after the drain")
+	}
+	return nil
+}
+
 /* ---- L5-03: the relay state file header ---- */
+
+// cMacroValue reads the integer value of a `#define NAME <int>` line from C
+// source. It exists so a step can compare two named constants against each
+// other rather than against a literal copied out of the source: RELAY_BUF_SIZE
+// and the drain buffer are only meaningful relative to each other, and a step
+// that hard-coded 4096 would keep passing after the constant moved.
+//
+// A `#define NAME OTHER_MACRO` body is not an error: it is a rename, and the
+// rename is resolved by the caller (see relayMaxPayload). Returning the raw
+// body here is what lets the caller decide whether the indirection is one it
+// can follow.
+func cMacroValue(src, name string) (int, string, error) {
+	for _, line := range strings.Split(src, "\n") {
+		t := strings.TrimSpace(line)
+		if !strings.HasPrefix(t, "#define") {
+			continue
+		}
+		rest := strings.TrimSpace(strings.TrimPrefix(t, "#define"))
+		fields := strings.Fields(rest)
+		if len(fields) < 2 || fields[0] != name {
+			continue
+		}
+		if v, err := strconv.Atoi(fields[1]); err == nil {
+			return v, "", nil
+		}
+		return 0, fields[1], nil
+	}
+	return 0, "", fmt.Errorf("#define %s not found", name)
+}
+
+// cMacroInt is cMacroValue for the common case where the body is a literal.
+func cMacroInt(src, name string) (int, error) {
+	v, alias, err := cMacroValue(src, name)
+	if err != nil {
+		return 0, err
+	}
+	if alias != "" {
+		return 0, fmt.Errorf("%s is an alias for %s, not a literal", name, alias)
+	}
+	return v, nil
+}
 
 // l503StateFileHasAMagicVersionAndDigest asserts the persisted state carries
 // all three, and that load_state() refuses the file unless they agree.
@@ -522,15 +778,12 @@ func InitializePhase1Scenario(ctx *godog.ScenarioContext) {
 	ctx.Step(`^the relay forward buffer is bounded$`,
 		p.theForwardBufferIsBounded)
 	ctx.Step(`^the peer channel keeps draining$`, func() error {
-		if err := p.load("relay/pool_relay.c"); err != nil {
+		body, err := p.relayStartBody()
+		if err != nil {
 			return err
 		}
-		body, err := funcBodyAt(p.sourceCode, "relay_rx_handler")
-		if err != nil {
-			body = p.sourceCode
-		}
-		if !strings.Contains(body, "recv") && !strings.Contains(body, "rx") {
-			return fmt.Errorf("L5-02: the relay has no receive path to drain")
+		if !strings.Contains(body, "POOL_IOC_RECV") {
+			return fmt.Errorf("L5-02: cmd_start() has no receive path to drain")
 		}
 		if !strings.Contains(body, "continue") && !strings.Contains(body, "return") {
 			return fmt.Errorf("L5-02: an EMSGSIZE report must be consumed and " +
@@ -538,6 +791,19 @@ func InitializePhase1Scenario(ctx *godog.ScenarioContext) {
 		}
 		return nil
 	})
+
+	/* ---- L5-02b: the drain's precondition and its two halves ---- */
+
+	ctx.Step(`^a relay forward buffer bounded by RELAY_BUF_SIZE$`,
+		p.relayForwardBufferIsSmallerThanAMaxPayload)
+	ctx.Step(`^a peer queues a message larger than that buffer$`,
+		p.aPeerCanQueueAMessageLargerThanTheForwardBuffer)
+	ctx.Step(`^the relay re-issues the receive into a drain buffer$`,
+		p.theRelayReissuesTheReceiveIntoADrainBuffer)
+	ctx.Step(`^the drain buffer holds any message the module can queue$`,
+		p.theDrainBufferHoldsAnyMessageTheModuleCanQueue)
+	ctx.Step(`^the oversized message is discarded, not forwarded truncated$`,
+		p.theOversizedMessageIsDiscardedNotForwardedTruncated)
 
 	ctx.Step(`^the relay state file carries a magic, a version and a SHA-256$`,
 		p.theStateFileCarriesMagicVersionAndDigest)

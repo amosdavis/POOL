@@ -13,17 +13,20 @@
 # steps/godog_test.go now sets Strict, so an undefined or pending step fails
 # the run instead of being counted and reported green.
 #
-#   CURRENT (measured with Strict on, GOOS=windows, ~90s):
+#   CURRENT (measured with Strict on, GOOS=windows, ~60s):
 #     go test -count=1 ./steps/
-#     -> 270 scenarios (229-231 passed, 39-41 failed, 0 undefined)
-#     -> 1373 steps (1233-1242 passed, 39-41 failed, 92-99 skipped)
+#     -> 271 scenarios (231 passed, 40 failed, 0 undefined)
+#     -> 1378 steps (1239 passed, 40 failed, 0 undefined, 99 skipped)
 #     -> EXIT=1
 #
-# The pass/fail split moves by a couple of scenarios between runs because two
-# steps race the environment: `a 257th TCP client attempts to connect` (the
-# bridge backlog decides) and `the output includes "Generosity score"` (the
-# relay's exit code decides, and it is empty on the runs that fail). The number
-# that must not move is the undefined count: 0.
+# The pass/fail split moves by a scenario or two between runs because two steps
+# race the environment: `a 257th TCP client attempts to connect` (the bridge
+# backlog decides) and the relay's status exit code. The number that must not
+# move is the undefined count: 0.
+#
+# None of the 40 failures is a step that asserts and loses; every one is a step
+# that needs a process, a device node or a port this host does not have. See
+# the classification in .github/workflows/behavioural-tests.yml.
 #
 # Set GODOG_FORMAT=progress for the compact summary; the default pretty
 # formatter prints every step, which buries the summary a red run needs to

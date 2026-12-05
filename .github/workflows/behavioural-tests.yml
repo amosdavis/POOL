@@ -12,10 +12,10 @@ name: Behavioural Tests
 #     -> 1310 steps (1310 undefined)
 #     -> EXIT=0        <- green, asserting nothing
 #
-#   WINDOWS (measured with Strict on, GOOS=windows, ~90s):
+#   WINDOWS (measured with Strict on, GOOS=windows, ~60s):
 #     go test -count=1 ./...
-#     -> 270 scenarios (229 passed, 41 failed, 0 undefined)
-#     -> 1373 steps (1233 passed, 41 failed, 0 undefined, 99 skipped)
+#     -> 271 scenarios (231 passed, 40 failed, 0 undefined)
+#     -> 1378 steps (1239 passed, 40 failed, 0 undefined, 99 skipped)
 #     -> EXIT=1
 #
 #   LINUX runner (ubuntu-latest, before the sudo fix landed):
@@ -31,29 +31,30 @@ name: Behavioural Tests
 #
 # Zero undefined steps is the number worth guarding: the audit's meta-finding was
 # a suite where every step was undefined and the run still exited 0. That holds
-# on both platforms — 270 scenarios and 1373 steps, none undefined, on Windows
+# on both platforms — 271 scenarios and 1378 steps, none undefined, on Windows
 # and on the Linux runner.
 #
-# On Windows all 41 failures are environment-bound, classified by what the
-# step needs. These four counts are measured from the last run and add up to
-# the 41 exactly:
-#   24  pool.ko not loaded on this host — 14 Linux-only ioctl bodies
-#       ("pool.ko steps need a Linux host with the module loaded"), 4 vault
-#       push/status, 2 pool_vault's /dev/pool reads, 1 vault permission check,
-#       1 bridge IPv6 dial, 1 v4-mapped dial, 1 relay port check
+# On Windows all 40 failures are environment-bound, classified by what the
+# step needs. These counts are measured from the last run and add up to the 40
+# exactly:
+#   22  no loaded pool.ko and no /dev/pool — 16 Linux-only ioctl bodies
+#       ("pool.ko steps need a Linux host with the module loaded"), 3 pool_vault
+#       push, 1 vault status, 1 vault permission check
 #    5  a cl-built pool_service.exe
-#    4  pool_relay / pool_vault not built — relay enroll, relay status,
-#       relay restart, vault push
-#    3  a listening bridge — relay listening-port check, bridge connection
-#       limit, bridge shutdown join
+#    5  a process this host does not have — 3 relay enroll/status, 1 relay port
+#       check, 1 relay restart (each "exit status 1": the tool is built but
+#       cannot reach /dev/pool)
+#    2  a listening server on :8080 (shim scenarios)
 #    2  SIGTERM, which Windows does not have
+#    1  a listening bridge — the bridge connection-limit check
+#    1  an IPv6 bridge dial
+#    1  a v4-mapped dial
 #    1  rmmod on PATH
 #    1  dmesg on PATH
-# On a Linux host with the module built they pass; here they cannot. One step
-# also races the environment and flips between runs — `the output includes
-# "Generosity score"` (the relay's exit code decides, and it is empty on the
-# runs that fail) — so treat this as a reference point rather than a golden
-# number. What must not regress is the undefined count returning.
+# On a Linux host with the module built they pass; here they cannot. Treat this
+# as a reference point rather than a golden number: the bridge backlog and the
+# relay's exit code both decide one scenario each between runs. What must not
+# regress is the undefined count returning.
 #
 # The failures are grouped by cause, not by feature: every one of them is a
 # step that needs a process, a device node or a port this runner does not have.
