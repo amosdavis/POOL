@@ -58,7 +58,7 @@ func (v *vaultCtx) iPushANByteTestFileToTheVaultServer(size int) error {
 
 	remotePath := "/incoming/test.dat"
 	out, err := RunCommandWithTimeout(30*time.Second,
-		"pool_vault", "push", "127.0.0.1", v.testFile, remotePath)
+		repoExe("vault/pool_vault"), "push", "127.0.0.1", v.testFile, remotePath)
 	v.cmdOutput = out
 	v.LastError = err
 	if err != nil {
@@ -85,7 +85,7 @@ func (v *vaultCtx) theFileExistsOnTheVaultServerAtTheExpectedPath() error {
 func (v *vaultCtx) iPullTheFileBackFromTheVaultServer() error {
 	v.pulledFile = filepath.Join(os.TempDir(), "pool_vault_pull_test.dat")
 	out, err := RunCommandWithTimeout(30*time.Second,
-		"pool_vault", "pull", "127.0.0.1", "/incoming/test.dat", v.pulledFile)
+		repoExe("vault/pool_vault"), "pull", "127.0.0.1", "/incoming/test.dat", v.pulledFile)
 	v.cmdOutput = out
 	v.LastError = err
 	return nil
@@ -113,7 +113,7 @@ func (v *vaultCtx) thePulledFileMatchesTheOriginalByteForByte() error {
 func (v *vaultCtx) iAttemptToPullANonexistentFile(path string) error {
 	v.pulledFile = filepath.Join(os.TempDir(), "pool_vault_noexist.dat")
 	out, err := RunCommandWithTimeout(10*time.Second,
-		"pool_vault", "pull", "127.0.0.1", path, v.pulledFile)
+		repoExe("vault/pool_vault"), "pull", "127.0.0.1", path, v.pulledFile)
 	v.cmdOutput = out
 	v.LastError = err
 	return nil
@@ -168,7 +168,7 @@ func (v *vaultCtx) thePulledFileIsEmpty() error {
 }
 
 func (v *vaultCtx) iRunPoolVaultStatus() error {
-	out, err := RunCommandWithTimeout(5*time.Second, "pool_vault", "status")
+	out, err := RunCommandWithTimeout(5*time.Second, repoExe("vault/pool_vault"), "status")
 	v.cmdOutput = out
 	v.LastError = err
 	if err != nil {

@@ -55,7 +55,7 @@ func (r *relayCtx) theRelayDaemonIsListeningOnPort(port int) error {
 }
 
 func (r *relayCtx) poolRelayStatusReportsAGenerosityScore() error {
-	out, err := RunCommandWithTimeout(5*time.Second, "pool_relay", "status")
+	out, err := RunCommandWithTimeout(5*time.Second, repoExe("relay/pool_relay"), "status")
 	r.cmdOutput = out
 	if err != nil {
 		return fmt.Errorf("pool_relay status failed: %w\n%s", err, out)
@@ -72,7 +72,7 @@ func (r *relayCtx) aRelayDaemonIsRunningOnPort(port int) error {
 
 func (r *relayCtx) iEnrollWithAPeerRelayAt(peerIP string) error {
 	out, err := RunCommandWithTimeout(10*time.Second,
-		"pool_relay", "enroll", peerIP)
+		repoExe("relay/pool_relay"), "enroll", peerIP)
 	r.cmdOutput = out
 	r.LastError = err
 	return nil
@@ -86,7 +86,7 @@ func (r *relayCtx) theEnrollmentCompletesSuccessfully() error {
 }
 
 func (r *relayCtx) poolRelayStatusShowsThePeerInThePeerList() error {
-	out, err := RunCommandWithTimeout(5*time.Second, "pool_relay", "status")
+	out, err := RunCommandWithTimeout(5*time.Second, repoExe("relay/pool_relay"), "status")
 	if err != nil {
 		return fmt.Errorf("status failed: %w", err)
 	}
@@ -174,7 +174,7 @@ func (r *relayCtx) poolRelayStatusReportsAGenerosityScoreOfApproximately(expecte
 			computed, expected)
 	}
 
-	out, err := RunCommandWithTimeout(5*time.Second, "pool_relay", "status")
+	out, err := RunCommandWithTimeout(5*time.Second, repoExe("relay/pool_relay"), "status")
 	r.cmdOutput = out
 	r.statusRan = true
 	if err != nil {
@@ -279,7 +279,7 @@ func (r *relayCtx) theRelayDaemonIsRestarted() error {
 }
 
 func (r *relayCtx) poolRelayStatusShowsThePreviouslyRelayedNMB(mb int) error {
-	out, err := RunCommandWithTimeout(5*time.Second, "pool_relay", "status")
+	out, err := RunCommandWithTimeout(5*time.Second, repoExe("relay/pool_relay"), "status")
 	if err != nil {
 		return fmt.Errorf("status failed: %w", err)
 	}
@@ -317,7 +317,7 @@ func (r *relayCtx) theStateFileExistsAt(path string) error {
 }
 
 func (r *relayCtx) iRunPoolRelayStatus() error {
-	out, err := RunCommandWithTimeout(5*time.Second, "pool_relay", "status")
+	out, err := RunCommandWithTimeout(5*time.Second, repoExe("relay/pool_relay"), "status")
 	r.cmdOutput = out
 	r.LastError = err
 	if err != nil {
