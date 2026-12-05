@@ -4,6 +4,19 @@
  * Implements:
  *   - Per-session RTT, jitter, loss, throughput tracking
  *   - Periodic HEARTBEAT packets with embedded telemetry
+ *
+ * SESS-02: lock order of the heartbeat sweep. sessions_lock is the outer
+ * lock of the sweep and is taken before every other lock below:
+ *
+ *   sessions_lock > journal_lock > pool_pcr_mutex
+ *   sessions_lock > { send_lock > crypto_lock }
+ *   sessions_lock > credit_lock
+ *
+ * It is released before msleep, so no lock is held while the sweep sleeps.
+ * The order cannot invert: pool_session_alloc() takes sessions_lock and
+ * nothing else, and pool_session_free() (which clears s->active) runs
+ * without sessions_lock, so the slot cannot change hands between the
+ * active/state check and the writes under the lock.
  */
 
 #include <linux/kthread.h>
@@ -119,17 +132,33 @@ static int pool_heartbeat_fn(void *data)
             /* T7: publish the journal Merkle chain head to syslog as an
              * external commitment. With remote syslog configured, this
              * lands outside the modifiable domain — a retroactively
-             * rewritten journal no longer matches the published heads. */
+             * rewritten journal no longer matches the published heads.
+             * MISC-01: a degraded chain says so, next to the head it
+             * publishes, instead of printing 32 zero bytes. */
             {
                 uint8_t head[32];
                 pool_journal_head(head);
-                pr_notice("POOL: journal chain head %*phN (entries=%d)\n",
-                          32, head, pool.journal_count);
+                if (pool_journal_degraded())
+                    pr_warn("POOL: journal chain head %*phN DEGRADED "
+                            "(entries=%d)\n",
+                            32, head, atomic_read(&pool.journal_count));
+                else
+                    pr_notice("POOL: journal chain head %*phN (entries=%d)\n",
+                              32, head, atomic_read(&pool.journal_count));
             }
         }
 
+        /* SESS-02: one sessions_lock for the whole sweep. pool_session_alloc
+         * hands the same slot to a new session at any time, and only under
+         * this lock, so a slot cannot be recycled between the check below
+         * and the writes. */
+        mutex_lock(&pool.sessions_lock);
         for (i = 0; i < POOL_MAX_SESSIONS; i++) {
             struct pool_session *s = &pool.sessions[i];
+            /* SESS-02: active and state are read here, under the lock, so
+             * every write below belongs to the same session that passed
+             * this check. pool_session_alloc() cannot hand this slot to a
+             * new session while we hold sessions_lock. */
             if (!s->active || s->state != POOL_STATE_ESTABLISHED)
                 continue;
 
@@ -150,7 +179,9 @@ static int pool_heartbeat_fn(void *data)
             }
 
             /* T7: carry our journal chain head (truncated) so the peer
-             * keeps an independent replica of our audit log commitment */
+             * keeps an independent replica of our audit log commitment.
+             * MISC-01: the sentinel is what a degraded chain sends, so the
+             * peer's replica cannot agree with ours by default. */
             {
                 uint8_t head[32];
                 uint64_t head64 = 0;
@@ -165,24 +196,34 @@ static int pool_heartbeat_fn(void *data)
             /* T2/T4: Send periodic integrity challenge to peer (every 12 beats) */
             if (pool.heartbeat_count % 12 == 0 &&
                 !s->integrity_challenge_pending) {
-                pool_crypto_rng(s->integrity_challenge, 16);
-                s->integrity_challenge_pending = 1;
-                s->last_integrity_challenge = ktime_get_ns();
-                pool_net_send_packet(s, POOL_PKT_INTEGRITY, 0, 0,
-                                     s->integrity_challenge, 16);
+                /* RT-C06: the health test fails closed — a rejected draw
+                 * leaves no pending challenge and retries next beat */
+                if (pool_crypto_rng(s->integrity_challenge, 16) == 0) {
+                    s->integrity_challenge_pending = 1;
+                    s->last_integrity_challenge = ktime_get_ns();
+                    pool_net_send_packet(s, POOL_PKT_INTEGRITY, 0, 0,
+                                         s->integrity_challenge, 16);
+                }
             }
 
             /* Telemetry, then every subscribed channel's limits (spec
              * 14.4 rule 1: repairs any lost credit HEARTBEAT) */
             pool_credit_heartbeat(s);
 
-            /* Check if rekey is needed */
+            /* Check if rekey is needed.
+             *
+             * The trigger is per node, not per session: pool_session_rekey
+             * sends our REKEY and waits for the peer's answer, so one-sided
+             * rekey is the normal case and a session that never hears back
+             * stays REKEYING until SESS-04's pool_session_rekey_settled
+             * clears it on the next packet from the peer. */
             if (s->crypto.packets_since_rekey >= POOL_REKEY_PACKETS ||
                 time_after(jiffies, s->crypto.last_rekey_jiffies +
                            POOL_REKEY_SEC * HZ)) {
                 pool_session_rekey(s);
             }
         }
+        mutex_unlock(&pool.sessions_lock);
         msleep(POOL_HEARTBEAT_SEC * 1000);
     }
     return 0;

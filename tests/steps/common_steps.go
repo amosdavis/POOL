@@ -1,10 +1,12 @@
 package steps
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -23,6 +25,14 @@ type PoolTestContext struct {
 	ReceivedData  []byte
 	RequiredSize  int
 	StartTime     time.Time
+
+	/* What the last send/recv step actually did, so the Then-steps can
+	   assert on the outcome instead of on prose. */
+	SendData    []byte
+	SentPackets int
+	RecvLen     int
+	RecvBuf     []byte
+	LastResult  int
 }
 
 // NewPoolTestContext creates a fresh test context.
@@ -33,15 +43,153 @@ func NewPoolTestContext() *PoolTestContext {
 	}
 }
 
+// repoRoot walks up from the working directory to the directory holding linux/,
+// and returns it. Walking up (rather than trying a fixed list) means the answer
+// is right for any CWD: `go test` runs a package with CWD = the package
+// directory, two levels down, while the godog CLI runs with CWD = tests/, one
+// level down. Every relative path a step resolves has to go through here, or
+// the suite passes under one runner and fails under the other — which is
+// exactly how the extension steps came to report "missing extension file" for a
+// file that was there.
+func repoRoot() string {
+	dir, err := os.Getwd()
+	if err != nil {
+		return ".."
+	}
+	for i := 0; i < 8; i++ {
+		if _, err := os.Stat(filepath.Join(dir, "linux")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return ".."
+}
+
+// repoPath joins the repository root with a relative path.
+func repoPath(parts ...string) string {
+	return filepath.Join(append([]string{repoRoot()}, parts...)...)
+}
+
 // repoReadFile reads a file given repo-root-relative path parts, resolving
 // from either tests/ or tests/steps/ as the working directory (go test runs
 // packages with CWD = package dir, so both layouts occur in practice).
+//
+// Line endings are normalised to LF. .gitattributes pins LF only for shell,
+// Make and Go files; C sources are checked out native, so on a Windows box
+// every one of them is CRLF. Assertions that slice a function body out with
+// strings.Index(body, "\n}\n") then silently find nothing, which reads as a
+// missing implementation rather than a platform artefact.
 func repoReadFile(parts ...string) ([]byte, error) {
-	p := filepath.Join(append([]string{".."}, parts...)...)
-	if data, err := os.ReadFile(p); err == nil {
-		return data, nil
+	return repoReadFileNL(repoPath(parts...))
+}
+
+// repoReadFileNL is repoReadFile for callers that hold a full path already.
+// It does NOT re-anchor the path at the repo root: doing so turns an absolute
+// input into "<root>\<root>\<rel>", which no longer resolves, and the failure
+// then reads as a missing file rather than a doubled prefix.
+func repoReadFileNL(full string) ([]byte, error) {
+	data, err := os.ReadFile(full)
+	if err != nil {
+		return nil, err
 	}
-	return os.ReadFile(filepath.Join(append([]string{"..", ".."}, parts...)...))
+	return normaliseNewlines(data), nil
+}
+
+// repoReadRepoFile reads a repo-root-relative path (slash separated) with
+// newline normalisation. This is the form the ipv6/extension/version step files
+// use, because they name files as "linux/pool.h" rather than building the path
+// themselves.
+func repoReadRepoFile(rel string) ([]byte, error) {
+	return repoReadFile(strings.Split(rel, "/")...)
+}
+
+// normaliseNewlines rewrites CRLF and lone CR to LF.
+func normaliseNewlines(data []byte) []byte {
+	if !bytes.ContainsRune(data, '\r') {
+		return data
+	}
+	out := make([]byte, 0, len(data))
+	for i := 0; i < len(data); i++ {
+		if data[i] == '\r' {
+			if i+1 < len(data) && data[i+1] == '\n' {
+				i++ // consumed the LF too
+			}
+			out = append(out, '\n')
+			continue
+		}
+		out = append(out, data[i])
+	}
+	return out
+}
+
+// repoFile resolves a repo-root-relative path.
+func repoFile(rel string) string {
+	return repoPath(strings.Split(rel, "/")...)
+}
+
+// repoFileUp resolves a path relative to the tests/ directory, which holds the
+// feature files and the extension harness. It exists for the things that live
+// in tests/ itself, so they resolve from whichever CWD the runner uses.
+func repoFileUp(rel string) string {
+	p := []string{repoFile("tests")}
+	p = append(p, strings.Split(rel, "/")...)
+	return filepath.Join(p...)
+}
+
+// repoExe appends the platform's executable suffix and returns the first
+// candidate that exists. It resolves from either layout, because a built
+// binary is only found by an absolute-ish path that does not depend on the
+// runner's CWD.
+//
+// On Windows the same tools are built into windows/ (windows/Makefile puts
+// poolctl.exe, pool_bridge.exe, pool_vault.exe, pool_relay.exe and
+// pool_test.exe there), so a bare name found nothing: exec.Command then
+// searched $PATH, and `go test`'s CWD is tests/. relay.feature and
+// vault.feature therefore failed 12 scenarios with "executable file not
+// found in $PATH" for a binary that was built, in the tree, next door.
+// windows/ is tried last so the in-tree Linux paths still win where both
+// exist -- a host with a stale windows/*.exe should not shadow a fresh build.
+//
+// The bare name is tried first only when it can actually be resolved: on
+// Windows exec.Command treats an argument containing a separator as a path and
+// will not search $PATH, so putting a separator-bearing candidate ahead of a
+// resolvable one turns "the tool is built and says Cannot open /dev/pool" into
+// "fork/exec: The system cannot find the file specified". The latter says
+// nothing about the code under test.
+func repoExe(rel string) string {
+	prefixed := []string{rel}
+	bare := []string{filepath.Base(rel)}
+	if runtime.GOOS == "windows" {
+		dir, file := filepath.Split(rel)
+		prefixed = append(prefixed, rel+".exe",
+			filepath.Join("windows", dir+file+".exe"))
+		bare = append(bare, file+".exe",
+			filepath.Join("windows", file+".exe"))
+	}
+	for _, group := range [][]string{prefixed, bare} {
+		for _, c := range group {
+			p := repoFile(c)
+			if info, err := os.Stat(p); err == nil && !info.IsDir() {
+				return p
+			}
+			if len(c) > 0 && c[0] != '/' && !filepath.IsAbs(c) {
+				if path, err := exec.LookPath(c); err == nil {
+					return path
+				}
+			}
+		}
+	}
+	// Nothing resolved: hand back the canonical in-tree path so the caller's
+	// error names where the binary was expected to be.
+	last := prefixed[len(prefixed)-1]
+	if i := strings.LastIndexByte(last, '/'); i >= 0 {
+		last = last[i+1:]
+	}
+	return repoFile(filepath.Join("windows", last))
 }
 
 // RunCommand executes a shell command and returns combined output.
@@ -84,9 +232,61 @@ func IsModuleLoaded() bool {
 }
 
 // LoadModule loads pool.ko.
+//
+// The path is resolved against the repo root rather than passed bare: `insmod
+// pool.ko` only works when the CWD happens to be linux/, and go test runs the
+// package with CWD = tests/. That made every pool.ko scenario fail on a
+// "No such file" rather than on the module's behaviour.
+//
+// insmod's own stderr is carried in the error. It was being discarded, so the
+// step said "failed to load pool.ko: exit status 1" 92 times across the Linux
+// job without ever naming whether that was EPERM, an unknown symbol, or a
+// vermagic mismatch -- three completely different problems with three
+// different fixes.
 func LoadModule() error {
-	_, err := RunCommand("insmod", "pool.ko")
+	ko := repoFile("linux/pool.ko")
+	if _, err := os.Stat(ko); err != nil {
+		return fmt.Errorf("%s not found (run `make -C linux`): %w", ko, err)
+	}
+	out, err := RunCommand("insmod", ko)
+	if err != nil {
+		// insmod says "Unknown symbol in module" but not which one; the
+		// kernel names it in dmesg. Without that the step could not
+		// distinguish a missing TPM from a missing crypto primitive from a
+		// genuinely bad reference.
+		if dm, derr := RunCommand("dmesg"); derr == nil && dm != "" {
+			if tail := lastModuleLines(dm, 10); tail != "" {
+				return fmt.Errorf("insmod %s: %w: %s\nkernel says: %s", ko, err, out, tail)
+			}
+		}
+		if out != "" {
+			return fmt.Errorf("insmod %s: %w: %s", ko, err, out)
+		}
+	}
 	return err
+}
+
+// lastModuleLines returns the tail of dmesg output that mentions the module,
+// which is where the symbol resolver reports what it could not find. Broadened
+// past "pool" because the resolver's line is "pool: Unknown symbol X" but the
+// surrounding context -- "disagrees about version of symbol", a failed crypto
+// transform, a module-dependency error -- is what actually explains it.
+func lastModuleLines(dmesg string, n int) string {
+	var hits []string
+	for _, line := range strings.Split(dmesg, "\n") {
+		l := strings.ToLower(line)
+		if strings.Contains(l, "pool") || strings.Contains(l, "unknown symbol") ||
+			strings.Contains(l, "disagrees about") || strings.Contains(l, "module verification") {
+			hits = append(hits, strings.TrimSpace(line))
+		}
+	}
+	if len(hits) == 0 {
+		return ""
+	}
+	if len(hits) > n {
+		hits = hits[len(hits)-n:]
+	}
+	return strings.Join(hits, " | ")
 }
 
 // UnloadModule unloads pool.ko.

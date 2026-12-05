@@ -32,7 +32,7 @@
  * Unloading: every watched or POOL socket holds a module reference, so
  * rmmod waits until they are plain TCP or closed. Calls that loaded this
  * file's pointers just before a socket was handed back are counted and
- * waited for at exit.
+ * waited for at exit, and so is a handshake this file queued (TKO-02).
  */
 
 #include <linux/module.h>
@@ -98,12 +98,18 @@ struct pool_tko {
     int closing;                  /* the application is closing the socket */
     unsigned long first_jiffies;  /* part of a header was first seen */
     struct mutex lock;            /* the decision; readers */
-    struct mutex wlock;           /* writers */
+    struct mutex wlock;           /* writers; also held while t->sess is cleared */
     spinlock_t slock;             /* closing, sess, ksock */
-    struct pool_session *sess;    /* once POOL_TKO_POOL */
+    /* Once POOL_TKO_POOL. Set by pool_tko_work_fn under slock, cleared by
+     * pool_tko_teardown under wlock+slock (TKO-01): a writer holds wlock
+     * for as long as it dereferences this, so it never sees it go NULL. */
+    struct pool_session *sess;
     struct socket *ksock;         /* the module's handle on the connection */
     long k_rcvtimeo;              /* the module's receive timeout (jiffies) */
-    struct pool_rx_entry *part;   /* the message being read, detached */
+    /* The message being read, detached. pool_tko_put owns it: it is
+     * freed there and only there (TKO-05), because the last reference is
+     * always the one that can see no reader is left. Readers hold t->lock. */
+    struct pool_rx_entry *part;
     u32 part_off;
     struct work_struct work;
     struct rcu_head rcu;
@@ -146,7 +152,13 @@ static void pool_tko_put(struct pool_tko *t)
 
 /* Calls into this file's proto functions are counted, so that unloading
  * waits for those that loaded the pointers before a socket was handed
- * back. */
+ * back. The queued handshake work counts as one too (TKO-02): it is a
+ * call into this file that happens after the caller has returned, and
+ * pool_takeover_exit has no other way to wait for it. */
+/* The module refcount cannot fail on the way in: whoever calls this holds
+ * a reference already, except pool_tko_work_fn, which holds the ULP's.
+ * Callers with no use for the result cast it to void; a false return
+ * only means the module was going away under them. */
 static bool pool_tko_enter(void)
 {
     atomic_inc(&pool_tko_calls);
@@ -338,6 +350,13 @@ static int pool_tko_settle(struct sock *sk, struct pool_tko *t, bool write,
     bool ok;
     int st, n, v, err;
 
+    /* TKO-12: t->lock is held across lock_sock/release_sock below, so a
+     * stalled application can hold the decision mutex for up to
+     * POOL_TKO_SNIFF_MS. That is the point, not a defect: the decision
+     * has to be atomic against another thread's close() and against the
+     * queued work's own state change, and the sniff bound is what makes
+     * the hold finite. Dropping the mutex around lock_sock would let a
+     * second thread decide twice. */
     for (;;) {
         if (mutex_lock_interruptible(&t->lock))
             return sock_intr_errno(*timeo);
@@ -392,7 +411,11 @@ static int pool_tko_settle(struct sock *sk, struct pool_tko *t, bool write,
             return POOL_TKO_TCP;
         }
         if (v == POOL_TKO_V_POOL) {
+            /* The work's own reference and the module's own (TKO-02): the
+             * queued work is this file's work, and pool_takeover_exit waits
+             * on pool_tko_calls rather than on any work item. */
             refcount_inc(&t->ref);           /* the work's */
+            (void)pool_tko_enter();
             queue_work(pool.wq, &t->work);
             mutex_unlock(&t->lock);
             return POOL_TKO_HS;
@@ -508,6 +531,10 @@ static int pool_tko_k_release(struct socket *ks)
     struct sock *sk = ks->sk;
     struct pool_tko *t;
 
+    /* The ksock's module reference, taken in pool_tko_ksock (TKO-03). A
+     * sock_create_lite'd socket never has a struct file, so f_op->owner
+     * does not pin the module and nothing else would. */
+    module_put(THIS_MODULE);
     if (!sk)
         return 0;
     ks->sk = NULL;
@@ -538,6 +565,12 @@ static int pool_tko_ksock(struct pool_tko *t, struct socket **out)
         return err;
     ks->ops = &pool_tko_kops[i];
     ks->state = SS_CONNECTED;
+    /* The ksock's own reference, dropped in pool_tko_k_release (TKO-03).
+     * pool_tko_kops has no owner: there is no struct file to pin it with. */
+    if (!try_module_get(THIS_MODULE)) {
+        sock_release(ks);
+        return -ENODEV;
+    }
     sock_hold(sk);
     ks->sk = sk;
     refcount_inc(&t->ref);   /* the ksock's, dropped in pool_tko_k_release */
@@ -556,7 +589,15 @@ static void pool_tko_work_fn(struct work_struct *w)
     struct pool_tko *t = container_of(w, struct pool_tko, work);
     struct sock *sk = t->sk;
     struct socket *ks = NULL;
+    bool held;
     int idx, closing;
+
+    /* The module's own reference for this queued call, taken where the
+     * work was queued (TKO-02), and dropped at the end. pool.wq is
+     * WQ_UNBOUND with no max_active, so nothing else bounds how long this
+     * runs after pool_takeover_exit returned: the count in
+     * pool_tko_calls is what makes rmmod wait for it. */
+    held = pool_tko_enter();
 
     idx = pool_tko_ksock(t, &ks);
     if (!idx) {
@@ -587,6 +628,7 @@ static void pool_tko_work_fn(struct work_struct *w)
         pool_tko_shut(sk);
     pool_tko_wake(sk);
     pool_tko_put(t);
+    pool_tko_leave(held);
 }
 
 /* ---- plaintext for the application ---- */
@@ -637,7 +679,9 @@ static bool pool_tko_readable(struct sock *sk, struct pool_tko *t)
            READ_ONCE(sk->sk_err);
 }
 
-/* The next stream message (channel 0) into t->part. t->lock held. */
+/* The next stream message (channel 0) into t->part. t->lock held, and so
+ * is pool_tko_teardown's read of t->sess, so t->sess cannot go away here
+ * (TKO-01); its NULL check covers the not-yet-POOLED cases. */
 static bool pool_tko_head(struct pool_tko *t)
 {
     struct pool_session *s = t->sess;
@@ -669,7 +713,10 @@ static bool pool_tko_head(struct pool_tko *t)
     }
 }
 
-/* t->part was read to its end: its credit comes back (spec 14.3) */
+/* t->part was read to its end: its credit comes back (spec 14.3). Called
+ * with t->part set and t->lock held, so t->sess is as live as in
+ * pool_tko_head (TKO-01). t->part's data and credit are dropped here;
+ * only the pointer stays for pool_tko_put (TKO-05). */
 static void pool_tko_consumed(struct pool_tko *t)
 {
     struct pool_rx_entry *e = t->part;
@@ -811,6 +858,7 @@ static int pool_tko_write(struct sock *sk, struct pool_tko *t,
     bool nb = flags & MSG_DONTWAIT;
     long timeo = sock_sndtimeo(sk, nb);
     size_t sent = 0, max;
+    struct pool_session *s;
     u8 *buf = NULL;
     int err;
 
@@ -829,7 +877,17 @@ static int pool_tko_write(struct sock *sk, struct pool_tko *t,
         err = sock_intr_errno(timeo);
         goto out;
     }
-    max = pool_tko_chunk(t->sess);
+    /* TKO-01: the state check above ran before wlock was taken, and a
+     * second thread's close() clears t->sess from inside its own wlock
+     * critical section. Re-load it here, under the lock that excludes
+     * that writer, and use the local for the rest of the write. */
+    s = READ_ONCE(t->sess);
+    if (!s) {
+        mutex_unlock(&t->wlock);
+        err = -EPIPE;
+        goto out;
+    }
+    max = pool_tko_chunk(s);
     buf = kmalloc(max, GFP_KERNEL);
     if (!buf)
         err = -ENOBUFS;
@@ -852,7 +910,7 @@ static int pool_tko_write(struct sock *sk, struct pool_tko *t,
             err = -EFAULT;
             break;
         }
-        err = pool_data_send(t->sess, 0, buf, (uint32_t)n,
+        err = pool_data_send(s, 0, buf, (uint32_t)n,
                              nb ? POOL_SEND_NONBLOCK : 0);
         if (err) {
             iov_iter_revert(&msg->msg_iter, n);
@@ -1036,14 +1094,16 @@ static void pool_tko_teardown(struct sock *sk, struct pool_tko *t)
     } else if (st == POOL_TKO_POOL && s) {
         pool_session_close_takeover(s, t);
     }
-    if (t->part) {
-        kfree(t->part->data);
-        kfree(t->part);
-        WRITE_ONCE(t->part, NULL);
-    }
+    /* TKO-01: t->sess goes NULL under wlock, the lock pool_tko_write
+     * holds for as long as it dereferences it; slock is nested only so
+     * the slock-only readers stay race-free. This is reached from
+     * proto->close under pool_tko_enter, which pool_takeover_exit waits
+     * for, so no caller can be inside pool_tko_write across the clear. */
+    mutex_lock(&t->wlock);
     spin_lock(&t->slock);
     WRITE_ONCE(t->sess, NULL);
     spin_unlock(&t->slock);
+    mutex_unlock(&t->wlock);
     mutex_unlock(&t->lock);
 
     lock_sock(sk);
@@ -1089,7 +1149,21 @@ static void pool_tko_ulp_release(struct sock *sk)
     if (t) {
         WARN_ON_ONCE(t->sess || t->ksock);
         WRITE_ONCE(t->state, POOL_TKO_TCP);
-        pool_tko_put(t);
+        /* The ULP's reference and the ULP's module reference, both taken
+         * by pool_tko_probe (TKO-09): the socket is going away, so the
+         * watcher goes with it.
+         *
+         * Only if this socket still holds them. Every route back to plain
+         * TCP goes through pool_tko_to_tcp_locked, which NULLs
+         * icsk_ulp_data, and its caller then calls pool_tko_drop_ulp --
+         * so a t still reachable from icsk_ulp_data here means nobody has
+         * dropped yet. Without the state test the pair was dropped twice
+         * and module_put warned under pool_bridge, which is the WARNING
+         * this file's own dmesg tail surfaced. */
+        if (READ_ONCE(t->state) != POOL_TKO_TCP) {
+            pool_tko_put(t);
+            module_put(THIS_MODULE);
+        }
     }
 }
 
@@ -1102,12 +1176,21 @@ static void pool_tko_ulp_clone(const struct request_sock *req,
     struct inet_connection_sock *icsk = inet_csk(newsk);
     struct pool_tko *t = rcu_dereference_protected(icsk->icsk_ulp_data, 1);
 
+    /* This child is the wrapped one: the probe already gave it the ULP. */
     if (t && t->sk == newsk)
         return;
     if (READ_ONCE(newsk->sk_prot) == &pool_tko_prot[pool_tko_idx(newsk)])
         WRITE_ONCE(newsk->sk_prot, newsk->sk_prot_creator);
     rcu_assign_pointer(icsk->icsk_ulp_data, NULL);
     icsk->icsk_ulp_ops = NULL;
+    if (t) {
+        /* A watched listener's children start as plain TCP, so the
+         * listener's own ULP reference and module reference end here
+         * rather than following the clone (TKO-09). The self-clone case
+         * above returns first: that child is the wrapped socket. */
+        pool_tko_put(t);
+        module_put(THIS_MODULE);
+    }
 }
 
 static const struct tcp_ulp_ops pool_tko_ulp = {
@@ -1256,6 +1339,8 @@ int pool_takeover_init(void)
         p->sock_is_readable = pool_tko_sock_is_readable;
 
         pool_tko_kops[i] = *pool_tko_base[i];
+        /* No owner: a sock_create_lite'd socket has no struct file, so
+         * pool_tko_ksock pins the module itself (TKO-03). */
         pool_tko_kops[i].owner = NULL;
         pool_tko_kops[i].release = pool_tko_k_release;
         pool_tko_kops[i].recvmsg = pool_tko_k_recvmsg;

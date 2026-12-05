@@ -76,3 +76,13 @@ appear in exactly one row above. When a new failure mode is added to the
 spec, a corresponding row and BDD scenario must be added in the same
 change set — the architecture drift linter does not enforce this, so it is
 a manual review checkpoint (see RT-X01 gap note in the spec).
+
+**Outstanding:** the nine `RT-K*` Windows kernel-path modes
+(`spec/RUNTIME_INTEGRITY.md` §2.6) have no scenario in
+`tests/features/runtime_integrity.feature` yet — 46 of its 47 scenarios
+cover the other 21 modes — so they violate the rule above until one is
+added. Their IDs are also provisional in the spec: no file under
+`windows/`, `common/`, `tests/` or `.github/` cites them, and
+`tests/features/windows.feature` (`Feature: Windows POOL Service`, five
+scenarios) covers `pool_service.exe` behaviour, not the `RT-K*` failure
+modes.

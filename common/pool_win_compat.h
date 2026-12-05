@@ -416,7 +416,12 @@ static void pool_win_sessions_copy(struct pool_session_list *slist,
                                    const struct pool_win_session_info *in,
                                    uint32_t avail)
 {
-    uint32_t n = (avail > slist->max_sessions) ? slist->max_sessions : avail;
+    /* W-O: a zero max_sessions means "give me what is there", as it does
+     * for the buffer allocated above (cap_cnt), not "nothing". Without
+     * this the ioctl fills the buffer and the caller is told count = 0;
+     * Linux clamps to the available count and never under-reports. */
+    uint32_t want = slist->max_sessions ? slist->max_sessions : avail;
+    uint32_t n = (avail > want) ? want : avail;
     struct pool_session_info *out =
         (struct pool_session_info *)(uintptr_t)slist->info_ptr;
     uint32_t i;

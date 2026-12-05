@@ -67,6 +67,11 @@
 #define POOL_RX_QUEUE_MAX      512
 #define POOL_NET_TIMEOUT_MS    10000
 
+/* W-P: how long WskAccept may sit with nothing to accept before the listen
+ * thread looks at stop_listen / unloading again. It is a poll interval, not
+ * an operation deadline: a connection that arrives wakes the IRP anyway. */
+#define POOL_ACCEPT_POLL_MS    1000
+
 /* N04 bounds the queue by count; these bound it by memory as well, per
  * session and across the engine (a peer must not be able to fill
  * non-paged pool by sending data nobody reads). Reassembly buffers count
@@ -154,6 +159,14 @@ static __inline void pool_km_mutex_init(POOL_KM_MUTEX *m)
     InitializeCriticalSection(m);
 }
 
+/* W-D: the counterpart, so a failed pool_km_sessions_init leaves nothing
+ * initialised behind. A KMUTEX has no Destroy in the kernel either; this is
+ * the closest each environment has. */
+static __inline void pool_km_mutex_destroy(POOL_KM_MUTEX *m)
+{
+    DeleteCriticalSection(m);
+}
+
 static __inline void pool_km_mutex_lock(POOL_KM_MUTEX *m)
 {
     EnterCriticalSection(m);
@@ -220,6 +233,13 @@ static __inline void pool_km_mutex_lock(POOL_KM_MUTEX *m)
 }
 
 static __inline void pool_km_mutex_unlock(POOL_KM_MUTEX *m)
+{
+    (void)KeReleaseMutex(m, FALSE);
+}
+
+/* W-D: a KMUTEX has no Destroy; KeReleaseMutex on a mutex nobody holds is
+ * the closest, and only matters under a pool-checking verifier. */
+static __inline void pool_km_mutex_destroy(POOL_KM_MUTEX *m)
 {
     (void)KeReleaseMutex(m, FALSE);
 }
@@ -360,7 +380,8 @@ typedef struct _POOL_KM_CRYPTO {
     uint8_t  shared_secret[POOL_KEY_SIZE];
     uint8_t  session_key[POOL_KEY_SIZE];
     uint8_t  hmac_key[POOL_KEY_SIZE];
-    uint8_t  seq_key[POOL_KEY_SIZE];
+    /* L3-09: no seq_key. It was derived and never read; the sequence start
+     * comes from pool_km_random() (see pool_km_derive_keys). */
     uint64_t local_seq;
     uint64_t remote_seq;
     uint32_t packets_since_rekey;
@@ -535,6 +556,11 @@ typedef struct _POOL_KM_GLOBAL {
     PDEVICE_OBJECT device_obj;
     BOOLEAN symlink_created;
     volatile LONG unloading;
+    /* W-C: open \\.\POOL handles and device-control dispatches inside the
+     * engine right now. Unload waits for both to reach zero; see
+     * pool_km_main.c. */
+    volatile LONG open_count;
+    volatile LONG irp_users;
 
     POOL_KM_SOCKET *listen_sock;
     PKTHREAD listen_thread;
@@ -570,6 +596,10 @@ typedef struct _POOL_KM_GLOBAL {
 
     /* bytes held in RX queues and reassembly buffers, all sessions */
     volatile LONG64 rx_mem;
+
+    /* W-D: 1 once the session table's locks are initialised, so
+     * pool_km_sessions_init_fail knows what it may destroy */
+    int      sessions_ready;
 
     /* heartbeat thread: HEARTBEAT every hb_interval_ns, time-based rekey,
      * and sessions silent for dead_peer_ns are aborted */

@@ -36,9 +36,20 @@ int pool_state_valid_pkt(uint8_t state, uint8_t pkt_type)
                pkt_type == POOL_PKT_JOURNAL   ||
                pkt_type == POOL_PKT_INTEGRITY;
     case POOL_STATE_REKEYING:
-        return pkt_type == POOL_PKT_REKEY ||
-               pkt_type == POOL_PKT_ACK  ||
-               pkt_type == POOL_PKT_CLOSE;
+        /* SESS-04: REKEYING is the window between installing new traffic
+         * keys and hearing the peer's. Traffic keeps flowing on the new
+         * keys, so every packet an established peer may send is valid
+         * here; only the state the session reports differs. */
+        return pkt_type == POOL_PKT_DATA      ||
+               pkt_type == POOL_PKT_ACK       ||
+               pkt_type == POOL_PKT_HEARTBEAT ||
+               pkt_type == POOL_PKT_REKEY     ||
+               pkt_type == POOL_PKT_CLOSE     ||
+               pkt_type == POOL_PKT_CONFIG    ||
+               pkt_type == POOL_PKT_ROLLBACK  ||
+               pkt_type == POOL_PKT_DISCOVER  ||
+               pkt_type == POOL_PKT_JOURNAL   ||
+               pkt_type == POOL_PKT_INTEGRITY;
     case POOL_STATE_CLOSING:
         return pkt_type == POOL_PKT_CLOSE ||
                pkt_type == POOL_PKT_ACK;
@@ -74,7 +85,9 @@ uint8_t pool_state_transition(uint8_t state, uint8_t pkt_type)
             return POOL_STATE_ESTABLISHED;
         if (pkt_type == POOL_PKT_CLOSE)
             return POOL_STATE_CLOSING;
-        break;
+        /* SESS-04: the peer sends under the new keys — the rekey has
+         * settled. pool_session_rekey_settled() acts on this. */
+        return POOL_STATE_ESTABLISHED;
     case POOL_STATE_CLOSING:
         break;
     }

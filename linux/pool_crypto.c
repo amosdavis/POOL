@@ -20,6 +20,23 @@
 #include <crypto/algapi.h>
 #if IS_ENABLED(CONFIG_CRYPTO_LIB_CURVE25519)
 #include <crypto/curve25519.h>
+
+/* IS_ENABLED(CONFIG_CRYPTO_LIB_CURVE25519) is true for =m as well as =y. In the
+ * =m case both symbols live in a module nothing has loaded, so pool.ko builds
+ * and then fails at insmod with "Unknown symbol curve25519". Declaring them
+ * weak turns that into a NULL, which the call sites route into the KPP-API path
+ * they already had -- the same primitive by a different route, not a
+ * substitute.
+ *
+ * Signatures copied from crypto/curve25519.h:21 and :26, including the
+ * `u8[static 32]` parameter form. Guessing either the return type (bool, not
+ * int) or the array form produced a rejected build; the header is the source. */
+__attribute__((weak)) extern bool curve25519(u8 mypublic[static 32],
+                                             const u8 scalar[static 32],
+                                             const u8 base[static 32]);
+__attribute__((weak)) extern bool curve25519_generate_public(
+                                             u8 pub[static 32],
+                                             const u8 scalar[static 32]);
 #endif
 #include <linux/string.h>
 #include <linux/mutex.h>
@@ -702,12 +719,21 @@ int pool_crypto_gen_keypair(uint8_t *privkey, uint8_t *pubkey)
     privkey[31] |= 64;
 
 #if IS_ENABLED(CONFIG_CRYPTO_LIB_CURVE25519)
-    if (!curve25519_generate_public(pubkey, privkey)) {
-        pr_err("POOL: curve25519_generate_public failed\n");
-        return -EIO;
+    /* IS_ENABLED is true for =m as well as =y, and in the =m case curve25519()
+     * lives in a separate module that nothing has loaded -- pool.ko then builds
+     * clean and fails at insmod with "Unknown symbol curve25519". The weak
+     * declarations below turn "not linked in" into a NULL, and the KPP-API path
+     * in the #else branch is the fallback that already existed. This is the
+     * crypto suite's own rule: no substitution, but a different route to the
+     * same primitive is fine. */
+    if (curve25519_generate_public) {
+        if (!curve25519_generate_public(pubkey, privkey)) {
+            pr_err("POOL: curve25519_generate_public failed\n");
+            return -EIO;
+        }
+        return 0;
     }
-    return 0;
-#else
+#endif
     {
         struct crypto_kpp *kpp;
         struct kpp_request *req;
@@ -760,7 +786,6 @@ int pool_crypto_gen_keypair(uint8_t *privkey, uint8_t *pubkey)
         crypto_free_kpp(kpp);
         return ret;
     }
-#endif
 }
 
 /*
@@ -774,12 +799,18 @@ int pool_crypto_ecdh(const uint8_t *privkey, const uint8_t *peer_pubkey,
                      uint8_t *shared_secret)
 {
 #if IS_ENABLED(CONFIG_CRYPTO_LIB_CURVE25519)
-    if (!curve25519(shared_secret, privkey, peer_pubkey)) {
-        pr_err("POOL: curve25519 ECDH produced low-order point\n");
-        return -EINVAL;
+    /* Weak for the same reason as pool_crypto_generate_keypair above: =m means
+     * the symbol is in a module nothing has loaded, and a NULL routes into the
+     * KPP path rather than failing the insmod. */
+    if (curve25519) {
+        if (!curve25519(shared_secret, privkey, peer_pubkey)) {
+            pr_err("POOL: curve25519 ECDH produced low-order point\n");
+            return -EINVAL;
+        }
+        return 0;
     }
-    return 0;
-#else
+#endif
+    {
     struct crypto_kpp *kpp;
     struct kpp_request *req;
     struct scatterlist sg_in, sg_out;
@@ -839,7 +870,7 @@ int pool_crypto_ecdh(const uint8_t *privkey, const uint8_t *peer_pubkey,
     kpp_request_free(req);
     crypto_free_kpp(kpp);
     return ret;
-#endif
+    }
 }
 
 /*
@@ -951,7 +982,6 @@ int pool_crypto_derive_keys(struct pool_crypto_state *cs)
 {
     static const uint8_t enc_label[] = "pool-session-key";
     static const uint8_t hmac_label[] = "pool-hmac-key";
-    static const uint8_t seq_label[] = "pool-seq-key";
     int ret;
 
     ret = pool_crypto_hkdf(cs->shared_secret, POOL_KEY_SIZE,
@@ -966,11 +996,25 @@ int pool_crypto_derive_keys(struct pool_crypto_state *cs)
     if (ret)
         return ret;
 
-    ret = pool_crypto_hkdf(cs->shared_secret, POOL_KEY_SIZE,
-                           seq_label, sizeof(seq_label) - 1,
-                           cs->seq_key, POOL_KEY_SIZE);
-    if (ret)
-        return ret;
+    /* L3-09: the third HKDF expansion ("pool-seq-key") was derived into
+     * cs->seq_key and never read by anything — 32 bytes of live secret
+     * per session protecting nothing, widening the RT-C04 exfiltration
+     * surface. The sequence number comes from the CSPRNG instead
+     * (PROTOCOL.md 4.5), so the expansion and its field are gone.
+     * extension/src/pool-crypto.js and its test harness dropped it with
+     * us; windows/driver/pool_km_crypto.c still derives it and is being
+     * routed to the same removal.
+     *
+     * L3-02: the AEAD key is NOT split into per-direction halves. A
+     * direction bit in the nonce would leave nonce[0:3] = hmac_key[0:4]
+     * XOR DIR and break spec 13.1 (P01) word for word, which the Windows
+     * engine and pool_bridge are built against; and one shared secret
+     * gives both ends the same key, so "client→server"/"server→client"
+     * halves would need a role negotiation v1 does not have. The
+     * two-time-pad the audit found was already closed by the C01 nonce
+     * construction: the header carries the sequence number the AEAD used
+     * in both directions, so an outbound and an inbound packet at the
+     * same seq can no longer meet at one (key, nonce) pair. */
 
     /* Initialize CSPRNG sequence number (RT-C06: health-tested) */
     ret = pool_crypto_rng((uint8_t *)&cs->local_seq, sizeof(cs->local_seq));
@@ -1027,7 +1071,6 @@ void pool_crypto_cleanup_session(struct pool_crypto_state *cs)
     memzero_explicit(cs->shared_secret, POOL_KEY_SIZE);
     memzero_explicit(cs->session_key, POOL_KEY_SIZE);
     memzero_explicit(cs->hmac_key, POOL_KEY_SIZE);
-    memzero_explicit(cs->seq_key, POOL_KEY_SIZE);
     memzero_explicit(cs->local_privkey, POOL_KEY_SIZE);
 }
 
@@ -1052,6 +1095,13 @@ int pool_crypto_encrypt(struct pool_crypto_state *cs,
      * hmac_key (unique per session) for bytes 0-3, then 8 bytes of
      * big-endian sequence number — canonical byte order so both peers
      * derive identical nonces regardless of host endianness.
+     *
+     * L3-02: both directions build this identically and that is correct,
+     * because the sequence number in the header is the one the AEAD used
+     * in both directions: a peer's outbound packet and ours carry the
+     * same seq under the same shared secret, and two peers never send at
+     * one seq. See pool_crypto_derive_keys() for why no direction bit and
+     * no per-direction key were added.
      */
     memcpy(nonce, cs->hmac_key, 4);
     {
@@ -1197,20 +1247,20 @@ int pool_crypto_hmac_verify(struct pool_crypto_state *cs,
 }
 
 /*
- * Generate next encrypted sequence number.
- * Returns the new sequence number. Sets *needs_rekey to 1 if the
- * packet count threshold has been reached (C04).
+ * Generate the next sequence number.
+ * Returns the new sequence number. Sets *needs_rekey when the packet
+ * count threshold has been reached (C04); NULL is allowed.
  */
-uint64_t pool_crypto_next_seq(struct pool_crypto_state *cs)
+uint64_t pool_crypto_next_seq(struct pool_crypto_state *cs, bool *needs_rekey)
 {
     cs->local_seq++;
     cs->packets_since_rekey++;
 
-    /* C04: Check rekey threshold on every packet, not just heartbeat */
-    if (cs->packets_since_rekey >= POOL_REKEY_PACKETS) {
-        pr_info_ratelimited("POOL: rekey threshold reached (%u packets)\n",
-                            cs->packets_since_rekey);
-    }
+    /* C04: the threshold is checked on every packet, not just at the
+     * heartbeat. The caller owns the rekey decision, because only it
+     * knows whether this end may start one. */
+    if (needs_rekey)
+        *needs_rekey = cs->packets_since_rekey >= POOL_REKEY_PACKETS;
 
     return cs->local_seq;
 }

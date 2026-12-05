@@ -28,7 +28,9 @@ int pool_status_snapshot(struct pool_status_dto *out)
     out->listening = pool.listening;
     out->listen_port = pool.listen_port;
     out->max_sessions = POOL_MAX_SESSIONS;
-    out->journal_count = pool.journal_count;
+    /* MISC-04: journal_count is written under journal_lock; atomic_read
+     * gives the procfs adapter a defined value without taking that lock. */
+    out->journal_count = atomic_read(&pool.journal_count);
     out->node_pubkey8 = pool.node_pubkey;
     pool_ident_status(&out->ident_loaded, &out->ident_sn,
                       out->node_addr, out->aid);
@@ -83,7 +85,7 @@ int pool_journal_snapshot(int idx, struct pool_journal_dto *out)
     memset(out, 0, sizeof(*out));
 
     mutex_lock(&pool.journal_lock);
-    if (idx >= pool.journal_count) {
+    if (idx >= atomic_read(&pool.journal_count)) {
         mutex_unlock(&pool.journal_lock);
         return -ENOENT;
     }
@@ -229,17 +231,22 @@ static int pool_proc_journal_show(struct seq_file *m, void *v)
     struct pool_status_dto st;
     struct pool_journal_dto e;
     uint8_t head[32];
+    int degraded;
     static const char *change_names[] = {
         "NONE", "CONNECT", "DISCONNECT", "CONFIG", "REKEY", "ERROR", "DATA"
     };
 
     /* T7: chain head first, so operators can record the commitment
-     * externally (e.g. into a transparency log) with a single read */
+     * externally (e.g. into a transparency log) with a single read.
+     * MISC-01: a chain that stopped being hashed publishes its sentinel
+     * with the word DEGRADED, never a bare all-zero commitment that reads
+     * as "the chains agree". */
     pool_journal_head(head);
+    degraded = pool_journal_degraded();
     seq_printf(m, "Chain head: ");
     for (i = 0; i < 32; i++)
         seq_printf(m, "%02x", head[i]);
-    seq_printf(m, "\n");
+    seq_printf(m, "%s\n", degraded ? "  [DEGRADED: not hashed]" : "");
 
     seq_printf(m, "%-4s %-20s %-12s %-6s %-6s\n",
                "IDX", "TIMESTAMP", "TYPE", "V_BEF", "V_AFT");
@@ -271,6 +278,29 @@ static const struct proc_ops pool_proc_journal_ops = {
 
 /* ---- /proc/pool/integrity (T8: Integrity alert mechanism) ---- */
 
+/* linux/Kbuild:60 passes -DPOOL_STACK_CANARY_LEVEL. A build that does not go
+ * through Kbuild (a syntax check, an out-of-tree harness) has no such define,
+ * and a bare #ifdef there would silently report level 0 — the same
+ * "nothing said so" gap this line exists to close. */
+#ifndef POOL_STACK_CANARY_LEVEL
+#define POOL_STACK_CANARY_LEVEL 0
+#endif
+
+/* Which -fstack-protector form level n corresponds to, for the procfs line.
+ * Kept out of seq_printf so the string table has one home and cannot drift
+ * from the Kbuild comment that documents the same three levels. */
+static const char *pool_canary_level_suffix(void)
+{
+    switch (POOL_STACK_CANARY_LEVEL) {
+    case 2:
+        return " (-fstack-protector-strong)";
+    case 1:
+        return " (-fstack-protector)";
+    default:
+        return " (none: kernel lacks CONFIG_STACKPROTECTOR)";
+    }
+}
+
 static int pool_proc_integrity_show(struct seq_file *m, void *v)
 {
     seq_printf(m, "Integrity status: %s\n",
@@ -280,6 +310,15 @@ static int pool_proc_integrity_show(struct seq_file *m, void *v)
     seq_printf(m, "Heartbeat count: %u\n", pool.heartbeat_count);
     seq_printf(m, "Checks performed: %u\n",
                pool.heartbeat_count > 0 ? pool.heartbeat_count / 12 : 0);
+    /* T6 / S5: the level actually compiled in, not the level requested.
+     * linux/Kbuild:51-59 gates -fstack-protector-strong on the kernel's own
+     * CONFIG_STACKPROTECTOR[_STRONG], so the module silently builds at a
+     * lower level than intended when the running kernel lacks the config.
+     * RT-S05's canary assertion is about the canaries that ARE present, so
+     * reading the macro is what makes that claim checkable from outside the
+     * build; before this, nothing in the tree read it. */
+    seq_printf(m, "Stack canary level: %d%s\n", POOL_STACK_CANARY_LEVEL,
+               pool_canary_level_suffix());
     return 0;
 }
 
@@ -299,6 +338,8 @@ static const struct proc_ops pool_proc_integrity_ops = {
 
 static int pool_proc_attestation_show(struct seq_file *m, void *v)
 {
+    int degraded;
+
     seq_printf(m, "Module: pool.ko\n");
     seq_printf(m, "Protocol version: %d\n", POOL_VERSION);
     seq_printf(m, "Integrity status: %s\n",
@@ -324,15 +365,25 @@ static int pool_proc_attestation_show(struct seq_file *m, void *v)
                pool_tpm_hw_present() ? "present (PCR forwarding active)"
                                      : "absent (software PCR only)");
     /* T7: replicated peer journal chain heads (cross-check against each
-     * peer's own /proc/pool/journal to detect journal rewrites) */
+     * peer's own /proc/pool/journal to detect journal rewrites).
+     * MISC-01: our own degraded chain and every peer's sentinel are named
+     * here, so a verifier never mistakes "nothing was hashed" for a match. */
+    degraded = pool_journal_degraded();
+    if (degraded)
+        seq_printf(m, "Journal chain: DEGRADED (entries not hashed)\n");
     {
         int i;
         for (i = 0; i < POOL_MAX_SESSIONS; i++) {
             struct pool_session *s = &pool.sessions[i];
             if (!s->active || s->state != POOL_STATE_ESTABLISHED)
                 continue;
-            seq_printf(m, "Peer journal head [%d]: %016llx\n",
-                       i, s->peer_journal_head);
+            /* All-ones is the sentinel pool_journal_add() stamps on an
+             * entry it could not hash. */
+            if (s->peer_journal_head == 0xA5A5A5A5A5A5A5A5ULL)
+                seq_printf(m, "Peer journal head [%d]: DEGRADED\n", i);
+            else
+                seq_printf(m, "Peer journal head [%d]: %016llx\n",
+                           i, s->peer_journal_head);
         }
     }
     return 0;

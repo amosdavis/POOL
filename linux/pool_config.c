@@ -12,6 +12,13 @@
  *   - MTU constraints
  *
  * Changes are tentatively applied and auto-rolled-back if not confirmed.
+ *
+ * MISC-02: current_config is GLOBAL across every session, and the CONFIG
+ * payload is peer-controlled. payload_to_config() therefore bounds each
+ * field against a compile-time range before anything is stored, so one
+ * peer cannot set the world for the others — in particular it cannot push
+ * the puzzle difficulty under P11's minimum or shrink the MTU window below
+ * what a fragmented DATA packet still needs.
  */
 
 #include <linux/kernel.h>
@@ -53,6 +60,50 @@ struct pool_config_payload {
     uint16_t mtu_min;
     uint16_t mtu_max;
 } __attribute__((packed));
+
+/*
+ * MISC-02: compile-time bounds on the peer-controlled fields. Every one of
+ * them lands in current_config, which is global across all sessions, so an
+ * out-of-range value from one peer would otherwise apply to all of them.
+ */
+#define POOL_CFG_PUZZLE_MIN     POOL_PUZZLE_DIFFICULTY   /* P11 floor, §13.8 */
+#define POOL_CFG_PUZZLE_MAX     32
+#define POOL_CFG_HB_MIN_SEC     1
+#define POOL_CFG_HB_MAX_SEC     3600
+#define POOL_CFG_REKEY_PKTS_MIN ((uint32_t)1 << 8)
+#define POOL_CFG_REKEY_PKTS_MAX 0xFFFFFFFFu
+#define POOL_CFG_REKEY_SEC_MIN  1
+#define POOL_CFG_REKEY_SEC_MAX  86400
+#define POOL_CFG_MTU_CEIL       POOL_MAX_PAYLOAD
+
+/*
+ * The MTU floor. The audit asks for at least sizeof(struct pool_frag_header)
+ * + 1, which is well below the header+tag+1 the fragmenter and the takeover
+ * chunker subtract. Use the stricter of the two, so a peer-configured window
+ * can never make pool_data_mtu() wrap or collapse onto its degenerate 1-byte
+ * path — which is what L1-03's fix in pool_data.c relies on.
+ */
+#define POOL_CFG_MTU_LO  ((sizeof(struct pool_frag_header) + 1 > \
+                            POOL_HEADER_SIZE + POOL_TAG_SIZE + 1)      \
+                          ? (sizeof(struct pool_frag_header) + 1)      \
+                          : (POOL_HEADER_SIZE + POOL_TAG_SIZE + 1))
+
+/* Clamp one field into range; the warning is the "peer had to be overruled"
+ * signal, so it is emitted only when the value actually moved. */
+static uint32_t pool_cfg_clamp(uint32_t val, uint32_t lo, uint32_t hi,
+                               const char *what)
+{
+    uint32_t v = val;
+
+    if (v < lo)
+        v = lo;
+    else if (v > hi)
+        v = hi;
+    if (v != val)
+        pr_warn_ratelimited("POOL: CONFIG %s %u out of range [%u, %u] — clamped\n",
+                            what, val, lo, hi);
+    return v;
+}
 
 /*
  * S05: Global config is shared across all sessions. Protect with a
@@ -98,18 +149,39 @@ static void config_to_payload(const struct pool_runtime_config *cfg,
 static void payload_to_config(const struct pool_config_payload *pl,
                               struct pool_runtime_config *cfg)
 {
+    uint32_t mtu_min, mtu_max;
+
     cfg->version = be32_to_cpu(pl->version);
     cfg->prev_version = be32_to_cpu(pl->prev_version);
     memcpy(cfg->config_hash, pl->config_hash, POOL_HMAC_SIZE);
     memcpy(cfg->prev_hash, pl->prev_hash, POOL_HMAC_SIZE);
     cfg->timestamp = be64_to_cpu(pl->timestamp);
     cfg->rollback_deadline_ns = be64_to_cpu(pl->rollback_deadline_ns);
-    cfg->puzzle_difficulty = pl->puzzle_difficulty;
-    cfg->heartbeat_sec = be16_to_cpu(pl->heartbeat_sec);
-    cfg->rekey_packets = be32_to_cpu(pl->rekey_packets);
-    cfg->rekey_sec = be32_to_cpu(pl->rekey_sec);
-    cfg->mtu_min = be16_to_cpu(pl->mtu_min);
-    cfg->mtu_max = be16_to_cpu(pl->mtu_max);
+
+    /* MISC-02: bound the peer-controlled fields before storing them.
+     * These reach current_config, which every session reads. */
+    cfg->puzzle_difficulty = (uint8_t)pool_cfg_clamp(pl->puzzle_difficulty,
+        POOL_CFG_PUZZLE_MIN, POOL_CFG_PUZZLE_MAX, "puzzle_difficulty");
+    cfg->heartbeat_sec = (uint16_t)pool_cfg_clamp(
+        be16_to_cpu(pl->heartbeat_sec), POOL_CFG_HB_MIN_SEC,
+        POOL_CFG_HB_MAX_SEC, "heartbeat_sec");
+    cfg->rekey_packets = pool_cfg_clamp(be32_to_cpu(pl->rekey_packets),
+        POOL_CFG_REKEY_PKTS_MIN, POOL_CFG_REKEY_PKTS_MAX, "rekey_packets");
+    cfg->rekey_sec = pool_cfg_clamp(be32_to_cpu(pl->rekey_sec),
+        POOL_CFG_REKEY_SEC_MIN, POOL_CFG_REKEY_SEC_MAX, "rekey_sec");
+
+    mtu_min = pool_cfg_clamp(be16_to_cpu(pl->mtu_min), POOL_CFG_MTU_LO,
+                             POOL_CFG_MTU_CEIL, "mtu_min");
+    mtu_max = pool_cfg_clamp(be16_to_cpu(pl->mtu_max), POOL_CFG_MTU_LO,
+                             POOL_CFG_MTU_CEIL, "mtu_max");
+    /* An inverted window is meaningless: widen mtu_max up to mtu_min. */
+    if (mtu_max < mtu_min) {
+        pr_warn_ratelimited("POOL: CONFIG mtu window inverted (min %u > max %u)\n",
+                            mtu_min, mtu_max);
+        mtu_max = mtu_min;
+    }
+    cfg->mtu_min = (uint16_t)mtu_min;
+    cfg->mtu_max = (uint16_t)mtu_max;
 }
 
 void pool_config_handle_config(struct pool_session *sess,
@@ -127,6 +199,11 @@ void pool_config_handle_config(struct pool_session *sess,
     memcpy(&pl, payload, sizeof(pl));
     payload_to_config(&pl, &proposed);
 
+    /* MISC-02: the bounds are applied before the lock, so the lock only
+     * guards the swap of current_config. pool_config_handle_rollback() and
+     * pool_config_check_deadline() below may call pool_net_send_packet(),
+     * which takes sess->send_lock, so config_lock sits above send_lock and
+     * never below it. */
     mutex_lock(&config_lock);
 
     /* Validate: version must be strictly increasing */

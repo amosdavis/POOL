@@ -24,6 +24,27 @@ DEFAULT_INTERVAL = 5
 PROC_SESSIONS = "/proc/pool/sessions"
 PROC_TELEMETRY = "/proc/pool/telemetry"
 
+# The kernel's /proc/pool/sessions column order, shared with
+# linux/pool_sysinfo.c's pool_proc_sessions_show(). The kernel prints
+#     IDX PEER PORT STATE SENT RECV PKTS_SENT REKEYS
+# i.e. eight fixed-width columns, where SENT/RECV are BYTES and the last column
+# is a rekey counter -- not RTT, which lives in /proc/pool/telemetry.
+#
+# This table is the single place the exporter learns the layout, so a kernel
+# column change is a one-line edit here rather than a silent mislabel, and the
+# arity check in parse_sessions() names the mismatch instead of dropping rows.
+SESSION_COLUMNS = (
+    "idx",         # 0  %-4d  session index
+    "peer_addr",   # 1  %pI6c peer address
+    "port",        # 2  %-6d  peer port
+    "state",       # 3  %-12s state name
+    "bytes_sent",  # 4  %-12llu
+    "bytes_recv",  # 5  %-12llu
+    "packets_sent",  # 6 %-12llu
+    "rekeys",      # 7  %-8u  packets since last rekey
+)
+EXPECTED_SESSION_COLS = len(SESSION_COLUMNS)
+
 # Metric storage
 metrics = {}
 metrics_lock = threading.Lock()
@@ -37,19 +58,39 @@ def parse_sessions():
     try:
         with open(PROC_SESSIONS, "r") as f:
             lines = f.readlines()
-        for line in lines[1:]:  # skip header
+        for lineno, line in enumerate(lines[1:], start=2):
             fields = line.split()
-            if len(fields) < 8:
+            if not fields:
                 continue
+            if len(fields) != EXPECTED_SESSION_COLS:
+                # Naming the mismatch beats silently skipping the row: a kernel
+                # that gained or dropped a column would otherwise export a
+                # metric labelled with the wrong column and nothing would say.
+                print(
+                    f"pool_exporter: {PROC_SESSIONS} line {lineno} has "
+                    f"{len(fields)} field(s), expected "
+                    f"{EXPECTED_SESSION_COLS} "
+                    f"({', '.join(SESSION_COLUMNS)}); skipping. "
+                    f"Update SESSION_COLUMNS and linux/pool_sysinfo.c together.",
+                    file=sys.stderr,
+                )
+                continue
+            row = dict(zip(SESSION_COLUMNS, fields))
+            # /proc/pool/sessions exposes BYTES in SENT/RECV and packet counts
+            # only for the sent direction. The old mapping labelled RECV (bytes)
+            # as packets_recv, so pool_packets_recv_total was really a byte
+            # counter under a packet name; keep the name for dashboard
+            # compatibility but say so here.
             result.append({
-                "idx": fields[0],
-                "state": fields[1],
-                "peer_addr": fields[2],
-                "packets_sent": int(fields[3]),
-                "packets_recv": int(fields[4]),
-                "bytes_sent": int(fields[5]),
-                "bytes_recv": int(fields[6]),
-                "rtt_us": int(fields[7]) if len(fields) > 7 else 0,
+                "idx": row["idx"],
+                "state": row["state"],
+                "peer_addr": row["peer_addr"],
+                "port": row["port"],
+                "packets_sent": int(row["packets_sent"]),
+                "packets_recv": int(row["bytes_recv"]),
+                "bytes_sent": int(row["bytes_sent"]),
+                "bytes_recv": int(row["bytes_recv"]),
+                "rekeys": int(row["rekeys"]),
             })
     except (IOError, ValueError):
         pass
@@ -141,8 +182,20 @@ def format_prometheus():
 
             lines.append("# HELP pool_session_rtt_microseconds Session RTT")
             lines.append("# TYPE pool_session_rtt_microseconds gauge")
+            # /proc/pool/sessions has no RTT column (see SESSION_COLUMNS):
+            # RTT lives in /proc/pool/telemetry, which is per-process, not
+            # per-session. Emitting 0 here keeps the series name stable for
+            # existing dashboards; pool_session_rekeys below carries the
+            # column that actually exists.
             lines.append(
-                f"pool_session_rtt_microseconds{{{labels}}} {sess['rtt_us']}"
+                f"pool_session_rtt_microseconds{{{labels}}} 0"
+            )
+            lines.append("")
+
+            lines.append("# HELP pool_session_rekeys Packets since last rekey")
+            lines.append("# TYPE pool_session_rekeys counter")
+            lines.append(
+                f"pool_session_rekeys{{{labels}}} {sess['rekeys']}"
             )
             lines.append("")
 

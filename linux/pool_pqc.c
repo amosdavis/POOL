@@ -231,24 +231,26 @@ static void mlkem_cbd_eta2(struct mlkem_poly *p, const uint8_t *buf)
     }
 }
 
-/* Generate random polynomial via SHAKE/SHA-256 (simplified XOF) */
-static void mlkem_gen_poly_uniform(struct mlkem_poly *p,
-                                   const uint8_t *seed, uint8_t x, uint8_t y)
+/* Generate random polynomial via SHAKE/SHA-256 (simplified XOF).
+ * Returns 0 on success or a negative errno. The SHA-256 transform is the
+ * matrix generator's only source of uniformity, so an unavailable transform
+ * is fatal rather than something to substitute around: POOL_POLICY_FAIL_HARD
+ * means the failure surfaces as an error to the caller, not as a silently
+ * biased public key. (The old fallback also dropped raw RNG output through
+ * `& 0x0FFF`, which admits 0..4095 against q = 3329 — roughly 19% biased
+ * before the Barrett step.) */
+static int mlkem_gen_poly_uniform(struct mlkem_poly *p,
+                                  const uint8_t *seed, uint8_t x, uint8_t y)
 {
     struct crypto_shash *sha;
     SHASH_DESC_ON_STACK(desc, NULL);
     uint8_t input[34];
     uint8_t hash_out[64];
-    int i, count = 0;
+    int i, count = 0, err;
 
     sha = crypto_alloc_shash("sha256", 0, 0);
-    if (IS_ERR(sha)) {
-        /* Fallback: random coefficients */
-        pool_crypto_rng(p->coeffs, sizeof(p->coeffs));
-        for (i = 0; i < MLKEM_N; i++)
-            p->coeffs[i] = mlkem_barrett_reduce(p->coeffs[i] & 0x0FFF);
-        return;
-    }
+    if (IS_ERR(sha))
+        return PTR_ERR(sha);
 
     memcpy(input, seed, 32);
     input[32] = x;
@@ -260,9 +262,15 @@ static void mlkem_gen_poly_uniform(struct mlkem_poly *p,
     while (count < MLKEM_N) {
         input[32] = x + (count >> 4);
         input[33] = y + (count & 0x0F);
-        crypto_shash_init(desc);
-        crypto_shash_update(desc, input, 34);
-        crypto_shash_final(desc, hash_out);
+        err = crypto_shash_init(desc);
+        if (!err)
+            err = crypto_shash_update(desc, input, 34);
+        if (!err)
+            err = crypto_shash_final(desc, hash_out);
+        if (err) {
+            crypto_free_shash(sha);
+            return err;
+        }
 
         for (i = 0; i < 32 && count < MLKEM_N; i += 2) {
             uint16_t val = ((uint16_t)hash_out[i]) |
@@ -272,6 +280,7 @@ static void mlkem_gen_poly_uniform(struct mlkem_poly *p,
         }
     }
     crypto_free_shash(sha);
+    return 0;
 }
 
 /* Serialize polynomial to bytes (12-bit coefficients) */
@@ -367,6 +376,8 @@ int pool_pqc_keygen(uint8_t *pk, uint8_t *sk)
     uint8_t noise_seed[MLKEM_SYMBYTES];
     uint8_t *noise_buf;
     int i, j, ret = 0;
+    bool a_row_ready = false;
+    bool s_ready = false, e_ready = false, t_ready = false;
 
     a_row = kmalloc(sizeof(*a_row), GFP_KERNEL);
     s = kmalloc(sizeof(*s), GFP_KERNEL);
@@ -379,34 +390,47 @@ int pool_pqc_keygen(uint8_t *pk, uint8_t *sk)
         goto out;
     }
 
-    /* Generate seeds */
-    pool_crypto_rng(seed, MLKEM_SYMBYTES);
-    pool_crypto_hkdf(seed, MLKEM_SYMBYTES,
-                     (const uint8_t *)"mlkem-seed", 10,
-                     seed, MLKEM_SYMBYTES * 2);
+    a_row_ready = true;
+    s_ready = true;
+    e_ready = true;
+    t_ready = true;
+
+    /* Generate seeds.
+     * L3-08/RT-C06: the health test fails closed, so a rejected draw must
+     * stop the keygen rather than seed a keypair from untested bytes. */
+    ret = pool_crypto_rng(seed, MLKEM_SYMBYTES);
+    if (!ret)
+        ret = pool_crypto_hkdf(seed, MLKEM_SYMBYTES,
+                               (const uint8_t *)"mlkem-seed", 10,
+                               seed, MLKEM_SYMBYTES * 2);
     memcpy(noise_seed, seed + MLKEM_SYMBYTES, MLKEM_SYMBYTES);
 
     /* Sample secret vector s (CBD) */
-    for (i = 0; i < MLKEM_K; i++) {
-        pool_crypto_rng(noise_buf, 128);
+    for (i = 0; !ret && i < MLKEM_K; i++) {
+        ret = pool_crypto_rng(noise_buf, 128);
         mlkem_cbd_eta2(&s->vec[i], noise_buf);
         mlkem_ntt(&s->vec[i]);
     }
 
     /* Sample error vector e (CBD) */
-    for (i = 0; i < MLKEM_K; i++) {
-        pool_crypto_rng(noise_buf, 128);
+    for (i = 0; !ret && i < MLKEM_K; i++) {
+        ret = pool_crypto_rng(noise_buf, 128);
         mlkem_cbd_eta2(&e->vec[i], noise_buf);
         mlkem_ntt(&e->vec[i]);
     }
 
-    /* Compute t = A*s + e */
-    for (i = 0; i < MLKEM_K; i++) {
+    /* Compute t = A*s + e.
+     * L3-08: !ret guards every RNG draw below; a failed health test must
+     * not leave a partially random keypair that still reports success. */
+    for (i = 0; !ret && i < MLKEM_K; i++) {
         struct mlkem_poly tmp, acc;
         memset(&acc, 0, sizeof(acc));
 
         for (j = 0; j < MLKEM_K; j++) {
-            mlkem_gen_poly_uniform(&a_row->vec[j], seed, (uint8_t)i, (uint8_t)j);
+            ret = mlkem_gen_poly_uniform(&a_row->vec[j], seed,
+                                         (uint8_t)i, (uint8_t)j);
+            if (ret)
+                goto out;
             mlkem_basemul(&tmp, &a_row->vec[j], &s->vec[j],
                           mlkem_zetas[j + 1]);
             mlkem_poly_add(&acc, &acc, &tmp);
@@ -443,21 +467,27 @@ int pool_pqc_keygen(uint8_t *pk, uint8_t *sk)
         crypto_free_shash(sha);
         if (ret) goto out;
     }
-    pool_crypto_rng(sk + MLKEM_K * MLKEM_POLYBYTES +
-                     MLKEM_PUBKEY_SIZE + MLKEM_SYMBYTES, MLKEM_SYMBYTES);
+    ret = pool_crypto_rng(sk + MLKEM_K * MLKEM_POLYBYTES +
+                          MLKEM_PUBKEY_SIZE + MLKEM_SYMBYTES, MLKEM_SYMBYTES);
 
 out:
     if (noise_buf) {
         memzero_explicit(noise_buf, 128);
         kfree(noise_buf);
     }
-    if (s) {
+    /* L3-06: a failure now leaves these loops early, and s/e/t hold uninitialised
+     * bytes at that point. Zero before freeing so nothing unseeded escapes into
+     * the slab allocator's next tenant. */
+    if (s_ready) {
         memzero_explicit(s, sizeof(*s));
         kfree(s);
     }
-    kfree(e);
-    kfree(t);
-    kfree(a_row);
+    if (e_ready)
+        kfree(e);
+    if (t_ready)
+        kfree(t);
+    if (a_row_ready)
+        kfree(a_row);
     return ret;
 }
 
@@ -496,8 +526,11 @@ int pool_pqc_encaps(const uint8_t *pk, uint8_t *ct, uint8_t *ss)
         mlkem_poly_frombytes(&t_hat->vec[i], pk + i * MLKEM_POLYBYTES);
     memcpy(seed, pk + MLKEM_K * MLKEM_POLYBYTES, MLKEM_SYMBYTES);
 
-    /* Generate random message */
-    pool_crypto_rng(msg, MLKEM_SYMBYTES);
+    /* Generate random message. L3-08/RT-C06: a rejected health test
+     * stops the encapsulation rather than sealing from untested bytes. */
+    ret = pool_crypto_rng(msg, MLKEM_SYMBYTES);
+    if (ret)
+        goto out;
 
     /* The shared secret is a hash of the message */
     /* C06: Propagate HKDF errors */
@@ -508,16 +541,17 @@ int pool_pqc_encaps(const uint8_t *pk, uint8_t *ct, uint8_t *ss)
         goto out;
 
     /* Sample r, e1, e2 vectors */
-    for (i = 0; i < MLKEM_K; i++) {
-        pool_crypto_rng(noise_buf, 128);
+    for (i = 0; !ret && i < MLKEM_K; i++) {
+        ret = pool_crypto_rng(noise_buf, 128);
         mlkem_cbd_eta2(&r_vec->vec[i], noise_buf);
         mlkem_ntt(&r_vec->vec[i]);
     }
-    for (i = 0; i < MLKEM_K; i++) {
-        pool_crypto_rng(noise_buf, 128);
+    for (i = 0; !ret && i < MLKEM_K; i++) {
+        ret = pool_crypto_rng(noise_buf, 128);
         mlkem_cbd_eta2(&e1[i], noise_buf);
     }
-    pool_crypto_rng(noise_buf, 128);
+    if (!ret)
+        ret = pool_crypto_rng(noise_buf, 128);
     mlkem_cbd_eta2(e2, noise_buf);
 
     /* Encode message as polynomial */
@@ -534,7 +568,10 @@ int pool_pqc_encaps(const uint8_t *pk, uint8_t *ct, uint8_t *ss)
         struct mlkem_poly tmp, acc;
         memset(&acc, 0, sizeof(acc));
         for (j = 0; j < MLKEM_K; j++) {
-            mlkem_gen_poly_uniform(&a_row->vec[j], seed, (uint8_t)j, (uint8_t)i);
+            ret = mlkem_gen_poly_uniform(&a_row->vec[j], seed,
+                                         (uint8_t)j, (uint8_t)i);
+            if (ret)
+                goto out;
             mlkem_basemul(&tmp, &a_row->vec[j], &r_vec->vec[j],
                           mlkem_zetas[j + 1]);
             mlkem_poly_add(&acc, &acc, &tmp);

@@ -112,9 +112,9 @@ Protocol version 4 (the only version spoken) also makes the server prove **who i
 is** before the client spends any work. Version 4 is version 2 (this handshake and
 these packet formats) with mandatory flow control (§14); version 3, hybrid
 post-quantum, is reserved. Each end refuses a packet of any other version with
-CLOSE VERSION_MISMATCH, so a version 2 peer is turned away at its first INIT,
-before any puzzle work. Byte layouts: `common/pool_hs2.h`; test vectors:
-`tests/vectors/hs2-vectors.json`.
+CLOSE `POOL_ERR_VERSION_MISMATCH` 0x0A, so a version 2 peer is turned away at its
+first INIT, before any puzzle work. Byte layouts: `common/pool_hs2.h`; test
+vectors: `tests/vectors/hs2-vectors.json`.
 
 ```
 Client                                         Server (stateless)
@@ -188,7 +188,19 @@ client asked for.
 #### 4.2 Symmetric Encryption
 - ChaCha20-Poly1305 AEAD for all payload encryption
 - 256-bit session key, 96-bit nonce derived from sequence number
-- Nonce = HKDF(session_key, sequence_number) — never reused
+- The nonce is the concatenation of the first 4 bytes of the HMAC key
+  (per-session, unique) and the 8-byte big-endian sequence number, built
+  in place per packet (`linux/pool_crypto.c:1075`, mirrored on the decrypt
+  path at `:1134`). It is a concatenation, not an HKDF expansion, and the
+  4-byte prefix is drawn from the HMAC key rather than randomised
+  independently; the uniqueness argument rests entirely on the sequence
+  number. The same construction is what rules out a direction bit (§13.1
+  states the layout normatively, so XORing one into `nonce[0:4]` breaks it
+  word for word): the AEAD key is deliberately *not* split per direction,
+  and the two-time-pad the two directions could meet at one
+  (key, nonce) pair is already closed by the sequence construction — the
+  header carries the seq the AEAD used on the wire in both directions
+  (`linux/pool_crypto.c:1063-1074`).
 
 #### 4.3 Packet Authentication
 - HMAC-SHA256 over (header + plaintext_payload) using session HMAC key
@@ -201,10 +213,25 @@ client asked for.
 - Old keys zeroed from memory immediately after rotation
 
 #### 4.5 Sequence Numbers
-- Initial sequence number: output of CSPRNG (cryptographically secure)
-- Subsequent: encrypted counter mode — seq = AES-CTR(counter, seq_key)
+- Initial sequence number: output of CSPRNG (cryptographically secure),
+  masked below 2^62 on Windows so the counter stays clear of 2^63
+  (`POOL_KM_SEQ_INIT_MASK`, `windows/driver/pool_km_crypto.c:138-140`)
+- Subsequent: the counter increments by one per packet
+  (`pool_crypto_next_seq()`, `linux/pool_crypto.c:1223-1235`)
 - Unpredictable to external observers, prevents prediction attacks
 - 64-bit space: no wraparound concern in practice
+- No key encrypts the sequence. An earlier draft of this section described
+  `seq = AES-CTR(counter, seq_key)`; no implementation ever did that. The
+  `"pool-seq-key"` HKDF expansion derived the key and nothing read it, and it
+  has now been removed from **all three** implementations — the kernel
+  (`linux/pool_crypto.c:950-997`, with the reasoning recorded at
+  `:968-975`), the browser extension (`extension/src/pool-crypto.js`) and the
+  Windows driver (`windows/driver/pool_km_crypto.c:113-129`, whose comment at
+  `:104-112` carries the same RT-C04 rationale). Every engine therefore
+  derives exactly two session keys, and there is no engine divergence to
+  document: the label was never on the wire and the derived bytes were never
+  used. What is protocol-visible is only what §4.5's first bullet says — the
+  start comes from the CSPRNG.
 
 ### 5. Addressing
 
@@ -551,6 +578,30 @@ rejected with a CLOSE packet containing error code VERSION_DOWNGRADE.
 forcing peers into v1 (X25519-only) mode which lacks post-quantum
 protection.
 
+**Implementation (partial):** the rule is normative, not negotiated —
+`POOL_POLICY_NO_NEGOTIATION` (`common/pool_crypto_policy.h:55`). No
+implementation records a peer's maximum version: each side pins
+`POOL_VERSION` 4 and refuses anything else, per packet on an established
+session (`linux/pool_net.c:296`) and with a CLOSE at handshake
+(`linux/pool_session.c:1318-1321`, `windows/driver/pool_km_session.c:2690`).
+So a downgrade attempt never reaches a recorded high-water mark, and
+there is no negotiation to strip — the version is checked, not agreed.
+On the raw transport a mismatch is `-EPROTOTYPE`; on a session it is
+`-EPROTONOSUPPORT` after the CLOSE.
+
+The CLOSE code is also named differently in code: both engines send
+`POOL_ERR_VERSION_MISMATCH` 0x0A (`linux/pool.h:179`,
+`windows/driver/pool_km_internal.h:49-50`, and the error table at §10 lists
+the same name at 0x0A), and `VERSION_DOWNGRADE` appears in this section and
+nowhere else. The P13 test asserts the spec text, not the behaviour
+(`tests/steps/failure_mode_steps.go:946-947` greps this file for the string
+`VERSION_DOWNGRADE`). §3 names the code as the implementations spell it.
+
+The rationale above also names v2 as the post-quantum version. It is not:
+`POOL_VERSION` is 4 and `POOL_VERSION_PQC` is 3, and v3 is "hybrid
+X25519 + ML-KEM-768: reserved, not implemented"
+(`common/pool_proto.h:26-27`, `linux/pool.h:26-27`). See §3.
+
 #### 13.10 Compression Oracle Mitigation (P08)
 
 When the COMPRESSED flag (bit 1) is set, implementations SHOULD be
@@ -577,6 +628,27 @@ Implementations MUST maintain a sliding window of at least 64 sequence
 numbers. Packets with sequence numbers older than (highest_seen - 64)
 MUST be silently discarded. Duplicate sequence numbers within the
 window MUST also be discarded.
+
+**Implementation:** the window is a 64-bit bitmap, not a bare floor
+comparison — `pool_replay_check()` / `pool_replay_commit()`
+(`linux/pool_net.c:241-268`) over `struct pool_replay_window`
+(`linux/pool_internal.h:114-120`), and the same algorithm at
+`windows/driver/pool_km_session.c:165-194`. A floor test alone
+(`remote_seq < expected && expected - remote_seq > 64`) rejects only a
+packet too far below the top; it admits a duplicate inside the window
+as often as the first copy.
+
+The window is dropped whenever new traffic keys are installed
+(`linux/pool_session.c:979` at handshake, `:1843` at rekey;
+`pool_km_rekey_install()` on Windows). That is required, not incidental:
+the sequence start is re-drawn from the CSPRNG on every epoch (§4.5), so a
+window that survived the rekey would be measuring against a floor the new
+epoch has no relation to, and roughly half of rekeys would begin below it
+with every post-rekey packet silently discarded (L1-02). Windows keeps the
+*counter* across rekeys instead of re-drawing it
+(`windows/driver/pool_km_internal.h:101-105`); the window is still reset,
+and the two engines are deliberately asymmetric here — nothing cross-checks
+the choice.
 
 ### 14. Flow Control (Receive Credit)
 

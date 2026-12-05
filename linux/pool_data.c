@@ -89,9 +89,23 @@ int pool_data_send_fragmented(struct pool_session *sess, uint8_t channel,
         struct pool_frag_header fhdr;
         uint8_t *pkt_data;
         uint32_t pkt_len;
+        uint32_t budget;   /* fragment payload this path can carry */
 
-        if (chunk > pool_data_mtu(sess) - sizeof(struct pool_frag_header))
-            chunk = pool_data_mtu(sess) - sizeof(struct pool_frag_header);
+        /* L1-03: pool_data_mtu() floors at 1, so computing the budget in
+         * uint32 keeps the clamp working when the data MTU is smaller
+         * than the fragment header — in size_t that subtraction wraps to
+         * 2^64-7, the clamp never fires, and the payload length that
+         * follows cpu_to_be16 truncates 65559 to 23. A path too narrow
+         * for even one header byte cannot carry a fragment at all. */
+        budget = pool_data_mtu(sess) > (uint32_t)sizeof(struct pool_frag_header)
+               ? pool_data_mtu(sess) - (uint32_t)sizeof(struct pool_frag_header)
+               : 0;
+        if (budget == 0) {
+            ret = -EMSGSIZE;
+            break;
+        }
+        if (chunk > budget)
+            chunk = budget;
 
         if (offset + chunk >= len)
             flags |= POOL_FLAG_LAST_FRAG;

@@ -42,6 +42,11 @@ struct pool_peer {
     uint8_t  pubkey[POOL_KEY_SIZE];
     uint8_t  addr[POOL_ADDR_SIZE];
     uint64_t last_seen_ns;
+    /* L1-07: announce rate limit. Per peer, because a single module-wide
+     * timestamp gated on the source and let one chatty peer starve the
+     * rest — they were not even marked seen, so peer_expire_stale()
+     * retired live ones. */
+    uint64_t last_announce_ns;
     uint8_t  active;
     uint8_t  source;  /* 0=multicast, 1=exchange, 2=static */
 };
@@ -188,6 +193,7 @@ static void pool_discover_handle_announce(const struct pool_announce *ann,
                                           uint32_t src_ip)
 {
     struct pool_peer *peer;
+    uint64_t now;
     uint16_t port = be16_to_cpu(ann->listen_port);
 
     if (ann->version != POOL_VERSION)
@@ -203,21 +209,26 @@ static void pool_discover_handle_announce(const struct pool_announce *ann,
      * announced address. Full authentication happens at session setup
      * via X25519 handshake — discovery only establishes candidates.
      * Rate-limit announce processing to prevent table churn.
+     *
+     * L1-07: the limit is per peer and is applied after the lookup, so a
+     * chatty source can no longer keep the rest of the table from being
+     * marked seen — peer_expire_stale() then retires only the peers that
+     * really have gone quiet.
      */
-    {
-        static uint64_t last_announce_ns;
-        uint64_t now = ktime_get_ns();
-        if (now - last_announce_ns < 100000000ULL) /* 100ms min interval */
-            return;
-        last_announce_ns = now;
-    }
+    now = ktime_get_ns();
 
     mutex_lock(&peer_lock);
     peer = peer_find_or_create(src_ip, port);
     if (peer) {
+        if (peer->last_announce_ns &&
+            now - peer->last_announce_ns < 100000000ULL) { /* 100ms min */
+            mutex_unlock(&peer_lock);
+            return;
+        }
+        peer->last_announce_ns = now;
         memcpy(peer->pubkey, ann->pubkey, POOL_KEY_SIZE);
         memcpy(peer->addr, ann->addr, POOL_ADDR_SIZE);
-        peer->last_seen_ns = ktime_get_ns();
+        peer->last_seen_ns = now;
         peer->source = 0;  /* multicast */
         pr_info("POOL: discovered peer %pI4h:%d\n", &src_ip, port);
     }

@@ -17,7 +17,7 @@ Feature: POOL Failure Mode Mitigations
     Given a POOL crypto context with no hardware ECDH
     When the ECDH function is called
     Then it should return an error refusing to proceed
-    And no fallback cipher should be used
+    And no SHA256 downgrade and no reduced-security cipher is used
 
   @crypto
   Scenario: C03 - HKDF rejects invalid output lengths
@@ -414,3 +414,77 @@ Feature: POOL Failure Mode Mitigations
     When an unknown packet type is received in any state
     Then it should be counted as a protocol error via telemetry
     And no crash or memory corruption should occur
+
+  # ---- Category 7: Windows kernel path (RT-K01 - RT-K09) ----
+  #
+  # W01-W04 above all target pool_service.exe, the userspace service. Nothing
+  # in this file used to touch pool.sys, so the Windows *kernel* path had no
+  # failure-mode coverage at all. The RT-K family (spec/RUNTIME_INTEGRITY.md
+  # section 2.6) is the Windows analogue of the RT-C/RT-S/RT-A families: each
+  # mode below is asserted against windows/driver/, not against a binary that
+  # may not be built on the host running the suite.
+
+  @platform @windows @kernel @rtk
+  Scenario: RT-K01 - Driver unload order frees what an IRP still uses
+    Given the POOL Windows kernel driver pool.sys
+    When the RT-K01 driver is unloaded
+    Then the unloading flag is set before any pool is freed
+    And the open handle and IRP counts are drained to zero first
+    And WFP, sessions, WSK and crypto are torn down last
+
+  @platform @windows @kernel @rtk
+  Scenario: RT-K02 - WFP callout fails closed when it has no flow context
+    Given the POOL Windows kernel driver pool.sys
+    When a stream callout runs without a flow context
+    Then the connection is dropped rather than passed through
+    And the ALE callout rejects rather than silently accepts
+
+  @platform @windows @kernel @rtk
+  Scenario: RT-K03 - Every allocation is non-paged and memory-bounded
+    Given the POOL Windows kernel driver pool.sys
+    When a received payload is charged against the session limits
+    Then the allocation is NonPagedPoolNx
+    And the queue is bounded by bytes, not by packet count
+
+  @platform @windows @kernel @rtk
+  Scenario: RT-K04 - The buffered IOCTL boundary validates every length
+    Given the POOL Windows kernel driver pool.sys
+    When an IOCTL dispatches with an oversized payload
+    Then the request fails with EMSGSIZE rather than being truncated
+    And every case validates inLen and outLen against its struct
+
+  @platform @windows @kernel @rtk
+  Scenario: RT-K05 - Three live replay windows are selected by HMAC key
+    Given the POOL Windows kernel driver pool.sys
+    When a packet arrives during a rekey
+    Then the packet is matched against the window whose HMAC key verifies
+    And the receive window is wiped when the new keys are installed
+
+  @platform @windows @kernel @rtk
+  Scenario: RT-K06 - The handshake replay cache fails closed when full
+    Given the POOL Windows kernel driver pool.sys
+    When the handshake replay cache is full
+    Then a new handshake is refused with NOSPC rather than evicting a slot
+    And a live tag match returns CONNRESET
+
+  @platform @windows @kernel @rtk
+  Scenario: RT-K07 - The driver attests its own loaded image
+    Given the POOL Windows kernel driver pool.sys
+    When the integrity tick runs
+    Then the loaded image's executable sections are re-hashed with SHA-256
+    And a mismatch fails the integrity latch
+    And the comparison is constant time
+
+  @platform @windows @kernel @rtk
+  Scenario: RT-K08 - A degraded Windows journal is distinguishable
+    Given the POOL Windows kernel driver pool.sys
+    When the journal SHA-256 transform fails
+    Then the chain head is not published as a meaningful value
+    And the degraded marker survives publication to the peer
+
+  @platform @windows @kernel @rtk
+  Scenario: RT-K09 - The RNG failure count is a window, not a lifetime total
+    Given the POOL Windows kernel driver pool.sys
+    When the integrity tick reads the RNG failure count
+    Then the read clears the counter for the next tick
+    And a single transient failure does not latch permanently on the count alone
