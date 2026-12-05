@@ -14,8 +14,8 @@ name: Behavioural Tests
 #
 #   CURRENT (measured with Strict on, GOOS=windows, ~90s):
 #     go test -count=1 ./...
-#     -> 270 scenarios (229 passed, 41 failed, 0 undefined)
-#     -> 1373 steps (1233 passed, 41 failed, 99 skipped)
+#     -> 270 scenarios (229-231 passed, 39-41 failed, 0 undefined)
+#     -> 1373 steps (1233-1242 passed, 39-41 failed, 92-99 skipped)
 #     -> EXIT=1
 #
 # The real runner is `go test ./...` from tests/ (module-local, so CI does not
@@ -23,17 +23,17 @@ name: Behavioural Tests
 # undefined or pending step fails the run.
 #
 # Zero undefined steps is the number worth guarding: the audit's meta-finding was
-# a suite where every step was undefined and the run still exited 0. The 41
+# a suite where every step was undefined and the run still exited 0. The 39-41
 # failures are all environment-bound and were each classified -- 16 need pool.ko
-# loaded (the Linux-only ioctl bodies), 5 need a cl-built pool_service.exe, 4
-# need a live listener on port 8080 or an AF_INET6 dial, 3 are pool_vault/push
-# exits, 2 are relay status/enroll exits, 2 are SIGTERM (not supported by
-# Windows), 1 needs rmmod, 1 needs dmesg, 1 needs a POSIX PID file, and 6 more
-# are the same missing-binary class. On a Linux host with the module built they
-# pass; here they cannot. Counts still move between runs because some steps read
-# external state (dmesg, the peer's SHA pin, AF_INET6 availability), so treat
-# this as a reference point rather than a golden number. What must not regress
-# is the undefined count returning.
+# loaded (the Linux-only ioctl bodies), 5 need a cl-built pool_service.exe, 3 are
+# pool_vault push exits, 2 are relay status/enroll exits, 2 are SIGTERM (not
+# supported by Windows), 4 need a live listener on port 8080 or an AF_INET6 dial,
+# 1 needs rmmod, 1 needs dmesg, 1 needs a POSIX PID file, and the rest are the
+# same missing-binary class. On a Linux host with the module built they pass;
+# here they cannot. Counts move by a couple of scenarios between runs because
+# some steps read external state (dmesg, the peer's SHA pin, AF_INET6
+# availability), so treat this as a reference point rather than a golden number.
+# What must not regress is the undefined count returning.
 #
 # The failures are grouped by cause, not by feature: every one of them is a
 # step that needs a process, a device node or a port this runner does not have.
