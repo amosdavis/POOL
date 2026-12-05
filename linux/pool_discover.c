@@ -28,9 +28,12 @@
 #include <linux/in.h>
 #include <linux/inet.h>
 #include <linux/socket.h>
+#include <linux/netdevice.h>
 #include <net/sock.h>
 #include <net/route.h>
 #include <net/ip.h>
+#include <net/ipv4.h>
+#include <net/if_inet6.h>
 #include "pool_internal.h"
 
 #define POOL_MCAST_GROUP        0xEFFD0001  /* 239.253.0.1 */
@@ -414,37 +417,51 @@ static void pool_discover_stop_locked(void)
 
 /*
  * The interface POOL announces should leave by: the first non-loopback
- * with an IPv4 address, else loopback. NULL when the host has neither,
- * which leaves the kernel to choose — the behaviour this replaces.
+ * that is up and has an IPv4 address, else loopback. -1 when the host
+ * has none at all, which leaves the kernel to choose — the behaviour
+ * this replaces. *addr_out receives that interface's primary address
+ * when one was chosen.
  *
- * Returns the in_ifaddr with its reference taken; the caller reads
- * ipv4/dev and drops it with in_ifaddr_release().
+ * Walks the device list and asks each net_ipv4_dev for its primary
+ * address, because for_each_ifaddr is gone in kernel 7.0 and the
+ * in_ifaddr refcount helpers it came with are not portable either.
  */
-static struct in_ifaddr *pool_discover_pick_ifaddr(void)
+static int pool_discover_pick_ifaddr(__be32 *addr_out)
 {
-    struct in_ifaddr *ifa, *fallback = NULL;
     struct net_device *dev;
+    struct in_ifaddr *ifa;
+    struct in_device *in_dev;
+    int chosen = -1, fallback = -1;
+    __be32 chosen_addr = 0;
 
     rcu_read_lock();
-    for_each_ifaddr(ifa) {
-        dev = ifa->dev;
-        if (!ifa->ifa_address)
+    for_each_netdev_rcu(&init_net, dev) {
+        if (!netif_device_present(dev))
             continue;
-        if (dev->flags & IFF_LOOPBACK) {
-            if (!fallback)
-                fallback = ifa;
-            continue;
-        }
         if (!(dev->flags & (IFF_UP | IFF_RUNNING)))
             continue;
-        rcu_read_unlock();
-        in_ifaddr_hold(ifa);
-        return ifa;
+
+        in_dev = rcu_dereference(dev->ip_ptr);
+        if (!in_dev || !in_dev->ifa_list)
+            continue;
+
+        ifa = rtnl_dereference(in_dev->ifa_list);
+        if (dev->flags & IFF_LOOPBACK) {
+            if (fallback < 0)
+                fallback = dev->ifindex;
+            continue;
+        }
+        chosen = dev->ifindex;
+        chosen_addr = ifa->ifa_local;
+        break;
     }
     rcu_read_unlock();
 
-    if (fallback)
-        in_ifaddr_hold(fallback);
+    if (chosen >= 0) {
+        *addr_out = chosen_addr;
+        return chosen;
+    }
+    *addr_out = 0;
     return fallback;
 }
 
@@ -452,7 +469,8 @@ int pool_discover_start(void)
 {
     struct sockaddr_in addr;
     struct ip_mreqn mreq;
-    struct in_ifaddr *ifa = NULL;
+    int ifindex;
+    __be32 mcast_src;
     struct socket *sock = NULL;
     struct task_struct *thread;
     int ret, opt = 1;
@@ -507,20 +525,16 @@ int pool_discover_start(void)
      * group is still absent from /proc/net/igmp for the interface that
      * matters, because the kernel joined the wrong one.
      *
-     * So name the interface the listener binds to: the first non-loopback
-     * that has an IPv4 address, falling back to loopback when that is all
-     * there is. IP_MULTICAST_IF then sends the announces out of it too,
-     * which it would not do on its own — a socket bound to INADDR_ANY
-     * sends from the routing table's choice, and a multicast route is not
-     * guaranteed to agree with the join.
+     * IP_MULTICAST_IF then sends the announces out of it too, which it
+     * would not do on its own — a socket bound to INADDR_ANY sends from
+     * the routing table's choice, and a multicast route is not guaranteed
+     * to agree with the join.
      */
-    ifa = pool_discover_pick_ifaddr();
+    ifindex = pool_discover_pick_ifaddr(&mcast_src);
     memset(&mreq, 0, sizeof(mreq));
     mreq.imr_multiaddr.s_addr = htonl(POOL_MCAST_GROUP);
-    if (ifa) {
-        mreq.imr_ifindex = ifa->dev->ifindex;
-        mreq.imr_address.s_addr = ifa->ipv4;
-    }
+    if (ifindex >= 0)
+        mreq.imr_ifindex = ifindex;
 
     optval = KERNEL_SOCKPTR(&mreq);
     ret = sock_setsockopt(sock, SOL_IP, IP_ADD_MEMBERSHIP,
@@ -537,11 +551,12 @@ int pool_discover_start(void)
     }
 
     /* Send the announces from the interface we joined, not from whichever
-     * the routing table would choose. */
-    if (ifa) {
-        sockptr_t if_opt = KERNEL_SOCKPTR(&ifa->ipv4);
+     * the routing table would choose. IP_MULTICAST_IF takes an address,
+     * not an ifindex, so hand it the chosen interface's own address. */
+    if (ifindex >= 0 && mcast_src) {
+        sockptr_t if_opt = KERNEL_SOCKPTR(&mcast_src);
         sock_setsockopt(sock, SOL_IP, IP_MULTICAST_IF,
-                        if_opt, sizeof(ifa->ipv4));
+                        if_opt, sizeof(mcast_src));
     }
 
     /*
@@ -563,17 +578,14 @@ int pool_discover_start(void)
 
     /* Say which interface the announces leave by, so a join that lands on
      * the wrong one is visible in dmesg rather than only in /proc/net/igmp. */
-    if (ifa)
-        pr_info("POOL: discovery mcast on if%d (%pI4)\n",
-                ifa->dev->ifindex, &ifa->ipv4);
-    in_ifaddr_release(ifa);
+    if (ifindex >= 0)
+        pr_info("POOL: discovery mcast on if%d\n", ifindex);
 
     pr_info("POOL: peer discovery started (mcast 239.253.0.1:%d)\n",
             POOL_DISCOVER_PORT);
     return 0;
 
 out_release:
-    in_ifaddr_release(ifa);
     sock_release(sock);
 out_unlock:
     mutex_unlock(&discover_lock);
