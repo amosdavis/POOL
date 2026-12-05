@@ -1802,9 +1802,9 @@ void pool_session_close(struct pool_session *sess)
 
     pool_session_stop_rx(sess);
 
-    /* SESS-05: read the state under the lock, send without it. The receiver
-     * is already stopped, so nothing else can move this session out of
-     * ESTABLISHED between the two. */
+    /* SESS-05: no lock is held across the send. The receiver has already
+     * been stopped, so nothing can move this session's state between the
+     * test and the send, and pool_session_free() takes the lock itself. */
     if (sess->state == POOL_STATE_ESTABLISHED) {
         /* Send CLOSE packet (best effort) */
         pool_net_send_packet(sess, POOL_PKT_CLOSE, 0, 0, NULL, 0);
