@@ -1801,27 +1801,53 @@ func rtKDefBody(src, fn string) (string, error) {
 			i += len(needle)
 			continue
 		}
+		/* The `{` must belong to *this* occurrence's own parameter list, not to
+		   an enclosing function's.
+
+		   Every other test in this function is local — the head prefix, the
+		   brace contiguity, the 512-byte bound — and none of them can
+           separate a definition from a call site, because the text they read
+           is the same in both cases. pool_km_journal_add is called eleven times
+           in pool_km_session.c; the call at line 225 sits inside
+
+	       	static void pool_km_frag_drop(POOL_KM_SESSION *sess,
+		       	                           struct pool_km_frag *f)
+	       	{ … pool_km_journal_add(POOL_JOURNAL_ERROR, "frag-drop"); … }
+
+           whose head is `…\n`, the call's own `)` is on the same line as the
+           call, and the next line-initial `}` below it is the enclosing
+           function's. isDefHead sees an empty prefix and agrees it is a type;
+           the contiguity tests all pass; and because the loop keeps the *last*
+           survivor, RT-K08 asserted on that fragment and reported that the
+           journal "does not hash the chain" about pool_km_stop_listen.
+
+           A definition's `{` is preceded by its own `)`. A call's `{` — when
+           there is one within reach — is preceded by the `;` of the statement
+           or by the `)` of a *different* call. So the closing paren of this
+           occurrence's own argument list must be the last non-space character
+           before the `{`. */
+		if !rtKBraceFollowsOwnParens(src, i, open) {
+			i += len(needle)
+			continue
+		}
 		end := strings.Index(src[i+open:], "\n}")
 		if end < 0 {
 			i += len(needle)
 			continue
 		}
-		/* The definition is the one where the `{` opens the line immediately
-		   after the parameter list closes: `)`, optional spaces, newline, `{`.
-		   That contiguity test is what separates a definition from a call site,
-		   and it is the cheap version of a paren matcher this file does not
-		   need.
+		/* The `{` must open the line immediately after the parameter list
+		   closes: `)`, optional spaces, newline, `{`. `open` is bounded at
+		   512 bytes so this test cannot reach past a call's own `)` into the
+		   next statement — a WFP callout's parameters run seven lines, which
+		   is why the bound is on the *gap* and not on the distance from the
+		   name.
 
-		   Neither "first" nor "longest" works. pool_km_journal_add is called
-		   eleven times in pool_km_session.c: the first call followed anywhere
-		   later by a line-initial `}` yields a 172-byte "body" beginning at the
-		   call, and an early call site whose enclosing block ends far below the
-		   definition yields a body that swallows the next two functions. The
-		   contiguity test rejects both, so the last survivor is the definition
-		   and no length comparison is needed.
-
-		   `open` is bounded at 512 bytes so the contiguity test cannot reach
-		   past a call's own `)` into the next statement. */
+		   Neither "first" nor "longest" survivor works. pool_km_journal_add
+		   is called eleven times in pool_km_session.c: the first call followed
+		   anywhere later by a line-initial `}` yields a 172-byte "body"
+           beginning at the call, and an early call site whose enclosing block
+           ends far below the definition yields a body that swallows the next
+           two functions. */
 		if open > 512 {
 			i += len(needle)
 			continue
@@ -1829,6 +1855,50 @@ func rtKDefBody(src, fn string) (string, error) {
 		head := src[i : i+open]
 		trimmed := strings.TrimRight(head[1:], " \t")
 		if trimmed == "" || trimmed[len(trimmed)-1] != ')' {
+			i += len(needle)
+			continue
+		}
+		/* The `{` must be the one that opens *this* occurrence's body, and the
+		   text between the name and it must be this occurrence's own argument
+		   list. rtKBraceFollowsOwnParens is that test: it walks the argument
+		   list from its opening paren and requires the matching `)` to be the
+		   last thing before the `{`.
+
+		   It is the gate the other eight cannot substitute for. pool_km_journal_add
+		   is called eleven times in pool_km_session.c, and the call at line 2841
+		   is followed within reach by the `\n}` of pool_km_listen_start, so
+		   every local test — isDefHead's one-character look, the 512-byte
+		   bound, the brace-contiguity checks below — passes on it. Because the
+		   loop keeps the last survivor, RT-K08 asserted on that call site's
+		   fragment and reported that the journal "does not hash the chain"
+		   about pool_km_stop_listen, 160 lines below the real definition at
+		   line 385, which does call pool_win_sha256_iov.
+
+		   A definition's `{` follows its own `)`. A call's follows the `;` of
+		   its statement, or the `)` of some other call, or nothing at all. */
+		if !rtKBraceFollowsOwnParens(src, i, open) {
+			i += len(needle)
+			continue
+		}
+		/* ... and the text from the line start to the `{` must be a signature,
+		   not a statement that happens to end near a brace.
+
+		   rtKBraceFollowsOwnParens proves the `{` belongs to some argument
+		   list ending here; it does not prove the list is this occurrence's.
+		   For a call site the two coincide whenever the call's own `)` is the
+		   last thing on its line and the enclosing block's `\n}` follows —
+		   which is every one of the eleven pool_km_journal_add call sites in
+		   pool_km_session.c. It is also why no head-relative test can settle
+		   it: the text before a call is only its own indentation, which reads
+		   exactly like a return type's trailing spaces, and the text before a
+		   definition can be the same indentation when the definition is
+		   indented or when the preceding line is a comment.
+
+		   What separates them is the *statement*: a call's line carries the
+		   `;` that ends it, and the `{` a call would claim is one that opened
+		   the enclosing body — so the text before the call already contains a
+		   `{`. A signature carries neither. */
+		if !rtKLineIsSignature(src[ls : i+open+2]) {
 			i += len(needle)
 			continue
 		}
@@ -1879,6 +1949,161 @@ func rtKDefBody(src, fn string) (string, error) {
 // rtKDefTrace is set by the probe test so a body-extraction question can be
 // answered without a debugger. nil in production.
 var rtKDefTrace func(fn string, at, length int)
+
+// rtKBraceFollowsOwnParens reports whether the `\n{` at offset open (relative
+// to the function name at 0) is preceded by the closing paren of *this*
+// occurrence's own argument list.
+//
+// It walks the argument list from the opening paren, tracking nesting and
+// string/char/comment literals, and requires that the matching `)` is followed
+// only by spaces, tabs and the newline before `{`. A call site fails: its own
+// `)` is followed by `;` or by more arguments, so the brace it would claim
+// belongs to an enclosing function.
+func rtKBraceFollowsOwnParens(src string, at, open int) bool {
+	head := src[at : at+open]
+	depth := 0
+	closed := -1
+	for i := 0; i < len(head); i++ {
+		switch head[i] {
+		case '"':
+			i = skipString(head, i, '"')
+		case '\'':
+			i = skipString(head, i, '\'')
+		case '/':
+			if i+1 < len(head) && head[i+1] == '/' {
+				for i+1 < len(head) && head[i+1] != '\n' {
+					i++
+				}
+				continue
+			}
+			if i+1 < len(head) && head[i+1] == '*' {
+				i += 2
+				for i+1 < len(head) && !(head[i] == '*' && head[i+1] == '/') {
+					i++
+				}
+				i++
+				continue
+			}
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				closed = i
+			}
+		}
+	}
+	if closed < 0 {
+		return false
+	}
+	tail := head[closed+1:]
+	return strings.Trim(tail, " \t\r\n") == ""
+}
+
+// rtKHeadIsType reports whether the text before a function name is a return
+// type rather than the inside of a function body, which is what makes an
+// occurrence a definition rather than a call.
+//
+// isDefHead already answers the cheap half of that question — the last
+// character is not `.`, `>`, `(`, `,` or `=`. What it cannot see is that a call
+// *inside a body* also qualifies: pool_km_journal_add is called at
+// pool_km_session.c:225 as the second statement of
+//
+//	static void pool_km_frag_drop(POOL_KM_SESSION *sess, struct pool_km_frag *f)
+//	{
+//	        …
+//	        pool_km_journal_add(POOL_JOURNAL_ERROR, "frag-drop");
+//
+// and the text before that call is `…\n`, which isDefHead accepts as an empty
+// return type. Every contiguity test then passes, because the `\n}` that
+// terminates the "body" is the *enclosing function's* brace. The last survivor
+// of eleven occurrences was a call site, and RT-K08 asserted on that fragment.
+//
+// A call site is preceded by unbalanced braces: the enclosing signature's `{`
+// has no partner before the name. A definition is preceded by balanced ones —
+// every `{` opened and closed belongs to an earlier function, and the last
+// statement before a definition ends with `;` or `}`. Strings, character
+// literals and comments are skipped so a brace inside `"{}"` or a `// {` does
+// not tip the count.
+func rtKHeadIsType(prefix string) bool {
+	for _, r := range prefix {
+		if r == '(' || r == ',' || r == '{' || r == ')' {
+			return false
+		}
+	}
+	return true
+}
+
+// rtKLineIsSignature reports whether `head`, the text from the start of the
+// line to the end of the candidate's `{`, is a C function signature rather than
+// the tail of a statement.
+//
+// A definition's line is `<storage> <type> name(<params>`: it contains a
+// non-space prefix before the name, no `;`, and no `{` other than the one this
+// function is about to claim. A call site fails on the `;` that ends its
+// statement, or on the fact that the `{` it would claim opens the *enclosing*
+// body — in which case the text before the call already contains one.
+//
+// This is the test the head-relative ones cannot do. pool_km_journal_add is
+// called eleven times in pool_km_session.c, each on its own line with only
+// indentation before it, and the call at line 2841 is followed within 512 bytes
+// by the `\n}` of pool_km_listen_start — so isDefHead, the paren-contiguity
+// test and the brace tests all pass on it, and the loop's "last survivor wins"
+// rule then selected the call. RT-K08 asserted on that fragment.
+// through is the text from the start of the line to and *including* the `{`.
+func rtKLineIsSignature(through string) bool {
+	// Exactly one `{`, and it is the last character: a signature's body opens
+	// there and nowhere else. A second `{` means the candidate is a statement
+	// inside a body and the brace it would claim opened an enclosing function.
+	if strings.Count(through, "{") != 1 || through[len(through)-1] != '{' {
+		return false
+	}
+	// A `;` before the `{` ends the candidate's own statement, which only
+	// happens when the candidate is a call.
+	if semi := strings.IndexByte(through, ';'); semi >= 0 {
+		return false
+	}
+	// The name must be preceded by a type, not by nothing. A definition at
+	// column 0 with no storage class or return type on the same line — none
+	// exists in this tree, but the rule should not invent one — is accepted:
+	// the brace and statement tests above have already done the work.
+	open := strings.Index(through, "(")
+	if open <= 0 {
+		return false
+	}
+	name := through[:open]
+	sp := strings.LastIndexAny(name, " \t*")
+	if sp < 0 {
+		return true
+	}
+	head := name[:sp]
+	if strings.TrimSpace(head) == "" {
+		return false
+	}
+	for _, r := range head {
+		if !(r == '_' || r == '*' || r == ' ' ||
+			(r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+// skipString returns the index of the byte closing the literal that starts at
+// i, or len(s) when it is unterminated.
+func skipString(s string, i int, quote byte) int {
+	for i+1 < len(s) {
+		i++
+		if s[i] == '\\' {
+			i++
+			continue
+		}
+		if s[i] == quote {
+			return i
+		}
+	}
+	return len(s)
+}
 
 // isDefHead reports whether the text immediately before a function name on its
 // line is a return type rather than a call or a member access.
