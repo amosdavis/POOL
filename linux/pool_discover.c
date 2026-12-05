@@ -29,7 +29,8 @@
 #include <linux/inet.h>
 #include <linux/socket.h>
 #include <net/sock.h>
-
+#include <net/route.h>
+#include <net/ip.h>
 #include "pool_internal.h"
 
 #define POOL_MCAST_GROUP        0xEFFD0001  /* 239.253.0.1 */
@@ -411,10 +412,47 @@ static void pool_discover_stop_locked(void)
     }
 }
 
+/*
+ * The interface POOL announces should leave by: the first non-loopback
+ * with an IPv4 address, else loopback. NULL when the host has neither,
+ * which leaves the kernel to choose — the behaviour this replaces.
+ *
+ * Returns the in_ifaddr with its reference taken; the caller reads
+ * ipv4/dev and drops it with in_ifaddr_release().
+ */
+static struct in_ifaddr *pool_discover_pick_ifaddr(void)
+{
+    struct in_ifaddr *ifa, *fallback = NULL;
+    struct net_device *dev;
+
+    rcu_read_lock();
+    for_each_ifaddr(ifa) {
+        dev = ifa->dev;
+        if (!ifa->ifa_address)
+            continue;
+        if (dev->flags & IFF_LOOPBACK) {
+            if (!fallback)
+                fallback = ifa;
+            continue;
+        }
+        if (!(dev->flags & (IFF_UP | IFF_RUNNING)))
+            continue;
+        rcu_read_unlock();
+        in_ifaddr_hold(ifa);
+        return ifa;
+    }
+    rcu_read_unlock();
+
+    if (fallback)
+        in_ifaddr_hold(fallback);
+    return fallback;
+}
+
 int pool_discover_start(void)
 {
     struct sockaddr_in addr;
     struct ip_mreqn mreq;
+    struct in_ifaddr *ifa = NULL;
     struct socket *sock = NULL;
     struct task_struct *thread;
     int ret, opt = 1;
@@ -459,10 +497,30 @@ int pool_discover_start(void)
         goto out_release;
     }
 
-    /* Join multicast group */
+    /*
+     * Join the group on a named interface.
+     *
+     * imr_ifindex 0 with a zeroed imr_address leaves the kernel to pick,
+     * and it picks the first interface with IPv4 — which on a host with a
+     * docker bridge or a link-local-only second NIC is not the one the
+     * announces should leave by. The setsockopt then succeeds and the
+     * group is still absent from /proc/net/igmp for the interface that
+     * matters, because the kernel joined the wrong one.
+     *
+     * So name the interface the listener binds to: the first non-loopback
+     * that has an IPv4 address, falling back to loopback when that is all
+     * there is. IP_MULTICAST_IF then sends the announces out of it too,
+     * which it would not do on its own — a socket bound to INADDR_ANY
+     * sends from the routing table's choice, and a multicast route is not
+     * guaranteed to agree with the join.
+     */
+    ifa = pool_discover_pick_ifaddr();
     memset(&mreq, 0, sizeof(mreq));
     mreq.imr_multiaddr.s_addr = htonl(POOL_MCAST_GROUP);
-    mreq.imr_ifindex = 0;
+    if (ifa) {
+        mreq.imr_ifindex = ifa->dev->ifindex;
+        mreq.imr_address.s_addr = ifa->ipv4;
+    }
 
     optval = KERNEL_SOCKPTR(&mreq);
     ret = sock_setsockopt(sock, SOL_IP, IP_ADD_MEMBERSHIP,
@@ -476,6 +534,14 @@ int pool_discover_start(void)
         sockptr_t ttl_opt = KERNEL_SOCKPTR(&ttl);
         sock_setsockopt(sock, SOL_IP, IP_MULTICAST_TTL,
                         ttl_opt, sizeof(ttl));
+    }
+
+    /* Send the announces from the interface we joined, not from whichever
+     * the routing table would choose. */
+    if (ifa) {
+        sockptr_t if_opt = KERNEL_SOCKPTR(&ifa->ipv4);
+        sock_setsockopt(sock, SOL_IP, IP_MULTICAST_IF,
+                        if_opt, sizeof(ifa->ipv4));
     }
 
     /*
@@ -495,11 +561,19 @@ int pool_discover_start(void)
     wake_up_process(thread);
     mutex_unlock(&discover_lock);
 
+    /* Say which interface the announces leave by, so a join that lands on
+     * the wrong one is visible in dmesg rather than only in /proc/net/igmp. */
+    if (ifa)
+        pr_info("POOL: discovery mcast on if%d (%pI4)\n",
+                ifa->dev->ifindex, &ifa->ipv4);
+    in_ifaddr_release(ifa);
+
     pr_info("POOL: peer discovery started (mcast 239.253.0.1:%d)\n",
             POOL_DISCOVER_PORT);
     return 0;
 
 out_release:
+    in_ifaddr_release(ifa);
     sock_release(sock);
 out_unlock:
     mutex_unlock(&discover_lock);
