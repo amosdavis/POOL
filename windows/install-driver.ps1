@@ -63,11 +63,11 @@ if ($InstallTestCert -and (Test-Path $CerSrc)) {
     Write-Host "Imported $CerSrc into LocalMachine\Root and TrustedPublisher."
 }
 
-$scOut = & sc.exe create $DriverServiceName type= kernel start= demand error= normal binPath= "System32\drivers\pool.sys" DisplayName= "$DisplayName" 2>&1
+$scOut = & sc.exe create $DriverServiceName type= kernel start= auto error= normal binPath= "System32\drivers\pool.sys" DisplayName= "$DisplayName" 2>&1
 if ($LASTEXITCODE -ne 0) {
     throw "sc.exe create $DriverServiceName failed: $scOut"
 }
-Write-Host "Registered kernel driver service $DriverServiceName (demand-start) at $SysDst."
+Write-Host "Registered kernel driver service $DriverServiceName (auto-start: loads at every boot) at $SysDst."
 
 if ($Start) {
     $startOut = & sc.exe start $DriverServiceName 2>&1

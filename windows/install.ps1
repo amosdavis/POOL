@@ -2,7 +2,7 @@
 .SYNOPSIS
     Installs POOL Protected Overlay Transport (POOLProtocol), optional CLI tools,
     the TCP <-> POOL network bridge (pool_bridge.exe), and registers the POOL
-    Windows kernel driver (pool.sys / POOLDriver) as demand-start if present.
+    Windows kernel driver (pool.sys / POOLDriver) as auto-start (loads at every boot) if present.
 #>
 #Requires -Version 5.1
 param(
@@ -186,5 +186,5 @@ if ($installBridge) {
     Write-Host "POOL TCP <-> POOL bridge installed at $bridgeDst."
 }
 if ($installDriver) {
-    Write-Host "POOL kernel driver staged in $DriverDstDir ($DriverServiceName registered as demand-start)."
+    Write-Host "POOL kernel driver staged in $DriverDstDir ($DriverServiceName registered as auto-start; it loads at every boot)."
 }
