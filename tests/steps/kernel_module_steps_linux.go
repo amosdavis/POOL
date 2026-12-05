@@ -70,6 +70,18 @@ func (k *kernelCtx) aPoolListenerIsStartedOnPort(port int) error {
 		fd, _, ret, errno = listen()
 	}
 	if errno != 0 {
+		/*
+		 * The module explains itself in dmesg (pool_net.c pr_err's the
+		 * failing bind/listen/kthread_run), and "no such device or
+		 * address" alone does not say which. Same reasoning as
+		 * LoadModule carrying insmod's stderr.
+		 */
+		if dm, derr := RunCommand("dmesg"); derr == nil && dm != "" {
+			if tail := lastModuleLines(dm, 8); tail != "" {
+				return fmt.Errorf("listen on port %d failed: %v\nkernel says: %s",
+					port, errno, tail)
+			}
+		}
 		return fmt.Errorf("listen on port %d failed: %v", port, errno)
 	}
 	k.PoolFD = fd
