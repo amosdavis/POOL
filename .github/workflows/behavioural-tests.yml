@@ -144,11 +144,24 @@ jobs:
             make -C "$d" || echo "::warning::$d failed to build; its scenarios will report the tool as missing"
           done
 
+      # insmod and rmmod need root. Without it every pool.ko scenario failed
+      # with EPERM -- "could not insert module ...: Operation not permitted" --
+      # which is a property of the runner, not of the module. LoadModule reports
+      # insmod's stderr now, which is what turned "exit status 1" into that
+      # message; before it the job was red 92 times without naming the cause.
+      #
+      # sudo is only used when it exists, so a local `make -C tests test` on a
+      # host that is already root still works.
       - name: go test (the BDD suite)
         working-directory: tests
         env:
           GODOG_FORMAT: progress
-        run: go test -count=1 ./...
+        run: |
+          if command -v sudo >/dev/null 2>&1 && [ "$(id -u)" != "0" ]; then
+            sudo -E env "PATH=$PATH" go test -count=1 ./...
+          else
+            go test -count=1 ./...
+          fi
 
       # The C unit tests are part of the same verification story: the
       # anti-replay bitmap (N02) is asserted on its semantics, not on the
