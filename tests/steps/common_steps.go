@@ -215,10 +215,39 @@ func LoadModule() error {
 		return fmt.Errorf("%s not found (run `make -C linux`): %w", ko, err)
 	}
 	out, err := RunCommand("insmod", ko)
-	if err != nil && out != "" {
-		return fmt.Errorf("insmod %s: %w: %s", ko, err, out)
+	if err != nil {
+		// insmod says "Unknown symbol in module" but not which one; the
+		// kernel names it in dmesg. Without that the step could not
+		// distinguish a missing TPM from a missing crypto primitive from a
+		// genuinely bad reference.
+		if dm, derr := RunCommand("dmesg"); derr == nil && dm != "" {
+			if tail := lastModuleLines(dm, 6); tail != "" {
+				return fmt.Errorf("insmod %s: %w: %s\nkernel says: %s", ko, err, out, tail)
+			}
+		}
+		if out != "" {
+			return fmt.Errorf("insmod %s: %w: %s", ko, err, out)
+		}
 	}
 	return err
+}
+
+// lastModuleLines returns the tail of dmesg output that mentions the module,
+// which is where the symbol resolver reports what it could not find.
+func lastModuleLines(dmesg string, n int) string {
+	var hits []string
+	for _, line := range strings.Split(dmesg, "\n") {
+		if strings.Contains(line, "pool") {
+			hits = append(hits, strings.TrimSpace(line))
+		}
+	}
+	if len(hits) == 0 {
+		return ""
+	}
+	if len(hits) > n {
+		hits = hits[len(hits)-n:]
+	}
+	return strings.Join(hits, " | ")
 }
 
 // UnloadModule unloads pool.ko.
