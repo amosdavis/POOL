@@ -26,9 +26,31 @@
 #include <linux/string.h>
 #include <linux/slab.h>
 #include <crypto/hash.h>
-#if IS_ENABLED(CONFIG_TCG_TPM)
+
+/*
+ * T3 asks for the hardware attestation *hooks* to exist even when the hardware
+ * does not. IS_ENABLED(CONFIG_TCG_TPM) alone does not deliver that: it is true
+ * when TCG_TPM is y **or m**, and in the m case tpm_default_chip and
+ * tpm_pcr_extend live in a separate module. pool.ko then builds clean and
+ * fails at insmod with "Unknown symbol in module", because nothing pulls the
+ * tpm module in first -- which is what every insmod on the Linux CI job was
+ * hitting.
+ *
+ * So both entry points are declared weak. A kernel with CONFIG_TCG_TPM=y binds
+ * them for real; one with it =m or unset leaves them NULL and
+ * pool_tpm_hw_present() reports 0, which is the documented "software PCR only"
+ * path this file already has. The module loads either way, and the tenet is
+ * satisfied by the hook rather than by a hard dependency.
+ *
+ * The declarations are weak, not the definitions -- tpm_default_chip and
+ * tpm_pcr_extend belong to the kernel, so this only tells the linker that
+ * their absence is acceptable.
+ */
 #include <linux/tpm.h>
-#endif
+
+struct tpm_chip *tpm_default_chip(void) __attribute__((weak));
+int tpm_pcr_extend(struct tpm_chip *chip, u32 pcr_idx,
+                   const struct tpm_digest *digests) __attribute__((weak));
 
 #include "pool_internal.h"
 
@@ -52,7 +74,12 @@ static void pool_tpm_hw_extend(const uint8_t sha256_digest[32])
     struct tpm_digest *digests;
     int i, rc;
 
-    if (!pool_tpm_chip)
+    /* Both guards matter. pool_tpm_chip being NULL means no chip was found;
+     * tpm_pcr_extend being NULL means the kernel resolved the weak reference
+     * to nothing, i.e. CONFIG_TCG_TPM was =m and the tpm module was never
+     * loaded. The second case only arises when the first passes, because
+     * tpm_default_chip is the only thing that sets pool_tpm_chip. */
+    if (!pool_tpm_chip || !tpm_pcr_extend)
         return;
 
     digests = kcalloc(pool_tpm_chip->nr_allocated_banks,
@@ -90,12 +117,19 @@ int pool_tpm_init(void)
     mutex_unlock(&pool_pcr_mutex);
 
 #if IS_ENABLED(CONFIG_TCG_TPM)
-    pool_tpm_chip = tpm_default_chip();
-    if (pool_tpm_chip)
-        pr_info("POOL: hardware TPM found — forwarding measurements to PCR %d (T3)\n",
-                POOL_TPM_HW_PCR);
-    else
-        pr_info("POOL: no hardware TPM — software PCR only (T3 hook)\n");
+    if (!tpm_default_chip) {
+        /* CONFIG_TCG_TPM=m and the tpm module is not loaded. Not an error:
+         * this is the T3 "hook without hardware" case, and the software PCR
+         * above is the whole of what pool.ko owes. */
+        pr_info("POOL: tpm module not loaded — software PCR only (T3 hook)\n");
+    } else {
+        pool_tpm_chip = tpm_default_chip();
+        if (pool_tpm_chip)
+            pr_info("POOL: hardware TPM found — forwarding measurements to PCR %d (T3)\n",
+                    POOL_TPM_HW_PCR);
+        else
+            pr_info("POOL: no hardware TPM — software PCR only (T3 hook)\n");
+    }
 #else
     pr_info("POOL: kernel built without CONFIG_TCG_TPM — software PCR only\n");
 #endif

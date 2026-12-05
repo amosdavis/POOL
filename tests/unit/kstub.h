@@ -664,11 +664,14 @@ static inline void *seq_printf(struct seq_file *s, const char *f, ...)
 { (void)s; (void)f; return s; }
 static inline void *seq_puts(struct seq_file *s, const char *p)
 { (void)s; (void)p; return s; }
-static inline struct tpm_chip *tpm_default_chip(void)
-{ return (struct tpm_chip *)0; }
-static inline int tpm_pcr_extend(struct tpm_chip *c, int idx,
-                                 struct tpm_digest *d)
-{ (void)c; (void)idx; (void)d; return 0; }
+/* The real tpm_default_chip / tpm_pcr_extend take u32 for the PCR index
+ * (linux/tpm.h). These had `int idx`, which is why pool_tpm.c's weak
+ * declarations conflicted: the stub was the one that was wrong, and it could
+ * not be caught by the syntax gate because the stub also *defined* the symbols
+ * rather than declaring them. */
+struct tpm_chip *tpm_default_chip(void);
+int tpm_pcr_extend(struct tpm_chip *chip, u32 pcr_idx,
+                   const struct tpm_digest *digests);
 static inline void put_device(struct device *d) { (void)d; }
 
 /* ---- Fill-ins for helpers the sources call that the stub tree did not
