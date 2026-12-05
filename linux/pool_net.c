@@ -327,7 +327,12 @@ int pool_net_recv_packet(struct pool_session *sess,
         mutex_unlock(&sess->crypto_lock);
         kfree(hmac_buf);
         if (ret) {
-            pr_warn("POOL: HMAC verification failed (type=%d)\n", pkt_type);
+            /* The packet type is the low nibble of ver_type (linux/pool.h:
+             * "upper 4 = version, lower 4 = type"), the same extraction
+             * pool_session.c and pool_net_raw.c make. This function has no
+             * pkt_type local of its own. */
+            pr_warn("POOL: HMAC verification failed (type=%d)\n",
+                    hdr->ver_type & 0x0F);
             return -EBADMSG;
         }
         memcpy(hdr->hmac, saved_hmac, POOL_HMAC_SIZE);
