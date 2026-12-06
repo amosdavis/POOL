@@ -61,6 +61,47 @@ void pool_session_cleanup(void)
 
 /* ---- Session allocation ---- */
 
+/*
+ * Reclaim a slot whose session has ended but was never freed.
+ *
+ * A session whose peer goes away has its rx thread exit (recv error, CLOSE,
+ * or kthread_should_stop) and that thread sets sess->state = CLOSING and
+ * returns — but nothing clears sess->active. The slot stays taken forever,
+ * so a loopback suite that opens and closes hundreds of sessions runs out
+ * of them: dmesg fills with "session limit reached" and every later connect
+ * is refused.
+ *
+ * The rx thread cannot free its own slot, because pool_session_free() calls
+ * kthread_stop() on it and a thread cannot stop itself. So the reclaim
+ * happens here, when someone is looking for a slot: a CLOSING session whose
+ * rx thread has exited is dead, and its slot is free.
+ *
+ * Returns the session, or NULL when no slot was reclaimable.
+ */
+static struct pool_session *pool_session_reclaim(void)
+{
+    int i;
+
+    for (i = 0; i < POOL_MAX_SESSIONS; i++) {
+        struct pool_session *sess = &pool.sessions[i];
+
+        if (!sess->active)
+            continue;
+        if (sess->state != POOL_STATE_CLOSING)
+            continue;
+        /* A session with no rx thread is not one whose thread exited; it
+         * never started, or is mid-handshake. Leave it alone. */
+        if (!sess->rx_thread)
+            continue;
+
+        /* pool_session_free() shuts the socket and stops the thread; both
+         * are safe on a session that already ended. */
+        pool_session_free(sess);
+        return sess;
+    }
+    return NULL;
+}
+
 struct pool_session *pool_session_alloc(void)
 {
     int i;
@@ -80,6 +121,23 @@ struct pool_session *pool_session_alloc(void)
             return &pool.sessions[i];
         }
     }
+
+    /*
+     * Every slot is taken. Before refusing, take back the ones whose
+     * sessions have already ended — otherwise a suite that opens and closes
+     * sessions never sees a slot come free again.
+     */
+    {
+        struct pool_session *reclaimed = pool_session_reclaim();
+
+        if (reclaimed) {
+            reclaimed->active = 1;
+            reclaimed->state = POOL_STATE_IDLE;
+            mutex_unlock(&pool.sessions_lock);
+            return reclaimed;
+        }
+    }
+
     mutex_unlock(&pool.sessions_lock);
     pr_warn("POOL: session limit reached (%d)\n", POOL_MAX_SESSIONS);
     return NULL;
