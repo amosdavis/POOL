@@ -112,6 +112,11 @@ struct pool_tko {
     struct pool_rx_entry *part;
     u32 part_off;
     struct work_struct work;
+    /* Whether pool_tko_enter() at the queue site handed this work a module
+     * reference to drop. A queued work and the work item's execution are two
+     * pool_tko_calls increments with one decrement between them unless the
+     * second one reuses the first's result -- which is what this records. */
+    bool work_held;
     struct rcu_head rcu;
 };
 
@@ -413,9 +418,18 @@ static int pool_tko_settle(struct sock *sk, struct pool_tko *t, bool write,
         if (v == POOL_TKO_V_POOL) {
             /* The work's own reference and the module's own (TKO-02): the
              * queued work is this file's work, and pool_takeover_exit waits
-             * on pool_tko_calls rather than on any work item. */
+             * on pool_tko_calls rather than on any work item.
+             *
+             * The module reference taken here is the one pool_tko_work_fn
+             * drops at its end -- that is what work_held records. The two
+             * used to be independent enters and one leave, so every queued
+             * handshake stranded pool_tko_calls at +1 for the life of the
+             * module and pool_takeover_exit's wait_var_event never returned:
+             * "rmmod: ERROR: Module pool is in use" with a refcount that
+             * would not fall, on a module whose only outstanding work had
+             * finished. */
             refcount_inc(&t->ref);           /* the work's */
-            (void)pool_tko_enter();
+            t->work_held = pool_tko_enter();
             queue_work(pool.wq, &t->work);
             mutex_unlock(&t->lock);
             return POOL_TKO_HS;
@@ -596,8 +610,13 @@ static void pool_tko_work_fn(struct work_struct *w)
      * work was queued (TKO-02), and dropped at the end. pool.wq is
      * WQ_UNBOUND with no max_active, so nothing else bounds how long this
      * runs after pool_takeover_exit returned: the count in
-     * pool_tko_calls is what makes rmmod wait for it. */
-    held = pool_tko_enter();
+     * pool_tko_calls is what makes rmmod wait for it.
+     *
+     * Reuse the reference the queue site took rather than taking a second
+     * one. Two enters and one leave left pool_tko_calls one high forever,
+     * so pool_takeover_exit's wait_var_event waited on a count nothing
+     * would ever bring to zero. */
+    held = t->work_held ? true : pool_tko_enter();
 
     idx = pool_tko_ksock(t, &ks);
     if (!idx) {
@@ -1148,22 +1167,57 @@ static void pool_tko_ulp_release(struct sock *sk)
     rcu_assign_pointer(icsk->icsk_ulp_data, NULL);
     if (t) {
         WARN_ON_ONCE(t->sess || t->ksock);
-        WRITE_ONCE(t->state, POOL_TKO_TCP);
-        /* The ULP's reference and the ULP's module reference, both taken
-         * by pool_tko_probe (TKO-09): the socket is going away, so the
-         * watcher goes with it.
+        /* Drop t -- the ULP's reference, taken by pool_tko_probe
+         * (TKO-09) -- and ONLY that. Not the module reference.
          *
-         * Only if this socket still holds them. Every route back to plain
-         * TCP goes through pool_tko_to_tcp_locked, which NULLs
-         * icsk_ulp_data, and its caller then calls pool_tko_drop_ulp --
-         * so a t still reachable from icsk_ulp_data here means nobody has
-         * dropped yet. Without the state test the pair was dropped twice
-         * and module_put warned under pool_bridge, which is the WARNING
-         * this file's own dmesg tail surfaced. */
-        if (READ_ONCE(t->state) != POOL_TKO_TCP) {
-            pool_tko_put(t);
-            module_put(THIS_MODULE);
-        }
+         * tcp_cleanup_ulp() runs this, and then puts the ULP's module
+         * reference itself, unconditionally:
+         *
+         *      if (icsk->icsk_ulp_ops->release)
+         *              icsk->icsk_ulp_ops->release(sk);
+         *      module_put(icsk->icsk_ulp_ops->owner);      // net/ipv4/tcp_ulp.c
+         *
+         * pool_tko_ulp.owner is THIS_MODULE, so pool_tko_probe's
+         * try_module_get is answered by that line, not by anything here.
+         * Putting it again here dropped it twice for every socket that
+         * reached this function.
+         *
+         * The put of t is still owed: the kernel's module_put touches
+         * module->refcnt only, so nothing else releases the
+         * refcount_set(&t->ref, 1) from pool_tko_probe and t would leak.
+         *
+         * Reachability: every route back to plain TCP goes through
+         * pool_tko_to_tcp_locked, which NULLs icsk_ulp_data AND
+         * icsk_ulp_ops together, and its caller then calls
+         * pool_tko_drop_ulp. tcp_cleanup_ulp early-returns on a NULL
+         * icsk_ulp_ops, so those sockets never arrive here -- which is
+         * why pool_tko_drop_ulp's own module_put is balanced and this
+         * one cannot be. What does arrive is a probed child that was
+         * never accept()ed: backlog overflow, or an RST while in
+         * SYN_RECV. No struct file, so no inet_release, so
+         * proto->close never runs, and destroy goes straight to
+         * tcp_v4_destroy_sock -> tcp_cleanup_ulp with icsk_ulp_ops
+         * still set and t->state still POOL_TKO_WATCH.
+         *
+         * Dropping the module reference here as well put it twice for
+         * one get. module_put is atomic_dec_if_positive, which will not
+         * decrement a counter already at its floor, so the second put
+         * could not drive it lower -- it warned instead, and clamped.
+         * The first socket took the counter to the floor, and every
+         * socket after that warned: 16 WARNINGs from
+         * kernel/module/main.c's "Failed to put refcount", and lsmod's
+         * -1 held steady across the whole rmmod retry loop rather than
+         * draining, because -1 is a floor here and not a slope.
+         *
+         * The state write below is bookkeeping for whoever reads t
+         * afterwards, not a signal for the drop: writing it ABOVE the
+         * test once made that test read back the value it had just
+         * stored, so the condition was false on every call and the pair
+         * was dead -- every such socket stranded its t->ref. That is
+         * what the steady 7 on lsmod was: seven t leaks, not seven
+         * module references. */
+        pool_tko_put(t);
+        WRITE_ONCE(t->state, POOL_TKO_TCP);
     }
 }
 

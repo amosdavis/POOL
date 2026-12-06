@@ -1006,9 +1006,8 @@ int pool_crypto_derive_keys(struct pool_crypto_state *cs)
      * per session protecting nothing, widening the RT-C04 exfiltration
      * surface. The sequence number comes from the CSPRNG instead
      * (PROTOCOL.md 4.5), so the expansion and its field are gone.
-     * extension/src/pool-crypto.js and its test harness dropped it with
-     * us; windows/driver/pool_km_crypto.c still derives it and is being
-     * routed to the same removal.
+     * windows/driver/pool_km_crypto.c still derives it and is being routed
+     * to the same removal.
      *
      * L3-02: the AEAD key is NOT split into per-direction halves. A
      * direction bit in the nonce would leave nonce[0:3] = hmac_key[0:4]

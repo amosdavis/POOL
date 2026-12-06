@@ -22,7 +22,7 @@ The tools use the kernel driver `\\.\POOL` when `POOLDriver` is running and fall
 
 ## Driver and fallback service
 
-`pool_service.exe` runs the driver's own session engine, compiled for user mode (Winsock in place of WSK, Win32 threads and events in place of kernel ones). Both speak the same POOL v2 as Linux and the browser extension:
+`pool_service.exe` runs the driver's own session engine, compiled for user mode (Winsock in place of WSK, Win32 threads and events in place of kernel ones). Both speak the same POOL v2 as Linux:
 
 - **Handshake and identity:** the node's KERI-style identity (`poolctl identity load`) certifies a fresh X25519 handshake key; the connecting side can require the peer to prove a given POOL address (`poolctl connect <ip> <port> <addr>`).
 - **Keys:** the connecting side renews the session keys (REKEY) after 3300 s or 2^27 packets, the accepting side after 3720 s or 2^27 + 2^25 packets. Old keys are kept only until the first packet under the new ones.
@@ -36,7 +36,7 @@ The tools use the kernel driver `\\.\POOL` when `POOLDriver` is running and fall
 With the kernel driver loaded, outbound TCP connections to a POOL port (9253 by default) carry POOL whatever program made them: no proxy, no HTTP bridge, no change to the program. This is the draft's socket interposition (section 13.2), done in the kernel with Windows Filtering Platform stream callouts (`driver/pool_km_wfp.c`, `driver/pool_km_flow.c`):
 
 - The driver runs the POOL handshake on the connection itself, then sends what the program writes as POOL DATA on channel 0 and hands it what the peer sends there. The program's own bytes never reach the network.
-- The client is the node's identity when one is loaded, and otherwise an ephemeral client (spec section 5), as the browser extension is.
+- The client is the node's identity when one is loaded, and otherwise an ephemeral client (spec section 5).
 - A program that already speaks POOL (its first bytes are a POOL INIT, as `pool_service.exe` and the driver's own connections do) is left alone.
 - A program that waits for the server to speak first gets the handshake after 250 ms.
 - Fail closed: if the handshake fails (for example the server is not a POOL node), the connection is reset and nothing the program sent goes out. Each such failure is counted and adds an error entry (`intercept: <reason>`) to the driver's journal.

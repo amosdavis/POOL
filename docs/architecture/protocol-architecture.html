@@ -327,7 +327,7 @@ footer .fi{max-width:1180px;margin:0 auto;display:flex;flex-wrap:wrap;gap:1rem;j
    <code>scripts/check-architecture.sh</code> enforces in CI (§4).</p>
 
 <div class="stack" role="img" aria-label="Architecture bands, outermost to innermost">
-  <div class="row l1"><div class="rank">BAND A</div><div><b>Adoption surface</b><span>CLI, daemons, shims, bridge, vault, relay, exporter, browser extension</span></div></div>
+  <div class="row l1"><div class="rank">BAND A</div><div><b>Adoption surface</b><span>CLI, daemons, shims, bridge, vault, relay, exporter</span></div></div>
   <div class="row l2"><div class="rank">BAND B</div><div><b>Control plane</b><span>/dev/pool ioctls · /proc/pool · Windows pipe · macOS socket</span></div></div>
   <div class="row l2"><div class="rank">BAND C</div><div><b>Container — pool.ko lifecycle</b><span>module init/exit, chrdev, kernel threads</span></div></div>
   <div class="row l3"><div class="rank">BAND D</div><div><b>Components — the protocol proper</b><span>session, crypto, handshake, identity, transports, data path, telemetry, journal, config, discovery, takeover</span></div></div>
@@ -356,7 +356,6 @@ footer .fi{max-width:1180px;margin:0 auto;display:flex;flex-wrap:wrap;gap:1rem;j
     <article class="comp" id="c7"><div class="comp-top"><span class="cid">C7</span><span class="lchip l-framework">framework</span></div><h4>pool_vault</h4><div class="src">vault/pool_vault.c</div><p>Credential and file store over POOL. Dispatch implements serve, push, pull, status; the usage banner also advertises sync and peers.</p></article>
     <article class="comp" id="c8"><div class="comp-top"><span class="cid">C8</span><span class="lchip l-framework">framework</span></div><h4>pool_relay</h4><div class="src">relay/pool_relay.c</div><p>Multi-hop relay. Generosity score = bytes contributed ÷ bytes consumed; ≥ 1.0 earns priority routing, &lt; 0.5 is deprioritised but never blocked.</p></article>
     <article class="comp" id="c9"><div class="comp-top"><span class="cid">C9</span><span class="lchip l-framework">framework</span></div><h4>pool_exporter.py</h4><div class="src">tools/pool_exporter.py</div><p>Prometheus exporter: reads C12 and serves metrics on :9254/metrics.</p></article>
-    <article class="comp" id="c10"><div class="comp-top"><span class="cid">C10</span><span class="lchip l-framework">framework</span></div><h4>Browser extension</h4><div class="src">extension/ · extension/src/*.js</div><p>MV3 extension. No raw TCP in a browser, so it carries the identical POOL byte stream over a binary WebSocket and does the crypto itself in WebCrypto.</p></article>
   </div>
 </div>
 
@@ -432,10 +431,10 @@ footer .fi{max-width:1180px;margin:0 auto;display:flex;flex-wrap:wrap;gap:1rem;j
   <div class="band-body">
     <article class="comp" id="c42"><div class="comp-top"><span class="cid">C42</span><span class="lchip l-verify">verification</span></div><h4>BDD suite (godog)</h4><div class="src">tests/features/*.feature · tests/steps/</div><p>Fifteen feature files. The suite's invariant is zero undefined steps: a scenario that stops matching its definition fails the build rather than passing silently.</p></article>
     <article class="comp" id="c43"><div class="comp-top"><span class="cid">C43</span><span class="lchip l-verify">verification</span></div><h4>Unit tests + kstub</h4><div class="src">tests/unit/test_{credit,replay,v2_identity}.c</div><p>Kernel-stubbed tests for the frame primitives: credit arithmetic, replay window, identity and KEL.</p></article>
-    <article class="comp" id="c44"><div class="comp-top"><span class="cid">C44</span><span class="lchip l-verify">verification</span></div><h4>HS2 vectors</h4><div class="src">tests/vectors/hs2-vectors.json · hs2_vectors.h</div><p>Shared handshake vectors so the kernel, the C tests and the extension's JavaScript prove the same bytes.</p></article>
+    <article class="comp" id="c44"><div class="comp-top"><span class="cid">C44</span><span class="lchip l-verify">verification</span></div><h4>HS2 vectors</h4><div class="src">tests/vectors/hs2-vectors.json · hs2_vectors.h</div><p>Shared handshake vectors so the kernel and the C tests prove the same bytes.</p></article>
     <article class="comp" id="c45"><div class="comp-top"><span class="cid">C45</span><span class="lchip l-verify">verification</span></div><h4>Architecture linter</h4><div class="src">scripts/check-architecture.sh</div><p>Enforces §4: exit 0 clean, 1 drift, 2 misconfiguration — so an unresolvable include fails the job too.</p></article>
-    <article class="comp" id="c46"><div class="comp-top"><span class="cid">C46</span><span class="lchip l-verify">verification</span></div><h4>CI workflows</h4><div class="src">.github/workflows/</div><p>kernel-build, windows-build, macos-build, extension-build, behavioural-tests, attestation, debian-package.</p></article>
-    <article class="comp" id="c47"><div class="comp-top"><span class="cid">C47</span><span class="lchip l-verify">verification</span></div><h4>Packaging &amp; SBOM</h4><div class="src">debian/ · dist/ · scripts/generate-sbom.py · stamp-pin.sh</div><p>DKMS and tool packages, release artifacts (crx, xpi, zip, WiX), CycloneDX SBOM, and the &lt;binary&gt;.sha256 pins C38 verifies.</p></article>
+    <article class="comp" id="c46"><div class="comp-top"><span class="cid">C46</span><span class="lchip l-verify">verification</span></div><h4>CI workflows</h4><div class="src">.github/workflows/</div><p>kernel-build, windows-build, macos-build, behavioural-tests, attestation, debian-package, tests.</p></article>
+    <article class="comp" id="c47"><div class="comp-top"><span class="cid">C47</span><span class="lchip l-verify">verification</span></div><h4>Packaging &amp; SBOM</h4><div class="src">debian/ · dist/ · scripts/generate-sbom.py · stamp-pin.sh</div><p>DKMS and tool packages, release artifacts (WiX), CycloneDX SBOM, and the &lt;binary&gt;.sha256 pins C38 verifies.</p></article>
     <article class="comp" id="c48"><div class="comp-top"><span class="cid">C48</span><span class="lchip l-verify">verification</span></div><h4>Behavioural number</h4><div class="src">tools/pool_behavioral_number/ · spec/BEHAVIORAL_NUMBERS.md</div><p>BN(f,V) = hex(SHA-256 of f(v₁)‖…‖f(vₙ)) over fixed RFC vectors — a 64-character fingerprint of what a primitive does, not what it is (T2).</p></article>
   </div>
 </div>
@@ -467,7 +466,7 @@ footer .fi{max-width:1180px;margin:0 auto;display:flex;flex-wrap:wrap;gap:1rem;j
       <tr><td><code>common/pool_platform.h</code></td><td>framework</td><td>frame</td><td>Platform services the primitives need.</td></tr>
       <tr><td><code>common/pool_crypto_policy.h</code></td><td>framework</td><td>frame</td><td>Prevents a parallel crypto path inside an adapter.</td></tr>
       <tr><td><code>common/pool_state.h</code></td><td>framework</td><td>frame</td><td>One state machine, not one per platform.</td></tr>
-      <tr><td><code>common/pool_proto.h</code></td><td>framework</td><td>interface</td><td>Wire format shared by kernel, tools and extension.</td></tr>
+      <tr><td><code>common/pool_proto.h</code></td><td>framework</td><td>interface</td><td>Wire format shared by kernel and tools.</td></tr>
       <tr><td><code>common/pool_ident.h</code></td><td>framework</td><td>frame</td><td><code>pool_ident_sha256</code> is supplied by each platform's crypto.</td></tr>
       <tr><td><code>common/pool_hs2.h</code></td><td>framework</td><td>frame</td><td><code>pool_hs2_hmac</code> / <code>pool_hs2_hkdf</code> hooks, same reason.</td></tr>
     </tbody>

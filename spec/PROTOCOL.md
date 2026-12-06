@@ -223,11 +223,11 @@ client asked for.
 - No key encrypts the sequence. An earlier draft of this section described
   `seq = AES-CTR(counter, seq_key)`; no implementation ever did that. The
   `"pool-seq-key"` HKDF expansion derived the key and nothing read it, and it
-  has now been removed from **all three** implementations — the kernel
+  has now been removed from the implementations that carried it — the kernel
   (`linux/pool_crypto.c:950-997`, with the reasoning recorded at
-  `:968-975`), the browser extension (`extension/src/pool-crypto.js`) and the
-  Windows driver (`windows/driver/pool_km_crypto.c:113-129`, whose comment at
-  `:104-112` carries the same RT-C04 rationale). Every engine therefore
+  `:968-975`) and the Windows driver (`windows/driver/pool_km_crypto.c:113-129`,
+  whose comment at `:104-112` carries the same RT-C04 rationale). Every engine
+  therefore
   derives exactly two session keys, and there is no engine divergence to
   document: the label was never on the wire and the derived bytes were never
   used. What is protocol-visible is only what §4.5's first bullet says — the
@@ -278,9 +278,9 @@ binary format: 212-byte events (148-byte body + Ed25519 signature), at most 64.
 - Peers remember the highest key event they have seen for each AID and refuse
   an older one, so a rotated-away key cannot be replayed with a truncated log.
 
-**Ephemeral addresses** (type 2) belong to clients without an identity, such as
-the browser extension: the node ID is SHA-256("pool-v2-eph-id" || C)[0:8] of the
-client's per-connection static key C, and organization and segment are zero.
+**Ephemeral addresses** (type 2) belong to clients without an identity: the node
+ID is SHA-256("pool-v2-eph-id" || C)[0:8] of the client's per-connection static
+key C, and organization and segment are zero.
 
 ### 6. MTU Discovery & Fragmentation
 

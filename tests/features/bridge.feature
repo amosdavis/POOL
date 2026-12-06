@@ -19,7 +19,7 @@ Feature: POOL Bridge Robustness
   # 2.2 HIGH — TOCTOU race in session lookup
   @high
   Scenario: Simultaneous POOL sessions do not create duplicate bridges
-    Given a pool_bridge is running in pool2tcp mode on POOL port 9253 to TCP "127.0.0.1" port 8081
+    Given a pool_bridge is running in pool2tcp mode on POOL port 9253 to a TCP sink
     When 10 POOL sessions are established simultaneously
     Then exactly 10 bridge threads are created
     And no duplicate bridges exist for the same session index

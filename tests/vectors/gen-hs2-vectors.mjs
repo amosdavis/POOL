@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 // Generates the POOL v2 identity + handshake test vectors from node:crypto.
-// The C unit test (tests/unit) and the extension harness both check their
-// own implementations against these bytes, so the kernel and the browser
-// agree on every hash, signature and payload layout.
+// The C unit test (tests/unit) checks its implementation against these bytes,
+// so the kernel agrees on every hash, signature and payload layout.
 //
 //   node tests/vectors/gen-hs2-vectors.mjs   (rewrites hs2-vectors.json and .h)
 import crypto from 'node:crypto';

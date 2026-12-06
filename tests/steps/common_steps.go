@@ -49,8 +49,8 @@ func NewPoolTestContext() *PoolTestContext {
 // directory, two levels down, while the godog CLI runs with CWD = tests/, one
 // level down. Every relative path a step resolves has to go through here, or
 // the suite passes under one runner and fails under the other — which is
-// exactly how the extension steps came to report "missing extension file" for a
-// file that was there.
+// exactly how a step once came to report "missing file" for a file that was
+// there.
 func repoRoot() string {
 	dir, err := os.Getwd()
 	if err != nil {
@@ -100,8 +100,8 @@ func repoReadFileNL(full string) ([]byte, error) {
 }
 
 // repoReadRepoFile reads a repo-root-relative path (slash separated) with
-// newline normalisation. This is the form the ipv6/extension/version step files
-// use, because they name files as "linux/pool.h" rather than building the path
+// newline normalisation. This is the form the ipv6/version step files use,
+// because they name files as "linux/pool.h" rather than building the path
 // themselves.
 func repoReadRepoFile(rel string) ([]byte, error) {
 	return repoReadFile(strings.Split(rel, "/")...)
@@ -132,8 +132,8 @@ func repoFile(rel string) string {
 }
 
 // repoFileUp resolves a path relative to the tests/ directory, which holds the
-// feature files and the extension harness. It exists for the things that live
-// in tests/ itself, so they resolve from whichever CWD the runner uses.
+// feature files and the Makefile that runs them. It exists for the things that
+// live in tests/ itself, so they resolve from whichever CWD the runner uses.
 func repoFileUp(rel string) string {
 	p := []string{repoFile("tests")}
 	p = append(p, strings.Split(rel, "/")...)

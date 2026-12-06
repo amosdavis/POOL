@@ -9,9 +9,9 @@ import (
 // TestRepoRootResolution pins the two path helpers every step goes through.
 // They exist because go test runs a package with CWD = the package directory
 // while the godog CLI runs with CWD = tests/, and a relative path that resolves
-// under one runner silently fails under the other. That is how the extension
-// steps came to report "missing extension file" for a file that was there, and
-// how pool_bridge came to be looked for one directory too high.
+// under one runner silently fails under the other. That is how a step once
+// reported "missing file" for a file that was there, and how pool_bridge came
+// to be looked for one directory too high.
 func TestRepoRootResolution(t *testing.T) {
 	root := repoRoot()
 	if _, err := os.Stat(filepath.Join(root, "linux")); err != nil {
@@ -22,18 +22,17 @@ func TestRepoRootResolution(t *testing.T) {
 	}
 
 	// repoFile is repository-root relative.
-	if _, err := os.Stat(repoFile("extension/manifest.json")); err != nil {
-		t.Errorf("repoFile(extension/manifest.json) = %q: %v", repoFile("extension/manifest.json"), err)
+	if _, err := os.Stat(repoFile("linux/pool.h")); err != nil {
+		t.Errorf("repoFile(linux/pool.h) = %q: %v", repoFile("linux/pool.h"), err)
 	}
 	if _, err := os.Stat(repoFile("linux/pool_net.c")); err != nil {
 		t.Errorf("repoFile(linux/pool_net.c) = %q: %v", repoFile("linux/pool_net.c"), err)
 	}
 
-	// repoFileUp is tests/-relative: the directory that holds both the feature
-	// files and the extension harness.
-	harness := repoFileUp("extension-test-harness.mjs")
-	if _, err := os.Stat(harness); err != nil {
-		t.Errorf("repoFileUp(extension-test-harness.mjs) = %q: %v", harness, err)
+	// repoFileUp is tests/-relative: the directory that holds the feature
+	// files and the harness Makefile.
+	if _, err := os.Stat(repoFileUp("Makefile")); err != nil {
+		t.Errorf("repoFileUp(Makefile) = %q: %v", repoFileUp("Makefile"), err)
 	}
 	if _, err := os.Stat(repoFileUp("features/bridge.feature")); err != nil {
 		t.Errorf("repoFileUp(features/bridge.feature) = %q: %v",
@@ -47,10 +46,10 @@ func TestRepoRootResolution(t *testing.T) {
 	}
 	testsDir := filepath.Dir(feats[0])
 	_ = testsDir
-	if _, err := os.Stat(filepath.Join(testsDir, "..", "extension-test-harness.mjs")); err != nil {
-		t.Errorf("the features directory holds no harness: %v", err)
-	}
 	if _, err := os.Stat(filepath.Join(testsDir, "..", "Makefile")); err != nil {
 		t.Errorf("the features directory holds no Makefile: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(testsDir, "..", "go.mod")); err != nil {
+		t.Errorf("the features directory holds no go.mod: %v", err)
 	}
 }
