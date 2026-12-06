@@ -7,6 +7,17 @@ CFLAGS += -std=c99 -Wall -Wextra -Werror -Wno-unused-function -I../../common
 
 COMMON := ../../common/pool_ed25519.c ../../common/pool_ident.c ../../common/pool_hs2.c
 
+# -std=c99 asks glibc for strict C99, which drops the POSIX declarations
+# <unistd.h> would otherwise give -- readlink() among them. common/'s
+# headers set __USE_MISC to get it back, but a feature macro is only
+# honoured before glibc's first header fixes the mode, and test_v2_identity.c
+# and platform_hooks.c both include <string.h> or <stdio.h> before they get
+# there. -D_DEFAULT_SOURCE puts it on the command line, where it applies to
+# every translation unit; the guarded __USE_MISC in pool_integrity.h is then
+# a no-op and left as the belt to this brace.
+CPPFLAGS ?=
+CPPFLAGS += -D_DEFAULT_SOURCE
+
 # pool_ident_sha256 / pool_hs2_hmac / pool_hs2_hkdf are declared by common/ and
 # defined by the platform (linux/pool_crypto.c in the module, pool_km_crypto.c in
 # the driver). Any test that links pool_hs2.c or pool_ident.c must supply them,
