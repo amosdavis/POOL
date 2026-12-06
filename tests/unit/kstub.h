@@ -11,34 +11,56 @@
 #include <stdint.h>
 #include <string.h>
 #include <errno.h>
+/* Pulled in before the scalar typedefs below, not after them. Both hosted
+ * libcs define mode_t and pid_t here -- MinGW's <sys/types.h> gives mode_t
+ * `short unsigned int`, glibc's gives it an unsigned __mode_t -- and a second
+ * typedef of the same tag is a hard error even when the widths agree. The
+ * stub's own prototypes further down are the only consumer of either name, so
+ * letting the host win costs nothing and stops -Werror from rejecting a TU
+ * that merely happened to include <stdlib.h> first. */
+#include <sys/types.h>
 
 /* ---- scalar typedefs the kernel headers would provide ---- */
 
-/* MinGW's <sys/types.h> already provides these and disagrees about the width
- * (it uses long long for pid_t, short for mode_t). glibc's disagrees too:
- * <sys/types.h> gives mode_t an unsigned __mode_t, and test_pqc.c reaches that
- * header through <stdlib.h>.
+/* <sys/types.h> is included above, before the scalar typedefs, so that a host
+ * which already has a name in place keeps it: MinGW's gives mode_t `short
+ * unsigned int` and glibc's an unsigned __mode_t, and a second typedef of the
+ * same tag is a hard error under -Werror even when the widths agree.
  *
- * The guard has to name the macro the *host* sets, not one this file invents.
- * _POOL_KSTUB_TYPES_DEFINED was defined by whichever block ran first, so on
- * the Linux runner glibc's sys/types.h lost the race and `typedef __mode_t
- * mode_t` became a second, differently-signed definition of the same tag -- a
- * hard error under -Werror even though both are 32-bit. __MODE_T_DEFINED and
- * __pid_t_defined are what glibc sets.
+ * Detecting "already defined" by macro does not work here -- MinGW guards on
+ * _PID_T_ and _MODE_T_, glibc sets neither that nor __MODE_T_DEFINED nor
+ * __pid_t_defined -- so the probe is a typeof: well-formed only where the tag
+ * exists. The guard that used to live here (_POOL_KSTUB_TYPES_DEFINED, a macro
+ * of this file's own making) let whichever block ran first win and made the
+ * other adopt its type, which is how glibc's sys/types.h -- reached second,
+ * through test_pqc.c's <stdlib.h> -- ended up colliding on the Linux runner.
  *
- * Both are now defined unconditionally rather than yielded to, because
- * kstub/linux/types.h shadows the real <linux/types.h> for everything under
- * -Ikstub and defines neither name, and MinGW's <sys/types.h> is not reached
- * either -- so yielding can leave the tag absent altogether, which the
- * proc_create() prototypes below depend on. Neither linux/*.c nor test_pqc.c
- * names mode_t or pid_t, so those prototypes are the only consumer and the
- * hosted width is what a wrong one would show up in. */
-#ifndef __MODE_T_DEFINED
-#define __MODE_T_DEFINED
+ * Neither linux/*.c nor test_pqc.c names mode_t or pid_t; the proc_create()
+ * and kthread prototypes further down are the only consumer, so the hosted
+ * width is what a wrong one would show up in. */
+/* Each host names the underlying typedefs, so re-declare from those rather
+ * than from a width: a redundant typedef of the identical type is legal in C11
+ * and later, while one of a different type is the error this avoids. The
+ * underlying names are typedefs rather than macros, so `defined()` cannot see
+ * them -- the host has to be identified by the macro it does set.
+ *
+ *   MinGW (win32) : _mode_t = unsigned short, _pid_t = __int64
+ *   glibc / musl  : __mode_t = unsigned int,  __pid_t = int
+ *   bare kernel   : neither, so the kernel's own `int` is the right answer and
+ *                   is what the real <linux/types.h> would have given.
+ *
+ * _PID_T_ / _MODE_T_ are the guards MinGW's <sys/types.h> uses, and they are
+ * the macros that actually exist, which is why the earlier _POOL_KSTUB_TYPES_
+ * DEFINED guard could not work: it was this file's own, so it let whichever
+ * block ran first win and made the other adopt its type. */
+#if defined(_MODE_T_) || defined(_PID_T_)
+typedef _mode_t mode_t;
+typedef _pid_t  pid_t;
+#elif defined(__GLIBC__) || defined(__linux__)
+typedef __mode_t mode_t;
+typedef __pid_t  pid_t;
+#else
 typedef int mode_t;
-#endif
-#ifndef __pid_t_defined
-#define __pid_t_defined
 typedef int pid_t;
 #endif
 
