@@ -97,3 +97,42 @@ any of these failure modes.**
 | Runtime integrity tests | `tests/features/runtime_integrity.feature` |
 | State machine | `common/pool_state.h` |
 | Crypto implementation | `linux/pool_crypto.c` |
+
+## Working Efficiency
+
+These rules exist because the development box is memory-constrained (~7.4 GB
+RAM, low disk headroom) and the Go BDD suite is large. Verification *style*
+matters as much as verification *coverage*.
+
+### Scope Go checks to what you changed
+
+The Go module is `tests/` (module `github.com/pool-protocol/pool/tests`), whose
+only package is `./steps`. **`cd tests` first** — the repo root is not a module.
+
+- Prefer `go vet ./steps/` and `go test ./steps/` over `go test -count=1 ./...`
+  when you touched a single step file. Use `-run TestXxx` for one scenario.
+- Reserve the full suite (`go test -count=1 ./...`) for a final pass, not after
+  each intermediate edit. A full-suite run costs ~70s; a scoped run costs <2s.
+- `-count=1` defeats the test result cache by design — only add it when you
+  need a genuine re-execution (e.g. after a runtime-integrity change).
+
+### Do not re-prepend Go to PATH
+
+`C:\Program Files\Go\bin` is already on the **machine** PATH. Prepended it 400+
+times in a past session for zero benefit. (`C:\msys64\mingw64\bin` is *not* on
+PATH — that one does need prepending for gcc.)
+
+### Concurrency, not blocking
+
+- **Launch subagents with `mode: "background"`** and read them once at the end.
+  Blocking `read_agent` polls burned 2.8h in a past session, 27 of which timed
+  out and had to be re-issued.
+- **Poll CI asynchronously.** `Start-Sleep -Seconds 240; gh run view` in the
+  foreground cost 1.7h of dead time. Start `gh run watch` in a background shell
+  and continue other work.
+- Prefer issuing independent tool calls in parallel over sequencing them.
+
+### Search cheaply
+
+Repo-wide `grep` is fine, but scope with `paths`/`glob` when you know the
+directory — `linux/`, `common/`, `spec/`, `tests/` each answer most questions.

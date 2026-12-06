@@ -133,6 +133,33 @@ static void *pool_to_tcp_thread(void *arg)
     return NULL;
 }
 
+/* Tear a connection slot down and release what it holds. Used both at the end
+ * of a bridge thread and by the accept path when the thread could not be
+ * started at all — in that case no thread ever ran, so the same cleanup has to
+ * happen here or the slot stays "active" with a zero thread handle that
+ * shutdown then joins. */
+static void bridge_conn_release(struct bridge_conn *bc)
+{
+    if (bc->session_idx >= 0) {
+        uint32_t idx = bc->session_idx;
+        bc->session_idx = -1;
+        pool_dev_ioctl(bc->pool_fd, POOL_IOC_CLOSE_SESS, &idx);
+    }
+    if (bc->tcp_fd >= 0) {
+        shutdown(bc->tcp_fd, SHUT_RDWR);
+        tcp_close(bc->tcp_fd);
+        bc->tcp_fd = -1;
+    }
+    if (bc->pool_fd >= 0 && bc->pool_fd != pool_fd_global) {
+        pool_dev_close(bc->pool_fd);
+        bc->pool_fd = -1;
+    }
+
+    pthread_mutex_lock(&bridge_lock);
+    bc->active = 0;
+    pthread_mutex_unlock(&bridge_lock);
+}
+
 /* Bidirectional forwarding: TCP ↔ POOL */
 static void *bidir_thread(void *arg)
 {
@@ -187,28 +214,10 @@ static void *bidir_thread(void *arg)
 
     free(tcp_buf);
     bc->closing = 1;
-    if (bc->session_idx >= 0) {
-        uint32_t idx = bc->session_idx;
-        bc->session_idx = -1;
-        pool_dev_ioctl(bc->pool_fd, POOL_IOC_CLOSE_SESS, &idx);
-    }
-    if (bc->tcp_fd >= 0)
-        shutdown(bc->tcp_fd, SHUT_RDWR);
     if (rx_started)
         pthread_join(rx_tid, NULL);
 
-    if (bc->tcp_fd >= 0) {
-        tcp_close(bc->tcp_fd);
-        bc->tcp_fd = -1;
-    }
-    if (bc->pool_fd >= 0 && bc->pool_fd != pool_fd_global) {
-        pool_dev_close(bc->pool_fd);
-        bc->pool_fd = -1;
-    }
-
-    pthread_mutex_lock(&bridge_lock);
-    bc->active = 0;
-    pthread_mutex_unlock(&bridge_lock);
+    bridge_conn_release(bc);
     return NULL;
 }
 
@@ -325,7 +334,15 @@ static int run_tcp_to_pool(uint16_t tcp_port,
         bc->session_idx = ret;
 
         printf("  bridge: TCP client → POOL session %d\n", ret);
-        pthread_create(&bc->thread, NULL, bidir_thread, bc);
+        /* The slot is already active, so a failure here would leave an
+         * "active" slot with no thread whose handle is 0 for shutdown to
+         * join. Run the body here instead: it tears the connection down and
+         * clears `active` on the way out. */
+        if (pthread_create(&bc->thread, NULL, bidir_thread, bc) != 0) {
+            fprintf(stderr, "pool_bridge: cannot start bridge thread: %s\n",
+                    strerror(errno));
+            bidir_thread(bc);
+        }
     }
 
     /* Clean shutdown: join all active bridge threads */
@@ -468,7 +485,13 @@ static int run_pool_to_tcp(uint16_t pool_port,
 
             printf("  bridge: POOL session %d → TCP %s:%d\n",
                    bc->session_idx, dest_str, tcp_port);
-            pthread_create(&bc->thread, NULL, bidir_thread, bc);
+            /* Same as the TCP→POOL path: an unstarted thread must not leave an
+             * active slot behind with a zero handle to join. */
+            if (pthread_create(&bc->thread, NULL, bidir_thread, bc) != 0) {
+                fprintf(stderr, "pool_bridge: cannot start bridge thread: %s\n",
+                        strerror(errno));
+                bidir_thread(bc);
+            }
         }
 
         usleep(100000); /* 100ms poll interval */
@@ -566,8 +589,10 @@ int main(int argc, char **argv)
 
     /* T8/RT-U02: the bridge handles plaintext between decrypt and
      * re-encrypt, so a replaced binary is a full confidentiality loss.
-     * Hash ourselves, report it, and refuse to run on mismatch. */
-    if (pool_integrity_selfcheck("pool_bridge") < 0)
+     * Hash ourselves, report it, and refuse to run on mismatch. argv[0]
+     * locates the sidecar pin (pool_bridge.sha256); the executable is hashed
+     * through /proc/self/exe. */
+    if (pool_integrity_selfcheck_ex("pool_bridge", argv[0]) < 0)
         return 1;
 
     signal(SIGINT, sighandler);

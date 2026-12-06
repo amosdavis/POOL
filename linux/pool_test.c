@@ -283,7 +283,15 @@ static void cmd_client(int argc, char **argv)
 
 static void cmd_bench(int argc, char **argv)
 {
+    /* MISC-08: argv[2] and argv[3] are the peer IP and port. Reading them on
+     * a bare `pool_test bench` walked off the end of argv. */
     char *bench_argv[] = { argv[0], "client", argv[2], argv[3], "500", NULL };
+
+    if (argc < 4) {
+        fprintf(stderr, "Usage: pool_test bench <ip> <port>\n");
+        return;
+    }
+
     cmd_client(5, bench_argv);
 }
 

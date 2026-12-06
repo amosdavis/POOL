@@ -719,7 +719,7 @@ static VOID flow_rx_thread_fn(PVOID ctx)
     while (buf && !flow_aborted(f)) {
         uint32_t got = 0;
         int32_t rc = pool_km_recv((uint32_t)f->sess_idx, 0, buf,
-                                  POOL_MAX_PAYLOAD, &got);
+                                  POOL_MAX_PAYLOAD, &got, 0);
 
         if (rc >= 0) {
             if (got == 0)

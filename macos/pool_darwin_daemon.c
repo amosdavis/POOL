@@ -36,9 +36,16 @@
 
 #include "../common/pool_proto.h"
 #include "../common/pool_platform.h"
+#include "../common/pool_integrity.h"
 
 #define POOL_CTRL_SOCKET    "/var/run/pool.sock"
 #define POOL_PID_FILE       "/var/run/poold.pid"
+/* Parent directory of both paths above. Neither fopen() nor bind(2) creates a
+ * missing parent, so a host whose /var/run has been cleared — or a daemon
+ * running unprivileged, where the system-created one is not writable — left the
+ * PID write failing silently (its `if (fp)` had no else) and the control socket
+ * bound nowhere at all. */
+#define POOL_RUN_DIR        "/var/run"
 #define POOL_MAX_BSD_SESSIONS 64
 
 /* Control command codes */
@@ -93,6 +100,13 @@ static struct pool_bsd_session *alloc_session(void)
             g_sessions[i].active = 1;
             g_sessions[i].bytes_sent = 0;
             g_sessions[i].bytes_recv = 0;
+            /* A recycled slot must not carry the previous owner's descriptor.
+             * pool_net_close() treats any non-negative value as valid, and
+             * pool_net_tcp_connect() closes its own fd on failure without
+             * writing *sock — so a stale fd here would be closed a second
+             * time on the next failed connect, by which point the descriptor
+             * has almost certainly been reallocated. */
+            g_sessions[i].sock = NULL;
             pool_crypto_random(g_sessions[i].session_id,
                                POOL_SESSION_ID_SIZE);
             pthread_mutex_unlock(&g_session_lock);
@@ -107,6 +121,7 @@ static void free_session(struct pool_bsd_session *sess)
 {
     if (sess) {
         pool_net_close(sess->sock);
+        sess->sock = NULL;
         sess->active = 0;
     }
 }
@@ -333,6 +348,19 @@ static void daemonize(void)
     close(STDOUT_FILENO);
     close(STDERR_FILENO);
 
+    /*
+     * Ensure the run directory exists before either artifact is written.
+     *
+     * /var/run is a symlink to /private/var/run on macOS and the system
+     * populates it, but neither fopen() nor bind() creates a missing parent,
+     * and a daemon started out of a package or an unprivileged launchd job can
+     * reach this point without it. mkdir() on the directory that does exist
+     * answers EEXIST, which is the outcome wanted here, so the return value is
+     * deliberately not checked: a genuine failure surfaces one step later, as
+     * the missing PID file or the failed bind.
+     */
+    mkdir(POOL_RUN_DIR, 0755);
+
     /* Write PID file */
     FILE *fp = fopen(POOL_PID_FILE, "w");
     if (fp) {
@@ -364,6 +392,13 @@ int main(int argc, char *argv[])
     signal(SIGINT, signal_handler);
     signal(SIGTERM, signal_handler);
     signal(SIGPIPE, SIG_IGN);
+
+    /* T8/RT-U01: attest BEFORE daemonize(). Once forked, stdout/stderr are
+     * closed and there is no controlling terminal, so a mismatch or a refusal
+     * would be printed into a pipe nobody reads. Attesting here also proves
+     * the exact image that was about to fork itself. */
+    if (pool_integrity_selfcheck("poold_darwin") < 0)
+        return 1;
 
     memset(g_sessions, 0, sizeof(g_sessions));
 

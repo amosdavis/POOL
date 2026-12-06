@@ -16,3 +16,68 @@ windows/driver/*.cat
 windows/*.exe
 windows/mingw-libs.json
 windows/driver/wdk-libs.json
+
+# Local compiler/linker scratch, from ad-hoc `gcc -c` and `go test` runs done
+# outside the Makefiles. `tests/unit/*.exe` and the root-level .o/.txt are the
+# shapes these runs actually leave behind.
+*.o
+*.a
+*.so
+*.lo
+tests/unit/*.exe
+/tests/unit/test_credit
+/tests/unit/test_v2_identity
+/tests/unit/test_replay
+
+# Tool output captured for a comparison (gotest baselines, SBOM diffs) and the
+# scratch directory agents use for one-off scripts. Neither is source.
+gotest-*.txt
+last_*.exe.txt
+sbom-*.json
+ri*.diff
+/.scratch/
+/tests/.scratch/
+/tests/.probe/
+/tests/gotest.txt
+/scratch-*
+*.bak
+
+# Per-run artifacts of the BDD suite: GODOG_OUTFILE writes .run.txt (tracked, so
+# a diff of it shows what changed), and .fail/.out/.vet are scratch captures the
+# failure-grid extraction reads. Only .run.txt is worth keeping.
+/tests/.fail.txt
+/tests/.out.txt
+/tests/.vet.txt
+
+# Package staging and release payload (macos/Makefile pkgstage, debian build)
+/macos/pkgstage/
+*.pkg
+*.deb
+*.buildinfo
+*.changes
+
+# Locally built userspace tools. The BDD steps invoke pool_vault / pool_relay /
+# pool_bridge by name from PATH or by repo-relative path, and CI builds them
+# with make; on a host without make they are built once by hand. Neither the
+# binary nor its .exe twin is source.
+/linux/poolctl
+/linux/poold
+/linux/pool_test
+/bridge/pool_bridge
+/bridge/pool_migrate
+/relay/pool_relay
+/vault/pool_vault
+
+# The Windows builds of the same four. A bare `*.exe` is deliberately NOT used
+# for the negation: windows/ already ignores windows/*.exe, and a repo-wide
+# negation would re-include the release payload under packaging/. These are the
+# shapes `make` and ad-hoc gcc invocations leave in the tree; nothing tracks an
+# .exe today, so a plain ignore is correct everywhere.
+*.exe
+
+# Shared object / dylib twins of the above (shim builds libpool_shim.so).
+*.so
+*.dylib
+
+# kbuild's out-of-tree scratch directory, should anyone build with O=
+/build5/

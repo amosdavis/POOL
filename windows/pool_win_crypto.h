@@ -21,7 +21,10 @@
 int  pool_win_crypto_init(void);
 void pool_win_crypto_cleanup(void);
 
-/* RT-C06: number of RNG outputs the health tests have rejected */
+/* RT-C06: RNG outputs the health tests have rejected since the last read.
+ * The read clears the count, so a caller asking "is the RNG healthy now?"
+ * is answered for the current interval and not for the driver's whole life
+ * (W-T). */
 uint32_t pool_win_crypto_rng_failures(void);
 
 int pool_win_sha256_iov(const struct pool_iov *v, int n, uint8_t out[32]);

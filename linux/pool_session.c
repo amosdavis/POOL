@@ -50,9 +50,23 @@ int pool_session_init(void)
     return 0;
 }
 
+/* SESS-01/TKO-11: pool_session_close only ends a takeover session; the
+ * slot is freed when the application closes its socket, which at rmmod it
+ * may never do. Call this once the ULP has quiesced so t is still live. */
+void pool_session_close_takeover_all(void)
+{
+    int i;
+    for (i = 0; i < POOL_MAX_SESSIONS; i++) {
+        struct pool_session *s = &pool.sessions[i];
+        if (s->active && s->takeover)
+            pool_session_close_takeover(s, s->takeover);
+    }
+}
+
 void pool_session_cleanup(void)
 {
     int i;
+    pool_session_close_takeover_all();
     for (i = 0; i < POOL_MAX_SESSIONS; i++) {
         if (pool.sessions[i].active)
             pool_session_close(&pool.sessions[i]);
@@ -102,6 +116,25 @@ static struct pool_session *pool_session_reclaim(void)
     return NULL;
 }
 
+/*
+ * pool_session_alloc's two NULL returns are different refusals.
+ *
+ * Integrity compromise (T8/RT-*) is permanent until the operator reloads the
+ * module: every later allocation fails the same way, and the caller should stop
+ * trying. A full table is transient — one free slot ends it. Both return NULL,
+ * so every caller had to guess, and both guessed the same way: -ENOSPC plus a
+ * POOL_ERR_OVERLOAD close, which reads as "busy, retry" for a condition that
+ * will never clear.
+ *
+ * pool_session_alloc_reason() lets a caller distinguish them without changing
+ * the signature (three call sites, two of them in the handshake path where the
+ * close code is chosen before the NULL is inspected).
+ */
+int pool_session_alloc_refused(void)
+{
+    return READ_ONCE(pool.integrity_compromised) ? 1 : 0;
+}
+
 struct pool_session *pool_session_alloc(void)
 {
     int i;
@@ -118,6 +151,10 @@ struct pool_session *pool_session_alloc(void)
             pool.sessions[i].active = 1;
             pool.sessions[i].state = POOL_STATE_IDLE;
             pool.sessions[i].peer_sess_idx = -1;
+            /* N02/L1-02: an empty anti-replay window for the new slot */
+            memset(&pool.sessions[i].rx_replay, 0,
+                   sizeof(pool.sessions[i].rx_replay));
+            pool.sessions[i].expected_remote_seq = 0;
             mutex_unlock(&pool.sessions_lock);
             return &pool.sessions[i];
         }
@@ -160,6 +197,10 @@ void pool_session_free(struct pool_session *sess)
         kernel_sock_shutdown(sess->sock, SHUT_RDWR);
     }
 
+    /* SESS-03: both callers (pool_session_close, pool_session_close_takeover)
+     * call pool_session_stop_rx before taking sess->lock, so rx_thread is
+     * NULL here and this never stops the receiver under a held lock. Kept
+     * as a backstop for any future caller that frees directly. */
     if (sess->rx_thread) {
         kthread_stop(sess->rx_thread);
         put_task_struct(sess->rx_thread);
@@ -190,7 +231,7 @@ void pool_session_free(struct pool_session *sess)
     spin_lock(&sess->rx_lock);
     {
         int i;
-        for (i = 0; i < ARRAY_SIZE(sess->frags); i++) {
+        for (i = 0; i < (int)ARRAY_SIZE(sess->frags); i++) {
             kfree(sess->frags[i].data);
             sess->frags[i].data = NULL;
         }
@@ -234,6 +275,8 @@ void pool_session_free(struct pool_session *sess)
     sess->packets_recv = 0;
     sess->expected_remote_seq = 0;
     sess->packets_lost = 0;
+    /* N02/L1-02: the slot goes back with an empty anti-replay window */
+    memset(&sess->rx_replay, 0, sizeof(sess->rx_replay));
     memset(&sess->telemetry, 0, sizeof(sess->telemetry));
     pool_mtu_init_session(sess);
 }
@@ -241,11 +284,11 @@ void pool_session_free(struct pool_session *sess)
 /* ---- Receiver thread ---- */
 
 /* Spec 14.5: DATA past its channel's credit, or no memory for DATA within
- * it, is never dropped quietly: the session ends with CLOSE OVERLOAD. */
-static void pool_rx_fatal(struct pool_session *sess, const char *why)
+ * it, is never dropped quietly: the session ends with CLOSE OVERLOAD.
+ * `code` is the CLOSE error code (spec 10) and `why` the journal detail. */
+static void pool_rx_error(struct pool_session *sess, uint8_t code,
+                          const char *why)
 {
-    uint8_t code = POOL_ERR_OVERLOAD;
-
     pr_warn_ratelimited("POOL: session %d: %s, closing it\n",
                         (int)(sess - pool.sessions), why);
     pool_journal_add(POOL_JOURNAL_ERROR, 0, 0, why, strlen(why));
@@ -272,7 +315,8 @@ static void pool_frag_sweep(struct pool_session *sess)
         struct pool_frag_buf *fb = &sess->frags[fi];
         if (fb->data && !fb->complete &&
             time_after(jiffies,
-                       fb->start_jiffies + msecs_to_jiffies(5000))) {
+                       fb->start_jiffies +
+                       msecs_to_jiffies(POOL_FRAG_TIMEOUT_MS))) {
             uint8_t fch = fb->channel;
             uint32_t ftot = fb->total_len;
 
@@ -288,6 +332,11 @@ static void pool_frag_sweep(struct pool_session *sess)
     }
 }
 
+static void pool_rx_fatal(struct pool_session *sess, const char *why)
+{
+    pool_rx_error(sess, POOL_ERR_OVERLOAD, why);
+}
+
 static int pool_rx_thread_fn(void *data)
 {
     struct pool_session *sess = data;
@@ -296,6 +345,12 @@ static int pool_rx_thread_fn(void *data)
     int plen;
     int ret;
     uint8_t pkt_type;
+    uint8_t integrity_resp[16 + POOL_TAG_SIZE];
+    int int_resp_len = 0;
+    /* Set when the read below timed out rather than returned a packet, so the
+     * expiry pass knows the two are different and only one of them needs the
+     * idle tick. */
+    bool rx_timed_out;
 
     payload = kmalloc(POOL_MAX_PAYLOAD + POOL_TAG_SIZE, GFP_KERNEL);
     if (!payload)
@@ -309,9 +364,24 @@ static int pool_rx_thread_fn(void *data)
 
         plen = POOL_MAX_PAYLOAD + POOL_TAG_SIZE;
         ret = pool_net_recv_packet(sess, &hdr, payload, &plen);
+        rx_timed_out = (ret == -EAGAIN || ret == -EINTR);
         if (ret < 0) {
-            if (ret == -EAGAIN || ret == -EINTR)
-                continue;
+            if (rx_timed_out) {
+                /* A read timeout is not an error, and it is not a reason to
+                 * give up on the session either. It is the tick that lets
+                 * the expiry pass below run while the peer is silent, which
+                 * is the whole point of the SO_RCVTIMEO set when this
+                 * session was established. */
+                goto expire;
+            }
+            /* L1-05 / P13: a packet of another version is refused with
+             * CLOSE VERSION_MISMATCH rather than a closed session. */
+            if (ret == -EPROTOTYPE) {
+                pr_warn_ratelimited("POOL: version mismatch (got %u, want %d)\n",
+                                    (unsigned)(hdr.ver_type >> 4), POOL_VERSION);
+                pool_rx_error(sess, POOL_ERR_VERSION_MISMATCH, "version");
+                break;
+            }
             if (kthread_should_stop())
                 break;
             pr_warn("POOL: recv error %d, closing session\n", ret);
@@ -328,6 +398,10 @@ static int pool_rx_thread_fn(void *data)
                                 pkt_type, sess->state);
             continue;
         }
+
+        /* SESS-04: any packet from the peer proves it is sending under the
+         * new keys, so the rekey has settled */
+        pool_session_rekey_settled(sess);
 
         switch (pkt_type) {
         case POOL_PKT_DATA: {
@@ -484,21 +558,40 @@ static int pool_rx_thread_fn(void *data)
             break;
         }
         case POOL_PKT_REKEY: {
-            /* Peer wants to rekey - accept new key material */
+            /* The peer's half of a rekey has arrived. Its public key is
+             * the new remote half; deriving from it alone would pair it
+             * with the key this end generated for the PREVIOUS rekey, so
+             * the half we owe is generated and sent first (SESS-04).
+             *
+             * If our own rekey is still outstanding the session is in
+             * POOL_STATE_REKEYING and this packet is our answer: the keys
+             * it carries are the ones we asked for. Otherwise it starts a
+             * new rekey and we owe the peer our own. */
             if (plen >= POOL_KEY_SIZE) {
+                int answered = sess->state == POOL_STATE_REKEYING;
+
                 memcpy(sess->crypto.remote_pubkey, payload, POOL_KEY_SIZE);
-                pool_crypto_ecdh(sess->crypto.local_privkey,
-                                 sess->crypto.remote_pubkey,
-                                 sess->crypto.shared_secret);
-                pool_crypto_derive_keys(&sess->crypto);
-                /* T2: derive_keys picked a new random sequence start;
-                 * resync the shadow counter (RT-S02) */
-                sess->shadow_local_seq = sess->crypto.local_seq;
-                /* Set session key on AEAD */
-                if (sess->crypto.aead)
-                    crypto_aead_setkey(sess->crypto.aead,
-                                      sess->crypto.session_key,
-                                      POOL_KEY_SIZE);
+                ret = pool_session_install_keys(sess);
+                if (ret) {
+                    pr_warn("POOL: rekey derivation failed (%d)\n", ret);
+                    pool_journal_add(POOL_JOURNAL_ERROR, 0, 0,
+                                     "rekey-derive", 12);
+                    break;
+                }
+                if (answered) {
+                    pr_info("POOL: rekey completed (initiated by peer)\n");
+                    pool_journal_add(POOL_JOURNAL_REKEY, 0, 0, "peer", 4);
+                    break;
+                }
+                ret = pool_net_send_packet(sess, POOL_PKT_REKEY, 0, 0,
+                                           sess->crypto.local_pubkey,
+                                           POOL_KEY_SIZE);
+                if (ret) {
+                    /* The peer rekeys again on its own trigger; the
+                     * keys stay usable in the meantime. */
+                    pr_warn("POOL: could not answer rekey (%d)\n", ret);
+                    break;
+                }
                 pr_info("POOL: rekey completed (initiated by peer)\n");
                 pool_journal_add(POOL_JOURNAL_REKEY, 0, 0, "peer", 4);
             }
@@ -554,25 +647,29 @@ static int pool_rx_thread_fn(void *data)
              * one higher than the nonce it was sealed under.
              */
             if (plen == 16) {
-                /* Incoming challenge: encrypt nonce and return */
-                uint8_t response[16 + POOL_TAG_SIZE];
-                int resp_len = 0;
-                int rc;
-                uint64_t inner_seq;
-
+                /* Incoming challenge: encrypt the nonce and return it.
+                 * pool_net_send_packet_locked picks the sequence number AND
+                 * seals the payload in one step, so sealing first under
+                 * local_seq + 1 is exactly the (seq, key, nonce) the
+                 * outgoing header will carry — no second use of the pair
+                 * that pool_crypto_next_seq just handed out (C01).
+                 *
+                 * send_lock is held across both, not just the encryption:
+                 * pool_credit_heartbeat and the peer's own INTEGRITY challenge
+                 * send on this session from the heartbeat thread, and either
+                 * could take the seq in between, leaving the response stamped
+                 * one higher than the nonce it was sealed under. */
                 mutex_lock(&sess->send_lock);
                 mutex_lock(&sess->crypto_lock);
-                inner_seq = sess->crypto.local_seq + 1;
-                rc = pool_crypto_encrypt(&sess->crypto,
-                                         payload, 16,
-                                         response, &resp_len,
-                                         inner_seq);
+                ret = pool_crypto_encrypt(&sess->crypto, payload, 16,
+                                          integrity_resp, &int_resp_len,
+                                          sess->crypto.local_seq + 1);
                 mutex_unlock(&sess->crypto_lock);
-                if (!rc) {
+                if (!ret)
                     pool_net_send_packet_locked(sess, POOL_PKT_INTEGRITY,
                                                 POOL_FLAG_REQUIRE_ACK, 0,
-                                                response, resp_len);
-                }
+                                                integrity_resp,
+                                                int_resp_len);
                 mutex_unlock(&sess->send_lock);
             } else if (plen > 16 && sess->integrity_challenge_pending) {
                 /*
@@ -617,8 +714,16 @@ static int pool_rx_thread_fn(void *data)
         if (sess->state == POOL_STATE_CLOSING)
             break;
 
-        /* Expire stale fragment reassembly buffers (5 second timeout) */
+        /* Expire stale fragment reassembly buffers. POOL_FRAG_TIMEOUT_MS is
+         * the bound this pass and the RX socket's SO_RCVTIMEO are both set
+         * from, so the two cannot drift apart and leave a slot outliving the
+         * timeout the feature file asserts.
+         *
+         * Reached both after a packet and after a read timeout. */
+expire:
         pool_frag_sweep(sess);
+        if (rx_timed_out)
+            msleep(POOL_RX_IDLE_POLL_MS);
 
         /* MTU probe timeout and periodic re-probing */
         pool_mtu_probe_timeout(sess);
@@ -1103,8 +1208,11 @@ static int pool_hs_install(struct pool_session *sess, struct socket *sock,
     if (ret)
         goto fail;
     /* T2: derive_keys picked a random first sequence number; the shadow
-     * counter starts from the same value (RT-S02). */
+     * counter starts from the same value (RT-S02). N02/L1-02: the
+     * anti-replay window starts empty with it. */
     sess->shadow_local_seq = sess->crypto.local_seq;
+    sess->expected_remote_seq = 0;
+    memset(&sess->rx_replay, 0, sizeof(sess->rx_replay));
 
     memcpy(sess->session_id, sid, POOL_SESSION_ID_SIZE);
     memcpy(sess->peer_node_addr, peer_node_addr, POOL_ADDR_SIZE);
@@ -1149,14 +1257,23 @@ static int pool_hs_install(struct pool_session *sess, struct socket *sock,
     pool_tpm_extend(sess->session_id, POOL_SESSION_ID_SIZE);
 
     /*
-     * Bounded, not infinite. A message that stalls half-way through leaves
-     * the session with nothing to do but wait, and the fragment reaper only
-     * runs from the receive loop; blocking forever in kernel_recvmsg makes
-     * it unreachable exactly when it is needed. One second sweeps an idle
-     * session and costs a busy one nothing — the loop treats -EAGAIN as a
-     * tick and keeps going.
+     * Bound the RX read so an idle peer cannot freeze reassembly.
+     *
+     * The fragment expiry pass runs at the bottom of the receive loop, and
+     * with no traffic the thread blocks forever in kernel_recvmsg. A peer
+     * that sent a first fragment and then went quiet therefore held its
+     * reassembly slot, its credit and its journal entry indefinitely —
+     * "fragment timeout" only ever reached dmesg while the peer kept talking.
+     *
+     * POOL_FRAG_TIMEOUT_MS (5 s, linux/pool.h) is the bound the feature file
+     * already asserts, so the socket now answers EAGAIN at that point and the
+     * loop runs its expiry pass instead of parking. An application socket's
+     * own SO_RCVTIMEO is left alone: pool_net_set_sock_rcvtimeo hands a
+     * takeover socket to pool_takeover and returns, which is correct because
+     * an application sets that timeout and expects its own reads to honour it.
      */
-    pool_net_set_sock_rcvtimeo(sock, 1);
+    pool_net_set_sock_rcvtimeo(sock,
+                               (POOL_FRAG_TIMEOUT_MS + 999) / 1000);
     {
         struct task_struct *rx_task;
 
@@ -1449,8 +1566,21 @@ static int pool_hs_on_response(struct socket *sock, const uint8_t *rx,
     /* ... and a session slot */
     sess = pool_session_alloc();
     if (!sess) {
-        pool_hs_send_close(sock, POOL_ERR_SESSION_FULL);
-        ret = -ENOSPC;
+        /* A compromised module is not overloaded, and telling the peer
+         * "OVERLOAD, retry" invites a retry that cannot succeed. -EBUSY is
+         * what the ioctl layer already returns for a refused-while-compromised
+         * request, and it matches pool_hs_close_errno's mapping.
+         *
+         * The wire close code stays POOL_ERR_OVERLOAD in both cases: it is the
+         * only capacity code in the on-wire set (common/pool_proto.h:92-100),
+         * and adding one would be a wire change the fixed suite does not
+         * permit. The distinction the peer can act on is in the errno. */
+        if (pool_session_alloc_refused()) {
+            ret = -EBUSY;
+        } else {
+            ret = -ENOSPC;
+        }
+        pool_hs_send_close(sock, POOL_ERR_OVERLOAD);
         goto out;
     }
 
@@ -1923,7 +2053,8 @@ int pool_session_connect(const uint8_t peer_addr[16], uint8_t addr_family,
 
     sess = pool_session_alloc();
     if (!sess) {
-        ret = -ENOSPC;
+        /* Outbound side: same distinction as the server path above. */
+        ret = pool_session_alloc_refused() ? -EBUSY : -ENOSPC;
         goto out;
     }
     sess_idx = pool_hs_install(sess, sock, sid, &c->k, c->rx,
@@ -1980,9 +2111,50 @@ static void pool_session_close_peer(int sess_idx)
     pool_session_close(peer);
 }
 
+/* SESS-03: the receiver thread takes sess->lock on its way out, so it has
+ * to be stopped before the caller holds that lock, or kthread_stop waits
+ * for a lock the caller is not going to release. pool_session_free also
+ * shuts the socket down first, which unblocks a pending kernel_recvmsg. */
+static void pool_session_stop_rx(struct pool_session *sess)
+{
+    if (!sess->rx_thread)
+        return;
+
+    if (sess->sock)
+        kernel_sock_shutdown(sess->sock, SHUT_RDWR);
+    kthread_stop(sess->rx_thread);
+    put_task_struct(sess->rx_thread);
+    sess->rx_thread = NULL;
+}
+
+/*
+ * SESS-05: send_lock is never taken under sess->lock, and sess->lock is
+ * never taken under sessions_lock.
+ *
+ * pool_net_send_packet() writes the socket, so it blocks for as long as the
+ * peer takes to read — and the buffer is bounded, so a peer that stops
+ * reading parks the caller inside kernel_sendmsg indefinitely. Two threads
+ * reach it from opposite sides of the same pair of locks:
+ *
+ *   pool_heartbeat_fn    sessions_lock -> send_lock   (pool_telemetry.c)
+ *   pool_session_close   sess->lock    -> send_lock
+ *
+ * so an rx thread or the heartbeat thread holding send_lock on a stalled
+ * socket makes every later CLOSE wait on a lock it cannot have, and every
+ * later connect wait on sessions_lock behind it. POOL_IOC_CLOSE_SESS then
+ * never returns: the BDD suite ran 660 s and the runner's own 10-minute
+ * watchdog fired with closeSessionsOnDevice blocked in kthread_stop.
+ *
+ * The state test moves out from under the lock rather than the send moving
+ * under it, because the two threads above are the ones that cannot be
+ * reordered — the heartbeat sweep needs sessions_lock held across the whole
+ * sweep (SESS-02) and pool_session_close is the caller that must not hold
+ * sess->lock while it stops the receiver (SESS-03).
+ */
 void pool_session_close(struct pool_session *sess)
 {
     int sess_idx = sess - pool.sessions;
+    uint8_t established;
 
     if (!sess->active)
         return;
@@ -1993,23 +2165,33 @@ void pool_session_close(struct pool_session *sess)
          * the slot stays the application's until it closes the socket
          * (pool_session_close_takeover), so it never sees another
          * session's data. */
-        if (sess->state == POOL_STATE_ESTABLISHED) {
-            pool_net_send_packet(sess, POOL_PKT_CLOSE, 0, 0, NULL, 0);
-            pool_journal_add(POOL_JOURNAL_DISCONNECT, 0, 0, "close", 5);
+        established = sess->state == POOL_STATE_ESTABLISHED;
+        if (established)
             sess->state = POOL_STATE_CLOSING;
-        }
         if (sess->sock)
             kernel_sock_shutdown(sess->sock, SHUT_RDWR);
         mutex_unlock(&sess->lock);
+        if (established) {
+            pool_net_send_packet(sess, POOL_PKT_CLOSE, 0, 0, NULL, 0);
+            pool_journal_add(POOL_JOURNAL_DISCONNECT, 0, 0, "close", 5);
+        }
         pool_takeover_wake(sess);
         return;
     }
+    mutex_unlock(&sess->lock);
+
+    pool_session_stop_rx(sess);
+
+    /* SESS-05: no lock is held across the send. The receiver has already
+     * been stopped, so nothing can move this session's state between the
+     * test and the send, and pool_session_free() takes the lock itself. */
     if (sess->state == POOL_STATE_ESTABLISHED) {
         /* Send CLOSE packet (best effort) */
         pool_net_send_packet(sess, POOL_PKT_CLOSE, 0, 0, NULL, 0);
         pool_journal_add(POOL_JOURNAL_DISCONNECT, 0, 0, "close", 5);
     }
 
+    mutex_lock(&sess->lock);
     pool_session_free(sess);
     mutex_unlock(&sess->lock);
     pool_session_close_peer(sess_idx);
@@ -2018,43 +2200,122 @@ void pool_session_close(struct pool_session *sess)
 /* The application closed the socket that carried the session */
 void pool_session_close_takeover(struct pool_session *sess, struct pool_tko *t)
 {
+    bool free_it;
+    uint8_t established;
+
     mutex_lock(&sess->lock);
-    if (sess->active && sess->takeover == t) {
-        if (sess->state == POOL_STATE_ESTABLISHED) {
-            pool_net_send_packet(sess, POOL_PKT_CLOSE, 0, 0, NULL, 0);
-            pool_journal_add(POOL_JOURNAL_DISCONNECT, 0, 0, "close", 5);
-        }
-        pool_session_free(sess);
-    }
+    free_it = sess->active && sess->takeover == t;
+    established = free_it && sess->state == POOL_STATE_ESTABLISHED;
     mutex_unlock(&sess->lock);
+
+    /* SESS-05: the CLOSE packet goes out without sess->lock held, for the
+     * reason given at pool_session_close(). */
+    if (established) {
+        pool_net_send_packet(sess, POOL_PKT_CLOSE, 0, 0, NULL, 0);
+        pool_journal_add(POOL_JOURNAL_DISCONNECT, 0, 0, "close", 5);
+    }
+
+    if (free_it) {
+        pool_session_stop_rx(sess);
+        mutex_lock(&sess->lock);
+        pool_session_free(sess);
+        mutex_unlock(&sess->lock);
+    }
 }
 
 /* ---- Rekey ---- */
 
+int pool_session_install_keys(struct pool_session *sess)
+{
+    int ret;
+
+    /* SESS-04: install fresh traffic keys derived from whatever the
+     * ephemeral keys now in cs hold, and mark the session REKEYING while
+     * the peer's half of the exchange is still outstanding. Both halves
+     * of a rekey run through here — see pool_session_rekey().
+     *
+     * L1-02: pool_crypto_derive_keys() re-randomises the sequence start
+     * from the CSPRNG on every call, so the anti-replay floor and window
+     * belong to the PREVIOUS key epoch and are dropped with it —
+     * otherwise roughly half of rekeys draw a start below the old floor
+     * and every post-rekey packet is silently discarded. The Windows
+     * engine does the same (RtlZeroMemory(&sess->rx_win, ...) in
+     * pool_km_rekey_install).
+     *
+     * crypto_lock is taken over the install: the receive path reads the
+     * window, the keys and the AEAD under the same lock.
+     */
+    mutex_lock(&sess->crypto_lock);
+    ret = pool_crypto_ecdh(sess->crypto.local_privkey,
+                           sess->crypto.remote_pubkey,
+                           sess->crypto.shared_secret);
+    if (!ret)
+        ret = pool_crypto_derive_keys(&sess->crypto);
+    if (!ret)
+        ret = crypto_aead_setkey(sess->crypto.aead,
+                                 sess->crypto.session_key, POOL_KEY_SIZE);
+    if (!ret) {
+        /* L1-02: the window belongs to the epoch that just ended */
+        sess->expected_remote_seq = 0;
+        memset(&sess->rx_replay, 0, sizeof(sess->rx_replay));
+        /* T2: derive_keys picked a new random sequence start; resync the
+         * shadow counter (RT-S02) */
+        sess->shadow_local_seq = sess->crypto.local_seq;
+        /* SESS-04: the exchange is half done until the peer answers */
+        sess->state = POOL_STATE_REKEYING;
+    }
+    mutex_unlock(&sess->crypto_lock);
+
+    return ret;
+}
+
+/* SESS-04: the peer sends under the new keys, so the rekey has settled.
+ * Called for every authenticated packet of the session. */
+void pool_session_rekey_settled(struct pool_session *sess)
+{
+    if (sess->state != POOL_STATE_REKEYING)
+        return;
+    sess->state = POOL_STATE_ESTABLISHED;
+}
+
 int pool_session_rekey(struct pool_session *sess)
 {
     uint8_t new_priv[POOL_KEY_SIZE], new_pub[POOL_KEY_SIZE];
+    uint8_t old_priv[POOL_KEY_SIZE], old_pub[POOL_KEY_SIZE];
     int ret;
 
     if (sess->state != POOL_STATE_ESTABLISHED)
         return -EINVAL;
 
-    /* Generate new ephemeral keypair */
-    pool_crypto_gen_keypair(new_priv, new_pub);
+    memcpy(old_priv, sess->crypto.local_privkey, POOL_KEY_SIZE);
+    memcpy(old_pub, sess->crypto.local_pubkey, POOL_KEY_SIZE);
+
+    /* RT-C06: a rejected health test leaves the old keypair in place and
+     * retries at the next trigger */
+    ret = pool_crypto_gen_keypair(new_priv, new_pub);
+    if (ret) {
+        pr_warn("POOL: rekey keygen failed (%d)\n", ret);
+        return ret;
+    }
+
+    /* Update the local half BEFORE the packet goes out: the peer may
+     * answer with its own REKEY while ours is still on the wire, and that
+     * answer is answered by pool_session_install_keys() pairing our new
+     * public key with its new private key. */
+    memcpy(sess->crypto.local_privkey, new_priv, POOL_KEY_SIZE);
+    memcpy(sess->crypto.local_pubkey, new_pub, POOL_KEY_SIZE);
 
     /* Send our new public key */
     ret = pool_net_send_packet(sess, POOL_PKT_REKEY, 0, 0,
                                new_pub, POOL_KEY_SIZE);
-    if (ret)
+    if (ret) {
+        /* Our half is not on the wire; put the old pair back so a later
+         * rekey does not derive against a key the peer never saw. */
+        memcpy(sess->crypto.local_privkey, old_priv, POOL_KEY_SIZE);
+        memcpy(sess->crypto.local_pubkey, old_pub, POOL_KEY_SIZE);
         return ret;
+    }
 
-    /* Update local private key */
-    memcpy(sess->crypto.local_privkey, new_priv, POOL_KEY_SIZE);
-    memcpy(sess->crypto.local_pubkey, new_pub, POOL_KEY_SIZE);
-
-    /* Note: the actual shared secret update happens when peer responds
-       with their new key. For now we just mark the rekey as initiated. */
-    sess->crypto.packets_since_rekey = 0;
     sess->crypto.last_rekey_jiffies = jiffies;
 
     pr_info("POOL: rekey initiated\n");

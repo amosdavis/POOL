@@ -1,0 +1,1436 @@
+[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[31mF[0m[32m.[0m[32m.[0m 70
+[32m.[0m[31mF[0m[36m-[0m[36m-[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m 140
+[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m 210
+[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m 280
+[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m 350
+[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m 420
+[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m 490
+[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m 560
+[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m 630
+[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[31mF[0m[36m-[0m[32m.[0m 700
+[32m.[0m[32m.[0m[31mF[0m[36m-[0m[36m-[0m[32m.[0m[32m.[0m[32m.[0m[31mF[0m[36m-[0m[36m-[0m[32m.[0m[32m.[0m[31mF[0m[36m-[0m[36m-[0m[36m-[0m[36m-[0m[32m.[0m[32m.[0m[32m.[0m[31mF[0m[36m-[0m[36m-[0m[32m.[0m[32m.[0m[32m.[0m[31mF[0m[36m-[0m[36m-[0m[32m.[0m[32m.[0m[32m.[0m[31mF[0m[36m-[0m[36m-[0m[36m-[0m[36m-[0m[32m.[0m[32m.[0m[32m.[0m[31mF[0m[36m-[0m[36m-[0m[36m-[0m[36m-[0m[32m.[0m[32m.[0m[32m.[0m[31mF[0m[36m-[0m[32m.[0m[32m.[0m[32m.[0m[31mF[0m[36m-[0m[36m-[0m[32m.[0m[32m.[0m[31mF[0m[36m-[0m[36m-[0m[36m-[0m[32m.[0m[32m.[0m[32m.[0m[31mF[0m[36m-[0m[36m-[0m[32m.[0m 770
+[32m.[0m[32m.[0m[31mF[0m[36m-[0m[36m-[0m[36m-[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[31mF[0m[36m-[0m[36m-[0m[32m.[0m[32m.[0m[32m.[0m[31mF[0m[36m-[0m[36m-[0m[32m.[0m[32m.[0m[32m.[0m[31mF[0m[36m-[0m[36m-[0m[36m-[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m 840
+[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[31mF[0m[36m-[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[31mF[0m[36m-[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m 910
+[32m.[0m[32m.[0m[31mF[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m 980
+[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m 1050
+[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m 1120
+[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m 1190
+[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[31mF[0m[36m-[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m 1260
+[31mF[0m[36m-[0m[36m-[0m[36m-[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[31mF[0m[36m-[0m[36m-[0m[36m-[0m[36m-[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[31mF[0m[36m-[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m 1330
+[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[31mF[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[31mF[0m[36m-[0m[36m-[0m[36m-[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[31mF[0m[36m-[0m[36m-[0m                       1378
+
+
+--- [31mFailed steps:[0m
+
+  [31mScenario: Exceeding bridge connection limit notifies the client[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/bridge.feature:12[0m
+    [31mAnd a warning is logged with the current and maximum bridge count[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/bridge.feature:17[0m
+      [31mError: [0m[1;31mbridge logged no connection-limit warning because it never filled a slot: 257 client(s) were accepted and dropped at the pool_dev_open() gate (no /dev/pool on this host), so alloc_bridge() always found a free slot. Output was:
+pool_bridge: self sha256=257aa7a308fcde2a721f4b25c31f37eb1cfa171e9252abf4fd8ac64facc9ba9d (pin=ABSENT)
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+Cannot open /dev/pool
+[0m
+
+  [31mScenario: Simultaneous POOL sessions do not create duplicate bridges[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/bridge.feature:21[0m
+    [31mWhen 10 POOL sessions are established simultaneously[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/bridge.feature:23[0m
+      [31mError: [0m[1;31mpool.ko steps need a Linux host with the module loaded; the real bodies are in kernel_module_steps_linux.go[0m
+
+  [31mScenario: Module unloads cleanly with active sessions[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/kernel_module.feature:12[0m
+    [31mAnd no kernel panic or deadlock occurs[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/kernel_module.feature:16[0m
+      [31mError: [0m[1;31mcannot check for a kernel panic: dmesg is not on PATH, so this host cannot load or unload pool.ko and the module's own behaviour is not observable here[0m
+
+  [31mScenario: Sending data larger than 65535 bytes returns an error[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/kernel_module.feature:21[0m
+    [31mWhen I attempt to send 70000 bytes on the session[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/kernel_module.feature:23[0m
+      [31mError: [0m[1;31mpool.ko steps need a Linux host with the module loaded; the real bodies are in kernel_module_steps_linux.go[0m
+
+  [31mScenario: Sending data at exactly 65535 bytes succeeds[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/kernel_module.feature:27[0m
+    [31mWhen I attempt to send 65535 bytes on the session[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/kernel_module.feature:29[0m
+      [31mError: [0m[1;31mpool.ko steps need a Linux host with the module loaded; the real bodies are in kernel_module_steps_linux.go[0m
+
+  [31mScenario: Handshake times out when peer does not respond[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/kernel_module.feature:35[0m
+    [31mGiven a TCP listener that accepts but never sends POOL packets on port 9254[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/kernel_module.feature:36[0m
+      [31mError: [0m[1;31mpool.ko steps need a Linux host with the module loaded; the real bodies are in kernel_module_steps_linux.go[0m
+
+  [31mScenario: Incomplete fragments are cleaned up after timeout[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/kernel_module.feature:44[0m
+    [31mWhen the peer sends the first fragment of a message but no subsequent fragments[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/kernel_module.feature:46[0m
+      [31mError: [0m[1;31mpool.ko steps need a Linux host with the module loaded; the real bodies are in kernel_module_steps_linux.go[0m
+
+  [31mScenario: Fragmented message is reassembled correctly[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/kernel_module.feature:52[0m
+    [31mWhen the peer sends a 50000-byte message that requires fragmentation[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/kernel_module.feature:54[0m
+      [31mError: [0m[1;31mpool.ko steps need a Linux host with the module loaded; the real bodies are in kernel_module_steps_linux.go[0m
+
+  [31mScenario: Receiving into a buffer smaller than the message returns EMSGSIZE[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/kernel_module.feature:60[0m
+    [31mAnd the peer sends a 1000-byte message[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/kernel_module.feature:62[0m
+      [31mError: [0m[1;31mpool.ko steps need a Linux host with the module loaded; the real bodies are in kernel_module_steps_linux.go[0m
+
+  [31mScenario: Retrying receive with correct buffer size succeeds[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/kernel_module.feature:68[0m
+    [31mAnd the peer sends a 1000-byte message[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/kernel_module.feature:70[0m
+      [31mError: [0m[1;31mpool.ko steps need a Linux host with the module loaded; the real bodies are in kernel_module_steps_linux.go[0m
+
+  [31mScenario: 20 simultaneous connections all succeed[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/kernel_module.feature:78[0m
+    [31mWhen 20 clients connect simultaneously to port 9255[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/kernel_module.feature:80[0m
+      [31mError: [0m[1;31mpool.ko steps need a Linux host with the module loaded; the real bodies are in kernel_module_steps_linux.go[0m
+
+  [31mScenario: Dead peer is detected and session cleaned up[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/kernel_module.feature:85[0m
+    [31mWhen the peer process is killed without sending CLOSE[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/kernel_module.feature:87[0m
+      [31mError: [0m[1;31mpool.ko steps need a Linux host with the module loaded; the real bodies are in kernel_module_steps_linux.go[0m
+
+  [31mScenario: Exceeding session limit returns ENOSPC[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/kernel_module.feature:93[0m
+    [31mGiven 64 POOL sessions are established[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/kernel_module.feature:94[0m
+      [31mError: [0m[1;31mpool.ko steps need a Linux host with the module loaded; the real bodies are in kernel_module_steps_linux.go[0m
+
+  [31mScenario: Loss rate telemetry tracks sequence gaps[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/kernel_module.feature:101[0m
+    [31mWhen 100 packets are sent on the session[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/kernel_module.feature:103[0m
+      [31mError: [0m[1;31mpool.ko steps need a Linux host with the module loaded; the real bodies are in kernel_module_steps_linux.go[0m
+
+  [31mScenario: Raw IP protocol 253 transport with TCP fallback[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/kernel_module.feature:109[0m
+    [31mAnd the transport mode is set to "auto"[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/kernel_module.feature:111[0m
+      [31mError: [0m[1;31mpool.ko steps need a Linux host with the module loaded; the real bodies are in kernel_module_steps_linux.go[0m
+
+  [31mScenario: Hybrid X25519 + ML-KEM-768 key exchange[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/kernel_module.feature:142[0m
+    [31mWhen a v3 handshake is initiated with a peer[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/kernel_module.feature:145[0m
+      [31mError: [0m[1;31mpool.ko steps need a Linux host with the module loaded; the real bodies are in kernel_module_steps_linux.go[0m
+
+  [31mScenario: A peer on another protocol version is refused, not negotiated[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/kernel_module.feature:150[0m
+    [31mWhen a peer sends an INIT with protocol version 1[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/kernel_module.feature:152[0m
+      [31mError: [0m[1;31mpool.ko steps need a Linux host with the module loaded; the real bodies are in kernel_module_steps_linux.go[0m
+
+  [31mScenario: ML-KEM-768 encaps/decaps round-trip[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/kernel_module.feature:157[0m
+    [31mWhen an ML-KEM-768 keypair is generated[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/kernel_module.feature:159[0m
+      [31mError: [0m[1;31mpool.ko steps need a Linux host with the module loaded; the real bodies are in kernel_module_steps_linux.go[0m
+
+  [31mScenario: Relay daemon starts and accepts connections[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/relay.feature:13[0m
+    [31mThen the relay daemon is listening on port 9254[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/relay.feature:15[0m
+      [31mError: [0m[1;31mrelay not listening on port 9254: pool_relay start printed: pool_relay: self sha256=a14fb2cc45cc21dec1401fcee2d4a33988cd735b7e64a9099d8c473ca69e1056 (pin=ABSENT)
+Cannot open /dev/pool. Load the POOL module first.
+listening sockets:
+Active Connections
+
+  Proto  Local Address          Foreign Address        State
+  TCP    127.0.0.1:8080         127.0.0.1:51607        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:53750        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:53751        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:53752        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:53753        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:53754        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:0            LISTENING
+  TCP    127.0.0.1:8080         127.0.0.1:58509        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58510        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58511        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58512        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58513        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58515        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58517        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58522        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58523        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58524        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58525        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58526        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58527        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58528        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58529        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58530        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58532        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58533        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58534        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58535        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58536        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58537        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58538        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58539        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58540        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58541        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58542        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58543        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58544        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58545        CLOSED
+  TCP    127.0.0.1:8080         127.0.0.1:58546        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58547        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58548        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58549        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58550        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58551        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58552        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58553        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58554        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58555        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58556        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58557        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58558        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58559        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58561        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58562        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58563        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58564        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58565        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58566        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58567        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58568        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58569        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58570        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58571        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58572        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58573        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58574        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58575        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58576        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58577        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58578        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58579        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58580        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58581        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58582        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58583        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58584        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58585        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58586        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58587        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58588        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58589        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58590        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58591        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58592        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58593        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58594        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58595        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58596        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58597        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58598        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58599        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58600        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58601        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58602        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58603        CLOSED
+  TCP    127.0.0.1:8080         127.0.0.1:58604        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58605        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58606        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58607        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58608        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58609        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58610        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58611        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58612        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58613        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58614        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58615        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58616        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58617        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58618        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58619        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58620        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58621        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58622        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58623        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58624        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58625        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58626        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58627        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58628        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58629        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58630        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:0            LISTENING
+  TCP    127.0.0.1:8080         127.0.0.1:58632        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58633        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58634        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58635        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58636        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58637        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58638        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58639        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58640        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58641        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58642        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58643        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58644        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58645        FIN_WAIT_1
+  TCP    127.0.0.1:8080         127.0.0.1:58646        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58647        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58648        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58649        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58650        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58651        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58652        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58653        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58654        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58655        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58656        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58657        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58658        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58659        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58660        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58662        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58663        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58664        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58665        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58666        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58667        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58668        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58669        CLOSED
+  TCP    127.0.0.1:8080         127.0.0.1:58670        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58671        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58672        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58673        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58674        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58675        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58676        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58677        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58678        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58679        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58680        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58681        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58682        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58683        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58684        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58685        CLOSED
+  TCP    127.0.0.1:8080         127.0.0.1:58686        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58687        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58688        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58689        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58690        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58691        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58692        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58693        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58694        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58695        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58696        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58697        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58698        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58699        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58700        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58701        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58702        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58703        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58704        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58705        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58706        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58707        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58708        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58709        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58710        FIN_WAIT_1
+  TCP    127.0.0.1:8080         127.0.0.1:0            LISTENING
+  TCP    127.0.0.1:8080         127.0.0.1:58712        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58713        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58714        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58715        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58716        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58718        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58719        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58720        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58721        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58722        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58723        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58724        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58725        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58726        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58727        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58728        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58729        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58730        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58731        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58732        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58733        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:0            LISTENING
+  TCP    127.0.0.1:8080         127.0.0.1:58735        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58736        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58737        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58738        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58740        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58741        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58742        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58743        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58744        FIN_WAIT_1
+  TCP    127.0.0.1:8080         127.0.0.1:58745        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58746        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58747        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58748        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58749        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58750        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58751        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58752        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58753        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58754        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58755        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58756        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58757        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58758        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58759        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58760        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58761        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58762        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58763        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58764        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58765        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58766        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58767        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58768        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58770        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58771        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58772        TIME_WAIT
+  TCP    127.0.0.1:8080         127.0.0.1:58773        TIME_WAIT
+  TCP    127.0.0.1:49184        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:49185        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:49289        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:49294        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:49295        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:49315        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:49351        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:49671        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:49672        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:49674        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:49675        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:49676        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:49677        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:49679        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:49680        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:49686        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:49762        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:49763        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:49764        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:49806        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:49856        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:49881        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:50061        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:50226        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:50227        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:50310        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:50313        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:50314        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:50317        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:50318        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:50319        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:50320        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:50321        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:50322        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:50323        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:50575        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:50586        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:50587        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:50784        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:49184        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:49185        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:49289        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:49294        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:49351        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:49671        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:49672        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:49674        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:49675        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:49677        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:49680        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:49686        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:49762        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:49763        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:49856        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:50061        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:50226        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:50310        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:50314        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:50317        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:50318        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:50319        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:50320        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:50321        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:50575        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:50586        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:50784        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:50792        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:50793        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:50794        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:50805        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:50806        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:51109        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:51114        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:51365        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:51533        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:51537        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:51609        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:51622        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:51625        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:51629        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:51687        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:51689        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:51925        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:51926        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:52289        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:52366        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:52541        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:52543        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:52997        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:53535        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:53539        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:53769        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:53792        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:53826        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:53833        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:53976        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:54092        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:54451        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:54562        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:54690        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:54736        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:54792        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:54808        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:54811        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:54814        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:54824        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:54850        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:54913        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:54947        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:55006        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:55066        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:55069        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:55079        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:55187        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:55410        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:55411        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:55481        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:55510        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:55553        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:55813        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:56325        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:56470        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:56480        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:56717        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:56722        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:57156        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:57224        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:57423        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:57430        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:57433        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:57551        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:57570        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:57595        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:57862        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:57908        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:58045        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:58100        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:58108        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:58210        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:58351        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:58387        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:58506        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:58514        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:58516        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:58519        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:58520        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:58739        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:58901        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:59040        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:59045        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:59099        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:59327        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:59337        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:59340        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:59375        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:59377        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:59513        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:59515        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:59583        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:59860        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:59862        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:59877        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:59916        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:60046        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:60367        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:60424        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:60513        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:61090        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:61407        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:61410        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:61419        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:61444        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:61537        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:61582        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:61614        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:61741        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:61759        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:61794        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:61878        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:61881        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:62071        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:62076        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:62115        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:62183        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:62188        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:62926        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:62967        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:62988        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:62991        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:63069        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:63076        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:63195        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:63261        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:63364        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:63471        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:63877        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:63883        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:63886        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:63896        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:64180        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:64232        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:64234        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:64236        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:64428        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:64601        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:64603        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:64724        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:64970        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:64986        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:64988        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:64995        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:65017        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:65020        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:65095        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:65235        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:65445        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:65490        ESTABLISHED
+  TCP    127.0.0.1:50789        127.0.0.1:65492        ESTABLISHED
+  TCP    127.0.0.1:50792        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:50793        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:50794        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:50805        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:50806        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:51109        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:51114        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:51365        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:51366        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:51533        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:51537        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:49295        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:49315        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:49676        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:49679        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:49764        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:49806        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:49881        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:50227        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:50313        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:50322        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:50323        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:50587        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:51366        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:51540        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:51541        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:51542        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:51614        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:51623        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:51626        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:51636        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:52291        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:52367        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:52542        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:52544        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:53536        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:53540        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:53756        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:53777        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:53829        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:53834        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:53890        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:53904        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:53977        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:54737        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:54795        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:54809        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:54813        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:54815        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:54828        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:54829        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:54858        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:54926        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:55008        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:55067        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:55071        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:55082        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:55188        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:55499        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:55513        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:55555        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:55575        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:56327        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:56475        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:56481        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:56719        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:56780        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:56796        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:57157        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:57424        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:57432        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:57434        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:57553        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:57561        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:57583        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:57597        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:57863        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:58047        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:58103        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:58225        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:58388        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:58518        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:58521        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:58717        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:58900        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:59110        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:59171        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:59313        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:59319        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:59329        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:59339        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:59342        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:59376        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:59378        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:59514        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:59516        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:59590        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:59861        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:59863        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:59895        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:59928        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:60166        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:60368        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:60526        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:61354        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:61409        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:61411        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:61420        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:61421        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:61591        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:61617        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:61779        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:61797        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:61880        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:61882        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:62074        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:62079        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:62126        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:62308        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:62968        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:63188        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:63196        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:63264        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:63366        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:63472        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:63792        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:63884        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:63913        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:64233        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:64235        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:64237        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:64423        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:64432        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:64602        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:64604        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:64737        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:64971        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:64989        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:65004        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:65005        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:65019        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:65021        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:65097        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:65400        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:65491        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:65493        ESTABLISHED
+  TCP    127.0.0.1:51538        127.0.0.1:65501        ESTABLISHED
+  TCP    127.0.0.1:51540        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:51541        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:51542        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:51607        127.0.0.1:8080         TIME_WAIT
+  TCP    127.0.0.1:51609        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:51610        127.0.0.1:8080         TIME_WAIT
+  TCP    127.0.0.1:51614        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:51622        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:51623        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:51625        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:51626        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:51629        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:51636        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:51687        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:51689        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:51925        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:51926        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:52289        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:52291        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:52366        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:52367        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:52541        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:52542        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:52543        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:52544        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:52997        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:53535        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:53536        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:53539        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:53540        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:53756        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:53769        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:53777        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:53792        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:53826        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:53829        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:53833        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:53834        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:53890        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:53904        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:53976        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:53977        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:54092        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:54451        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:54562        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:54690        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:54736        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:54737        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:54792        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:54795        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:54808        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:54809        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:54811        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:54813        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:54814        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:54815        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:54824        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:54828        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:54829        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:54850        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:54858        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:54913        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:54926        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:54947        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:55006        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:55008        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:55066        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:55067        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:55069        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:55071        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:55079        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:55082        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:55187        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:55188        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:55410        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:55411        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:55481        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:55499        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:55510        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:55513        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:55553        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:55555        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:55575        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:55813        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:56325        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:56327        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:56470        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:56475        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:56480        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:56481        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:56717        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:56719        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:56722        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:56780        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:56796        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:57156        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:57157        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:57224        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:57423        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:57424        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:57430        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:57432        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:57433        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:57434        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:57551        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:57553        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:57561        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:57570        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:57583        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:57595        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:57597        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:57862        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:57863        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:57908        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:58045        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:58047        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:58100        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:58103        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:58108        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:58210        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:58225        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:58351        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:58387        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:58388        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:58506        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:58514        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:58516        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:58518        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:58519        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:58520        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:58521        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:58717        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:58739        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:58900        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:58901        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:59040        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:59045        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:59099        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:59110        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:59171        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:59313        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:59319        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:59327        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:59329        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:59337        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:59339        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:59340        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:59342        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:59375        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:59376        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:59377        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:59378        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:59513        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:59514        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:59515        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:59516        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:59583        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:59590        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:59860        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:59861        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:59862        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:59863        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:59877        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:59895        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:59916        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:59928        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:60046        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:60166        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:60367        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:60368        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:60424        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:60513        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:60526        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:61090        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:61354        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:61407        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:61409        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:61410        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:61411        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:61419        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:61420        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:61421        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:61444        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:61537        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:61582        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:61591        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:61614        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:61617        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:61741        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:61759        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:61779        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:61794        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:61797        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:61878        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:61880        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:61881        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:61882        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:62071        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:62074        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:62076        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:62079        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:62115        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:62126        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:62183        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:62188        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:62308        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:62926        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:62967        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:62968        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:62988        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:62991        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:63069        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:63076        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:63188        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:63195        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:63196        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:63261        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:63264        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:63364        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:63366        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:63471        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:63472        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:63792        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:63877        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:63883        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:63884        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:63886        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:63896        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:63913        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:64180        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:64232        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:64233        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:64234        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:64235        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:64236        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:64237        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:64423        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:64428        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:64432        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:64601        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:64602        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:64603        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:64604        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:64724        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:64737        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:64970        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:64971        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:64986        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:64988        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:64989        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:64995        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:65004        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:65005        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:65017        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:65019        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:65020        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:65021        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:65095        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:65097        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:65235        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:65400        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:65445        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:65490        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:65491        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:65492        127.0.0.1:50789        ESTABLISHED
+  TCP    127.0.0.1:65493        127.0.0.1:51538        ESTABLISHED
+  TCP    127.0.0.1:65501        127.0.0.1:51538        ESTABLISHED
+  TCP    192.168.12.156:49414   172.183.7.192:443      ESTABLISHED
+  TCP    192.168.12.156:49673   3.214.225.125:443      ESTABLISHED
+  TCP    192.168.12.156:49678   167.233.178.143:8000   TIME_WAIT
+  TCP    192.168.12.156:49684   107.20.155.0:443       TIME_WAIT
+  TCP    192.168.12.156:50730   40.118.171.167:443     ESTABLISHED
+  TCP    192.168.12.156:51068   192.168.12.1:53        TIME_WAIT
+  TCP    192.168.12.156:51616   140.82.112.4:22        TIME_WAIT
+  TCP    192.168.12.156:51624   167.233.178.143:8000   TIME_WAIT
+  TCP    192.168.12.156:51627   48.211.71.204:443      TIME_WAIT
+  TCP    192.168.12.156:52869   192.168.12.1:53        TIME_WAIT
+  TCP    192.168.12.156:52921   3.166.181.104:443      ESTABLISHED
+  TCP    192.168.12.156:53749   3.151.102.119:443      ESTABLISHED
+  TCP    192.168.12.156:54812   18.211.177.253:443     ESTABLISHED
+  TCP    192.168.12.156:54827   192.168.12.1:53        TIME_WAIT
+  TCP    192.168.12.156:54830   107.20.155.0:443       TIME_WAIT
+  TCP    192.168.12.156:55156   192.168.12.1:53        TIME_WAIT
+  TCP    192.168.12.156:55486   167.233.178.143:8000   ESTABLISHED
+  TCP    192.168.12.156:55487   167.233.178.143:8000   ESTABLISHED
+  TCP    192.168.12.156:55488   167.233.178.143:8000   ESTABLISHED
+  TCP    192.168.12.156:55489   167.233.178.143:8000   ESTABLISHED
+  TCP    192.168.12.156:55490   167.233.178.143:8000   ESTABLISHED
+  TCP    192.168.12.156:55491   167.233.178.143:8000   ESTABLISHED
+  TCP    192.168.12.156:55492   167.233.178.143:8000   ESTABLISHED
+  TCP    192.168.12.156:55493   167.233.178.143:8000   ESTABLISHED
+  TCP    192.168.12.156:55494   167.233.178.143:8000   ESTABLISHED
+  TCP    192.168.12.156:55495   167.233.178.143:8000   ESTABLISHED
+  TCP    192.168.12.156:55496   167.233.178.143:8000   ESTABLISHED
+  TCP    192.168.12.156:55497   167.233.178.143:8000   ESTABLISHED
+  TCP    192.168.12.156:55498   167.233.178.143:8000   ESTABLISHED
+  TCP    192.168.12.156:55514   20.184.175.11:443      ESTABLISHED
+  TCP    192.168.12.156:56142   192.168.12.1:53        TIME_WAIT
+  TCP    192.168.12.156:56182   192.168.12.1:53        TIME_WAIT
+  TCP    192.168.12.156:56624   18.239.225.50:443      ESTABLISHED
+  TCP    192.168.12.156:57274   192.168.12.1:53        TIME_WAIT
+  TCP    192.168.12.156:57309   192.168.12.1:53        TIME_WAIT
+  TCP    192.168.12.156:57483   192.168.12.1:53        TIME_WAIT
+  TCP    192.168.12.156:58041   199.232.93.140:443     ESTABLISHED
+  TCP    192.168.12.156:58201   192.168.12.1:53        TIME_WAIT
+  TCP    192.168.12.156:58436   35.244.154.8:443       ESTABLISHED
+  TCP    192.168.12.156:58463   48.211.71.204:443      TIME_WAIT
+  TCP    192.168.12.156:58898   140.82.113.25:443      ESTABLISHED
+  TCP    192.168.12.156:59102   4.150.223.103:443      TIME_WAIT
+  TCP    192.168.12.156:60070   3.151.102.119:443      ESTABLISHED
+  TCP    192.168.12.156:60165   20.184.175.11:443      TIME_WAIT
+  TCP    192.168.12.156:60394   192.168.12.1:53        TIME_WAIT
+  TCP    192.168.12.156:60576   192.168.12.1:53        TIME_WAIT
+  TCP    192.168.12.156:60761   104.18.9.208:443       ESTABLISHED
+  TCP    192.168.12.156:62078   50.16.233.32:443       ESTABLISHED
+  TCP    192.168.12.156:62866   192.168.12.1:53        TIME_WAIT
+  TCP    192.168.12.156:63122   192.168.12.1:53        TIME_WAIT
+  TCP    192.168.12.156:63491   3.170.170.128:443      ESTABLISHED
+  TCP    192.168.12.156:63647   52.5.47.144:443        TIME_WAIT
+  TCP    192.168.12.156:63935   18.173.166.127:443     ESTABLISHED
+  TCP    192.168.12.156:64238   199.232.93.140:443     ESTABLISHED
+  TCP    192.168.12.156:65156   23.55.178.219:443      ESTABLISHED
+  TCP    192.168.12.156:65447   192.168.12.1:53        TIME_WAIT
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:49159  [2606:4700::6810:4f49]:443  ESTABLISHED
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:49670  [2607:f8b0:400c:c3d::5f]:443  ESTABLISHED
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:49681  [2603:1030:c06:21::7c0]:443  TIME_WAIT
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:50200  [2600:9000:2503:7000:1b:f5ee:f180:93a1]:443  ESTABLISHED
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:50764  [2600:9000:2303:6400:1:3a33:e8c0:93a1]:443  ESTABLISHED
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:51635  [2603:1030:10:1f::7ad]:443  TIME_WAIT
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:52235  [2001:4860:482b:7700::]:443  TIME_WAIT
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:52771  [2600:1901:0:47fc::]:443  ESTABLISHED
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:52975  [2600:9000:2888:5200:1c:fa8c:ab80:21]:443  ESTABLISHED
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:53590  [2606:50c0:8000::154]:443  ESTABLISHED
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:53692  [2a04:4e42:57::396]:443  ESTABLISHED
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:53724  [2600:9000:2342:d200:1e:71da:e80:93a1]:443  ESTABLISHED
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:53743  [2a04:4e42:57::396]:443  ESTABLISHED
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:53903  [2a04:4e42:57::396]:443  ESTABLISHED
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:53942  [2600:9000:2503:e00:1c:a813:8500:93a1]:443  ESTABLISHED
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:55425  [2001:4860:482d:7800::]:443  TIME_WAIT
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:56556  [2a04:4e42:57::396]:443  ESTABLISHED
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:56772  [2606:4700::6810:4f49]:443  TIME_WAIT
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:57435  [2a04:4e42:57::396]:443  ESTABLISHED
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:58661  [2600:9000:2503:e00:1c:a813:8500:93a1]:443  TIME_WAIT
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:58902  [2600:9000:2503:7000:1b:f5ee:f180:93a1]:443  ESTABLISHED
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:58921  [2607:f8b0:400c:c04::61]:443  TIME_WAIT
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:59745  [2a04:4e42:600::396]:443  ESTABLISHED
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:60869  [2a04:4e42:400::396]:443  ESTABLISHED
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:60954  [2a04:4e42:57::396]:443  ESTABLISHED
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:61883  [2600:9000:2503:e00:1c:a813:8500:93a1]:443  TIME_WAIT
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:62799  [2600:9000:2303:3c00:19:2ae8:f740:93a1]:443  ESTABLISHED
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:63327  [2600:9000:20e3:e400:1c:e5eb:1b40:93a1]:443  ESTABLISHED
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:63972  [2607:f8b0:4002:c03::54]:443  TIME_WAIT
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:64099  [2600:9000:27a1:cc00:1d:cfdd:25c0:93a1]:443  ESTABLISHED
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:64263  [2001:4860:482d:7800::]:443  TIME_WAIT
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:65137  [2607:f8b0:400c:c3d::5f]:443  TIME_WAIT
+  TCP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:65273  [2600:9000:2303:6400:1:3a33:e8c0:93a1]:443  ESTABLISHED
+  UDP    0.0.0.0:123            *:*                    
+  UDP    0.0.0.0:5050           *:*                    
+  UDP    0.0.0.0:5353           *:*                    
+  UDP    0.0.0.0:5353           *:*                    
+  UDP    0.0.0.0:5353           *:*                    
+  UDP    0.0.0.0:5353           *:*                    
+  UDP    0.0.0.0:5353           *:*                    
+  UDP    0.0.0.0:5355           *:*                    
+  UDP    0.0.0.0:59317          *:*                    
+  UDP    0.0.0.0:61569          *:*                    
+  UDP    127.0.0.1:1900         *:*                    
+  UDP    127.0.0.1:10010        *:*                    
+  UDP    127.0.0.1:10011        *:*                    
+  UDP    127.0.0.1:49170        *:*                    
+  UDP    127.0.0.1:49664        127.0.0.1:49664        
+  UDP    127.0.0.1:56360        *:*                    
+  UDP    192.168.12.156:137     *:*                    
+  UDP    192.168.12.156:138     *:*                    
+  UDP    192.168.12.156:1900    *:*                    
+  UDP    192.168.12.156:2177    *:*                    
+  UDP    192.168.12.156:56359   *:*                    
+  UDP    [::]:123               *:*                    
+  UDP    [::]:5353              *:*                    
+  UDP    [::]:5353              *:*                    
+  UDP    [::]:5353              *:*                    
+  UDP    [::]:5355              *:*                    
+  UDP    [::]:59317             *:*                    
+  UDP    [::]:61569             *:*                    
+  UDP    [::1]:1900             *:*                    
+  UDP    [::1]:56358            *:*                    
+  UDP    [2607:fb90:2527:f97e:13ed:f4d8:309b:5557]:2177  *:*                    
+  UDP    [2607:fb90:2527:f97e:4d3c:42c6:6677:933a]:2177  *:*                    
+  UDP    [fd28:cc9d:5d01:0:4d3c:42c6:6677:933a]:2177  *:*                    
+  UDP    [fd28:cc9d:5d01:0:7036:e667:b55d:74aa]:2177  *:*                    
+  UDP    [fe80::5690:dbd9:bed5:a4c5%17]:1900  *:*                    
+  UDP    [fe80::5690:dbd9:bed5:a4c5%17]:2177  *:*                    
+  UDP    [fe80::5690:dbd9:bed5:a4c5%17]:56357  *:*[0m
+
+  [31mScenario: Enrolling with a peer relay establishes bidirectional peering[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/relay.feature:20[0m
+    [31mThen the enrollment completes successfully[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/relay.feature:23[0m
+      [31mError: [0m[1;31menrollment failed: exit status 1 — pool_relay exited at the pool_dev_open() gate (no /dev/pool on this host); only `status` runs without the device
+pool_relay: self sha256=a14fb2cc45cc21dec1401fcee2d4a33988cd735b7e64a9099d8c473ca69e1056 (pin=ABSENT)
+Cannot open /dev/pool. Load the POOL module first.[0m
+
+  [31mScenario: Relay saves state and exits on SIGTERM[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/relay.feature:53[0m
+    [31mAnd the state file exists at "/var/lib/pool/relay_state.dat"[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/relay.feature:57[0m
+      [31mError: [0m[1;31mstate file missing from C:\ProgramData\POOL\relay_state.dat (this platform's RELAY_STATE_FILE) and from /var/lib/pool/relay_state.dat: pool_relay start printed: pool_relay: self sha256=a14fb2cc45cc21dec1401fcee2d4a33988cd735b7e64a9099d8c473ca69e1056 (pin=ABSENT)
+Cannot open /dev/pool. Load the POOL module first.[0m
+
+  [31mScenario: IPv4-mapped IPv6 address routes through POOL[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/shim.feature:68[0m
+    [31mThen the connection is established via POOL[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/shim.feature:71[0m
+      [31mError: [0m[1;31mconnection was not established: dial tcp6: address ::ffff:127.0.0.1: no suitable address found[0m
+
+  [31mScenario: Shim handles module reload gracefully[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/shim.feature:117[0m
+    [31mWhen the POOL kernel module is reloaded[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/shim.feature:119[0m
+      [31mError: [0m[1;31mcannot reload the module: rmmod is not on PATH, so this host cannot load or unload pool.ko and the module's own behaviour is not observable here[0m
+
+  [31mScenario: Push a file to a vault server and pull it back[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/vault.feature:13[0m
+    [31mThen the push completes successfully[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/vault.feature:16[0m
+      [31mError: [0m[1;31mpush failed: exit status 1 — pool_vault exited at the pool_dev_open() gate (no /dev/pool on this host), before reaching the serve directory
+Output: pool_vault: self sha256=b91443e096ce926c762fd4881ea68a975feafb6566dde48bfbcc47b61d665430 (pin=ABSENT)
+Cannot open /dev/pool. Is the POOL module loaded?
+  insmod /lib/modules/$(uname -r)/extra/pool.ko[0m
+
+  [31mScenario: Push a large file requiring multiple chunks[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/vault.feature:24[0m
+    [31mThen the push completes successfully[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/vault.feature:27[0m
+      [31mError: [0m[1;31mpush failed: exit status 1 — pool_vault exited at the pool_dev_open() gate (no /dev/pool on this host), before reaching the serve directory
+Output: pool_vault: self sha256=b91443e096ce926c762fd4881ea68a975feafb6566dde48bfbcc47b61d665430 (pin=ABSENT)
+Cannot open /dev/pool. Is the POOL module loaded?
+  insmod /lib/modules/$(uname -r)/extra/pool.ko[0m
+
+  [31mScenario: Push to a read-only directory returns an error[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/vault.feature:40[0m
+    [31mThen the push fails with a permission error[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/vault.feature:44[0m
+      [31mError: [0m[1;31mexpected permission error, got: pool_vault exited at the pool_dev_open() gate (no /dev/pool on this host), before reaching the serve directory[0m
+
+  [31mScenario: Push and pull a zero-byte file[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/vault.feature:48[0m
+    [31mThen the push completes successfully[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/vault.feature:51[0m
+      [31mError: [0m[1;31mpush failed: exit status 1 — pool_vault exited at the pool_dev_open() gate (no /dev/pool on this host), before reaching the serve directory
+Output: pool_vault: self sha256=b91443e096ce926c762fd4881ea68a975feafb6566dde48bfbcc47b61d665430 (pin=ABSENT)
+Cannot open /dev/pool. Is the POOL module loaded?
+  insmod /lib/modules/$(uname -r)/extra/pool.ko[0m
+
+  [31mScenario: Service uninstalls cleanly[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/windows.feature:40[0m
+    [31mWhen the service is stopped[0m[1;30m # C:\Users\adavi068\git_stuff\POOL\tests\features/windows.feature:42[0m
+      [31mError: [0m[1;31mservice still 4  RUNNING after net stop - net stop refused (exit status 2): System error 5 has occurred.
+
+Access is denied. — ERROR_ACCESS_DENIED from the Service Control Manager: this shell is not elevated, so the request never reached the service[0m
+
+
+271 scenarios ([32m243 passed[0m, [31m28 failed[0m)
+1378 steps ([32m1293 passed[0m, [31m28 failed[0m, [36m57 skipped[0m)
+1m44.2076584s

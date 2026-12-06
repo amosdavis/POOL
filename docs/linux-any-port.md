@@ -93,12 +93,14 @@ write, so it always arrives whole in the first segment.
 - `poolctl close N` ends an any-port session: the peer gets a CLOSE and the
   application reads end of stream. The slot is freed only when the
   application closes its socket, so it can never read another session's
-  data.
+  data. `POOL_IOC_CLOSE_SESS` on one returns `EBUSY`, as the others do,
+  rather than reporting success and doing nothing.
 - The `/dev/pool` session list (`POOL_IOC_SESSIONS`, `poolctl sessions`)
-  leaves any-port sessions out, and `POOL_IOC_SEND`, `POOL_IOC_RECV` and
-  `POOL_IOC_CHANNEL` on one return `EBUSY`: the application's socket owns
-  the stream, and programs that adopt every listed session (`pool_bridge
-  pool2tcp`, the relay, the shim, the vault) leave them alone.
+  leaves any-port sessions out, and `POOL_IOC_SEND`, `POOL_IOC_RECV`,
+  `POOL_IOC_CHANNEL` and `POOL_IOC_CLOSE_SESS` on one return `EBUSY`: the
+  application's socket owns the stream, and programs that adopt every
+  listed session (`pool_bridge pool2tcp`, the relay, the shim, the vault)
+  leave them alone.
 - `rmmod pool` is refused while any watched or POOL-carrying socket is open
   (each holds a module reference). To drain: set `takeover=0`, let the
   connections close, then unload.
@@ -145,8 +147,11 @@ write, so it always arrives whole in the first segment.
   `recvmsg`, so splicing reads plaintext too.
 - **Unloading.** Every watched or POOL socket holds a module reference;
   calls that loaded the module's function pointers just before a socket was
-  handed back are counted, and module exit unregisters the probe, then waits
-  for them with RCU Tasks.
+  handed back are counted, and so is a handshake the module queued, and
+  module exit unregisters the probe, then waits for them with RCU Tasks.
+  Takeover sessions left open by their application are freed here too:
+  nothing else would free them, because the application's socket never
+  closes.
 
 ## Tested
 

@@ -21,67 +21,11 @@ static int checks;
 #define CHECK(cond, what) do { checks++; if (!(cond)) { failures++; \
     fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, what); } } while (0)
 
-/* ---- platform hooks for userspace ---- */
-
-int pool_ident_sha256(const struct pool_iov *v, int n, uint8_t out[32])
-{
-    struct pool_sha256_ctx c;
-    int i;
-
-    pool_sha256_init(&c);
-    for (i = 0; i < n; i++)
-        pool_sha256_update(&c, (const uint8_t *)v[i].base, v[i].len);
-    pool_sha256_final(&c, out);
-    return 0;
-}
-
-int pool_hs2_hmac(const uint8_t *key, size_t key_len,
-                  const struct pool_iov *v, int n, uint8_t out[32])
-{
-    uint8_t k[64], ipad[64], opad[64], inner[32];
-    struct pool_iov iv[17], ov[2];
-    int i;
-
-    if (n > 16)
-        return -1;
-    memset(k, 0, sizeof(k));
-    if (key_len > 64) {
-        struct pool_iov kv = { key, key_len };
-        pool_ident_sha256(&kv, 1, k);
-    } else {
-        memcpy(k, key, key_len);
-    }
-    for (i = 0; i < 64; i++) {
-        ipad[i] = k[i] ^ 0x36;
-        opad[i] = k[i] ^ 0x5c;
-    }
-    iv[0].base = ipad;
-    iv[0].len = 64;
-    for (i = 0; i < n; i++)
-        iv[i + 1] = v[i];
-    pool_ident_sha256(iv, n + 1, inner);
-    ov[0].base = opad;
-    ov[0].len = 64;
-    ov[1].base = inner;
-    ov[1].len = 32;
-    return pool_ident_sha256(ov, 2, out);
-}
-
-int pool_hs2_hkdf(const uint8_t salt[32], const uint8_t *ikm, size_t ikm_len,
-                  const char *info, uint8_t out[32])
-{
-    uint8_t prk[32], one = 1;
-    struct pool_iov v[2];
-
-    v[0].base = ikm;
-    v[0].len = ikm_len;
-    pool_hs2_hmac(salt, 32, v, 1, prk);
-    v[0].base = info;
-    v[0].len = strlen(info);
-    v[1].base = &one;
-    v[1].len = 1;
-    return pool_hs2_hmac(prk, 32, v, 2, out);
-}
+/* ---- platform hooks ---- */
+/* pool_ident_sha256 / pool_hs2_hmac / pool_hs2_hkdf come from
+ * platform_hooks.c, which is linked into every test in this directory. They
+ * used to be a private copy here, which left the two tests that also reach
+ * pool_hs2.c / pool_ident.c failing to link. */
 
 /* ---- helpers ---- */
 
@@ -219,6 +163,71 @@ static void test_kel(void)
     CHECK(pool_kel_verify(tmp, POOL_KEL_EVENT_LEN, &st1) != 0, "log must start with inception");
     CHECK(pool_kel_verify(kel, kel_len - 1, &st1) != 0, "partial event rejected");
     CHECK(pool_kel_verify(kel, 0, &st1) != 0, "empty log rejected");
+}
+
+/* MISC-11: the producer's bound and the verifier's bound must be the same
+ * bound, or a log is accepted at full length that pool_kel_make_rot() could
+ * not have written. Rotate a synthetic key chain to the producer's limit and
+ * prove the verifier accepts exactly that log — and refuses the next event. */
+static void test_kel_bounds(void)
+{
+    struct pool_kel_state st;
+    static uint8_t log[POOL_KEL_MAX_LEN + POOL_KEL_EVENT_LEN];
+    uint8_t ev[POOL_KEL_EVENT_LEN], mod[16];
+    static uint8_t sk[POOL_KEL_MAX_EVENTS + 4][64];
+    static uint8_t pk[POOL_KEL_MAX_EVENTS + 4][32];
+    size_t len = POOL_KEL_EVENT_LEN;
+    uint64_t i;
+    int r;
+
+    for (i = 0; i < POOL_KEL_MAX_EVENTS + 4; i++) {
+        uint8_t seed[32];
+
+        memset(seed, (uint8_t)(i + 1), sizeof(seed));
+        pool_ed25519_keypair(seed, pk[i], sk[i]);
+    }
+    memset(mod, 0x5A, sizeof(mod));
+
+    CHECK(pool_kel_make_icp(ev, sk[0], pk[1], 0, 0, 0, mod) == 0,
+          "bounds: make icp");
+    memcpy(log, ev, POOL_KEL_EVENT_LEN);
+    CHECK(pool_kel_verify(log, len, &st) == 0, "bounds: inception verifies");
+
+    /* Each rotation carries the key the log committed to and commits the one
+     * after it, so the chain is k_0, H(k_0), H(k_1), ... — rotation i is made
+     * with sk[i + 1] and commits pk[i + 2]. pool_kel_make_rot() leaves st at
+     * the event it wrote, so re-verify the log after every append to advance
+     * st to the next commitment. */
+    for (i = 0; i < POOL_KEL_MAX_EVENTS + 4; i++) {
+        r = pool_kel_make_rot(ev, &st, sk[i + 1], pk[i + 2]);
+        if (r != 0)
+            break;
+        memcpy(log + len, ev, POOL_KEL_EVENT_LEN);
+        len += POOL_KEL_EVENT_LEN;
+        if (pool_kel_verify(log, len, &st) != 0) {
+            CHECK(0, "bounds: a log the producer wrote must verify");
+            break;
+        }
+    }
+
+    /* MISC-11: both sides must stop at the same event. The producer refuses
+     * serial POOL_KEL_MAX_EVENTS, so the full-length log is exactly
+     * POOL_KEL_MAX_EVENTS events (serials 0 .. POOL_KEL_MAX_EVENTS-1) and
+     * pool_kel_verify() — which rejects `count > POOL_KEL_MAX_EVENTS` —
+     * accepts it at full length and nothing beyond. */
+    CHECK(len / POOL_KEL_EVENT_LEN == POOL_KEL_MAX_EVENTS,
+          "bounds: producer and verifier stop at the same event count");
+    CHECK(len == POOL_KEL_MAX_LEN,
+          "bounds: the full-length log fills POOL_KEL_MAX_LEN exactly");
+    CHECK(pool_kel_verify(log, len, &st) == 0,
+          "bounds: the full-length log verifies");
+    CHECK(st.sn == POOL_KEL_MAX_EVENTS - 1,
+          "bounds: full-length log reports the last serial");
+    CHECK(pool_kel_verify(log, len + POOL_KEL_EVENT_LEN, &st) != 0,
+          "bounds: one event past the maximum is refused");
+    CHECK(pool_kel_make_rot(ev, &st, sk[POOL_KEL_MAX_EVENTS + 1],
+                            pk[POOL_KEL_MAX_EVENTS + 2]) != 0,
+          "bounds: the producer refuses to extend a full-length log");
 }
 
 static void test_cert_and_addr(void)
@@ -375,6 +384,7 @@ int main(void)
     test_ed25519_rfc(V_RFC0_SEED, V_RFC0_PK, V_RFC0_MSG, V_RFC0_SIG);
     test_ed25519_rfc(V_RFC1_SEED, V_RFC1_PK, V_RFC1_MSG, V_RFC1_SIG);
     test_kel();
+    test_kel_bounds();
     test_cert_and_addr();
     test_hs2();
     printf("%d checks, %d failures\n", checks, failures);

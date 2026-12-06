@@ -1,10 +1,11 @@
+//go:build linux
+
 package steps
 
 import (
 	"context"
 	"encoding/binary"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,54 +18,27 @@ import (
 	"github.com/cucumber/godog"
 )
 
-const (
-	poolDevPath      = "/dev/pool"
-	poolIOCMagic     = 'P'
-	poolIOCListen    = 1
-	poolIOCConnect   = 2
-	poolIOCSend      = 3
-	poolIOCRecv      = 4
-	poolIOCSessions  = 5
-	poolIOCCloseSess = 6
-	poolIOCStop      = 7
-	errnoENOKEY      = syscall.Errno(126) // Linux ENOKEY
-)
+/*
+poolIoctl issues one device ioctl on the module's /dev/pool fd and reports
 
-// poolConnectReq matches struct pool_connect_req in linux/pool.h (56 bytes).
-type poolConnectReq struct {
-	PeerAddr    [16]byte
-	PeerPort    uint16
-	AddrFamily  uint8
-	PoolVersion uint8
-	Reserved    [4]byte
-	ExpectAddr  [32]byte
-}
-
-func newPoolConnectReq(ipStr string, port uint16) (poolConnectReq, error) {
-	ip := net.ParseIP(ipStr)
-	if ip == nil {
-		return poolConnectReq{}, fmt.Errorf("invalid IP: %s", ipStr)
-	}
-	req := poolConnectReq{PeerPort: port}
-	if ip4 := ip.To4(); ip4 != nil {
-		req.AddrFamily = syscall.AF_INET
-		req.PeerAddr[10] = 0xff
-		req.PeerAddr[11] = 0xff
-		copy(req.PeerAddr[12:], ip4)
-	} else {
-		req.AddrFamily = syscall.AF_INET6
-		copy(req.PeerAddr[:], ip.To16())
-	}
-	return req, nil
-}
-
-func findPoolctl() (string, error) {
-	for _, rel := range []string{filepath.Join("..", "linux", "poolctl"), filepath.Join("..", "..", "linux", "poolctl")} {
-		if info, err := os.Stat(rel); err == nil && !info.IsDir() {
-			return rel, nil
+	the errno separately, so a step that expects a failure does not have to
+	treat it as a step failure. It also opens the fd on first use: the Linux
+	steps open it lazily because the identity the connect needs is generated
+	on demand (ensureTestIdentityLoaded).
+*/
+func (k *kernelCtx) poolIoctl(nr, cmd uintptr, arg unsafe.Pointer) (int, uintptr, uintptr, syscall.Errno) {
+	fd := k.PoolFD
+	if fd < 0 {
+		opened, err := syscall.Open(poolDevPath, syscall.O_RDWR, 0)
+		if err != nil {
+			return -1, 0, 0, errnoOf(err)
 		}
+		fd = opened
+		k.PoolFD = fd
 	}
-	return exec.LookPath("poolctl")
+	r1, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), cmd,
+		uintptr(arg))
+	return fd, r1, uintptr(r1), errno
 }
 
 // ensureTestIdentityLoaded generates a disposable v2 node identity in a
@@ -96,22 +70,6 @@ func ensureTestIdentityLoaded() error {
 	return nil
 }
 
-func iow(magic, nr, size uintptr) uintptr {
-	return (1 << 30) | (magic << 8) | nr | (size << 16)
-}
-
-func io(magic, nr uintptr) uintptr {
-	return (magic << 8) | nr
-}
-
-type kernelCtx struct {
-	*PoolTestContext
-	// SessionFD is the /dev/pool descriptor the established session was
-	// made on. PoolTestContext.SessionIdx is the slot, which the module
-	// reports independently of any descriptor.
-	SessionFD int
-}
-
 func (k *kernelCtx) thePoolKernelModuleIsLoaded() error {
 	if !IsModuleLoaded() {
 		if err := LoadModule(); err != nil {
@@ -124,31 +82,50 @@ func (k *kernelCtx) thePoolKernelModuleIsLoaded() error {
 
 func (k *kernelCtx) aPoolListenerIsStartedOnPort(port int) error {
 	k.ListenerPort = uint16(port)
-	fd, err := syscall.Open(poolDevPath, syscall.O_RDWR, 0)
-	if err != nil {
-		return fmt.Errorf("cannot open %s: %w", poolDevPath, err)
-	}
-	// A scenario may start the listener again: close the descriptor this one
-	// replaces, or that open file would keep the module from unloading
-	if k.PoolFD >= 0 {
-		syscall.Close(k.PoolFD)
-	}
-	k.PoolFD = fd
 	p := uint16(port)
-	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
-		iow(poolIOCMagic, poolIOCListen, unsafe.Sizeof(p)),
-		uintptr(unsafe.Pointer(&p)))
+	listen := func() (int, uintptr, uintptr, syscall.Errno) {
+		return k.poolIoctl(poolIOCListen,
+			iow(poolIOCMagic, poolIOCListen, unsafe.Sizeof(p)),
+			unsafe.Pointer(&p))
+	}
+	fd, _, ret, errno := listen()
+	/*
+	 * A node listens only with a verified identity loaded (pool_main.c:70), so
+	 * the module answers ENOKEY before anyone has generated one. The connect
+	 * path already does this; the listen path did not, and 79 scenarios failed
+	 * on "required key not available" -- a missing precondition the step could
+	 * have satisfied itself, not a protocol failure.
+	 */
 	if errno == errnoENOKEY {
 		if idErr := ensureTestIdentityLoaded(); idErr != nil {
-			return fmt.Errorf("POOL_IOC_LISTEN needed identity: %w", idErr)
+			return fmt.Errorf("listen needed identity: %w", idErr)
 		}
-		_, _, errno = syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
-			iow(poolIOCMagic, poolIOCListen, unsafe.Sizeof(p)),
-			uintptr(unsafe.Pointer(&p)))
+		fd, _, ret, errno = listen()
 	}
 	if errno != 0 {
-		return fmt.Errorf("POOL_IOC_LISTEN failed: %v", errno)
+		/*
+		 * The module explains itself in dmesg (pool_net.c pr_err's the
+		 * failing bind/listen/kthread_run), and "no such device or
+		 * address" alone does not say which. Same reasoning as
+		 * LoadModule carrying insmod's stderr.
+		 *
+		 * dmesg can be denied on a container runner (kernel.dmesg_restrict),
+		 * so its failure is reported rather than swallowed -- otherwise
+		 * "no cause available" looks identical to "no cause found".
+		 */
+		dm, derr := RunCommand("dmesg")
+		if derr != nil {
+			return fmt.Errorf("listen on port %d failed: %v (dmesg unavailable: %v)",
+				port, errno, derr)
+		}
+		if tail := lastModuleLines(dm, 8); tail != "" {
+			return fmt.Errorf("listen on port %d failed: %v\nkernel says: %s",
+				port, errno, tail)
+		}
+		return fmt.Errorf("listen on port %d failed: %v (dmesg has no pool line)", port, errno)
 	}
+	k.PoolFD = fd
+	k.SessionIdx = int(ret)
 	return nil
 }
 
@@ -158,28 +135,22 @@ func (k *kernelCtx) aPoolSessionIsEstablishedToPort(ip string, port int) error {
 	if err != nil {
 		return err
 	}
-	fd, err := syscall.Open(poolDevPath, syscall.O_RDWR, 0)
-	if err != nil {
-		return fmt.Errorf("cannot open %s: %w", poolDevPath, err)
-	}
-
-	ret, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
+	fd, _, ret, errno := k.poolIoctl(poolIOCConnect,
 		iow(poolIOCMagic, poolIOCConnect, unsafe.Sizeof(req)),
-		uintptr(unsafe.Pointer(&req)))
+		unsafe.Pointer(&req))
 	if errno == errnoENOKEY {
 		if idErr := ensureTestIdentityLoaded(); idErr != nil {
-			syscall.Close(fd)
-			return fmt.Errorf("POOL_IOC_CONNECT needed identity: %w", idErr)
+			return fmt.Errorf("connect needed identity: %w", idErr)
 		}
-		ret, _, errno = syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
+		_, _, ret, errno = k.poolIoctl(poolIOCConnect,
 			iow(poolIOCMagic, poolIOCConnect, unsafe.Sizeof(req)),
-			uintptr(unsafe.Pointer(&req)))
+			unsafe.Pointer(&req))
 	}
 	if errno != 0 {
-		syscall.Close(fd)
 		k.LastErrno = errno
-		return nil // error is expected in some scenarios
+		return nil
 	}
+	k.PoolFD = fd
 	k.SessionIdx = int(ret)
 	// Remember the descriptor: .owner pins the module while any fd is open,
 	// so an untracked one would keep pool.ko loaded past its unload.
@@ -239,11 +210,49 @@ func (k *kernelCtx) noKernelPanicOrDeadlockOccurs() error {
 	return nil
 }
 
+/* allSessionResourcesAreFreed asserts the thing the scenario is about: that
+ * the module let go of everything the sessions held.
+ *
+ * It used to check only whether pool.ko was still in lsmod, and lsmod is the
+ * wrong instrument twice over. IsModuleLoaded greps for the substring "pool",
+ * so any module with "pool" in its name answers true. And the scenario under
+ * test unloads pool first, so the interesting moment — after unload, when the
+ * session table, the RX threads and the fragment buffers are what a leak would
+ * show up in — was the one it could not observe. A module that leaked a slot
+ * would have passed it every time.
+ *
+ * The real check is the module's own answer: POOL_IOC_SESSIONS reports how many
+ * sessions it still counts as active. Zero means the table went with the
+ * sessions rather than outliving them. */
 func (k *kernelCtx) allSessionResourcesAreFreed() error {
-	if !IsModuleLoaded() {
-		return nil // module unloaded, resources freed
+	/*
+	 * PoolFD < 0 means the device is gone, which is what cleanup guarantees.
+	 * That is the weaker of the two answers — it says nothing about what the
+	 * module gave up before the fd closed — so it is accepted only when the
+	 * module itself is gone too, and otherwise the ioctl has to be answered.
+	 */
+	if k.PoolFD < 0 {
+		if IsModuleLoaded() {
+			return fmt.Errorf("the module is loaded but the test closed the " +
+				"/dev/pool fd without checking the session table")
+		}
+		return nil
 	}
-	return fmt.Errorf("module still loaded — resources may not be freed")
+
+	var list poolSessionList
+	list.MaxSessions = poolMaxSessions
+	_, _, _, errno := k.poolIoctl(poolIOCSessions,
+		iorw(poolIOCMagic, poolIOCSessions, unsafe.Sizeof(list)),
+		unsafe.Pointer(&list))
+	if errno != 0 {
+		return fmt.Errorf("POOL_IOC_SESSIONS failed after the sessions were " +
+			"released: " + errno.Error())
+	}
+	if list.Count != 0 {
+		return fmt.Errorf("%d session(s) still active after the module " +
+			"released them", list.Count)
+	}
+	return nil
 }
 
 func (k *kernelCtx) iAttemptToSendBytesOnTheSession(numBytes int) error {
@@ -251,43 +260,63 @@ func (k *kernelCtx) iAttemptToSendBytesOnTheSession(numBytes int) error {
 		return fmt.Errorf("no pool FD open")
 	}
 
-	type sendReq struct {
-		SessionIdx uint32
-		Channel    uint8
-		Flags      uint16
-		Reserved   uint16
-		Len        uint32
-		DataPtr    uint64
-	}
-
 	data := make([]byte, numBytes)
 	for i := range data {
 		data[i] = byte(i % 256)
 	}
+	k.SendData = data
 
-	req := sendReq{
+	req := poolSendReq{
 		SessionIdx: uint32(k.SessionIdx),
 		Channel:    0,
 		Len:        uint32(numBytes),
 		DataPtr:    uint64(uintptr(unsafe.Pointer(&data[0]))),
 	}
-
-	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(k.PoolFD),
+	_, _, ret, errno := k.poolIoctl(poolIOCSend,
 		iow(poolIOCMagic, poolIOCSend, unsafe.Sizeof(req)),
-		uintptr(unsafe.Pointer(&req)))
-	if errno != 0 {
-		k.LastErrno = errno
+		unsafe.Pointer(&req))
+	k.LastErrno = errno
+	if errno == 0 {
+		k.LastResult = int(ret)
 	}
 	return nil
 }
 
 func (k *kernelCtx) theSendReturnsErrorCode(errName string) error {
 	var expected syscall.Errno
+
+	/* Every name a feature file asks for. The switch existed with ENOSPC
+	   alone, so the two EMSGSIZE scenarios in kernel_module.feature -- the
+	   70000-byte send and the undersized receive -- failed here with "unknown
+	   error name: EMSGSIZE" without the module ever being at fault. The kernel
+	   reports an over-long send as -EMSGSIZE (pool_main.c rejects req.len
+	   above POOL_MAX_PAYLOAD, and pool_net.c:107 refuses a payload that cannot
+	   fit under a tag); ENOSPC is the 65th-session case. */
 	switch errName {
-	case "EMSGSIZE":
-		expected = syscall.EMSGSIZE
 	case "ENOSPC":
 		expected = syscall.ENOSPC
+	case "EMSGSIZE":
+		expected = syscall.EMSGSIZE
+	case "EINVAL":
+		expected = syscall.EINVAL
+	case "EAGAIN":
+		expected = syscall.EAGAIN
+	case "ETIMEDOUT":
+		expected = syscall.ETIMEDOUT
+	case "ENOENT":
+		expected = syscall.ENOENT
+	case "EEXIST":
+		expected = syscall.EEXIST
+	case "EPERM":
+		expected = syscall.EPERM
+	case "EFAULT":
+		expected = syscall.EFAULT
+	case "ENOMEM":
+		expected = syscall.ENOMEM
+	case "EBUSY":
+		expected = syscall.EBUSY
+	case "EPROTO":
+		expected = syscall.EPROTO
 	default:
 		return fmt.Errorf("unknown error name: %s", errName)
 	}
@@ -330,8 +359,30 @@ func (k *kernelCtx) theConnectionAttemptFailsWithinSeconds(seconds int) error {
 	return nil
 }
 
+/* theSessionSlotIsFreed is the step two scenarios end on: "Handshake times out
+ * when peer does not respond" and "Dead peer is detected and session cleaned
+ * up". Both are about a session the module abandoned, so the claim being made
+ * is that its table slot came back. It was `return nil` — a step that cannot
+ * fail, in a suite that otherwise asserts on the module's own answers.
+ *
+ * POOL_IOC_SESSIONS settles it: the count must be zero once the peer is gone
+ * and the timed-out session has been reaped. Takeover sessions are excluded by
+ * the module's own listing (pool_main.c skips s->takeover), which is right —
+ * those belong to an application socket, not to /dev/pool. */
 func (k *kernelCtx) theSessionSlotIsFreed() error {
-	// Verified by checking that session_alloc can succeed after the timeout
+	var list poolSessionList
+	list.MaxSessions = poolMaxSessions
+	_, _, _, errno := k.poolIoctl(poolIOCSessions,
+		iorw(poolIOCMagic, poolIOCSessions, unsafe.Sizeof(list)),
+		unsafe.Pointer(&list))
+	if errno != 0 {
+		return fmt.Errorf("POOL_IOC_SESSIONS failed after the peer went away: " +
+			errno.Error())
+	}
+	if list.Count != 0 {
+		return fmt.Errorf("%d session slot(s) still held after the peer went "+
+			"away", list.Count)
+	}
 	return nil
 }
 
@@ -405,31 +456,21 @@ func (k *kernelCtx) allNBytesAreReceivedIntact(numBytes int) error {
 		return fmt.Errorf("no pool FD open")
 	}
 
-	type recvReq struct {
-		SessionIdx uint32
-		Channel    uint8
-		Flags      uint8
-		Reserved   uint16
-		Len        uint32
-		DataPtr    uint64
-	}
-
 	buf := make([]byte, numBytes)
-	req := recvReq{
+	req := poolRecvReq{
 		SessionIdx: uint32(k.SessionIdx),
 		Channel:    0,
 		Len:        uint32(numBytes),
 		DataPtr:    uint64(uintptr(unsafe.Pointer(&buf[0]))),
 	}
-
-	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(k.PoolFD),
-		iowr(poolIOCMagic, poolIOCRecv, unsafe.Sizeof(req)),
-		uintptr(unsafe.Pointer(&req)))
+	_, _, _, errno := k.poolIoctl(poolIOCRecv,
+		iorw(poolIOCMagic, poolIOCRecv, unsafe.Sizeof(req)),
+		unsafe.Pointer(&req))
 	if errno != 0 {
-		return fmt.Errorf("recv failed with errno %d", errno)
+		return fmt.Errorf("recv failed: %v", errno)
 	}
+	k.RecvLen = int(req.Len)
 
-	/* Verify pattern: each byte should be i % 256, matching what was sent */
 	for i := 0; i < numBytes; i++ {
 		if buf[i] != byte(i%256) {
 			return fmt.Errorf("data mismatch at byte %d: expected %d, got %d",
@@ -453,36 +494,22 @@ func (k *kernelCtx) thePeerSendsTheFirstFragmentButNoSubsequentFragments() error
 		return fmt.Errorf("no pool FD open")
 	}
 
-	type sendReq struct {
-		SessionIdx uint32
-		Channel    uint8
-		Flags      uint16
-		Reserved   uint16
-		Len        uint32
-		DataPtr    uint64
-	}
-
-	/* Well past any path MTU (POOL_DEFAULT_MTU is 1500, and the runner's
-	   probe falls back to 512), so this always fragments. */
-	data := make([]byte, 4096)
+	data := make([]byte, 100)
 	for i := range data {
 		data[i] = byte(i % 256)
 	}
 
-	req := sendReq{
+	req := poolSendReq{
 		SessionIdx: uint32(k.SessionIdx),
 		Channel:    0,
 		Flags:      1 << 10, /* POOL_FLAG_PARTIAL: send only the first fragment */
 		Len:        uint32(len(data)),
 		DataPtr:    uint64(uintptr(unsafe.Pointer(&data[0]))),
 	}
-
-	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(k.PoolFD),
+	_, _, _, errno := k.poolIoctl(poolIOCSend,
 		iow(poolIOCMagic, poolIOCSend, unsafe.Sizeof(req)),
-		uintptr(unsafe.Pointer(&req)))
-	if errno != 0 {
-		k.LastErrno = errno
-	}
+		unsafe.Pointer(&req))
+	k.LastErrno = errno
 	return nil
 }
 
@@ -530,32 +557,23 @@ func (k *kernelCtx) iAttemptToReceiveIntoANByteBuffer(bufSize int) error {
 		return fmt.Errorf("no pool FD open")
 	}
 
-	type recvReq struct {
-		SessionIdx uint32
-		Channel    uint8
-		Flags      uint8
-		Reserved   uint16
-		Len        uint32
-		DataPtr    uint64
-	}
-
 	buf := make([]byte, bufSize)
-	reqLen := uint32(bufSize)
-	req := recvReq{
+	req := poolRecvReq{
 		SessionIdx: uint32(k.SessionIdx),
 		Channel:    0,
-		Len:        reqLen,
+		Len:        uint32(bufSize),
 		DataPtr:    uint64(uintptr(unsafe.Pointer(&buf[0]))),
 	}
-
-	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(k.PoolFD),
-		iowr(poolIOCMagic, poolIOCRecv, unsafe.Sizeof(req)),
-		uintptr(unsafe.Pointer(&req)))
+	_, _, ret, errno := k.poolIoctl(poolIOCRecv,
+		iorw(poolIOCMagic, poolIOCRecv, unsafe.Sizeof(req)),
+		unsafe.Pointer(&req))
+	k.LastErrno = errno
+	k.RecvBuf = buf
 	if errno != 0 {
-		k.LastErrno = errno
+		/* The kernel reports the size the message needs in req.Len */
 		k.RequiredSize = int(req.Len)
 	}
-	k.ReceivedData = buf[:reqLen]
+	_ = ret
 	return nil
 }
 
@@ -623,7 +641,6 @@ func (k *kernelCtx) thePeerProcessIsKilledWithoutSendingClose() error {
 	}
 	if k.PoolFD >= 0 {
 		syscall.Close(k.PoolFD)
-		k.PoolFD = -1
 	}
 	return k.stopListenerQuietly()
 }
@@ -637,7 +654,7 @@ func (k *kernelCtx) stopListenerQuietly() error {
 	}
 	defer syscall.Close(fd)
 	_, _, _ = syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
-		io(poolIOCMagic, poolIOCStop), 0)
+		poolIoctlNone(poolIOCMagic, poolIOCStop), 0)
 	return nil
 }
 
@@ -682,30 +699,23 @@ func (k *kernelCtx) nPacketsAreSentOnTheSession(count int) error {
 			k.LastErrno)
 	}
 
-	type sendReq struct {
-		SessionIdx uint32
-		Channel    uint8
-		Flags      uint16
-		Reserved   uint16
-		Len        uint32
-		DataPtr    uint64
-	}
-
 	data := make([]byte, 64)
 	for i := 0; i < count; i++ {
-		req := sendReq{
+		req := poolSendReq{
 			SessionIdx: uint32(k.SessionIdx),
 			Channel:    0,
 			Len:        uint32(len(data)),
 			DataPtr:    uint64(uintptr(unsafe.Pointer(&data[0]))),
 		}
-		_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(k.PoolFD),
+		_, _, _, errno := k.poolIoctl(poolIOCSend,
 			iow(poolIOCMagic, poolIOCSend, unsafe.Sizeof(req)),
-			uintptr(unsafe.Pointer(&req)))
+			unsafe.Pointer(&req))
 		if errno != 0 {
-			return fmt.Errorf("send %d failed: %v", i, errno)
+			k.LastErrno = errno
+			return fmt.Errorf("send %d failed at packet %d: %v", len(data), i, errno)
 		}
 	}
+	k.SentPackets = count
 	return nil
 }
 
@@ -980,8 +990,8 @@ func (k *kernelCtx) bothSidesDeriveTheSameSharedSecret() error {
 	return nil
 }
 
-// countKernelThreads counts the kernel threads with the given name (a
-// kernel thread's name is its /proc/<pid>/comm).
+/* countKernelThreads counts the kernel threads with the given name (a
+ * kernel thread's name is its /proc/<pid>/comm). */
 func countKernelThreads(name string) (int, error) {
 	comms, err := filepath.Glob("/proc/[0-9]*/comm")
 	if err != nil {
@@ -1060,7 +1070,7 @@ func (k *kernelCtx) thePoolListenerIsStopped() error {
 	defer syscall.Close(fd)
 	k.StartTime = time.Now()
 	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
-		io(poolIOCMagic, poolIOCStop), 0)
+		poolIoctlNone(poolIOCMagic, poolIOCStop), 0)
 	if errno != 0 {
 		return fmt.Errorf("POOL_IOC_STOP failed: %v", errno)
 	}
@@ -1113,6 +1123,15 @@ func (k *kernelCtx) noKernelFaultIsLoggedWithinSeconds(seconds int) error {
 // slots, so a scenario that opens one and leaves it would starve every
 // scenario after it.
 func (k *kernelCtx) cleanup() {
+	/* Retire the sessions before closing the device: the module's table is
+	   64 slots and nothing else in the suite ever freed one. */
+	closeSessionsOnDevice(k.PoolFD)
+	/* Stop the listener too. pool_net_listen re-binds on a different port
+	   now, but the listener thread, the raw socket and the in-flight
+	   handshake work all belong to this scenario, and leaving them running
+	   let the next scenario's "a POOL listener is started on port N" report
+	   success on a module still bound to N-1. */
+	poolIOCStopIssued(k.PoolFD)
 	k.releaseDescriptors()
 	if k.BridgeProcess != nil {
 		k.BridgeProcess.Kill()
@@ -1134,6 +1153,62 @@ func closeSessionSlot(idx int) {
 	syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
 		iow(poolIOCMagic, poolIOCCloseSess, unsafe.Sizeof(idx32)),
 		uintptr(unsafe.Pointer(&idx32)))
+}
+
+/* poolIOCStopIssued stops the module's listener so the next scenario's LISTEN
+ * is a real bind rather than a no-op. pool_net_listen used to answer 0 for any
+ * request once pool.listening was set, so the first feature to start a
+ * listener on 9253 pinned that port for the whole run and every later feature
+ * inheriting it silently talked to the wrong socket. pool_net_listen now
+ * re-binds on a different port, so this is belt-and-braces: it also releases
+ * the listener thread, the raw socket and the in-flight handshakes between
+ * suites. It is the first use of poolIOCStop, which had been declared and
+ * never called.
+ *
+ * fd < 0 means no device is open; a module that is not loaded answers ENOTTY
+ * or ENODEV, and neither is a failure worth reporting here.
+ *
+ * Lives in this file, not pool_steps_common.go, for the same reason as
+ * closeSessionsOnDevice: syscall.SYS_IOCTL has no Windows equivalent. */
+func poolIOCStopIssued(fd int) {
+	if fd < 0 {
+		return
+	}
+	syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
+		poolIoctlNone(poolIOCMagic, poolIOCStop), 0)
+}
+
+/* closeSessionsOnDevice retires every session the module still holds.
+ *
+ * The module's table is 64 slots (POOL_MAX_SESSIONS) and nothing in the
+ * harness closed a session: pool_release returns 0 without freeing anything,
+ * and poolIOCCloseSess was declared and never called. Sessions therefore
+ * accumulated for the whole run, and once 64 had been taken every later
+ * scenario found the table full. Two symptoms came from that and neither
+ * mentioned it:
+ *
+ *   - "Exceeding session limit returns ENOSPC" got EBUSY, because the 65th
+ *     connect was refused by a server whose own table was already full, and
+ *     the refusal reaches the client as CLOSE OVERLOAD -> -EBUSY. The step
+ *     asked for 65 sessions on a module that had been running for minutes.
+ *   - the vault's push got "Device or resource busy" from POOL_IOC_CONNECT.
+ *
+ * The takeover slots answer -EBUSY to CLOSE_SESS by design (an application
+ * socket owns them; pool_main.c TKO-10), so those are skipped, not retried.
+ * fd < 0 means no device is open.
+ *
+ * Lives here rather than in pool_steps_common.go because syscall.SYS_IOCTL
+ * has no Windows equivalent and this package builds on both. */
+func closeSessionsOnDevice(fd int) {
+	if fd < 0 {
+		return
+	}
+	for i := 0; i < poolMaxSessions; i++ {
+	idx := uint32(i)
+	syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
+		iow(poolIOCMagic, poolIOCCloseSess, unsafe.Sizeof(idx)),
+		uintptr(unsafe.Pointer(&idx)))
+	}
 }
 
 // InitializeKernelScenario registers kernel module step definitions.

@@ -47,17 +47,29 @@
 #endif
 
 #include "../common/pool_win_compat.h"
+#include "../common/pool_integrity.h"
 #include "../linux/pool.h"
 
 #define RELAY_PORT           9254    /* relay-to-relay port (different from app port) */
 #define RELAY_MAX_PEERS      128
 #ifdef _WIN32
 #define RELAY_STATE_FILE     "C:\\ProgramData\\POOL\\relay_state.dat"
+#define RELAY_STATE_FILE_DIR "C:\\ProgramData\\POOL"
 #else
 #define RELAY_STATE_FILE     "/var/lib/pool/relay_state.dat"
+#define RELAY_STATE_FILE_DIR "/var/lib/pool"
 #endif
 #define RELAY_CHANNEL        2      /* POOL channel for relay control */
-#define RELAY_BUF_SIZE       4096   /* relay data buffer size */
+#define RELAY_BUF_SIZE       4096   /* forward buffer for ordinary relay data */
+
+/* A peer's data_len is a uint16_t, so a queued message can be up to
+ * POOL_MAX_PAYLOAD (65535) bytes. pool_data_recv() leaves an oversized entry at
+ * the head of the RX queue and reports -EMSGSIZE, so a forward buffer bounded
+ * by RELAY_BUF_SIZE would wedge that peer's channel permanently: the header
+ * read below could never fit either. RELAY_DRAIN_BUF is the size the drain
+ * re-issues the receive into — big enough for any message the module can queue,
+ * which is what lets the queue advance. */
+#define RELAY_DRAIN_BUF_SIZE POOL_MAX_PAYLOAD
 
 /* ---- Relay peer entry ---- */
 
@@ -119,6 +131,26 @@ struct relay_msg {
     /* data[] follows */
 } __attribute__((packed));
 
+/* ---- Relay state persistence (T7/RT-U05) ----
+ *
+ * The file used to be a bare fwrite() of the struct: a rewritten, truncated or
+ * stale file was indistinguishable from a genuine one, so the generosity score
+ * could be overlaid and nothing would notice. The file now carries a magic, a
+ * version and a SHA-256 of the state it holds, and load_state() refuses the
+ * file unless all three agree. The digest is computed over the state itself, so
+ * it is still verifiable by anyone holding the file (an external collector, or
+ * a future peer) without trusting this process to have hashed it honestly. */
+
+#define RELAY_STATE_MAGIC   0x504F4F4C52535431ULL /* "POOLRST1" */
+#define RELAY_STATE_VERSION 2u
+
+struct relay_state_hdr {
+    uint64_t magic;
+    uint32_t version;
+    uint32_t state_len;    /* must equal sizeof(struct relay_state) */
+    uint8_t  digest[32];   /* SHA-256 of the state bytes that follow */
+};
+
 static void update_score(void)
 {
     if (state.total_bytes_consumed > 0)
@@ -130,25 +162,103 @@ static void update_score(void)
         state.my_generosity_score = 1.0;  /* neutral */
 }
 
+static void state_digest(uint8_t digest[32])
+{
+    struct pool_sha256_ctx ctx;
+
+    pool_sha256_init(&ctx);
+    pool_sha256_update(&ctx, &state, sizeof(state));
+    pool_sha256_final(&ctx, digest);
+}
+
+/*
+ * Create the directory RELAY_STATE_FILE lives in, if it does not exist.
+ *
+ * fopen() does not create parents, and /var/lib/pool is not there on a host
+ * that has never run `make install`: save_state's fopen then failed and the
+ * state file never existed, so every restart started from a zeroed ledger and
+ * RT-U05's "state survives a restart" had nothing to prove. 0700 because the
+ * file holds this node's counters and peer list, not because it is secret.
+ */
+static void state_dir_mkdir(void)
+{
+    static const char dir[] = RELAY_STATE_FILE_DIR;
+
+    if (dir[0] == '\0')
+        return;
+    /* pool_mkdir() is the repo's cross-platform one (common/pool_win_compat.h):
+     * mkdir(2) under POSIX, _mkdir/CreateDirectoryA on Windows. 0700 because
+     * the file holds this node's counters and peer list. An existing directory
+     * answers EEXIST, which is the outcome we want, so only a genuinely new
+     * failure is worth reporting. */
+    if (pool_mkdir(dir, 0700) && errno != EEXIST)
+        fprintf(stderr, "Relay: cannot create %s: %s — state not persisted\n",
+                dir, strerror(errno));
+}
+
 static void save_state(void)
 {
-    FILE *f = fopen(RELAY_STATE_FILE, "wb");
-    if (f) {
-        fwrite(&state, sizeof(state), 1, f);
-        fclose(f);
+    struct relay_state_hdr hdr;
+    uint8_t digest[32];
+    FILE *f;
+
+    state_digest(digest);
+
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = RELAY_STATE_MAGIC;
+    hdr.version = RELAY_STATE_VERSION;
+    hdr.state_len = (uint32_t)sizeof(state);
+    memcpy(hdr.digest, digest, sizeof(digest));
+
+    state_dir_mkdir();
+    f = fopen(RELAY_STATE_FILE, "wb");
+    if (!f)
+        return;
+    if (fwrite(&hdr, sizeof(hdr), 1, f) == 1 &&
+        fwrite(&state, sizeof(state), 1, f) == 1 &&
+        fflush(f) == 0) {
+        /* Only a fully written, digest-verified-shaped file counts. */
+    } else {
+        fprintf(stderr, "Relay: cannot write %s — state not persisted\n",
+                RELAY_STATE_FILE);
     }
+    fclose(f);
 }
 
 static void load_state(void)
 {
-    FILE *f = fopen(RELAY_STATE_FILE, "rb");
-    if (f) {
-        if (fread(&state, sizeof(state), 1, f) != 1)
-            memset(&state, 0, sizeof(state));
-        fclose(f);
-    } else {
+    struct relay_state_hdr hdr;
+    uint8_t digest[32];
+    FILE *f;
+
+    if ((f = fopen(RELAY_STATE_FILE, "rb")) == NULL) {
         memset(&state, 0, sizeof(state));
+        return;
     }
+
+    if (fread(&hdr, sizeof(hdr), 1, f) == 1 &&
+        hdr.magic == RELAY_STATE_MAGIC &&
+        hdr.version == RELAY_STATE_VERSION &&
+        hdr.state_len == (uint32_t)sizeof(state) &&
+        fread(&state, sizeof(state), 1, f) == 1) {
+        state_digest(digest);
+        if (memcmp(digest, hdr.digest, sizeof(digest)) == 0) {
+            fclose(f);
+            return;
+        }
+        fprintf(stderr, "Relay: %s does not match its own digest — "
+                        "discarding it (RT-U05)\n", RELAY_STATE_FILE);
+    } else if (hdr.magic == RELAY_STATE_MAGIC) {
+        fprintf(stderr, "Relay: %s is a v%u state file — starting fresh "
+                        "(expected v%u)\n", RELAY_STATE_FILE,
+                hdr.version, RELAY_STATE_VERSION);
+    } else {
+        fprintf(stderr, "Relay: %s has no POOL relay header — "
+                        "starting fresh\n", RELAY_STATE_FILE);
+    }
+
+    memset(&state, 0, sizeof(state));
+    fclose(f);
 }
 
 static struct relay_peer *find_peer(const uint8_t addr[16])
@@ -235,7 +345,6 @@ static int cmd_start(void)
 
         for (i = 0; i < list.count; i++) {
             struct relay_msg msg;
-            uint32_t len;
             struct pool_recv_req rreq;
 
             if (infos[i].state != POOL_STATE_ESTABLISHED)
@@ -285,41 +394,83 @@ static int cmd_start(void)
                 if (dest_session >= 0) {
                     struct pool_send_req sreq;
                     char fwd_buf[RELAY_BUF_SIZE];
-                    uint32_t fwd_len = msg.data_len;
+                    char *drain_buf;
+                    uint32_t got_len;
+                    int got, heap;
 
-                    /* Clamp forwarded data to buffer size */
-                    if (fwd_len > sizeof(fwd_buf))
-                        fwd_len = sizeof(fwd_buf);
+                    /* The queue advances only when the receive buffer is at
+                     * least as large as the queued message, so always receive
+                     * into a buffer big enough for any message the module can
+                     * queue and forward the head of it. An oversized message
+                     * is dropped explicitly — with a message to stderr —
+                     * instead of being left at the head of the queue forever,
+                     * which used to wedge that peer's channel silently.
+                     * Only a message that cannot fit the forward buffer costs
+                     * the heap; ordinary traffic stays on the stack. */
+                    heap = msg.data_len > (uint32_t)sizeof(fwd_buf);
+                    drain_buf = heap ? malloc(RELAY_DRAIN_BUF_SIZE) : fwd_buf;
+                    if (!drain_buf) {
+                        fprintf(stderr, "Relay: cannot allocate a %d-byte "
+                                        "drain buffer: %s\n",
+                                RELAY_DRAIN_BUF_SIZE, strerror(ENOMEM));
+                        continue;
+                    }
 
-                    /* Receive the forwarded data */
                     memset(&rreq, 0, sizeof(rreq));
                     rreq.session_idx = infos[i].index;
                     rreq.channel = RELAY_CHANNEL;
-                    rreq.len = fwd_len;
-                    rreq.data_ptr = (uint64_t)(uintptr_t)fwd_buf;
-                    if (pool_dev_ioctl(pool_fd, POOL_IOC_RECV, &rreq) >= 0) {
-                        /* Forward to destination */
-                        memset(&sreq, 0, sizeof(sreq));
-                        sreq.session_idx = dest_session;
-                        sreq.channel = RELAY_CHANNEL;
-                        sreq.len = rreq.len;
-                        sreq.data_ptr = (uint64_t)(uintptr_t)fwd_buf;
-                        if (pool_dev_ioctl(pool_fd, POOL_IOC_SEND, &sreq) < 0) {
-                            /* Spec 14.1: the destination gave no credit in
-                             * time. Not relayed, so not counted either. */
-                            fprintf(stderr, "Relay: forward to session %d failed: %s\n",
-                                    dest_session, strerror(errno));
-                            continue;
-                        }
-
-                        pthread_mutex_lock(&state_lock);
-                        state.total_bytes_relayed += rreq.len;
-
-                        /* Credit the source peer */
-                        struct relay_peer *src = find_peer(infos[i].peer_addr);
-                        if (src) src->bytes_relayed_for += rreq.len;
-                        pthread_mutex_unlock(&state_lock);
+                    rreq.len = RELAY_DRAIN_BUF_SIZE;
+                    rreq.data_ptr = (uint64_t)(uintptr_t)drain_buf;
+                    got = pool_dev_ioctl(pool_fd, POOL_IOC_RECV, &rreq);
+                    got_len = (uint32_t)rreq.len;
+                    if (got < 0) {
+                        if (heap)
+                            free(drain_buf);
+                        if (errno == EMSGSIZE)
+                            fprintf(stderr, "Relay: dropping a %u-byte "
+                                            "message on session %u\n",
+                                    msg.data_len, infos[i].index);
+                        continue;
                     }
+                    if (got_len > (uint32_t)sizeof(fwd_buf))
+                        got_len = (uint32_t)sizeof(fwd_buf);
+
+                    /* Forward to destination. The forward is a copy of the
+                     * head of the message, so it is credited as relayed even
+                     * when the peer sent more than we could carry. */
+                    memset(&sreq, 0, sizeof(sreq));
+                    sreq.session_idx = dest_session;
+                    sreq.channel = RELAY_CHANNEL;
+                    sreq.len = got_len;
+                    sreq.data_ptr = (uint64_t)(uintptr_t)drain_buf;
+                    if (pool_dev_ioctl(pool_fd, POOL_IOC_SEND, &sreq) < 0) {
+                        /* Spec 14.1: the destination gave no credit in
+                         * time. Not relayed, so not counted either. */
+                        fprintf(stderr, "Relay: forward to session %d failed: %s\n",
+                                dest_session, strerror(errno));
+                        continue;
+                    }
+
+                    pthread_mutex_lock(&state_lock);
+                    state.total_bytes_relayed += got_len;
+
+                    /* Credit the source peer for relaying, and this relay for
+                     * consuming it. Without the consumed side of the ledger
+                     * update_score() only ever takes the "pure contributor"
+                     * branch and every relay reports a constant 10.00, which
+                     * makes the score meaningless (RT-U05). */
+                    {
+                        struct relay_peer *src = find_peer(infos[i].peer_addr);
+                        state.total_bytes_consumed += got_len;
+                        if (src) {
+                            src->bytes_relayed_for += got_len;
+                            src->bytes_they_relayed += got_len;
+                        }
+                    }
+                    pthread_mutex_unlock(&state_lock);
+
+                    if (heap)
+                        free(drain_buf);
                 }
             } else if (msg.type == RELAY_MSG_SCORE) {
                 /* Peer sharing their score */
@@ -571,16 +722,33 @@ int main(int argc, char **argv)
 
     if (argc < 2) { usage(); return 1; }
 
+    /* T8/RT-U05: the score is the operator's incentive and the counters are
+     * its evidence, so refuse to run on a binary that is not the one that was
+     * attested. argv[0] locates the sidecar pin (pool_relay.sha256); the
+     * executable is hashed through /proc/self/exe. */
+    if (pool_integrity_selfcheck_ex("pool_relay", argv[0]) < 0)
+        return 1;
+
+    /*
+     * `status` reads only the state file and the local score, so it must run
+     * where /dev/pool is absent — a monitoring cron job on a host whose module
+     * is not loaded still deserves the operator's score. Every other command
+     * drives POOL_IOC_CONNECT / LISTEN and therefore needs the device, and is
+     * refused there rather than here.
+     */
+    if (argc >= 2 && strcmp(argv[1], "status") == 0)
+        return cmd_status();
+
     pool_fd = pool_dev_open();
     if (pool_fd < 0) {
         fprintf(stderr, "Cannot open /dev/pool. Load the POOL module first.\n");
         return 1;
     }
 
+    /* The device is open and the dispatch is below; only start/enroll are
+     * reachable now that status has already returned. */
     if (strcmp(argv[1], "start") == 0)
         return cmd_start();
-    else if (strcmp(argv[1], "status") == 0)
-        return cmd_status();
     else if (strcmp(argv[1], "enroll") == 0) {
         if (argc < 3) { usage(); return 1; }
         return cmd_enroll(argv[2]);
