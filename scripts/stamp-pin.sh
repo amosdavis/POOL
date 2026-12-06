@@ -26,7 +26,7 @@
 #   scripts/stamp-pin.sh --check BIN...       verify each sidecar, exit 1 on drift
 #   scripts/stamp-pin.sh --verify BIN...      like --check but also runs BIN
 #   scripts/stamp-pin.sh --restamp BIN...     rewrite the sidecar from BIN's
-#                                             current bytes, then run it
+#                                             current bytes, then re-check
 #
 # Arguments are the binaries themselves, not their directories: pass
 # `build/poolctl build/pool_relay`, not `build`. That keeps `-f` meaningful
@@ -222,10 +222,17 @@ done
 # stamp_one dispatches on it, and leaving it at "restamp" would rewrite the
 # same sidecars a second time and never compare anything.
 #
+# `check`, not `verify`: the second pass compares digests only. `verify` also
+# *runs* each argument, which is right for a program and wrong for a shared
+# library — executing libpool_shim.so exits 126 (not an executable), so a
+# package containing one would fail its own build for a reason that has
+# nothing to do with the pin. Callers that want the run too pass --verify
+# explicitly, and a .so simply is not one of them.
+#
 # Return 2 from the first pass means "this argument was never a file", so the
 # second pass would only repeat the message — accumulate it and skip the loop.
 if [ "$mode" = restamp ]; then
-	mode=verify
+	mode=check
 	if [ "$rc" = 0 ]; then
 		rc=0
 		for dest in $(printf '%s\n' "$dests" | sed '/^$/d'); do
