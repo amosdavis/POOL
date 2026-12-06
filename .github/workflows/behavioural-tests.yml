@@ -216,8 +216,19 @@ jobs:
             || echo "(no /proc/crypto)"
           sudo modprobe --show-config 2>/dev/null | grep -i curve || echo "(no curve module)"
 
+      # The suite takes 4-5 minutes when it runs. It has also been seen not to
+      # finish at all: run 47674281219 sat in this step for over two hours
+      # against a 4m32s result on the same commit's siblings, and three earlier
+      # runs of this workflow are still in_progress on the same step. Nothing
+      # bounded it, so a wedged child process could hold a green-able run open
+      # indefinitely and no log is published until a job ends.
+      #
+      # 25 minutes is five times the observed run and far inside the job's
+      # 360-minute default, so it costs nothing when the suite behaves and
+      # turns a hang into a failure with a timestamp.
       - name: go test (the BDD suite)
         working-directory: tests
+        timeout-minutes: 25
         env:
           GODOG_FORMAT: progress
         run: |
