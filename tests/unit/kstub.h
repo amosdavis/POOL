@@ -1632,13 +1632,15 @@ static inline void put_device(struct device *d) { (void)d; }
 
 /* ---- seq_file: proc_ops carries the open/read members ---- */
 
-/* The owner field is here because pool_sysinfo.c's seven proc_ops tables set
- * it (linux/pool_sysinfo.c:150 onwards): the real struct proc_ops in
- * linux/proc_fs.h begins with `struct module *owner`. A kstub without it
- * would report "unknown field" on all seven, which is a gate failure caused
- * by the stub rather than by the source. */
+/* No owner member, matching the kernel: struct proc_ops in linux/proc_fs.h is
+ * proc_flags plus eleven proc_* pointers (ten without CONFIG_COMPAT) and no
+ * module field in any version, 5.8 included. The pin lives on the entry
+ * instead (fs/proc/inode.c's use_pde -> pde->in_use), so the seven tables in
+ * linux/pool_sysinfo.c set no owner either. A stub that declared one would
+ * keep approving a field the kernel does not have -- which is exactly how
+ * `.owner = THIS_MODULE` on all seven tables got as far as `make -C linux`
+ * before being caught. */
 struct proc_ops {
-    struct module *owner;
     int  (*proc_open)(struct inode *, struct file *);
     int  (*proc_release)(struct inode *, struct file *);
     ssize_t (*proc_read)(struct file *, char __user *, size_t, loff_t *);
