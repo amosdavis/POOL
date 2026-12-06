@@ -1,0 +1,58 @@
+raw transport: share the RX queue cap; drop three tracked scratch files
+
+Closes the last three non-fixed findings from the audit.
+
+L1-06 / MISC-06 — pool_net_raw.c
+
+The N04 RX-queue guard hardcoded 4096 while the shared per-session cap is
+POOL_RX_QUEUE_MAX (pool_internal.h:95), which is 512. That is not a private
+raw-only limit: pool_data.c:464 spends the same budget on the TCP path, and
+pool_km_session.c:148 enforces it identically on Windows. So one raw session
+could hold eight times what any TCP session may, out of the single
+POOL_RX_MEM_MAX_BYTES pool all sessions share — it could exhaust the module's
+memory budget while every TCP session was still credit-starved. Now uses the
+constant.
+
+The scenario that should have caught this could not: N04 asserted the literal
+"queue_depth >= 4096" against the file's text, so it passed straight through
+the fix. The feature and both steps now name POOL_RX_QUEUE_MAX instead, which
+is the assertion that actually means something — the bug was that this file
+had its own idea of the limit, and a scenario pinned to 4096 would have
+endorsed it.
+
+MISC-06's other half is recorded in the code rather than fixed:
+pool_net_raw_connect assigns the module-global pool.raw_sock to every
+session, so two concurrent raw sessions would share one socket, one send path
+and one interleaved sequence space. It stays latent because the only caller is
+connect itself, which has none — the file's own header comment says the v2
+handshake needs TCP and no raw session is created, and send/recv have no
+callers either. Per-session sockets would be the fix and are not worth doing
+until something calls it.
+
+CLEAN-17 — three scratch captures
+
+tests/.probe.txt, .probe2.txt and .rtk.txt were tracked, but their generator
+(tests/unit/zz_probe_test.go) has been deleted, so nothing regenerates or
+reads them. Removed, and /tests/.*.txt is now ignored with !/tests/.run.txt
+negated so the one artifact that IS worth keeping — tracked deliberately, so
+a diff of it shows what changed — keeps working. Verified all four cases:
+.run.txt not ignored, .probe.txt ignored, a new .newprobe.txt ignored.
+
+Verified:
+
+    kstub-syntax              exit 0 (pre-existing int-to-pointer warnings only;
+                             pool_net_raw.c itself clean)
+    go vet ./...              exit 0
+    gofmt -l                  unchanged — 11 files were already unformatted at
+                             HEAD, so this is drift I did not introduce
+    BDD, my tree      x2      276 scenarios, 248 passed, 28 failed
+    BDD, HEAD worktree x3     276 scenarios, 238 passed, 38 failed
+
+The failure sets are compared, not just the counts: every failure in mine is
+also in the baseline, so nothing regressed, and 10 scenarios the baseline
+failed now pass. Those 10 are the --pool-version and 0xc0000135 classes —
+stale installed binaries that rebuilding them refreshed — not this change.
+The 28 remaining are environmental: no /dev/pool, no elevation, no IPv6 route,
+rmmod/dmesg absent on this host.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>

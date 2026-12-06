@@ -81,12 +81,12 @@ Feature: POOL Failure Mode Mitigations
     And not delivered to the session RX queue
 
   @network
-  Scenario: N04 - RX queue depth limited to 4096
+  Scenario: N04 - RX queue depth limited to POOL_RX_QUEUE_MAX
     Given a POOL raw transport session
-    When the RX queue contains 4096 entries
+    When the RX queue contains POOL_RX_QUEUE_MAX entries
     And another packet arrives for the session
     Then the packet should be dropped with a rate-limited warning
-    And the queue depth should not exceed 4096
+    And the queue depth should not exceed POOL_RX_QUEUE_MAX
 
   @network
   Scenario: N05 - Session lookup under mutex protection

@@ -614,7 +614,7 @@ func (f *failureModeCtx) aPoolRawTransportSession() error {
 	return f.loadSource("pool_net_raw.c")
 }
 
-func (f *failureModeCtx) rxQueueContains4096Entries() error {
+func (f *failureModeCtx) rxQueueContainsPoolRxQueueMaxEntries() error {
 	return nil
 }
 
@@ -627,9 +627,16 @@ func (f *failureModeCtx) packetDroppedWithQueueFullWarning() error {
 		"N04: should warn when queue full")
 }
 
-func (f *failureModeCtx) queueDepthShouldNotExceed4096() error {
-	return f.assertContains(f.sourceCode, "queue_depth >= 4096",
-		"N04: queue limit should be 4096")
+// The cap is the shared per-session limit, not a raw-only one. It used to be
+// the literal 4096 in pool_net_raw.c, which was eight times POOL_RX_QUEUE_MAX
+// (pool_internal.h:95) — the budget pool_data.c:464 spends on the TCP path and
+// pool_km_session.c:148 enforces on Windows. Asserting the constant's *name*
+// rather than a number is the point: the bug was that this file had its own
+// idea of the limit, and a scenario that pinned 4096 would have passed
+// straight through the fix.
+func (f *failureModeCtx) queueDepthShouldNotExceedPoolRxQueueMax() error {
+	return f.assertContains(f.sourceCode, "queue_depth >= POOL_RX_QUEUE_MAX",
+		"N04: queue limit should be POOL_RX_QUEUE_MAX")
 }
 
 func (f *failureModeCtx) aPoolRawTransportListener() error {
@@ -1496,10 +1503,10 @@ func InitializeFailureModeScenario(ctx *godog.ScenarioContext) {
 	ctx.Step(`^the packet should be rejected with a rate-limited warning$`, f.packetRejectedWithRateLimitedWarning)
 	ctx.Step(`^not delivered to the session RX queue$`, f.notDeliveredToSessionRXQueue)
 	ctx.Step(`^a POOL raw transport session$`, f.aPoolRawTransportSession)
-	ctx.Step(`^the RX queue contains 4096 entries$`, f.rxQueueContains4096Entries)
+	ctx.Step(`^the RX queue contains POOL_RX_QUEUE_MAX entries$`, f.rxQueueContainsPoolRxQueueMaxEntries)
 	ctx.Step(`^another packet arrives for the session$`, f.anotherPacketArrives)
 	ctx.Step(`^the packet should be dropped with a rate-limited warning$`, f.packetDroppedWithQueueFullWarning)
-	ctx.Step(`^the queue depth should not exceed 4096$`, f.queueDepthShouldNotExceed4096)
+	ctx.Step(`^the queue depth should not exceed POOL_RX_QUEUE_MAX$`, f.queueDepthShouldNotExceedPoolRxQueueMax)
 	ctx.Step(`^a POOL raw transport listener$`, f.aPoolRawTransportListener)
 	ctx.Step(`^looking up sessions by session ID$`, f.lookingUpSessionsBySessionID)
 	ctx.Step(`^the sessions_lock mutex should be held during iteration$`, f.sessionsLockMutexHeldDuringIteration)
