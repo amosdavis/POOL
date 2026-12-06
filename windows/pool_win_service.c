@@ -169,7 +169,7 @@ static void handle_pipe_command(const struct pool_pipe_cmd *cmd,
         if (want > POOL_MAX_PAYLOAD)
             want = POOL_MAX_PAYLOAD;
         resp->result = pool_km_recv(hdr.session_idx, hdr.channel, resp->data,
-                                    want, &got);
+                                    want, &got, hdr.timeout_ms);
         if (resp->result >= 0) {
             resp->len = got;
         } else if (resp->result == POOL_WIN_ERR_MSGSIZE) {

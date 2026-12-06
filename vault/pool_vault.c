@@ -41,6 +41,7 @@
 #endif
 
 #include "../common/pool_win_compat.h"
+#include "../common/pool_integrity.h"
 #include "../linux/pool.h"
 
 #define VAULT_PORT      9253
@@ -129,6 +130,8 @@ struct vault_msg {
     uint8_t  flags;
     uint16_t path_len;
     uint32_t data_len;
+    /* For ACK responses, followed by this much payload data: */
+    uint8_t  sha256[32]; /* content hash of the transferred file */
     /* path[] follows if path_len > 0 */
     /* data[] follows if data_len > 0 */
 } __attribute__((packed));
@@ -137,6 +140,54 @@ static int pool_fd = -1;
 static volatile int running = 1;
 
 static void sighandler(int sig) { (void)sig; running = 0; }
+
+/*
+ * Build "<directory>/<path>" into out. `directory` is an unbounded argv string,
+ * so a long serve directory used to truncate the tail of `path` and the
+ * truncated name went to stat()/open() — a *different* file. Report truncation
+ * instead of silently serving the wrong thing. Returns 0 on success, -1 if the
+ * result did not fit.
+ */
+static int vault_fullpath(char *out, size_t outsz,
+                          const char *directory, const char *path)
+{
+    int n = snprintf(out, outsz, "%s/%s", directory, path);
+
+    return (n < 0 || (size_t)n >= outsz) ? -1 : 0;
+}
+
+/*
+ * Write all of buf to fd. A short write used to advance the byte counters as
+ * though the whole buffer had landed, so a full disk reported success and a
+ * silently truncated file was the only evidence. Loops over short writes and
+ * retries EINTR; returns the number of bytes written, or -1.
+ */
+static ssize_t vault_write_all(int fd, const char *buf, size_t len)
+{
+    size_t off = 0;
+
+    while (off < len) {
+        ssize_t w = write(fd, buf + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (w == 0)
+            return (ssize_t)off;   /* disk full, not an error to retry */
+        off += (size_t)w;
+    }
+    return (ssize_t)len;
+}
+
+/* SHA-256 a file for the ACK's content-hash field. Returns 0 on success. */
+static int vault_hash_file(const char *path, uint8_t out[32])
+{
+    char hex[65];
+
+    return pool_integrity_hash_file(path, hex) == 0 ?
+           pool_sha256_unhex(hex, out) : -1;
+}
 
 static int open_pool(void)
 {
@@ -256,6 +307,15 @@ static int cmd_push(const char *peer_ip, const char *local_path,
     char buf[VAULT_BUF_SIZE];
     ssize_t n;
     uint64_t sent = 0;
+    uint32_t idx;
+    /* Set when the peer answers VAULT_CMD_ERR instead of ACK, or does not
+     * answer at all. The server answers ERR when it cannot open the
+     * destination — a read-only serve directory, a path that does not
+     * resolve — and a push whose own writes all completed used to print
+     * "successfully" over that refusal, because cmd_push never read the
+     * response. cmd_pull does. */
+    int peer_refused = 0;
+    uint32_t len;
 
     if (stat(local_path, &st) < 0) {
         perror(local_path); return 1;
@@ -269,13 +329,19 @@ static int cmd_push(const char *peer_ip, const char *local_path,
     /* Send PUT command */
     memset(&msg, 0, sizeof(msg));
     msg.cmd = VAULT_CMD_PUT;
-    msg.path_len = strlen(remote_path);
+    msg.path_len = (uint16_t)strlen(remote_path);
     msg.data_len = (uint32_t)st.st_size;
 
-    /* Send header */
-    pool_send(session, &msg, sizeof(msg));
-    /* Send path */
-    pool_send(session, remote_path, msg.path_len);
+    /* Send header, then path. Both must land or the peer reads a command with
+     * no path and answers VAULT_CMD_ERR. */
+    if (pool_send(session, &msg, sizeof(msg)) < 0 ||
+        pool_send(session, remote_path, msg.path_len) < 0) {
+        fprintf(stderr, "Cannot send the push header: %s\n", strerror(errno));
+        close(fd);
+        idx = (uint32_t)session;
+        pool_dev_ioctl(pool_fd, POOL_IOC_CLOSE_SESS, &idx);
+        return 1;
+    }
 
     /* Send file data */
     printf("Pushing %s → %s:%s (%llu bytes)\n",
@@ -299,16 +365,31 @@ static int cmd_push(const char *peer_ip, const char *local_path,
     printf("\n");
     close(fd);
 
-    if (sent == (uint64_t)st.st_size) {
+    /* Read the peer's verdict, the way cmd_pull reads its own. A push that
+     * never read the answer could not tell "stored" from "refused", and a
+     * timeout here means the peer is gone, which is also a refusal: the bytes
+     * have been sent by then either way. */
+    len = sizeof(msg);
+    if (pool_recv(session, &msg, &len) < 0) {
+        peer_refused = 1;
+        fprintf(stderr, "Vault: no answer from %s: %s\n",
+                peer_ip, strerror(errno));
+    } else if (msg.cmd == VAULT_CMD_ERR) {
+        peer_refused = 1;
+        fprintf(stderr, "Vault: %s:%s refused the push: remote error\n",
+                peer_ip, remote_path);
+    }
+
+    if (sent == (uint64_t)st.st_size && !peer_refused) {
         printf("✓ File pushed successfully (encrypted end-to-end)\n");
         printf("  Transport authentication: HMAC-SHA256\n");
         printf("  Audit: logged in POOL journal on both nodes\n");
     }
 
     /* Close session */
-    uint32_t idx = session;
+    idx = (uint32_t)session;
     pool_dev_ioctl(pool_fd, POOL_IOC_CLOSE_SESS, &idx);
-    return (sent == (uint64_t)st.st_size) ? 0 : 1;
+    return (sent == (uint64_t)st.st_size && !peer_refused) ? 0 : 1;
 }
 
 /* ---- Pull a file from a peer ---- */
@@ -323,6 +404,8 @@ static int cmd_pull(const char *peer_ip, const char *remote_path,
     int fd;
     uint64_t received = 0;
     uint32_t idx;
+    struct pool_sha256_ctx hash_ctx;
+    int hash_ok = 1;
 
     session = pool_connect(peer_ip);
     if (session < 0) return 1;
@@ -330,10 +413,15 @@ static int cmd_pull(const char *peer_ip, const char *remote_path,
     /* Send GET command */
     memset(&msg, 0, sizeof(msg));
     msg.cmd = VAULT_CMD_GET;
-    msg.path_len = strlen(remote_path);
+    msg.path_len = (uint16_t)strlen(remote_path);
 
-    pool_send(session, &msg, sizeof(msg));
-    pool_send(session, remote_path, msg.path_len);
+    if (pool_send(session, &msg, sizeof(msg)) < 0 ||
+        pool_send(session, remote_path, msg.path_len) < 0) {
+        fprintf(stderr, "Cannot send the pull request: %s\n", strerror(errno));
+        idx = (uint32_t)session;
+        pool_dev_ioctl(pool_fd, POOL_IOC_CLOSE_SESS, &idx);
+        return 1;
+    }
 
     /* Receive response header */
     len = sizeof(msg);
@@ -355,12 +443,19 @@ static int cmd_pull(const char *peer_ip, const char *remote_path,
     printf("Pulling %s:%s → %s (%u bytes)\n",
            peer_ip, remote_path, local_path, msg.data_len);
 
+    pool_sha256_init(&hash_ctx);
     while (received < msg.data_len) {
         len = sizeof(buf);
         if (len > msg.data_len - received)
             len = msg.data_len - received;
         if (pool_recv(session, buf, &len) < 0) break;
-        write(fd, buf, len);
+        if (vault_write_all(fd, buf, len) < 0) {
+            fprintf(stderr, "Vault: write to %s failed: %s\n",
+                    local_path, strerror(errno));
+            hash_ok = 0;
+            break;
+        }
+        pool_sha256_update(&hash_ctx, buf, len);
         received += len;
         printf("\r  %llu / %u bytes (%.0f%%)",
                (unsigned long long)received, msg.data_len,
@@ -371,22 +466,44 @@ static int cmd_pull(const char *peer_ip, const char *remote_path,
     printf("\n");
     close(fd);
 
-    if (received == msg.data_len) {
-        printf("✓ File pulled successfully (encrypted end-to-end)\n");
+    /* The server hashed the file it served. Compare, so "successfully" means
+     * the bytes that landed are the bytes that were offered. */
+    if (received == msg.data_len && hash_ok) {
+        uint8_t got[32];
+        char hex[65];
+
+        pool_sha256_final(&hash_ctx, got);
+        pool_integrity_hex(got, hex);
+        if (memcmp(got, msg.sha256, sizeof(got)) == 0) {
+            printf("✓ File pulled successfully (encrypted end-to-end)\n");
+            printf("  sha256: %s (matches the server's)\n", hex);
+        } else {
+            char want[65];
+            pool_integrity_hex(msg.sha256, want);
+            printf("✗ Content hash mismatch: got %s, server offered %s\n",
+                   hex, want);
+            hash_ok = 0;
+        }
     }
 
     idx = session;
     pool_dev_ioctl(pool_fd, POOL_IOC_CLOSE_SESS, &idx);
-    return (received == msg.data_len) ? 0 : 1;
+    return (received == msg.data_len && hash_ok) ? 0 : 1;
 }
 
 /* ---- Show vault status ---- */
 
+/* cmd_status prints two independent things: the crypto suite the transport
+ * enforces, and how many sessions the module currently holds. Only the second
+ * needs /dev/pool, and the first is what `pool_vault status` is asked for on a
+ * host where the module is not loaded. Querying the sessions is therefore
+ * allowed to fail without failing the command. */
 static int cmd_status(void)
 {
     struct pool_session_list list;
     struct pool_session_info infos[POOL_MAX_SESSIONS];
     uint32_t i;
+    int have_sessions = 0;
 
     printf("=== POOL Vault Status ===\n\n");
 
@@ -394,10 +511,14 @@ static int cmd_status(void)
     list.max_sessions = POOL_MAX_SESSIONS;
     list.info_ptr = (uint64_t)(uintptr_t)infos;
 
-    if (pool_dev_ioctl(pool_fd, POOL_IOC_SESSIONS, &list) < 0) {
-        printf("Cannot query sessions\n");
-        return 1;
+    if (pool_fd >= 0 &&
+        pool_dev_ioctl(pool_fd, POOL_IOC_SESSIONS, &list) == 0) {
+        have_sessions = 1;
     }
+    /* infos[] is sized by POOL_MAX_SESSIONS; bound the count independently so
+     * a bogus list.count cannot walk off the end of the array. */
+    if (list.count > POOL_MAX_SESSIONS)
+        list.count = POOL_MAX_SESSIONS;
 
     printf("Security guarantees (enforced by POOL transport):\n");
     printf("  ✓ All data encrypted with ChaCha20-Poly1305\n");
@@ -405,6 +526,13 @@ static int cmd_status(void)
     printf("  ✓ Peers verified via X25519 key exchange\n");
     printf("  ✓ No plaintext fallback — encryption is mandatory\n");
     printf("  ✓ All transfers journaled with SHA256 chain\n\n");
+
+    if (!have_sessions) {
+        /* Say so rather than printing a count of zero, which would read as
+         * "no sessions" when the truth is "not asked". */
+        printf("Active sessions: unknown (POOL module not loaded)\n");
+        return 0;
+    }
 
     printf("Active sessions: %u\n", list.count);
     for (i = 0; i < list.count; i++) {
@@ -456,7 +584,15 @@ static int cmd_serve(const char *directory)
         memset(&list, 0, sizeof(list));
         list.max_sessions = POOL_MAX_SESSIONS;
         list.info_ptr = (uint64_t)(uintptr_t)infos;
-        pool_dev_ioctl(pool_fd, POOL_IOC_SESSIONS, &list);
+        if (pool_dev_ioctl(pool_fd, POOL_IOC_SESSIONS, &list) < 0) {
+            perror("POOL_IOC_SESSIONS");
+            usleep(50000);
+            continue;
+        }
+        /* sub_ok[] and infos[] are both POOL_MAX_SESSIONS wide; bound the
+         * module-supplied count independently rather than trust it. */
+        if (list.count > POOL_MAX_SESSIONS)
+            list.count = POOL_MAX_SESSIONS;
 
         /* Spec 14.3: a client can send its command only once this end
          * subscribes channel 1 on its session. Every session first, so a
@@ -517,13 +653,26 @@ static int cmd_serve(const char *directory)
             if (msg.cmd == VAULT_CMD_GET) {
                 /* Serve a file */
                 char fullpath[VAULT_MAX_PATH];
+                struct vault_msg resp;
+                uint8_t want[32];
                 int fd;
                 ssize_t n;
                 struct stat st;
-                struct vault_msg resp;
+                int failed = 0;
 
-                snprintf(fullpath, sizeof(fullpath), "%s/%s",
-                         directory, path);
+                if (vault_fullpath(fullpath, sizeof(fullpath),
+                                   directory, path) < 0) {
+                    /* A long serve directory truncated the file name; say so
+                     * rather than serve a different file. */
+                    struct vault_msg err_resp;
+                    memset(&err_resp, 0, sizeof(err_resp));
+                    err_resp.cmd = VAULT_CMD_ERR;
+                    if (pool_send(infos[i].index, &err_resp,
+                                  sizeof(err_resp)) < 0)
+                        fprintf(stderr, "Vault: ACK to session %u failed: %s\n",
+                                infos[i].index, strerror(errno));
+                    continue;
+                }
 
                 if (stat(fullpath, &st) < 0 ||
                     (fd = open(fullpath, O_RDONLY | POOL_OPEN_BINARY)) < 0) {
@@ -533,30 +682,59 @@ static int cmd_serve(const char *directory)
                     continue;
                 }
 
-                /* Send response header */
+                /* Content hash of the file being served. The peer compares it
+                 * against what it received, so a truncated or reordered
+                 * transfer is detected instead of reported as a success. */
+                if (vault_hash_file(fullpath, want) < 0) {
+                    close(fd);
+                    memset(&resp, 0, sizeof(resp));
+                    resp.cmd = VAULT_CMD_ERR;
+                    pool_send(infos[i].index, &resp, sizeof(resp));
+                    continue;
+                }
+
+                /* Send response header. It carries the content hash, so the
+                 * peer can verify what landed instead of trusting a status
+                 * line. */
                 memset(&resp, 0, sizeof(resp));
                 resp.cmd = VAULT_CMD_ACK;
                 resp.data_len = (uint32_t)st.st_size;
-                pool_send(infos[i].index, &resp, sizeof(resp));
+                memcpy(resp.sha256, want, sizeof(want));
+                failed = pool_send(infos[i].index, &resp, sizeof(resp)) < 0;
 
                 /* Send file data */
-                printf("Serving: %s (%u bytes) → session %u\n",
-                       path, resp.data_len, infos[i].index);
-
-                while ((n = read(fd, buf, sizeof(buf))) > 0) {
-                    pool_send(infos[i].index, buf, (uint32_t)n);
+                if (!failed) {
+                    printf("Serving: %s (%u bytes) → session %u\n",
+                           path, resp.data_len, infos[i].index);
+                    while ((n = read(fd, buf, sizeof(buf))) > 0) {
+                        if (pool_send(infos[i].index, buf, (uint32_t)n) < 0) {
+                            failed = 1;
+                            break;
+                        }
+                    }
                 }
                 close(fd);
-                printf("  ✓ Sent (encrypted)\n");
+                if (failed)
+                    fprintf(stderr, "Vault: send to session %u failed: %s\n",
+                            infos[i].index, strerror(errno));
+                else
+                    printf("  ✓ Sent (encrypted)\n");
 
             } else if (msg.cmd == VAULT_CMD_PUT) {
                 /* Receive a file */
                 char fullpath[VAULT_MAX_PATH];
+                struct pool_sha256_ctx hash_ctx;
                 int fd;
                 uint32_t remaining = msg.data_len;
 
-                snprintf(fullpath, sizeof(fullpath), "%s/%s",
-                         directory, path);
+                if (vault_fullpath(fullpath, sizeof(fullpath),
+                                   directory, path) < 0) {
+                    struct vault_msg err_resp;
+                    memset(&err_resp, 0, sizeof(err_resp));
+                    err_resp.cmd = VAULT_CMD_ERR;
+                    pool_send(infos[i].index, &err_resp, sizeof(err_resp));
+                    continue;
+                }
 
                 fd = open(fullpath, O_WRONLY | O_CREAT | O_TRUNC | POOL_OPEN_BINARY, 0644);
                 if (fd < 0) {
@@ -570,15 +748,36 @@ static int cmd_serve(const char *directory)
                 printf("Receiving: %s (%u bytes) ← session %u\n",
                        path, msg.data_len, infos[i].index);
 
+                pool_sha256_init(&hash_ctx);
                 while (remaining > 0) {
+                    ssize_t w;
                     len = sizeof(buf);
                     if (len > remaining) len = remaining;
                     if (pool_recv(infos[i].index, buf, &len) < 0) break;
-                    write(fd, buf, len);
-                    remaining -= len;
+                    w = vault_write_all(fd, buf, len);
+                    if (w < 0) {
+                        /* Short write: the file on disk is now smaller than
+                         * the peer believes it sent. Stop and say so. */
+                        fprintf(stderr, "Vault: write to %s failed: %s\n",
+                                fullpath, strerror(errno));
+                        break;
+                    }
+                    pool_sha256_update(&hash_ctx, buf, (size_t)w);
+                    remaining -= (uint32_t)w;
                 }
                 close(fd);
-                printf("  ✓ Received (encrypted)\n");
+                {
+                    uint8_t got[32];
+                    char hex[65];
+
+                    pool_sha256_final(&hash_ctx, got);
+                    pool_integrity_hex(got, hex);
+                    if (remaining == 0)
+                        printf("  ✓ Received (encrypted, sha256 %s)\n", hex);
+                    else
+                        printf("  ✗ Received only %u of %u bytes\n",
+                               msg.data_len - remaining, msg.data_len);
+                }
             }
         }
 
@@ -613,6 +812,24 @@ int main(int argc, char **argv)
     signal(SIGTERM, sighandler);
 
     if (argc < 2) { usage(); return 1; }
+
+    /* T8/RT-U01: the vault carries files across a trust boundary, so it
+     * attests its own binary before serving or pulling anything. argv[0]
+     * locates the sidecar pin (pool_vault.sha256); the executable is hashed
+     * through /proc/self/exe. */
+    if (pool_integrity_selfcheck_ex("pool_vault", argv[0]) < 0)
+        return 1;
+
+    /*
+     * `status` reports the crypto suite the transport enforces and prints
+     * "sessions: unknown" when the module is absent, so it must run where
+     * /dev/pool is not openable -- a monitoring cron on a host without the
+     * module still deserves the guarantees. serve/push/pull all drive
+     * POOL_IOC_CONNECT and are refused below rather than here.
+     */
+    if (argc >= 2 && strcmp(argv[1], "status") == 0)
+        return cmd_status();
+
     if (open_pool() < 0) return 1;
 
     if (strcmp(argv[1], "serve") == 0) {
@@ -624,8 +841,6 @@ int main(int argc, char **argv)
     } else if (strcmp(argv[1], "pull") == 0) {
         if (argc < 5) { usage(); return 1; }
         return cmd_pull(argv[2], argv[3], argv[4]);
-    } else if (strcmp(argv[1], "status") == 0) {
-        return cmd_status();
     } else {
         usage();
         return 1;

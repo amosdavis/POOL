@@ -2,20 +2,20 @@
 Feature: pool_bridge Cross-Version Protocol Adapter
   As a POOL operator bridging different protocol versions
   I want pool_bridge to support a --pool-version flag
-  So that TCP clients can be forwarded to POOL endpoints using v2 or PQC v3
+  So that TCP clients can be forwarded to POOL endpoints using the current version or reserved PQC v3
 
   Background:
     Given the pool_bridge binary is built
 
   @smoke
-  Scenario: Default pool_bridge version is v2
+  Scenario: Default pool_bridge version is the current POOL_VERSION
     When I run pool_bridge with no --pool-version flag
-    Then the POOL connect request uses protocol version 2
+    Then the POOL connect request uses protocol version 4
 
   @smoke
-  Scenario: --pool-version 2 explicitly requests POOL v2
-    When I run pool_bridge with "--pool-version 2"
-    Then the POOL connect request uses protocol version 2
+  Scenario: --pool-version 4 explicitly requests the current version
+    When I run pool_bridge with "--pool-version 4"
+    Then the POOL connect request uses protocol version 4
     And no warning is emitted about unsupported versions
 
   Scenario: --pool-version 3 requests PQC hybrid v3
@@ -26,26 +26,26 @@ Feature: pool_bridge Cross-Version Protocol Adapter
   Scenario: --pool-version 0 is rejected
     When I run pool_bridge with "--pool-version 0"
     Then pool_bridge exits with a non-zero status
-    And the error output contains "--pool-version must be 2 or 3"
+    And the error output contains "--pool-version must be 4"
 
   Scenario: --pool-version 1 is rejected
     When I run pool_bridge with "--pool-version 1"
     Then pool_bridge exits with a non-zero status
-    And the error output contains "--pool-version must be 2 or 3"
+    And the error output contains "--pool-version must be 4"
 
   Scenario: --pool-version 99 is rejected
     When I run pool_bridge with "--pool-version 99"
     Then pool_bridge exits with a non-zero status
-    And the error output contains "--pool-version must be 2 or 3"
+    And the error output contains "--pool-version must be 4"
 
   @kernel_validation
-  Scenario: Kernel rejects connect request with version > 3
+  Scenario: Kernel rejects connect request with version > POOL_VERSION
     Given the POOL kernel module is loaded
-    When a POOL_IOC_CONNECT ioctl is issued with pool_version = 4
+    When a POOL_IOC_CONNECT ioctl is issued with pool_version = 5
     Then the ioctl returns -EINVAL
 
   @kernel_validation
-  Scenario: Kernel accepts connect request with version = 0 (treated as v2)
+  Scenario: Kernel accepts connect request with version = 0 (the default)
     Given the POOL kernel module is loaded
     When a POOL_IOC_CONNECT ioctl is issued with pool_version = 0
     Then the ioctl does not return -EINVAL due to version

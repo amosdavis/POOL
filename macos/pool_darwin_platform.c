@@ -435,7 +435,11 @@ int pool_net_recv(pool_socket_t sock, void *buf, size_t len)
 void pool_net_close(pool_socket_t sock)
 {
     int fd = (int)(intptr_t)sock;
-    if (fd >= 0)
+    /* NULL is the explicit "no socket" sentinel. fd 0 is a perfectly good
+     * descriptor, so it cannot double as one: a virgin session slot whose
+     * first connect failed would otherwise close stdin. Callers that keep the
+     * descriptor in a struct field should NULL it after closing. */
+    if (sock != NULL && fd >= 0)
         close(fd);
 }
 

@@ -12,9 +12,61 @@ DRIVER_DISPATCH PoolCreateClose;
 _Dispatch_type_(IRP_MJ_DEVICE_CONTROL)
 DRIVER_DISPATCH PoolDeviceControl;
 
+/*
+ * W-C: the unloading flag alone never made an IRP safe. A client keeps
+ * \\.\POOL open while it issues ioctls, so a handle outlives the IRPs on it,
+ * and an IRP that passed the check at the top of PoolDeviceControl can still
+ * be inside the engine when the driver unloads. Two counts cover that:
+ *
+ *   open_count  \\.\POOL handles open now. Create takes one, Close gives it
+ *               back, Unload waits for the last to go: the client, not the
+ *               IRP, decides when it is done with the engine.
+ *   irp_users   device-control dispatches inside the engine now. Unload
+ *               waits for these too.
+ *
+ * Both are only read at PASSIVE_LEVEL — every dispatch on this device runs
+ * there — which is what makes the two waits in PoolDriverUnload safe.
+ */
+
+/* PASSIVE_LEVEL: give up the processor briefly while quiescing */
+static void pool_km_quiesce_ms(LONG ms)
+{
+    LARGE_INTEGER to;
+
+    to.QuadPart = -(LONGLONG)ms * 10000LL;
+    (void)KeDelayExecutionThread(KernelMode, FALSE, &to);
+}
+
+static void pool_irp_enter(void)
+{
+    InterlockedIncrement(&g_pool.irp_users);
+}
+
+static void pool_irp_leave(void)
+{
+    InterlockedDecrement(&g_pool.irp_users);
+}
+
 static NTSTATUS PoolCreateClose(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
+    PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+
     UNREFERENCED_PARAMETER(DeviceObject);
+
+    if (irpSp->MinorFunction == IRP_MJ_CREATE) {
+        InterlockedIncrement(&g_pool.open_count);
+        if (InterlockedCompareExchange(&g_pool.unloading, 0, 0) != 0) {
+            /* the device is going away: hand back what was just taken */
+            InterlockedDecrement(&g_pool.open_count);
+            Irp->IoStatus.Status = STATUS_DELETE_PENDING;
+            Irp->IoStatus.Information = 0;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return STATUS_DELETE_PENDING;
+        }
+    } else {
+        InterlockedDecrement(&g_pool.open_count);
+    }
+
     Irp->IoStatus.Status = STATUS_SUCCESS;
     Irp->IoStatus.Information = 0;
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
@@ -33,10 +85,14 @@ static NTSTATUS PoolDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 
     UNREFERENCED_PARAMETER(DeviceObject);
 
+    /* W-C: the unloading flag alone never made this IRP safe — the engine
+     * it calls into is torn down by PoolDriverUnload, so the dispatch is
+     * counted while it runs and unload waits for the count. */
     if (InterlockedCompareExchange(&g_pool.unloading, 0, 0) != 0) {
         status = STATUS_DELETE_PENDING;
         goto complete;
     }
+    pool_irp_enter();
 
     switch (code) {
     case IOCTL_POOL_LISTEN: {
@@ -107,7 +163,8 @@ static NTSTATUS PoolDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         if (hdr.length < max_out)
             max_out = hdr.length;
         res = pool_km_recv(hdr.session_idx, hdr.channel,
-                           (uint8_t *)buf + sizeof(out), max_out, &got);
+                           (uint8_t *)buf + sizeof(out), max_out, &got,
+                           hdr.timeout_ms);
         out.result = res;
         if (res >= 0) {
             out.len = got;
@@ -223,20 +280,42 @@ static NTSTATUS PoolDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     }
 
 complete:
+    /* counted until the last instruction that touches the engine; the IRP
+     * itself is completed after the count falls, so the unload path cannot
+     * finish and free the pools this completion still uses */
+    pool_irp_leave();
     Irp->IoStatus.Status = status;
     Irp->IoStatus.Information = info;
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
     return status;
 }
 
+/*
+ * W-C: the order is the fix. Flag first, so no dispatch starts engine work;
+ * wait out the handles and the dispatches already inside it; delete the
+ * symlink and the device; and only then clean up WFP and the sessions. The
+ * old order freed the pools the device still served: an IRP that had passed
+ * the unloading check could be inside pool_km_send → pool_wsk_send_all,
+ * dereferencing sock->sock->Dispatch after pool_wsk_teardown had NULLed it,
+ * and that path is reachable from user mode with no privileges — the SDDL is
+ * SDDL_DEVOBJ_SYS_ALL_ADM_ALL and every client is local.
+ *
+ * The waits cannot deadlock: both counts only fall once unloading is set,
+ * and a Create that arrives after the flag hands its count straight back. A
+ * client that never closes its handle does stall the unload; that is the
+ * client's to fix.
+ */
 static VOID PoolDriverUnload(PDRIVER_OBJECT DriverObject)
 {
     UNICODE_STRING symName = RTL_CONSTANT_STRING(POOL_SYMLINK_NAME_NT);
     UNREFERENCED_PARAMETER(DriverObject);
 
-    /* intercepted connections first: they use sessions and the device */
-    pool_km_wfp_cleanup();
-    pool_km_sessions_cleanup();
+    InterlockedExchange(&g_pool.unloading, 1);
+
+    while (InterlockedCompareExchange(&g_pool.open_count, 0, 0) != 0)
+        pool_km_quiesce_ms(1);
+    while (InterlockedCompareExchange(&g_pool.irp_users, 0, 0) != 0)
+        pool_km_quiesce_ms(1);
 
     if (g_pool.symlink_created) {
         IoDeleteSymbolicLink(&symName);
@@ -246,6 +325,10 @@ static VOID PoolDriverUnload(PDRIVER_OBJECT DriverObject)
         IoDeleteDevice(g_pool.device_obj);
         g_pool.device_obj = NULL;
     }
+
+    /* intercepted connections first: they use sessions and the device */
+    pool_km_wfp_cleanup();
+    pool_km_sessions_cleanup();
 
     pool_wsk_cleanup();
     pool_km_crypto_cleanup();
@@ -285,6 +368,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     }
 
     if (pool_km_sessions_init() != 0) {
+        KdPrint(("POOL: pool_km_sessions_init failed\n"));
+        pool_km_sessions_cleanup();   /* journal, locks, keys: all of it */
         pool_wsk_cleanup();
         pool_km_crypto_cleanup();
         return STATUS_UNSUCCESSFUL;

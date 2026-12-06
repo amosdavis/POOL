@@ -103,10 +103,20 @@ int pool_net_send_packet_locked(struct pool_session *sess, uint8_t type,
     int ret;
     void *hmac_buf;
     int hmac_buf_len;
+    bool rekey_due;
 
     if (!sess->sock)
         return -ENOTCONN;
 
+    /* L1-03: payload_len travels in a 16-bit wire field and the
+     * encrypted path adds POOL_TAG_SIZE to it before cpu_to_be16, so
+     * 65535 would truncate to 65551 -> 15 and the peer would then read
+     * a short body under a long header. Refuse what cannot be expressed
+     * before the sequence counter is advanced for a packet that cannot
+     * go out. POOL_SEND_NONBLOCK is an ioctl-level flag and never
+     * reaches here. */
+    if (payload_len > POOL_MAX_PAYLOAD - POOL_TAG_SIZE)
+        return -EMSGSIZE;
     memset(&hdr, 0, sizeof(hdr));
     hdr.ver_type = (POOL_VERSION << 4) | (type & 0x0F);
     hdr.flags = cpu_to_be16(flags);
@@ -114,7 +124,12 @@ int pool_net_send_packet_locked(struct pool_session *sess, uint8_t type,
     hdr.timestamp = cpu_to_be64(ktime_get_ns());
     hdr.channel = channel;
 
-    seq = pool_crypto_next_seq(&sess->crypto);
+    /* C04: the threshold is reported here and acted on by the sender that
+     * owns the rekey trigger (pool_telemetry.c's heartbeat). */
+    seq = pool_crypto_next_seq(&sess->crypto, &rekey_due);
+    if (rekey_due)
+        pr_info_ratelimited("POOL: rekey threshold reached (%u packets)\n",
+                            sess->crypto.packets_since_rekey);
     hdr.seq = cpu_to_be64(seq);
     hdr.ack = cpu_to_be64(sess->crypto.remote_seq);
 
@@ -151,6 +166,11 @@ int pool_net_send_packet_locked(struct pool_session *sess, uint8_t type,
          * still verifies as far as the header goes, and desynchronises the
          * stream on the far side, which reads the rest of the packet as the
          * next one.
+         *
+         * L1-03: enc_len = payload_len + POOL_TAG_SIZE. The entry guard at
+         * the top of this function bounds payload_len, but keep the bound
+         * here too, at the cpu_to_be16 that would silently truncate it
+         * (65559 -> 23).
          */
         if (enc_len > POOL_NET_MAX_PAYLOAD) {
             kfree(enc_payload);
@@ -162,6 +182,10 @@ int pool_net_send_packet_locked(struct pool_session *sess, uint8_t type,
         hdr.flags = cpu_to_be16(flags);
     } else if (payload && payload_len > 0) {
         /* Pre-establishment: send plaintext */
+        if (payload_len > 0xFFFF) {
+            ret = -EMSGSIZE;
+            goto out_unlock;
+        }
         hdr.payload_len = cpu_to_be16(payload_len);
         enc_len = payload_len;
     } else {
@@ -236,6 +260,43 @@ int pool_net_send_packet(struct pool_session *sess, uint8_t type,
     return ret;
 }
 
+/* ---- N02: 64-packet anti-replay window (spec 13.12) ---- */
+
+/*
+ * 0 if seq is acceptable (unseen and inside the window), -1 if it is a
+ * duplicate or has fallen out of the window. Mirrors
+ * pool_km_replay_check() of the Windows engine so the two engines stay
+ * comparable (windows/driver/pool_km_session.c).
+ */
+static int pool_replay_check(const struct pool_replay_window *w, uint64_t seq)
+{
+    uint64_t d;
+
+    if (!w->seen || seq > w->top)
+        return 0;
+    d = w->top - seq;
+    if (d >= POOL_REPLAY_WINDOW)
+        return -1;
+    return (w->bitmap & (1ULL << d)) ? -1 : 0;
+}
+
+/* records seq; only after the packet has been authenticated */
+static void pool_replay_commit(struct pool_replay_window *w, uint64_t seq)
+{
+    if (!w->seen) {
+        w->seen = 1;
+        w->top = seq;
+        w->bitmap = 1;
+    } else if (seq > w->top) {
+        uint64_t shift = seq - w->top;
+        w->bitmap = (shift >= POOL_REPLAY_WINDOW) ? 0 : (w->bitmap << shift);
+        w->bitmap |= 1;
+        w->top = seq;
+    } else {
+        w->bitmap |= 1ULL << (w->top - seq);
+    }
+}
+
 /*
  * Receive a POOL packet from a session.
  * Verifies HMAC, decrypts if needed.
@@ -248,6 +309,7 @@ int pool_net_recv_packet(struct pool_session *sess,
     uint8_t saved_hmac[POOL_HMAC_SIZE];
     void *hmac_buf;
     int hmac_buf_len;
+    bool replay_seen = false;
 
     if (!sess->sock)
         return -ENOTCONN;
@@ -256,6 +318,13 @@ int pool_net_recv_packet(struct pool_session *sess,
     ret = pool_net_recv_raw(sess->sock, hdr, sizeof(*hdr));
     if (ret < 0)
         return ret;
+
+    /* L1-05 / P13: every end refuses a packet of any other version. The
+     * handshake refuses it with CLOSE VERSION_MISMATCH; on an established
+     * session there is nothing left to negotiate, so refuse it here the
+     * way the raw transport already does. */
+    if (((hdr->ver_type >> 4) & 0x0F) != POOL_VERSION)
+        return -EPROTOTYPE;
 
     plen = be16_to_cpu(hdr->payload_len);
     if (plen > POOL_MAX_PAYLOAD + POOL_TAG_SIZE)
@@ -273,8 +342,6 @@ int pool_net_recv_packet(struct pool_session *sess,
      * exists (pool_net_send_plain/recv_plain), so no packet type here is
      * exempt. */
     if (sess->state == POOL_STATE_ESTABLISHED) {
-        uint8_t pkt_type = hdr->ver_type & 0x0F;
-
         memcpy(saved_hmac, hdr->hmac, POOL_HMAC_SIZE);
         memset(hdr->hmac, 0, POOL_HMAC_SIZE);
         hmac_buf_len = sizeof(*hdr) + plen;
@@ -290,7 +357,12 @@ int pool_net_recv_packet(struct pool_session *sess,
         mutex_unlock(&sess->crypto_lock);
         kfree(hmac_buf);
         if (ret) {
-            pr_warn("POOL: HMAC verification failed (type=%d)\n", pkt_type);
+            /* The packet type is the low nibble of ver_type (linux/pool.h:
+             * "upper 4 = version, lower 4 = type"), the same extraction
+             * pool_session.c and pool_net_raw.c make. This function has no
+             * pkt_type local of its own. */
+            pr_warn("POOL: HMAC verification failed (type=%d)\n",
+                    hdr->ver_type & 0x0F);
             return -EBADMSG;
         }
         memcpy(hdr->hmac, saved_hmac, POOL_HMAC_SIZE);
@@ -324,22 +396,38 @@ int pool_net_recv_packet(struct pool_session *sess,
     {
         uint64_t remote_seq = be64_to_cpu(hdr->seq);
 
-        /* N02: Anti-replay window — reject duplicates and out-of-window */
-        if (remote_seq < sess->expected_remote_seq &&
-            sess->expected_remote_seq - remote_seq > 64) {
-            /* Packet too old — outside replay window, discard */
-            return -EINVAL;
+        mutex_lock(&sess->crypto_lock);
+
+        /* N02: a sequence already inside the window is a duplicate; one
+         * below it is too old. Both are discarded silently (spec 13.12)
+         * before any credit is charged or entry queued. */
+        replay_seen = pool_replay_check(&sess->rx_replay, remote_seq) != 0;
+
+        if (!replay_seen) {
+            uint64_t gap;
+
+            /* MISC-03: one forward jump must not inflate the loss rate
+             * without bound — a gap counts as the window it exceeds at
+             * most, exactly as the Windows engine bounds it. */
+            if (remote_seq > sess->expected_remote_seq) {
+                gap = remote_seq - sess->expected_remote_seq;
+                sess->packets_lost += gap > POOL_REPLAY_WINDOW
+                                    ? POOL_REPLAY_WINDOW : gap;
+            }
+            if (remote_seq >= sess->expected_remote_seq)
+                sess->expected_remote_seq = remote_seq + 1;
+            sess->crypto.remote_seq = remote_seq;
+
+            /* T2: the shadow counter is only resynced when new keys are
+             * installed (pool_session_install_keys); here it tracks the
+             * live counter so RT-S02 still has something to compare. */
+            pool_replay_commit(&sess->rx_replay, remote_seq);
         }
 
-        if (sess->expected_remote_seq > 0 &&
-            remote_seq > sess->expected_remote_seq) {
-            /* Sequence gap detected — count skipped seqs as lost */
-            sess->packets_lost +=
-                remote_seq - sess->expected_remote_seq;
-        }
-        if (remote_seq >= sess->expected_remote_seq)
-            sess->expected_remote_seq = remote_seq + 1;
-        sess->crypto.remote_seq = remote_seq;
+        mutex_unlock(&sess->crypto_lock);
+
+        if (replay_seen)
+            return 0;
     }
 
     /* Update RTT from timestamp */
@@ -416,10 +504,22 @@ int pool_net_listen(uint16_t port)
 
     mutex_lock(&pool_listen_lock);
 
+    /* LISTEN is idempotent on the port it already owns, and re-binds
+     * anywhere else. It used to answer 0 for every request once a listener
+     * existed, so a node that had once listened on 9253 would silently
+     * refuse to move: the second LISTEN reported success while connections
+     * kept arriving at the old port. poolctl stop is the only other way
+     * pool.listening clears, and a caller that wanted a different port had
+     * to know to ask for it. */
     if (pool.listening) {
-        pr_info("POOL: already listening\n");
-        ret = 0;
-        goto out_unlock;
+        if (pool.listen_port == port) {
+            pr_info("POOL: already listening on port %d\n", port);
+            ret = 0;
+            goto out_unlock;
+        }
+        pr_info("POOL: re-listening on port %d (was %d)\n",
+                port, pool.listen_port);
+        pool_net_stop_listen_locked();
     }
 
     /* Create AF_INET6 dual-stack listener (accepts both IPv4 and IPv6) */

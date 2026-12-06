@@ -26,9 +26,36 @@
 #include <linux/string.h>
 #include <linux/slab.h>
 #include <crypto/hash.h>
-#if IS_ENABLED(CONFIG_TCG_TPM)
+
+/*
+ * T3 asks for the hardware attestation *hooks* to exist even when the hardware
+ * does not. IS_ENABLED(CONFIG_TCG_TPM) alone does not deliver that: it is true
+ * when TCG_TPM is y **or m**, and in the m case tpm_default_chip and
+ * tpm_pcr_extend live in a separate module. pool.ko then builds clean and
+ * fails at insmod with "Unknown symbol in module", because nothing pulls the
+ * tpm module in first -- which is what every insmod on the Linux CI job was
+ * hitting.
+ *
+ * So both entry points are declared weak. A kernel with CONFIG_TCG_TPM=y binds
+ * them for real; one with it =m or unset leaves them NULL and
+ * pool_tpm_hw_present() reports 0, which is the documented "software PCR only"
+ * path this file already has. The module loads either way, and the tenet is
+ * satisfied by the hook rather than by a hard dependency.
+ *
+ * The declarations are weak, not the definitions -- tpm_default_chip and
+ * tpm_pcr_extend belong to the kernel, so this only tells the linker that
+ * their absence is acceptable.
+ */
 #include <linux/tpm.h>
-#endif
+
+/* Mark the kernel's own prototypes weak rather than redeclaring them. The
+ * third parameter is `struct tpm_digest *`, not `const struct tpm_digest *`:
+ * adding the const is a different type as far as the linker is concerned, and
+ * it broke the modules build. Match linux/tpm.h:475 exactly. */
+__attribute__((weak)) extern struct tpm_chip *tpm_default_chip(void);
+__attribute__((weak)) extern int tpm_pcr_extend(struct tpm_chip *chip,
+                                                u32 pcr_idx,
+                                                struct tpm_digest *digests);
 
 #include "pool_internal.h"
 
@@ -52,7 +79,12 @@ static void pool_tpm_hw_extend(const uint8_t sha256_digest[32])
     struct tpm_digest *digests;
     int i, rc;
 
-    if (!pool_tpm_chip)
+    /* Both guards matter. pool_tpm_chip being NULL means no chip was found;
+     * tpm_pcr_extend being NULL means the kernel resolved the weak reference
+     * to nothing, i.e. CONFIG_TCG_TPM was =m and the tpm module was never
+     * loaded. The second case only arises when the first passes, because
+     * tpm_default_chip is the only thing that sets pool_tpm_chip. */
+    if (!pool_tpm_chip || !tpm_pcr_extend)
         return;
 
     digests = kcalloc(pool_tpm_chip->nr_allocated_banks,
@@ -90,12 +122,19 @@ int pool_tpm_init(void)
     mutex_unlock(&pool_pcr_mutex);
 
 #if IS_ENABLED(CONFIG_TCG_TPM)
-    pool_tpm_chip = tpm_default_chip();
-    if (pool_tpm_chip)
-        pr_info("POOL: hardware TPM found — forwarding measurements to PCR %d (T3)\n",
-                POOL_TPM_HW_PCR);
-    else
-        pr_info("POOL: no hardware TPM — software PCR only (T3 hook)\n");
+    if (!tpm_default_chip) {
+        /* CONFIG_TCG_TPM=m and the tpm module is not loaded. Not an error:
+         * this is the T3 "hook without hardware" case, and the software PCR
+         * above is the whole of what pool.ko owes. */
+        pr_info("POOL: tpm module not loaded — software PCR only (T3 hook)\n");
+    } else {
+        pool_tpm_chip = tpm_default_chip();
+        if (pool_tpm_chip)
+            pr_info("POOL: hardware TPM found — forwarding measurements to PCR %d (T3)\n",
+                    POOL_TPM_HW_PCR);
+        else
+            pr_info("POOL: no hardware TPM — software PCR only (T3 hook)\n");
+    }
 #else
     pr_info("POOL: kernel built without CONFIG_TCG_TPM — software PCR only\n");
 #endif
@@ -125,13 +164,20 @@ void pool_tpm_cleanup(void)
  *
  * May sleep (allocates crypto transform). Must not be called from atomic
  * or interrupt context.
+ *
+ * L3-07: the lock is held across the hashing, not just around the copy.
+ * A TPM PCR is a strict chain — reading the old value, hashing outside
+ * the lock and storing afterwards lets two concurrent extends read the
+ * same PCR_old and one of them is lost, so the register silently diverges
+ * from the expected chain that an external verifier recomputes. Serial
+ * extends are the point; the transform is allocated outside so the sleep
+ * it may take is not held while other extends queue.
  */
 void pool_tpm_extend(const uint8_t *data, size_t len)
 {
     struct crypto_shash *sha256;
     SHASH_DESC_ON_STACK(desc, NULL);
     uint8_t new_pcr[32];
-    uint8_t old_pcr[32];
     int ret;
 
     sha256 = crypto_alloc_shash("sha256", 0, 0);
@@ -142,36 +188,31 @@ void pool_tpm_extend(const uint8_t *data, size_t len)
     }
 
     mutex_lock(&pool_pcr_mutex);
-    memcpy(old_pcr, pool_pcr, sizeof(old_pcr));
-    mutex_unlock(&pool_pcr_mutex);
 
     desc->tfm = sha256;
     ret = crypto_shash_init(desc);
-    if (ret)
-        goto out;
-    ret = crypto_shash_update(desc, old_pcr, sizeof(old_pcr));
-    if (ret)
-        goto out;
-    if (data && len > 0) {
+    if (!ret)
+        ret = crypto_shash_update(desc, pool_pcr, sizeof(pool_pcr));
+    if (!ret && data && len > 0)
         ret = crypto_shash_update(desc, data, len);
-        if (ret)
-            goto out;
+    if (!ret)
+        ret = crypto_shash_final(desc, new_pcr);
+    if (!ret) {
+        memcpy(pool_pcr, new_pcr, sizeof(pool_pcr));
+        pool_pcr_extend_count++;
     }
-    ret = crypto_shash_final(desc, new_pcr);
-    if (ret)
-        goto out;
 
-    mutex_lock(&pool_pcr_mutex);
-    memcpy(pool_pcr, new_pcr, sizeof(pool_pcr));
-    pool_pcr_extend_count++;
     mutex_unlock(&pool_pcr_mutex);
 
+    if (ret) {
+        pr_warn_ratelimited("POOL: TPM extend failed (%d)\n", ret);
+    } else {
 #if IS_ENABLED(CONFIG_TCG_TPM)
-    /* T3: mirror the measurement into the hardware TPM when present */
-    pool_tpm_hw_extend(new_pcr);
+        /* T3: mirror the measurement into the hardware TPM when present */
+        pool_tpm_hw_extend(new_pcr);
 #endif
+    }
 
-out:
     crypto_free_shash(sha256);
 }
 

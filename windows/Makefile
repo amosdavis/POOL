@@ -4,7 +4,20 @@
 #   make CC=x86_64-w64-mingw32-gcc
 
 CC ?= x86_64-w64-mingw32-gcc
-CFLAGS = -Wall -O2 -D__USE_MINGW_ANSI_STDIO=1 -I../common -I../linux -I.
+# ?= so a caller (or dpkg-buildflags) can supply the flag set; -I and the
+# MinGW stdio define are appended below because they are load-bearing.
+CFLAGS ?= -Wall -Wextra -O2 -fstack-protector-strong -Wformat -Wformat-security
+CFLAGS += -D__USE_MINGW_ANSI_STDIO=1 -I../common -I../linux -I.
+# -Wno-unknown-pragmas: MSVC's `#pragma comment(lib, ...)` is a no-op for gcc
+# and otherwise warns on every build.
+CFLAGS += -Wno-unknown-pragmas
+# -Werror held back: pool_win_service.c pulls in ntddk.h (WDK-only), so the
+# gate could not be verified here. Verified with -Wall -Wextra on
+# pool_win_platform.c under mingw gcc (clean). POOL_WERROR=1 opts in.
+POOL_WERROR ?= 0
+ifeq ($(POOL_WERROR),1)
+CFLAGS += -Werror
+endif
 
 COMMON_LIBS = -lbcrypt -lws2_32 -ladvapi32
 # -static: no runtime DLLs beyond Windows' own. With a posix-threads MinGW

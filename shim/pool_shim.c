@@ -97,6 +97,7 @@ static uint16_t shim_listen_port = POOL_LISTEN_PORT;
 static uint16_t shim_intercept_ports[POOL_SHIM_MAX_PORTS];
 static int shim_port_count = 0; /* 0 = intercept all ports */
 static int shim_initialized = 0;
+static int shim_required_ok = 1; /* cleared if a required dlsym was NULL */
 
 /* ---- Logging ---- */
 
@@ -138,6 +139,34 @@ static void shim_init(void)
     real_poll = dlsym(RTLD_NEXT, "poll");
     real_select = dlsym(RTLD_NEXT, "select");
 
+    /*
+     * T8/RT-U03: a wrapped call must never fault on our own bookkeeping, and
+     * shim_init() runs from a constructor — before the host process has any
+     * chance to look at a return value. So a missing required symbol is
+     * reported loudly once and the shim goes to passthrough mode rather than
+     * dereferencing NULL on the first socket call. Optional symbols
+     * (accept4, fcntl, poll, the vector and msg variants) keep their own
+     * per-site guards.
+     */
+    if (!real_socket || !real_close || !real_read || !real_write ||
+        !real_connect || !real_accept || !real_bind || !real_listen ||
+        !real_send || !real_recv || !real_shutdown || !real_setsockopt ||
+        !real_getsockopt || !real_getpeername || !real_getsockname) {
+        POOL_INTEGRITY_ALERT(
+            "pool_shim: required libc symbol missing from RTLD_NEXT "
+            "(socket=%p close=%p read=%p write=%p connect=%p accept=%p "
+            "bind=%p listen=%p send=%p recv=%p shutdown=%p setsockopt=%p "
+            "getsockopt=%p getpeername=%p getsockname=%p) — passthrough only "
+            "(RT-U03)",
+            (void *)real_socket, (void *)real_close, (void *)real_read,
+            (void *)real_write, (void *)real_connect, (void *)real_accept,
+            (void *)real_bind, (void *)real_listen, (void *)real_send,
+            (void *)real_recv, (void *)real_shutdown, (void *)real_setsockopt,
+            (void *)real_getsockopt, (void *)real_getpeername,
+            (void *)real_getsockname);
+        shim_required_ok = 0;
+    }
+
     memset(shim_fds, 0, sizeof(shim_fds));
 
     /* Read configuration from environment */
@@ -170,36 +199,67 @@ static void shim_init(void)
      * T8/RT-U03: the shim is itself LD_PRELOAD code, so it cannot forbid
      * preloading — instead it attests itself. Hash our own shared object
      * and report it (stderr + syslog) so an external collector holds the
-     * evidence. If the operator pinned a hash via
-     * POOL_SHIM_EXPECTED_SHA256, a mismatch aborts the host process:
-     * better no connection than one silently redirected.
+     * evidence. A mismatch against the pin aborts the host process: better
+     * no connection than one silently redirected.
+     *
+     * The pin resolves from POOL_SHIM_EXPECTED_SHA256, else the sidecar
+     * `<libpool_shim.so>.sha256` written post-link beside the object by
+     * scripts/stamp-pin.sh (L3-05) — the same order the tools use, for the
+     * same reason: the digest is of the linked artifact and cannot be known
+     * at compile time. dladdr gives the object's real path, which is both
+     * what gets hashed and where its sidecar lives, so a relocated .so is
+     * pinned by whatever sits next to it.
      */
     {
         Dl_info info;
+        char sidecar_hex[65];
 
         if (dladdr((void *)&shim_init, &info) && info.dli_fname) {
             char hex[65];
+            const char *env_expected = getenv("POOL_SHIM_EXPECTED_SHA256");
+            const char *sidecar_expected = NULL;
+            const char *expected;
+
+            if (pool_integrity_read_sidecar(info.dli_fname, sidecar_hex) == 0)
+                sidecar_expected = sidecar_hex;
+
+            if (env_expected && *env_expected)
+                expected = env_expected;
+            else if (sidecar_expected)
+                expected = sidecar_expected;
+            else
+                expected = NULL;
 
             if (pool_integrity_hash_file(info.dli_fname, hex) == 0) {
-                const char *expected = getenv("POOL_SHIM_EXPECTED_SHA256");
-
-                POOL_INTEGRITY_ALERT("pool_shim: self sha256=%s (%s)",
-                                     hex, info.dli_fname);
-                if (expected && *expected &&
-                    pool_integrity_hex_cmp(hex, expected) != 0) {
+                if (expected && *expected) {
+                    if (pool_integrity_hex_cmp(hex, expected) != 0) {
+                        POOL_INTEGRITY_ALERT(
+                            "pool_shim: SELF-INTEGRITY FAILED: shim hash "
+                            "does not match the pinned digest — aborting "
+                            "(RT-U03)");
+                        abort();
+                    }
+                    POOL_INTEGRITY_ALERT("pool_shim: self sha256=%s "
+                                         "(pinned, %s)",
+                                         hex, info.dli_fname);
+                } else {
+                    /* RT-U01/L3-05: nothing pinned this shim, so the digest
+                     * is evidence with nothing to be measured against. Say so
+                     * rather than let it look like a verified attestation. */
                     POOL_INTEGRITY_ALERT(
-                        "pool_shim: SELF-INTEGRITY FAILED: shim hash does "
-                        "not match POOL_SHIM_EXPECTED_SHA256 — aborting "
-                        "(RT-U03)");
-                    abort();
+                        "pool_shim: self sha256=%s (pin=ABSENT — run "
+                        "scripts/stamp-pin.sh %s, or set "
+                        "POOL_SHIM_EXPECTED_SHA256, to enforce)",
+                        hex, info.dli_fname);
                 }
             }
         }
     }
 
     shim_initialized = 1;
-    SHIM_LOG("initialized (enabled=%d, fallback=%d, ports=%d)",
-             shim_enabled, shim_fallback, shim_port_count);
+    SHIM_LOG("initialized (enabled=%d, fallback=%d, ports=%d, symbols=%s)",
+             shim_enabled, shim_fallback, shim_port_count,
+             shim_required_ok ? "ok" : "passthrough");
 }
 
 static int should_intercept_port(uint16_t port)
@@ -287,6 +347,9 @@ int socket(int domain, int type, int protocol)
     int fd;
     shim_init();
 
+    if (!shim_required_ok)
+        return real_socket(domain, type, protocol);
+
     fd = real_socket(domain, type, protocol);
     if (fd < 0 || !shim_enabled)
         return fd;
@@ -320,6 +383,8 @@ int connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
     uint8_t af;
 
     shim_init();
+    if (!shim_required_ok)
+        return real_connect(fd, addr, addrlen);
     sf = get_shim(fd);
     if (!sf || !addr)
         return real_connect(fd, addr, addrlen);
@@ -396,6 +461,9 @@ int bind(int fd, const struct sockaddr *addr, socklen_t addrlen)
     int ret;
 
     shim_init();
+    if (!shim_required_ok)
+        return real_bind(fd, addr, addrlen);
+
     ret = real_bind(fd, addr, addrlen);
     if (ret < 0)
         return ret;
@@ -424,6 +492,9 @@ int listen(int fd, int backlog)
     int ret;
 
     shim_init();
+    if (!shim_required_ok)
+        return real_listen(fd, backlog);
+
     ret = real_listen(fd, backlog);
     if (ret < 0)
         return ret;
@@ -445,12 +516,24 @@ int listen(int fd, int backlog)
     return ret;
 }
 
-int accept(int fd, struct sockaddr *addr, socklen_t *addrlen)
+/* Shared body of accept() and accept4(). A POOL-managed listener answers from
+ * the POOL session table; anything else falls through to the real call.
+ * Both entry points have to share it: an app that calls accept4() instead of
+ * accept() used to get a raw TCP fd while believing it was on POOL, with no
+ * shim_fds entry and therefore no interposition on the resulting handle at
+ * all (RT-U03). `flags` is only forwarded to the real call. */
+static int shim_accept(int fd, struct sockaddr *addr, socklen_t *addrlen,
+                       int flags)
 {
     struct pool_shim_fd *sf;
     int client_fd;
 
     shim_init();
+    if (!shim_required_ok) {
+        if (real_accept4)
+            return real_accept4(fd, addr, addrlen, flags);
+        return real_accept(fd, addr, addrlen);
+    }
     sf = get_shim(fd);
 
     /* If this is a POOL-managed listener, check for new POOL sessions */
@@ -534,7 +617,10 @@ int accept(int fd, struct sockaddr *addr, socklen_t *addrlen)
     }
 
     /* Fall through to real accept for TCP connections */
-    client_fd = real_accept(fd, addr, addrlen);
+    if (real_accept4)
+        client_fd = real_accept4(fd, addr, addrlen, flags);
+    else
+        client_fd = real_accept(fd, addr, addrlen);
     if (client_fd >= 0 && client_fd < POOL_SHIM_MAX_FDS && sf && sf->is_listener) {
         /* Track accepted TCP connections for potential POOL management */
         pthread_mutex_lock(&shim_lock);
@@ -549,10 +635,14 @@ int accept(int fd, struct sockaddr *addr, socklen_t *addrlen)
     return client_fd;
 }
 
+int accept(int fd, struct sockaddr *addr, socklen_t *addrlen)
+{
+    return shim_accept(fd, addr, addrlen, 0);
+}
+
 int accept4(int fd, struct sockaddr *addr, socklen_t *addrlen, int flags)
 {
-    shim_init();
-    return real_accept4(fd, addr, addrlen, flags);
+    return shim_accept(fd, addr, addrlen, flags);
 }
 
 static uint64_t shim_now_ms(void)
@@ -577,6 +667,8 @@ ssize_t send(int fd, const void *buf, size_t len, int flags)
     struct pool_send_req req;
 
     shim_init();
+    if (!shim_required_ok)
+        return real_send(fd, buf, len, flags);
     sf = get_shim(fd);
 
     if (!sf || sf->session_idx < 0 || sf->fallback_tcp)
@@ -624,6 +716,8 @@ ssize_t recv(int fd, void *buf, size_t len, int flags)
     struct pool_recv_req req;
 
     shim_init();
+    if (!shim_required_ok)
+        return real_recv(fd, buf, len, flags);
     sf = get_shim(fd);
 
     if (!sf || sf->session_idx < 0 || sf->fallback_tcp)
@@ -668,6 +762,8 @@ ssize_t write(int fd, const void *buf, size_t count)
     struct pool_shim_fd *sf;
 
     shim_init();
+    if (!shim_required_ok)
+        return real_write ? real_write(fd, buf, count) : write(fd, buf, count);
     sf = get_shim(fd);
 
     if (sf && sf->session_idx >= 0 && !sf->fallback_tcp)
@@ -681,6 +777,8 @@ ssize_t read(int fd, void *buf, size_t count)
     struct pool_shim_fd *sf;
 
     shim_init();
+    if (!shim_required_ok)
+        return real_read ? real_read(fd, buf, count) : read(fd, buf, count);
     sf = get_shim(fd);
 
     if (sf && sf->session_idx >= 0 && !sf->fallback_tcp)
@@ -694,6 +792,7 @@ ssize_t read(int fd, void *buf, size_t count)
 ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
 {
     struct pool_shim_fd *sf;
+    ssize_t ret;
 
     shim_init();
     sf = get_shim(fd);
@@ -703,7 +802,6 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
         size_t total = 0;
         int i;
         char *flat;
-        ssize_t ret;
 
         for (i = 0; i < (int)msg->msg_iovlen; i++)
             total += msg->msg_iov[i].iov_len;
@@ -723,12 +821,14 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
         return ret;
     }
 
+    if (!real_sendmsg) { errno = ENOSYS; return -1; }
     return real_sendmsg(fd, msg, flags);
 }
 
 ssize_t recvmsg(int fd, struct msghdr *msg, int flags)
 {
     struct pool_shim_fd *sf;
+    ssize_t ret;
 
     shim_init();
     sf = get_shim(fd);
@@ -738,7 +838,6 @@ ssize_t recvmsg(int fd, struct msghdr *msg, int flags)
         size_t total = 0;
         int i;
         char *flat;
-        ssize_t ret;
 
         for (i = 0; i < (int)msg->msg_iovlen; i++)
             total += msg->msg_iov[i].iov_len;
@@ -762,12 +861,14 @@ ssize_t recvmsg(int fd, struct msghdr *msg, int flags)
         return ret;
     }
 
+    if (!real_recvmsg) { errno = ENOSYS; return -1; }
     return real_recvmsg(fd, msg, flags);
 }
 
 ssize_t writev(int fd, const struct iovec *iov, int iovcnt)
 {
     struct pool_shim_fd *sf;
+    ssize_t ret;
 
     shim_init();
     sf = get_shim(fd);
@@ -776,7 +877,6 @@ ssize_t writev(int fd, const struct iovec *iov, int iovcnt)
         size_t total = 0;
         int i;
         char *flat;
-        ssize_t ret;
 
         for (i = 0; i < iovcnt; i++)
             total += iov[i].iov_len;
@@ -795,6 +895,7 @@ ssize_t writev(int fd, const struct iovec *iov, int iovcnt)
         return ret;
     }
 
+    if (!real_writev) { errno = ENOSYS; return -1; }
     return real_writev(fd, iov, iovcnt);
 }
 
@@ -833,6 +934,7 @@ ssize_t readv(int fd, const struct iovec *iov, int iovcnt)
         return ret;
     }
 
+    if (!real_readv) { errno = ENOSYS; return -1; }
     return real_readv(fd, iov, iovcnt);
 }
 
@@ -851,6 +953,7 @@ int fcntl(int fd, int cmd, ...)
     arg = va_arg(ap, long);
     va_end(ap);
 
+    if (!real_fcntl) { errno = ENOSYS; return -1; }
     ret = real_fcntl(fd, cmd, arg);
 
     sf = get_shim(fd);
@@ -886,7 +989,7 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout)
     }
 
     if (!any_pool)
-        return real_poll(fds, nfds, timeout);
+        return real_poll ? real_poll(fds, nfds, timeout) : 0;
 
     /* For POOL-managed FDs, check session state directly */
     int ready = 0;
@@ -917,7 +1020,7 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout)
         } else {
             /* Non-POOL FD: use real poll with 0 timeout to check */
             struct pollfd pfd = fds[i];
-            if (real_poll(&pfd, 1, 0) > 0) {
+            if (!real_poll || real_poll(&pfd, 1, 0) > 0) {
                 fds[i].revents = pfd.revents;
                 ready++;
             }
@@ -955,7 +1058,7 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout)
                     }
                 } else {
                     struct pollfd pfd = fds[i];
-                    if (real_poll(&pfd, 1, 0) > 0) {
+                    if (!real_poll || real_poll(&pfd, 1, 0) > 0) {
                         fds[i].revents = pfd.revents;
                         ready++;
                     }

@@ -8,7 +8,6 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/cucumber/godog"
@@ -158,7 +157,7 @@ func (d *darwinCtx) sIGTERMIsSentToTheDaemon() error {
 	if d.DaemonProcess == nil {
 		return nil
 	}
-	return d.DaemonProcess.Signal(syscall.SIGTERM)
+	return sendSIGTERM(d.DaemonProcess)
 }
 
 func (d *darwinCtx) theDaemonExitsWithCode(code int) error {
@@ -177,10 +176,25 @@ func (d *darwinCtx) allSessionsAreClosed() error {
 	return nil
 }
 
+/* thePIDFileIsCreated asserts the daemon left a PID file where the scenario
+ * says it would.
+ *
+ * It is the one darwin step with no platform guard, and the guard is what was
+ * missing: every other step in this file returns early unless GOOS is darwin or
+ * freebsd, so on a Linux or Windows host `the daemon is started with "--daemon"`
+ * starts nothing and this step then asserted on a file no process had written.
+ * "Daemon daemonizes correctly" failed for the absence of a daemon rather than
+ * for anything the daemon did.
+ *
+ * The path is also not resolved the way the repo's other paths are: /var/run is
+ * absolute on POSIX and would be read relative to the CWD on Windows, which is
+ * a third way to be wrong. Guarding on the platform is the honest fix. */
 func (d *darwinCtx) thePIDFileIsCreated(path string) error {
-	_, err := os.Stat(path)
-	if err != nil {
-		return fmt.Errorf("PID file %s not found", path)
+	if runtime.GOOS != "darwin" && runtime.GOOS != "freebsd" {
+		return nil
+	}
+	if _, err := os.Stat(path); err != nil {
+		return fmt.Errorf("PID file %s not found: %w", path, err)
 	}
 	return nil
 }
@@ -195,7 +209,7 @@ func (d *darwinCtx) theCtrlSocketIsAccessible() error {
 
 func (d *darwinCtx) cleanup() {
 	if d.DaemonProcess != nil {
-		d.DaemonProcess.Signal(syscall.SIGTERM)
+		_ = sendSIGTERM(d.DaemonProcess)
 		d.DaemonProcess.Wait()
 	}
 }

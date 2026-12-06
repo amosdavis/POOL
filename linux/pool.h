@@ -69,6 +69,13 @@ static inline int pool_addr_is_v4mapped(const uint8_t addr[16])
 #define POOL_PUZZLE_DIFFICULTY  16  /* minimum leading zero bits (spec 13.8, P11) */
 #define POOL_MAX_FRAGS          256
 #define POOL_FRAG_TIMEOUT_MS    5000
+/* How often the RX thread re-checks a session's timers while the peer is
+ * silent. POOL_FRAG_TIMEOUT_MS bounds the socket's read and so gives the
+ * expiry pass a tick; this is how long it sleeps before taking the next one,
+ * so an idle session costs 10 wakeups per second rather than a spinning core.
+ * A tenth of the fragment timeout, because that is the shortest deadline it
+ * can be missing a wake-up on. */
+#define POOL_RX_IDLE_POLL_MS    (POOL_FRAG_TIMEOUT_MS / 50)
 #define POOL_IP_PROTO           253  /* IANA experimental protocol number */
 
 /* Transport modes */
@@ -232,7 +239,10 @@ struct pool_recv_req {
     uint32_t session_idx;
     uint8_t  channel;   /* 0 = any channel */
     uint8_t  flags;
-    uint16_t reserved;
+    /* in: idle deadline in milliseconds, 0 = the module's default (5 s).
+     * Previously `reserved` and always zeroed by every caller, so naming it
+     * costs nothing on the wire or in the ABI. */
+    uint16_t timeout_ms;
     uint32_t len;       /* in: buffer size, out: bytes received */
     uint64_t data_ptr;  /* userspace pointer */
 };
@@ -271,6 +281,19 @@ struct pool_session_list {
 #define POOL_IOC_LISTEN       POOL_IOC_W(1, uint16_t)
 #define POOL_IOC_CONNECT      POOL_IOC_W(2, struct pool_connect_req)
 #define POOL_IOC_SEND         POOL_IOC_W(3, struct pool_send_req)
+/* The 5 s the module blocks on an idle receive was a literal at this call site.
+ * It is now a named default, and POOL_IOC_RECV's request struct carries a
+ * per-call deadline in the uint16_t that used to be `reserved` — every caller
+ * already zeroes it, so naming the field costs no wire space and no ABI change.
+ * 0 means "use the default", which keeps existing callers byte-identical. */
+#define POOL_RECV_TIMEOUT_MS 5000
+
+/* Longest idle deadline POOL_IOC_RECV will honour. The request field is
+ * uint16_t, so 65535 ms is its natural maximum; the clamp exists so a caller
+ * that widens the value to a larger integer is bounded rather than truncated
+ * into a shorter wait than it asked for. */
+#define POOL_RECV_TIMEOUT_MAX_MS 65535
+
 #define POOL_IOC_RECV         POOL_IOC_RW(4, struct pool_recv_req)
 #define POOL_IOC_SESSIONS     POOL_IOC_RW(5, struct pool_session_list)
 #define POOL_IOC_CLOSE_SESS   POOL_IOC_W(6, uint32_t)

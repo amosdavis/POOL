@@ -3,6 +3,36 @@
 export DH_VERBOSE = 1
 export DEB_BUILD_MAINT_OPTIONS = hardening=+all
 
+# Hand dpkg-buildflags to the Makefiles. Each of bridge/, relay/, shim/ and
+# vault/ now uses `CFLAGS ?=` (as linux/Makefile already did), so a
+# caller-supplied CFLAGS is picked up instead of being shadowed by an in-tree
+# assignment. Without this, the .deb binaries silently lose -pie,
+# -z relro -z now and -z defs even though hardening=+all is requested.
+#
+# Note for the reader: `CFLAGS ?=` only takes an *inherited* value, so the
+# flags have to reach make as a variable, not merely as a DEB_* name.
+POOL_HARDENING_CFLAGS := $(shell dpkg-buildflags --get CFLAGS 2>/dev/null)
+POOL_HARDENING_LDFLAGS := $(shell dpkg-buildflags --get LDFLAGS 2>/dev/null)
+export CFLAGS := $(POOL_HARDENING_CFLAGS)
+export LDFLAGS := $(POOL_HARDENING_LDFLAGS)
+
+# Reproducible SBOM (S9): scripts/generate-sbom.py honours SOURCE_DATE_EPOCH for
+# metadata.timestamp and derives serialNumber from the component set, so two
+# builds of identical inputs attest the same bytes. Set it from the changelog's
+# date when dpkg provides one, and from the environment otherwise.
+ifeq ($(origin SOURCE_DATE_EPOCH),undefined)
+  _POOL_CL_DATE := $(shell dpkg-parsechangelog -S Date 2>/dev/null)
+  ifneq ($(_POOL_CL_DATE),)
+    SOURCE_DATE_EPOCH := $(shell date -u -d "$(_POOL_CL_DATE)" +%s 2>/dev/null)
+  else
+    SOURCE_DATE_EPOCH := $(shell date -u -d midnight +%s 2>/dev/null)
+  endif
+endif
+ifeq ($(SOURCE_DATE_EPOCH),)
+  SOURCE_DATE_EPOCH := $(shell date -u +%s)
+endif
+export SOURCE_DATE_EPOCH
+
 POOL_VERSION := $(shell dpkg-parsechangelog -SVersion | cut -d- -f1)
 DKMS_SRC = debian/pool-dkms/usr/src/pool-$(POOL_VERSION)
 TOOLS_DST = debian/pool-tools
@@ -34,9 +64,27 @@ override_dh_auto_install:
 	install -m 755 bridge/pool_migrate $(TOOLS_DST)/usr/sbin/pool_migrate
 	install -m 755 vault/pool_vault $(TOOLS_DST)/usr/sbin/pool_vault
 	install -m 755 relay/pool_relay $(TOOLS_DST)/usr/sbin/pool_relay
+	# Pin each tool to its own digest (RT-U01/L3-05). The digest is the binary's
+	# own SHA-256, knowable only after the link, so it is stamped here rather
+	# than baked in at compile time: pool_integrity.h reads <tool>.sha256 beside
+	# the executable and refuses to run on a mismatch. The sidecar travels with
+	# the binary into the package, so an installed tree is pinned, not
+	# pin=ABSENT.
+	scripts/stamp-pin.sh \
+		$(TOOLS_DST)/usr/sbin/poolctl \
+		$(TOOLS_DST)/usr/sbin/poold \
+		$(TOOLS_DST)/usr/sbin/pool_test \
+		$(TOOLS_DST)/usr/sbin/pool_bridge \
+		$(TOOLS_DST)/usr/sbin/pool_migrate \
+		$(TOOLS_DST)/usr/sbin/pool_vault \
+		$(TOOLS_DST)/usr/sbin/pool_relay
 	# Install shared library
 	install -d $(TOOLS_DST)/usr/lib
 	install -m 755 shim/libpool_shim.so $(TOOLS_DST)/usr/lib/libpool_shim.so
+	# The shim pins itself the same way, and dladdr resolves its .so's real
+	# path, so its sidecar must sit beside the installed object.
+	scripts/stamp-pin.sh \
+		$(TOOLS_DST)/usr/lib/libpool_shim.so
 	# Install Prometheus exporter
 	install -d $(TOOLS_DST)/usr/sbin
 	install -m 755 tools/pool_exporter.py $(TOOLS_DST)/usr/sbin/pool_exporter

@@ -15,7 +15,7 @@ This version speaks POOL protocol version 4 only: the version 2 handshake, in wh
 Matches the POOL kernel code for the version 2 handshake, which version 4 keeps unchanged (`common/pool_hs2.c`, `common/pool_ident.c`, `linux/pool_crypto.c`, `linux/pool_session.c`), checked byte for byte against `tests/vectors/hs2-vectors.json`:
 
 - **Key exchange:** X25519 ECDH (`crypto.subtle`), four results per handshake
-- **Key derivation:** HKDF-SHA256 (handshake labels `pool-v2-*`; session labels `pool-session-key`, `pool-hmac-key`, `pool-seq-key`)
+- **Key derivation:** HKDF-SHA256 (handshake labels `pool-v2-*`; session labels `pool-session-key`, `pool-hmac-key`)
 - **AEAD:** ChaCha20-Poly1305 (RFC 8439) with `hmac_key[0..3] || seq_be64` nonces; the puzzle seed is sealed with the transcript hash as associated data
 - **Authentication & proof-of-work:** HMAC-SHA256 over 80-byte headers + payload on every established packet, plus the SHA-256 puzzle (16-24 bits)
 - **Gateway identity:** Ed25519 signature verification only (`crypto.subtle`)

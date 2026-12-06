@@ -451,7 +451,6 @@ class MockPoolServer {
         this.sessionId = null;
         this.sessionKey = null;
         this.hmacKey = null;
-        this.seqKey = null;
         this.localSeq = 0n;
         this.remoteSeq = 0n;
         this.expectedRemoteSeq = 0n;
@@ -619,7 +618,6 @@ class MockPoolServer {
         /* install: session keys from the master secret, kernel labels */
         this.sessionKey = kernelHkdf(master, Buffer.from('pool-session-key'), 32);
         this.hmacKey = kernelHkdf(master, Buffer.from('pool-hmac-key'), 32);
-        this.seqKey = kernelHkdf(master, Buffer.from('pool-seq-key'), 32);
         /* the kernel seeds local_seq with 64 random bits */
         this.localSeq = crypto.randomBytes(8).readBigUInt64BE() | (1n << 62n);
         this.established = true;
@@ -732,6 +730,111 @@ scenarios['fixed-suite'] = async () => {
                      'HKDF-SHA256', 'Ed25519 (verify)'] };
 };
 
+/* The extension carries its own copy of the state machine, so the two
+ * matrices can drift: SESS-04 widened common/pool_state.c's REKEYING case to
+ * every packet an established peer may send, and pool-proto.js kept three.
+ * A narrower JS matrix makes the extension reject a packet the kernel accepts,
+ * which reads as a protocol bug rather than a stale copy. Parse both sources
+ * and compare the sets rather than trusting either to have been updated. */
+scenarios['state-matrix-parity'] = async () => {
+    const parseCase = (src, stateMacro) => {
+        /* Extract the `case <stateMacro>:` arm's body and the POOL_PKT_*
+         * names it accepts, stopping at the arm's closing `;`. */
+        const m = src.match(new RegExp(
+            'case\\s+' + stateMacro + '\\s*:[\\s\\S]*?return\\s+' +
+            '([^;]*);'));
+        if (!m)
+            throw new Error('no return found for ' + stateMacro);
+        const names = m[1].match(/POOL_PKT_[A-Z0-9_]+/g) || [];
+        return new Set(names);
+    };
+
+    const cSrc = fs.readFileSync(
+        path.join(REPO, 'common/pool_state.c'), 'utf8');
+    const jsSrc = fs.readFileSync(
+        path.join(REPO, 'extension/src/pool-proto.js'), 'utf8');
+
+    const states = [
+        ['POOL_STATE_ESTABLISHED', 'POOL_STATE_ESTABLISHED'],
+        ['POOL_STATE_REKEYING', 'POOL_STATE_REKEYING'],
+        ['POOL_STATE_CLOSING', 'POOL_STATE_CLOSING'],
+    ];
+    const report = {};
+    for (const [stateMacro, label] of states) {
+        const cSet = parseCase(cSrc, stateMacro);
+        const jsSet = parseCase(jsSrc, stateMacro);
+        assert(cSet.size > 0, `${label}: C matrix is empty`);
+        assert(jsSet.size > 0, `${label}: JS matrix is empty`);
+        const onlyC = [...cSet].filter((n) => !jsSet.has(n));
+        const onlyJS = [...jsSet].filter((n) => !cSet.has(n));
+        assert(onlyC.length === 0,
+            `${label}: accepted by the kernel, rejected by the ` +
+            `extension: ${onlyC.join(', ')}`);
+        assert(onlyJS.length === 0,
+            `${label}: accepted by the extension, rejected by the ` +
+            `kernel: ${onlyJS.join(', ')}`);
+        report[label] = jsSet.size;
+    }
+    return { acceptedPerState: report };
+};
+
+/* S5: Kbuild computes POOL_STACK_CANARY_LEVEL from the kernel's own
+ * CONFIG_STACKPROTECTOR[_STRONG] and passes it as a -D. An earlier pass added
+ * the define and stopped there, leaving the Kbuild comment promising
+ * /proc/pool/integrity printed it while nothing in the tree read the macro --
+ * so "which canary level was compiled in" stayed invisible from outside the
+ * build, which is the whole point of recording it. Grepping the Kbuild line
+ * alone would pass on that broken state, so this asserts BOTH halves: the
+ * build emits the macro, and C code consumes it. */
+scenarios['stack-canary-observable'] = async () => {
+    const kbuild = fs.readFileSync(
+        path.join(REPO, 'linux/Kbuild'), 'utf8');
+    const sysinfo = fs.readFileSync(
+        path.join(REPO, 'linux/pool_sysinfo.c'), 'utf8');
+
+    /* Half 1: all three levels are emitted, and the value is derived from a
+     * config rather than hardcoded. */
+    const emit = kbuild.match(
+        /ccflags-y\s*\+=\s*-DPOOL_STACK_CANARY_LEVEL=\$\(POOL_STACK_CANARY_LEVEL\)/);
+    assert(emit, 'Kbuild must pass -DPOOL_STACK_CANARY_LEVEL=' +
+        '$(POOL_STACK_CANARY_LEVEL) (a literal would freeze the level)');
+    for (const lvl of ['0', '1', '2']) {
+        const assigned = new RegExp(
+            'POOL_STACK_CANARY_LEVEL\\s*:=\\s*' + lvl + '\\b').test(kbuild);
+        assert(assigned,
+            `Kbuild never assigns level ${lvl}; a kernel missing ` +
+            `CONFIG_STACKPROTECTOR would leave the macro undefined`);
+    }
+    const gated = kbuild.includes('CONFIG_STACKPROTECTOR_STRONG') &&
+        kbuild.includes('CONFIG_STACKPROTECTOR');
+    assert(gated, 'the level must track the kernel\'s own stack-protector ' +
+        'config, not a fixed choice');
+
+    /* Half 2: the C side reads it. A comment mentioning the macro does not
+     * count, so strip comments before looking for a use. */
+    const code = sysinfo.replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/^\s*\/\/.*$/gm, '');
+    const reads = /seq_printf\s*\(\s*m,\s*"[^"]*[Cc]anary[^"]*%d/
+        .test(code) &&
+        /POOL_STACK_CANARY_LEVEL/.test(
+            code.replace(/#ifndef[\s\S]*?#endif/g, ''));
+    assert(reads,
+        'linux/pool_sysinfo.c must print POOL_STACK_CANARY_LEVEL from ' +
+        '/proc/pool/integrity -- emitting the macro without reading it ' +
+        'leaves the compiled-in canary level unobservable');
+
+    /* The fallback #ifndef must report 0 rather than failing to build, and
+     * must not masquerade as "strong" -- a syntax-check build without the
+     * define would otherwise claim a hardening it was never given. */
+    assert(/#ifndef\s+POOL_STACK_CANARY_LEVEL/.test(sysinfo),
+        'a non-Kbuild build needs a #ifndef fallback for the macro');
+
+    return {
+        levelsEmitted: ['0', '1', '2'],
+        printedBy: 'pool_proc_integrity_show',
+    };
+};
+
 scenarios['header-wire-format'] = async () => {
     const hdr = {
         version: 2, type: P.POOL_PKT_DATA, flags: 0x0101,
@@ -778,12 +881,13 @@ scenarios['hkdf-labels'] = async () => {
     const ext = await C.deriveKeys(ikm);
     const kSession = kernelHkdf(ikm, Buffer.from('pool-session-key'), 32);
     const kHmac = kernelHkdf(ikm, Buffer.from('pool-hmac-key'), 32);
-    const kSeq = kernelHkdf(ikm, Buffer.from('pool-seq-key'), 32);
     assert(Buffer.from(ext.session_key).equals(kSession),
         'session_key mismatch');
     assert(Buffer.from(ext.hmac_key).equals(kHmac), 'hmac_key mismatch');
-    assert(Buffer.from(ext.seq_key).equals(kSeq), 'seq_key mismatch');
-    return { labels: ['pool-session-key', 'pool-hmac-key', 'pool-seq-key'] };
+    /* L3-09: the kernel dropped the third expansion; deriveKeys must
+     * not return a key the kernel never derived either. */
+    assert(ext.seq_key === undefined, 'seq_key must be gone');
+    return { labels: ['pool-session-key', 'pool-hmac-key'] };
 };
 
 scenarios['aead-nonce'] = async () => {

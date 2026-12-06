@@ -23,6 +23,17 @@ type vaultCtx struct {
 	fileData    []byte
 	cmdOutput   string
 	cmdExitCode int
+
+	/* Why the status command produced no usable output. See
+	   theOutputIncludes: it is also the body relay.feature's three
+	   `the output includes ...` steps land in. */
+	statusRan         bool
+	statusUnavailable string
+
+	/* The gate the most recent push/serve/pull command stopped at, so a failed
+	   expectation can name it instead of quoting the sha256 banner. See
+	   thePushFailsWithAPermissionError. */
+	pushGate vaultGate
 }
 
 func (v *vaultCtx) aVaultServerIsServingDirectory(dir string) error {
@@ -31,7 +42,7 @@ func (v *vaultCtx) aVaultServerIsServingDirectory(dir string) error {
 	}
 	v.serveDir = dir
 
-	v.serverCmd = exec.Command("pool_vault", "serve", dir)
+	v.serverCmd = exec.Command(repoExe("vault/pool_vault"), "serve", dir)
 	if err := v.serverCmd.Start(); err != nil {
 		return fmt.Errorf("failed to start vault server: %w", err)
 	}
@@ -52,9 +63,10 @@ func (v *vaultCtx) iPushANByteTestFileToTheVaultServer(size int) error {
 
 	remotePath := "/incoming/test.dat"
 	out, err := RunCommandWithTimeout(30*time.Second,
-		"pool_vault", "push", "127.0.0.1", v.testFile, remotePath)
+		repoExe("vault/pool_vault"), "push", "127.0.0.1", v.testFile, remotePath)
 	v.cmdOutput = out
 	v.LastError = err
+	v.pushGate = noteVaultGate(out)
 	if err != nil {
 		v.cmdExitCode = 1
 	}
@@ -63,6 +75,14 @@ func (v *vaultCtx) iPushANByteTestFileToTheVaultServer(size int) error {
 
 func (v *vaultCtx) thePushCompletesSuccessfully() error {
 	if v.LastError != nil {
+		/* Name the gate when there is one. "push failed: exit status 1" says
+		   nothing about whether the transfer broke or the command never
+		   started; pool_vault gates push on pool_dev_open(), so on a host with
+		   no pool.ko the exit is the gate's. */
+		if gate := v.pushGate.whyNotBlocked(); v.pushGate.gate != "" {
+			return fmt.Errorf("push failed: %v — %s\nOutput: %s",
+				v.LastError, gate, v.cmdOutput)
+		}
 		return fmt.Errorf("push failed: %v\nOutput: %s", v.LastError, v.cmdOutput)
 	}
 	return nil
@@ -79,7 +99,7 @@ func (v *vaultCtx) theFileExistsOnTheVaultServerAtTheExpectedPath() error {
 func (v *vaultCtx) iPullTheFileBackFromTheVaultServer() error {
 	v.pulledFile = filepath.Join(os.TempDir(), "pool_vault_pull_test.dat")
 	out, err := RunCommandWithTimeout(30*time.Second,
-		"pool_vault", "pull", "127.0.0.1", "/incoming/test.dat", v.pulledFile)
+		repoExe("vault/pool_vault"), "pull", "127.0.0.1", "/incoming/test.dat", v.pulledFile)
 	v.cmdOutput = out
 	v.LastError = err
 	return nil
@@ -107,7 +127,7 @@ func (v *vaultCtx) thePulledFileMatchesTheOriginalByteForByte() error {
 func (v *vaultCtx) iAttemptToPullANonexistentFile(path string) error {
 	v.pulledFile = filepath.Join(os.TempDir(), "pool_vault_noexist.dat")
 	out, err := RunCommandWithTimeout(10*time.Second,
-		"pool_vault", "pull", "127.0.0.1", path, v.pulledFile)
+		repoExe("vault/pool_vault"), "pull", "127.0.0.1", path, v.pulledFile)
 	v.cmdOutput = out
 	v.LastError = err
 	return nil
@@ -142,12 +162,66 @@ func (v *vaultCtx) thePushFailsWithAPermissionError() error {
 	if v.LastError == nil {
 		return fmt.Errorf("expected push to fail with permission error, but it succeeded")
 	}
-	if !strings.Contains(v.cmdOutput, "ermission") &&
-		!strings.Contains(v.cmdOutput, "denied") &&
-		!strings.Contains(v.cmdOutput, "ERR") {
-		return fmt.Errorf("expected permission error, got: %s", v.cmdOutput)
+	if strings.Contains(v.cmdOutput, "ermission") ||
+		strings.Contains(v.cmdOutput, "denied") ||
+		strings.Contains(v.cmdOutput, "ERR") {
+		return nil
 	}
-	return nil
+	/* The step failed for a different reason than the one it is about. On this
+	   host `push` exits 1 at pool_connect() because there is no /dev/pool, so
+	   the read-only serve directory is never reached — and a step that reports
+	   "expected permission error" while showing the sha256 banner names neither
+	   the gate nor the expectation. Say which gate the command stopped at. */
+	return fmt.Errorf("expected permission error, got: %s", v.pushGate.whyNotBlocked())
+}
+
+/* vaultGateReason records why the most recent vault command exited, when it
+ * exited at a gate rather than doing its own work. See noteVaultGate. */
+type gateNote struct {
+	gate   string
+	output string
+}
+
+/* whyNotBlocked names the gate, or falls back to the command's own output. */
+func (g gateNote) whyNotBlocked() string {
+	if g.gate != "" {
+		return g.gate
+	}
+	if g.output != "" {
+		return g.output
+	}
+	return "the command produced no output"
+}
+
+/* type vaultGate is the vault command's equivalent of gateNote: it records the
+ * gate the command stopped at, so a failed expectation can name it. Both tools
+ * gate on pool_dev_open(), so the wording differs only in the tool's name. */
+type vaultGate = gateNote
+
+/* noteVaultGate records the gate that blocked a vault command, if any. */
+func noteVaultGate(out string) vaultGate {
+	if strings.Contains(out, "Cannot open /dev/pool") {
+		return vaultGate{
+			gate: "pool_vault exited at the pool_dev_open() gate " +
+				"(no /dev/pool on this host), before reaching the serve " +
+				"directory",
+			output: out,
+		}
+	}
+	return vaultGate{output: out}
+}
+
+/* noteRelayGate records the gate that blocked a relay command, if any. */
+func noteRelayGate(out string) gateNote {
+	if strings.Contains(out, "Cannot open /dev/pool") {
+		return gateNote{
+			gate: "pool_relay exited at the pool_dev_open() gate " +
+				"(no /dev/pool on this host); only `status` runs without " +
+				"the device",
+			output: out,
+		}
+	}
+	return gateNote{output: out}
 }
 
 func (v *vaultCtx) thePulledFileIsEmpty() error {
@@ -162,14 +236,56 @@ func (v *vaultCtx) thePulledFileIsEmpty() error {
 }
 
 func (v *vaultCtx) iRunPoolVaultStatus() error {
-	out, err := RunCommandWithTimeout(5*time.Second, "pool_vault", "status")
+	out, err := RunCommandWithTimeout(5*time.Second, repoExe("vault/pool_vault"), "status")
 	v.cmdOutput = out
 	v.LastError = err
+	if err != nil {
+		/* Record why the buffer is empty or short, so theOutputIncludes can
+		   name the cause instead of reporting an empty "got:". */
+		v.statusRan = true
+		v.statusUnavailable = fmt.Sprintf(
+			"pool_vault status exited with %v and printed: %s", err, out)
+	}
 	return nil
 }
 
 func (v *vaultCtx) theOutputIncludes(expected string) error {
+	/*
+	 * Prefer the relay's recorded output whenever this body is serving a relay
+	 * scenario.
+	 *
+	 * godog takes the FIRST registered match, and vault registers this regex
+	 * before relay does — so relay.feature:64-66 land here with vault's
+	 * (empty) buffer. Registering relay's copy last does not help: the scan is
+	 * order-independent. The delegation therefore has to live in this body.
+	 *
+	 * The test is "has a relay step run in this scenario", not "is the buffer
+	 * empty": a vault scenario never populates lastRelayCtx, so a relay
+	 * scenario is exactly one where it did.
+	 */
+	if lastRelayCtx != nil && lastRelayCtx.sawRelayStep() {
+		if strings.Contains(lastRelayCtx.cmdOutput, expected) {
+			return nil
+		}
+		if lastRelayCtx.relayStatusIsUnavailable() {
+			return fmt.Errorf("expected output to contain %q: %s",
+				expected, lastRelayCtx.relayStatusReason())
+		}
+		return fmt.Errorf("expected output to contain %q, got: %s",
+			expected, lastRelayCtx.cmdOutput)
+	}
+
 	if !strings.Contains(v.cmdOutput, expected) {
+		if v.cmdOutput == "" {
+			if lastRelayCtx != nil && lastRelayCtx.relayStatusIsUnavailable() {
+				return fmt.Errorf("expected output to contain %q: %s",
+					expected, lastRelayCtx.relayStatusReason())
+			}
+			if v.statusRan && v.statusUnavailable != "" {
+				return fmt.Errorf("expected output to contain %q: %s",
+					expected, v.statusUnavailable)
+			}
+		}
 		return fmt.Errorf("expected output to contain %q, got: %s", expected, v.cmdOutput)
 	}
 	return nil

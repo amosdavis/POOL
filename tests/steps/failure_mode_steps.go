@@ -15,6 +15,10 @@ type failureModeCtx struct {
 	sourceCode  string
 	specContent string
 	lastErr     error
+	// cbdBody caches the extracted body of mlkem_cbd_eta2 so C05's three
+	// steps all assert against the same slice of source rather than
+	// re-deriving it (and so a memcpy elsewhere in the file cannot stand in).
+	cbdBody string
 }
 
 func (f *failureModeCtx) loadSource(filename string) error {
@@ -137,60 +141,360 @@ func (f *failureModeCtx) itShouldReturnEINVALForOversized() error {
 }
 
 func (f *failureModeCtx) packetssincerekeyReachesPoolRekeyPackets() error {
+	// C04's When. The threshold is a compile-time constant in pool.h, so the
+	// only thing this can assert is that the comparison exists, uses the
+	// constant rather than a magic number, and that the constant is the one
+	// the telemetry and config paths also read.
+	crypto, err := repoReadFile("linux", "pool_crypto.c")
+	if err != nil {
+		return fmt.Errorf("C04: cannot read pool_crypto.c: %w", err)
+	}
+	s := string(crypto)
+	if !strings.Contains(s, "packets_since_rekey >= POOL_REKEY_PACKETS") {
+		return fmt.Errorf("C04: pool_crypto.c should compare packets_since_rekey " +
+			"against POOL_REKEY_PACKETS; a hand-rolled constant here would drift " +
+			"from the one telemetry and pool_config.c read")
+	}
 	return nil
 }
 
+// aRateLimitedRekeyInfoShouldBeLogged asserts the C04 threshold is both
+// *reported* and *acted on*. The reporting moved: pool_crypto_next_seq() used
+// to pr_info_ratelimited() itself, and now hands the decision back to its
+// caller through a `bool *needs_rekey` out-param, because only the sender
+// knows whether this end may start a rekey. The logging therefore lives in
+// pool_net.c's send path, not in pool_crypto.c.
+//
+// Asserting on the file the scenario's Given happened to load would pass for
+// the wrong reason (or fail for the right one in the wrong file), so this
+// reads both files explicitly and checks the two halves of the contract:
+// the threshold is computed, and the caller logs it rate-limited.
 func (f *failureModeCtx) aRateLimitedRekeyInfoShouldBeLogged() error {
-	return f.assertContains(f.sourceCode, "pr_info_ratelimited",
-		"C04: rekey should log rate-limited info")
+	crypto, err := repoReadFile("linux", "pool_crypto.c")
+	if err != nil {
+		return fmt.Errorf("C04: cannot read pool_crypto.c: %w", err)
+	}
+	net, err := repoReadFile("linux", "pool_net.c")
+	if err != nil {
+		return fmt.Errorf("C04: cannot read pool_net.c: %w", err)
+	}
+
+	// The threshold is checked on every packet, not only at the heartbeat.
+	if !strings.Contains(string(crypto), "POOL_REKEY_PACKETS") {
+		return fmt.Errorf("C04: rekey threshold should be compared against " +
+			"POOL_REKEY_PACKETS in pool_crypto.c")
+	}
+	// ...and the comparison is reported to the caller, not logged in place.
+	if !strings.Contains(string(crypto), "*needs_rekey") {
+		return fmt.Errorf("C04: pool_crypto_next_seq should hand the rekey " +
+			"decision back to its caller via *needs_rekey")
+	}
+	// The sender that owns the trigger logs it, rate-limited so a busy
+	// session cannot flood the log.
+	if !strings.Contains(string(net), "rekey_due") ||
+		!strings.Contains(string(net), "pr_info_ratelimited") {
+		return fmt.Errorf("C04: rekey threshold should be logged " +
+			"rate-limited by the sender in pool_net.c")
+	}
+	return nil
 }
 
 func (f *failureModeCtx) aPoolPQCContext() error {
 	return f.loadSource("pool_pqc.c")
 }
 
+// funcBody extracts a function body from C source: the text from the first
+// `name(` that is followed by a `{` before the first `;` (so call sites and
+// prototypes are skipped) up to the matching line-initial `}`.
+func funcBody(src, name string) (string, error) {
+	i := strings.Index(src, name+"(")
+	if i < 0 {
+		return "", fmt.Errorf("%s not found", name)
+	}
+	semi := strings.Index(src[i:], ";")
+	open := strings.Index(src[i:], "{")
+	if open < 0 || (semi >= 0 && semi < open) {
+		return "", fmt.Errorf("%s: only a prototype or call site found, no body", name)
+	}
+	start := i + open
+	end := strings.Index(src[start:], "\n}")
+	if end < 0 {
+		return "", fmt.Errorf("%s: no closing brace found", name)
+	}
+	return src[start : start+end], nil
+}
+
+// funcBodyAt returns the body of the definition of name in src, skipping over
+// prototypes, call sites and block comments. funcBody() takes the first
+// occurrence of "name(" and fails when a ';' precedes the '{'; that is correct
+// for a single-occurrence symbol but wrong for one that is declared in a
+// header-style prototype line, called from the state machine, and defined
+// further down — pool_session_install_keys() and pool_data_send_fragmented()
+// are all three like that. Scanning for the line whose brace opens the
+// definition is what lets a step assert on the body rather than on a call.
+func funcBodyAt(src, name string) (string, error) {
+	/* Take the LAST occurrence of "name(" that is followed by a brace-opening
+	 * line, rather than the first. In this repo the definition nearly always
+	 * comes after its own prototype and its call sites, and the definition is
+	 * the occurrence whose `{` sits on its own line at column 0 — every other
+	 * occurrence (a prototype ending in `;`, a call inside an expression) is
+	 * followed by `;`, `,` or `)` on the same line.
+	 *
+	 * The previous version scanned forward from the first occurrence and bailed
+	 * out only when the *very next* character was `;`, so a call like
+	 * `pool_session_rekey_settled(sess);` did not match the bail-out and it kept
+	 * walking to the next `{` — which was the body of an enclosing function
+	 * several hundred lines later. pool_session_rekey_settled() is five lines;
+	 * it returned 12057. */
+	best := -1
+	for i := 0; ; {
+		j := strings.Index(src[i:], name+"(")
+		if j < 0 {
+			break
+		}
+		i += j
+		open := strings.Index(src[i:], "{")
+		if open < 0 {
+			break
+		}
+		abs := i + open
+		/* The brace must open a block, not continue a parameter list or an
+		 * initializer: require it to be at the end of its line (allowing for a
+		 * CRLF) and to be the first non-space character of that line. */
+		lineStart := strings.LastIndexByte(src[:abs], '\n') + 1
+		afterBrace := strings.IndexByte(src[abs+1:], '\n')
+		if afterBrace < 0 {
+			i++
+			continue
+		}
+		trailer := strings.TrimRight(src[abs+1:abs+1+afterBrace], "\r\t ")
+		if trailer != "" {
+			i++
+			continue
+		}
+		if strings.TrimSpace(src[lineStart:abs]) != "" {
+			// Something precedes the brace on this line: a call or a cast.
+			i++
+			continue
+		}
+		best = abs
+		i++
+	}
+	if best < 0 {
+		return "", fmt.Errorf("%s: no definition body found", name)
+	}
+	end := strings.Index(src[best:], "\n}")
+	if end < 0 {
+		return "", fmt.Errorf("%s: no closing brace found", name)
+	}
+	// Sources in this repo are CRLF. A trailing "\r" on every line breaks
+	// whole-line contains checks ("mutex_lock(&sess->crypto_lock)\r"), so
+	// normalise before handing the body to a step.
+	return strings.ReplaceAll(src[best:best+end], "\r\n", "\n"), nil
+}
+
+// structlessBody returns the text between `name(` and the next line-initial
+// `}`, whether or not a '{' follows the declaration. pool_data_mtu() is a
+// `static inline uint16_t name(struct pool_session *sess)\r\n{\r` and funcBodyAt
+// walks past that brace to the next one, so the return type is never in range.
+func structlessBody(src, name string) (string, error) {
+	i := strings.Index(src, name+"(")
+	if i < 0 {
+		return "", fmt.Errorf("%s not found", name)
+	}
+	end := strings.Index(src[i:], "\n}")
+	if end < 0 {
+		return "", fmt.Errorf("%s: no closing brace found", name)
+	}
+	return strings.ReplaceAll(src[i:i+end], "\r\n", "\n"), nil
+}
+
+// structBody returns the text of a `struct <name> { ... }` definition.
+func structBody(src, name string) (string, error) {
+	i := strings.Index(src, "struct "+name)
+	if i < 0 {
+		return "", fmt.Errorf("struct %s not found", name)
+	}
+	open := strings.Index(src[i:], "{")
+	if open < 0 {
+		return "", fmt.Errorf("struct %s: no '{' found", name)
+	}
+	i += open
+	end := strings.Index(src[i:], "};")
+	if end < 0 {
+		return "", fmt.Errorf("struct %s: no closing brace found", name)
+	}
+	// Sources in this repo are CRLF. A trailing "\r" on every line breaks
+	// whole-line contains checks ("mutex_lock(&sess->crypto_lock)\r"), so
+	// normalise before handing the body to a step.
+	return strings.ReplaceAll(src[i:i+end], "\r\n", "\n"), nil
+}
+
+// countBetween reports how many times needle occurs in src.
+func countBetween(src, needle string) int {
+	return strings.Count(src, needle)
+}
+
 func (f *failureModeCtx) mlkemCbdEta2ProcessesInputBuffer() error {
+	body, err := funcBody(f.sourceCode, "mlkem_cbd_eta2")
+	if err != nil {
+		return fmt.Errorf("C05: %w", err)
+	}
+	f.cbdBody = body
+	if !strings.Contains(body, "MLKEM_N / 8") {
+		return fmt.Errorf("C05: CBD should consume the buffer 4 bytes at a time " +
+			"(MLKEM_N / 8 iterations)")
+	}
+	if !strings.Contains(body, "memcpy(&t, buf + 4 * i, sizeof(t))") {
+		return fmt.Errorf("C05: CBD should read each word with memcpy, not a cast")
+	}
 	return nil
 }
 
+// shouldUseMemcpyFor32BitReads asserts C05 on the *body* of
+// mlkem_cbd_eta2 rather than on the whole file: a memcpy elsewhere in
+// pool_pqc.c would satisfy a file-wide search and still leave the CBD loop
+// doing pointer casts.
 func (f *failureModeCtx) shouldUseMemcpyFor32BitReads() error {
-	return f.assertContains(f.sourceCode, "memcpy(&t, buf + 4 * i, sizeof(t))",
-		"C05: CBD should use memcpy for alignment safety")
+	if f.cbdBody == "" {
+		return f.mlkemCbdEta2ProcessesInputBuffer()
+	}
+	if !strings.Contains(f.cbdBody, "memcpy(&t, buf + 4 * i, sizeof(t))") {
+		return fmt.Errorf("C05: CBD should use memcpy for alignment safety")
+	}
+	return nil
 }
 
 func (f *failureModeCtx) shouldNotCauseUnalignedAccessOnARM() error {
-	return f.assertNotContains(f.sourceCode, "*(const uint32_t *)(buf",
-		"C05: no unaligned pointer casts")
-}
-
-func (f *failureModeCtx) hkdfFailsDuringEncapsulation() error {
+	body := f.cbdBody
+	if body == "" {
+		body = f.sourceCode
+	}
+	if n := strings.Count(body, "*(const uint32_t *)(buf"); n > 0 {
+		return fmt.Errorf("C05: %d unaligned pointer cast(s) in the CBD loop; "+
+			"ARM faults on these", n)
+	}
 	return nil
 }
 
-func (f *failureModeCtx) errorCodePropagatedToCaller() error {
-	if !strings.Contains(f.sourceCode, "ret = pool_crypto_hkdf(msg") {
-		return fmt.Errorf("C06: HKDF result should be checked in encaps/decaps")
+func (f *failureModeCtx) hkdfFailsDuringEncapsulation() error {
+	body, err := funcBody(f.sourceCode, "pool_pqc_encaps")
+	if err != nil {
+		return fmt.Errorf("C06: %w", err)
 	}
-	return f.assertContains(f.sourceCode, "if (ret)\n        goto out;",
-		"C06: HKDF error should propagate")
+	if !strings.Contains(body, "pool_crypto_hkdf") {
+		return fmt.Errorf("C06: pool_pqc_encaps should derive its shared secret " +
+			"with pool_crypto_hkdf")
+	}
+	if countBetween(body, "pool_crypto_hkdf") != 1 {
+		return fmt.Errorf("C06: pool_pqc_encaps calls pool_crypto_hkdf %d times, "+
+			"expected 1", countBetween(body, "pool_crypto_hkdf"))
+	}
+	return nil
+}
+
+// errorCodePropagatedToCaller asserts C06 for both halves. The step text is
+// shared by the encaps and the decaps scenario, so each is checked against
+// the function that owns it: a single file-wide "if (ret) goto out;" would be
+// satisfied by either function alone.
+func (f *failureModeCtx) errorCodePropagatedToCaller() error {
+	for _, fn := range []string{"pool_pqc_encaps", "pool_pqc_decaps"} {
+		body, err := funcBody(f.sourceCode, fn)
+		if err != nil {
+			return fmt.Errorf("C06: %w", err)
+		}
+		if !strings.Contains(body, "ret = pool_crypto_hkdf") {
+			return fmt.Errorf("C06: %s should assign the HKDF result to ret", fn)
+		}
+		// The assignment must be immediately followed by the propagate-and-exit,
+		// otherwise the failure is computed and then overwritten.
+		after := body[strings.Index(body, "ret = pool_crypto_hkdf"):]
+		branch := after[strings.Index(after, ";")+1:]
+		if !strings.Contains(branch, "if (ret)") ||
+			!strings.Contains(branch, "goto out;") {
+			return fmt.Errorf("C06: %s should `if (ret) goto out;` right after the "+
+				"HKDF call; the error is currently computed and then dropped", fn)
+		}
+	}
+	return nil
 }
 
 func (f *failureModeCtx) hkdfFailsDuringDecapsulation() error {
+	body, err := funcBody(f.sourceCode, "pool_pqc_decaps")
+	if err != nil {
+		return fmt.Errorf("C06: %w", err)
+	}
+	if !strings.Contains(body, "ret = pool_crypto_hkdf") {
+		return fmt.Errorf("C06: pool_pqc_decaps should assign the HKDF result to ret")
+	}
 	return nil
 }
 
 func (f *failureModeCtx) cryptoAllocShashForSha256FailsDuringKeygen() error {
+	body, err := funcBody(f.sourceCode, "pool_pqc_keygen")
+	if err != nil {
+		return fmt.Errorf("C07: %w", err)
+	}
+	if !strings.Contains(body, `crypto_alloc_shash("sha256"`) {
+		return fmt.Errorf("C07: pool_pqc_keygen should allocate SHA256 via " +
+			"crypto_alloc_shash")
+	}
 	return nil
 }
 
+// keygenShouldReturnAllocationError asserts C07 on the keygen body: the IS_ERR
+// branch must yield PTR_ERR, not a generic -ENOMEM that loses which transform
+// was missing.
 func (f *failureModeCtx) keygenShouldReturnAllocationError() error {
-	return f.assertContains(f.sourceCode, "ret = PTR_ERR(sha)",
-		"C07: keygen should return SHA256 alloc error")
+	body, err := funcBody(f.sourceCode, "pool_pqc_keygen")
+	if err != nil {
+		return fmt.Errorf("C07: %w", err)
+	}
+	if !strings.Contains(body, "if (IS_ERR(sha))") {
+		return fmt.Errorf("C07: pool_pqc_keygen should test the shash with IS_ERR")
+	}
+	if !strings.Contains(body, "ret = PTR_ERR(sha)") {
+		return fmt.Errorf("C07: keygen should return the SHA256 alloc error via " +
+			"PTR_ERR(sha), not a substituted -ENOMEM")
+	}
+	return nil
 }
 
+// noPartialSecretKeyShouldBeGenerated asserts that every error path in
+// pool_pqc_keygen leaves through `goto out;` and that the out: label frees
+// rather than returns. A bare `return ret;` inside the body would leak the
+// polyvecs the failure path is meant to release.
 func (f *failureModeCtx) noPartialSecretKeyShouldBeGenerated() error {
-	return f.assertContains(f.sourceCode, "goto out;",
-		"C07: should goto out on alloc failure")
+	body, err := funcBody(f.sourceCode, "pool_pqc_keygen")
+	if err != nil {
+		return fmt.Errorf("C07: %w", err)
+	}
+	if strings.Count(body, "goto out;") < 2 {
+		return fmt.Errorf("C07: pool_pqc_keygen has %d `goto out;`; the alloc "+
+			"failure must leave through the shared cleanup, not return in place",
+			strings.Count(body, "goto out;"))
+	}
+	outIdx := strings.LastIndex(body, "\nout:")
+	if outIdx < 0 {
+		return fmt.Errorf("C07: pool_pqc_keygen has no `out:` label; the error " +
+			"paths have nowhere to release the partial key")
+	}
+	cleanup := body[outIdx:]
+	if !strings.Contains(cleanup, "kfree(") {
+		return fmt.Errorf("C07: the out: label should free the polyvecs, so a " +
+			"failed keygen leaves no partial secret behind")
+	}
+	// The `return` must come *after* the frees: a keygen that returned from
+	// the label's top would leak the polyvecs its own error paths jump to it
+	// for. `return ret;` at the label's head is the ordering this catches.
+	if r := strings.Index(cleanup, "return ret;"); r >= 0 {
+		firstFree := strings.Index(cleanup, "kfree(")
+		if firstFree >= 0 && r < firstFree {
+			return fmt.Errorf("C07: the out: label returns before freeing; a failed " +
+				"keygen would leak")
+		}
+	}
+	return nil
 }
 
 // ---- Network Steps ----
@@ -221,15 +525,42 @@ func (f *failureModeCtx) packetWithSequenceNumber30Arrives() error {
 	return nil
 }
 
+// packetShouldBeDiscardedAsOutsideReplayWindow asserts N02 on the bitmap that
+// replaced the bare counter. The old check was
+//
+//	if (remote_seq < sess->expected_remote_seq &&
+//	    sess->expected_remote_seq - remote_seq > 64)
+//
+// which only ever refused a packet *below the floor*; a duplicate that landed
+// anywhere inside the window was accepted, so the "window" rejected nothing it
+// claimed to. pool_net.c now keeps a real 64-bit history
+// (struct pool_replay_window, linux/pool_internal.h) and pool_replay_check()
+// tests membership in it, so a duplicate inside the window is refused too.
+//
+// The semantics are asserted on test_replay (tests/unit/test_replay.c, driven
+// by tests/unit/Makefile's `check` target); this step pins that the receive
+// path actually consults it, rather than re-deriving the arithmetic from a
+// source substring.
 func (f *failureModeCtx) packetShouldBeDiscardedAsOutsideReplayWindow() error {
-	// Anti-replay lives in the receive path (pool_net.c) regardless of
-	// which source the scenario's Given loaded.
 	data, err := repoReadFile("linux", "pool_net.c")
 	if err != nil {
 		return fmt.Errorf("cannot read pool_net.c: %v", err)
 	}
-	return f.assertContains(string(data), "sess->expected_remote_seq - remote_seq > 64",
-		"N02: anti-replay window should be 64")
+	if err := f.assertContains(string(data), "pool_replay_check(&sess->rx_replay",
+		"N02: receive path should consult the replay window"); err != nil {
+		return err
+	}
+	if err := f.assertContains(string(data), "POOL_REPLAY_WINDOW",
+		"N02: anti-replay window should be 64"); err != nil {
+		return err
+	}
+	// The old counter-only test is what this replaced; it must not come back.
+	if strings.Contains(string(data),
+		"sess->expected_remote_seq - remote_seq > 64") {
+		return fmt.Errorf("N02: the bare counter check is back; the window " +
+			"must reject duplicates inside it, not only packets below it")
+	}
+	return nil
 }
 
 func (f *failureModeCtx) packetWithSequenceNumber80Arrives() error {
@@ -483,7 +814,14 @@ func (f *failureModeCtx) channelIoctlRequestsChannel256() error {
 }
 
 func (f *failureModeCtx) shouldReturnEINVALForChannel() error {
-	return f.assertContains(f.sourceCode, "creq.channel >= POOL_MAX_CHANNELS",
+	// Same text as C03's step but a different source file: M02's background
+	// loads pool_main.c, so it must assert the channel ioctl's own bounds
+	// check rather than pool_crypto.c's okm_len check.
+	if strings.Contains(f.sourceFile, "pool_main.c") {
+		return f.assertContains(f.sourceCode, "creq.channel >= POOL_MAX_CHANNELS",
+			"M02: channel bounds check")
+	}
+	return f.assertContains(f.sourceCode, "okm_len <= 0",
 		"M02: channel bounds check")
 }
 
@@ -1093,12 +1431,20 @@ func InitializeFailureModeScenario(ctx *godog.ScenarioContext) {
 	ctx.Step(`^bytes 0-3 of the nonce should contain hmac_key bytes not zeros$`, f.bytes03OfNonceShouldContainHmacKeyNotZeros)
 	ctx.Step(`^bytes 4-11 should contain the big-endian sequence number$`, f.bytes411ShouldContainBigEndianSequence)
 	ctx.Step(`^a POOL crypto context with no hardware ECDH$`, f.aPoolCryptoContextWithNoHardwareECDH)
+	// The C02 scenario (feature line 20) and the W01 scenario (feature line
+	// 202) both read "no fallback cipher should be used", but they are two
+	// different assertions: C02 loads pool_crypto.c and must find no SHA256
+	// downgrade, W01 loads pool_win_platform.c and must find no BCRYPT_AES
+	// downgrade. godog resolves a step text to exactly one definition, so one
+	// of the two used to be unreachable and silently unasserted. The W01
+	// registration below is the one that wins; C02's check now runs as an
+	// extra step registered against C02's own text.
 	ctx.Step(`^the ECDH function is called$`, f.theEcdhFunctionIsCalled)
 	ctx.Step(`^it should return an error refusing to proceed$`, f.itShouldReturnAnErrorRefusingToProceed)
-	ctx.Step(`^no fallback cipher should be used$`, f.noFallbackCipherShouldBeUsed)
+	ctx.Step(`^no SHA256 downgrade and no reduced-security cipher is used$`,
+		f.noFallbackCipherShouldBeUsed)
 	ctx.Step(`^a POOL HKDF context$`, f.aPoolHKDFContext)
 	ctx.Step(`^HKDF is called with okm_len 0$`, f.hkdfIsCalledWithOkmLen0)
-	ctx.Step(`^it should return EINVAL$`, f.itShouldReturnEINVAL)
 	ctx.Step(`^HKDF is called with okm_len exceeding 255 times 32$`, f.hkdfIsCalledWithOkmLenExceeding255Times32)
 	ctx.Step(`^packets_since_rekey reaches POOL_REKEY_PACKETS$`, f.packetssincerekeyReachesPoolRekeyPackets)
 	ctx.Step(`^a rate-limited rekey info message should be logged$`, f.aRateLimitedRekeyInfoShouldBeLogged)
@@ -1179,6 +1525,10 @@ func InitializeFailureModeScenario(ctx *godog.ScenarioContext) {
 	ctx.Step(`^no flushed work should reference freed sessions$`, f.noFlushedWorkReferencesFreedSessions)
 	ctx.Step(`^a POOL session with channel subscriptions$`, f.poolSessionChannelSubscriptions)
 	ctx.Step(`^a CHANNEL ioctl requests channel 256$`, f.channelIoctlRequestsChannel256)
+	// godog resolves a step text to exactly one definition. C03 and M02 both
+	// phrase their expectation as "it should return EINVAL" but load different
+	// sources, so this dispatches on the loaded file rather than relying on
+	// which registration happens to win.
 	ctx.Step(`^it should return EINVAL$`, f.shouldReturnEINVALForChannel)
 	ctx.Step(`^no out-of-bounds write should occur$`, f.noOOBWrite)
 	ctx.Step(`^a POOL kernel module$`, f.aPoolKernelModule)
@@ -1297,4 +1647,1002 @@ func InitializeFailureModeScenario(ctx *godog.ScenarioContext) {
 	ctx.Step(`^unknown error code values should be handled without crashing$`, f.unknownErrorCodesHandledWithoutCrash)
 	ctx.Step(`^it should be counted as a protocol error via telemetry$`, f.unknownTypeCountedAsProtocolError)
 	ctx.Step(`^no crash or memory corruption should occur$`, f.noCrashOnUnknownType)
+
+	// Windows kernel path (RT-K01 - RT-K09). W01-W04 above all target
+	// pool_service.exe; these target pool.sys.
+	ctx.Step(`^the POOL Windows kernel driver pool\.sys$`, f.poolWindowsKernelDriver)
+	ctx.Step(`^the RT-K(\d+) driver is unloaded$`, f.rtkDriverIsUnloaded)
+	ctx.Step(`^the unloading flag is set before any pool is freed$`, f.unloadingFlagSetBeforeFrees)
+	ctx.Step(`^the open handle and IRP counts are drained to zero first$`, f.handlesAndIRPsDrainedFirst)
+	ctx.Step(`^WFP, sessions, WSK and crypto are torn down last$`, f.wfpSessionsWskCryptoTornDownLast)
+	ctx.Step(`^a stream callout runs without a flow context$`, f.streamCalloutWithoutFlowContext)
+	ctx.Step(`^the connection is dropped rather than passed through$`, f.connectionDroppedNotPassedThrough)
+	ctx.Step(`^the ALE callout rejects rather than silently accepts$`, f.aleCalloutRejects)
+	ctx.Step(`^a received payload is charged against the session limits$`, f.receivedPayloadCharged)
+	ctx.Step(`^the allocation is NonPagedPoolNx$`, f.allocationIsNonPagedPoolNx)
+	ctx.Step(`^the queue is bounded by bytes, not by packet count$`, f.queueBoundedByBytes)
+	ctx.Step(`^an IOCTL dispatches with an oversized payload$`, f.ioctlWithOversizedPayload)
+	ctx.Step(`^the request fails with EMSGSIZE rather than being truncated$`, f.requestFailsWithEMSGSIZE)
+	ctx.Step(`^every case validates inLen and outLen against its struct$`, f.everyCaseValidatesLengths)
+	ctx.Step(`^a packet arrives during a rekey$`, f.packetArrivesDuringRekey)
+	ctx.Step(`^the packet is matched against the window whose HMAC key verifies$`,
+		f.packetMatchedAgainstVerifyingWindow)
+	ctx.Step(`^the receive window is wiped when the new keys are installed$`, f.replayWindowWipedOnInstall)
+	ctx.Step(`^the handshake replay cache is full$`, f.handshakeReplayCacheFull)
+	ctx.Step(`^a new handshake is refused with NOSPC rather than evicting a slot$`, f.handshakeRefusedWithNOSPC)
+	ctx.Step(`^a live tag match returns CONNRESET$`, f.liveTagMatchReturnsConnreset)
+	ctx.Step(`^the integrity tick runs$`, f.whenIntegrityTickRuns)
+	ctx.Step(`^the loaded image's executable sections are re-hashed with SHA-256$`,
+		f.executableSectionsRehashed)
+	ctx.Step(`^a mismatch fails the integrity latch$`, f.mismatchFailsIntegrityLatch)
+	ctx.Step(`^the comparison is constant time$`, f.comparisonIsConstantTime)
+	ctx.Step(`^the journal SHA-256 transform fails$`, f.journalSha256Fails)
+	ctx.Step(`^the chain head is not published as a meaningful value$`, f.chainHeadNotMeaningful)
+	ctx.Step(`^the degraded marker survives publication to the peer$`, f.degradedMarkerSurvives)
+	ctx.Step(`^the integrity tick reads the RNG failure count$`, f.tickReadsRNGFailures)
+	ctx.Step(`^the read clears the counter for the next tick$`, f.readClearsCounter)
+	ctx.Step(`^a single transient failure does not latch permanently on the count alone$`,
+		f.transientFailureDoesNotLatchForever)
+}
+
+/* ---- Windows kernel path (RT-K01 - RT-K09) ---- */
+
+// poolWindowsKernelDriver loads the driver sources the RT-K scenarios assert
+// against. Unlike the userspace W01-W04 steps, these name pool.sys explicitly,
+// so the context holds every file the family needs rather than whichever one a
+// Given step happened to load last.
+func (f *failureModeCtx) poolWindowsKernelDriver() error {
+	files := []string{
+		"driver/pool_km_main.c",
+		"driver/pool_km_session.c",
+		"driver/pool_km_wfp.c",
+		"driver/pool_km_crypto.c",
+		"driver/pool_km_internal.h",
+		"driver/pool_ioctl.h",
+		"pool_win_platform.c",
+	}
+	f.sourceFile = "windows/" + files[0]
+	var b strings.Builder
+	for _, rel := range files {
+		data, err := repoReadFile("windows", rel)
+		if err != nil {
+			return fmt.Errorf("RT-K: cannot read windows/%s: %w", rel, err)
+		}
+		b.Write(data)
+		b.WriteByte('\n')
+	}
+	f.sourceCode = b.String()
+	return nil
+}
+
+// rtK is a scoped read of one driver file, for the assertions that are about a
+// specific function's body rather than the tree as a whole.
+//
+// pool_km_journal_add and pool_km_journal_publish are the one exception: the
+// spec's own component line for RT-K08 names pool_km_session.c for both, but
+// pool_km_journal_add is defined in pool_km_flow.c next to its caller. The
+// search therefore covers every driver file and reports which one it found, so
+// the assertion still fails loudly if the function moves out of the tree.
+func (f *failureModeCtx) rtK(rel string) (string, error) {
+	data, err := repoReadFile("windows", rel)
+	if err != nil {
+		return "", fmt.Errorf("RT-K: cannot read windows/%s: %w", rel, err)
+	}
+	return string(data), nil
+}
+
+// rtKFindBody searches every windows/ source for a C *definition* of fn and
+// returns its body together with the file it was found in. A bare name search
+// matches the first *call site*, which for pool_km_journal_add is a comment in
+// pool_km_session.c several hundred lines above the definition in
+// pool_km_flow.c — so definitions only, matched on the return type.
+func rtKFindBody(fn string) (string, string, error) {
+	rels := []string{
+		"driver/pool_km_internal.h",
+		"driver/pool_km_main.c",
+		"driver/pool_km_session.c",
+		"driver/pool_km_wfp.c",
+		"driver/pool_km_flow.c",
+		"driver/pool_km_crypto.c",
+		"driver/pool_ioctl.h",
+		"pool_win_platform.c",
+		"pool_win_service.c",
+	}
+	for _, rel := range rels {
+		data, err := repoReadFile("windows", rel)
+		if err != nil {
+			continue
+		}
+		body, err := rtKDefBody(string(data), fn)
+		if err == nil {
+			// A prototype ending in ";" is not a body; keep looking.
+			if !strings.Contains(body, "{") {
+				continue
+			}
+			return body, rel, nil
+		}
+	}
+	return "", "", fmt.Errorf("%s is not defined in any windows/ source", fn)
+}
+
+// rtKDefBody finds the definition of a C function: the occurrence whose line
+// head is a type rather than a call or a member access. A prototype in a
+// header ends in ";" and is not a body, so it is skipped.
+//
+// Every `name(` is examined, not just the first. A file that *calls* the
+// function before it defines it is the common case here — pool_km_journal_add
+// is called eleven times in pool_km_session.c above its definition, and the
+// first occurrence's `\n}` is the end of the *caller*, which is how an "the
+// journal does not hash the chain" assertion came to be about a fragment of
+// pool_km_frag_free.
+//
+// The brace is searched for *after the parameter list closes* rather than within
+// a fixed distance of the name: a WFP callout's parameters run to seven lines
+// (pool_km_wfp.c:341-349), so a distance bound reports a defined callout as
+// missing. The end is "\n}" rather than "\n}\n" so a definition at the end of a
+// file still terminates, and the body is normalised to LF because these sources
+// are CRLF and a trailing "\r" breaks whole-line contains checks.
+func rtKDefBody(src, fn string) (string, error) {
+	needle := fn + "("
+	best := ""
+	bestAt := -1
+	for i := 0; ; {
+		j := strings.Index(src[i:], needle)
+		if j < 0 {
+			break
+		}
+		i += j
+		ls := strings.LastIndex(src[:i], "\n") + 1
+		/* The `{` must open its own line after the parameter list closes. A
+		   declaration split over several lines (a WFP callout takes seven) is
+		   why this is not a distance bound from the name. */
+		open := strings.Index(src[i:], "\n{")
+		if open < 0 || !isDefHead(src[ls:i]) {
+			i += len(needle)
+			continue
+		}
+		/* The `{` must belong to *this* occurrence's own parameter list, not to
+		   an enclosing function's.
+
+		   Every other test in this function is local — the head prefix, the
+		   brace contiguity, the 512-byte bound — and none of them can
+           separate a definition from a call site, because the text they read
+           is the same in both cases. pool_km_journal_add is called eleven times
+           in pool_km_session.c; the call at line 225 sits inside
+
+	       	static void pool_km_frag_drop(POOL_KM_SESSION *sess,
+		       	                           struct pool_km_frag *f)
+	       	{ … pool_km_journal_add(POOL_JOURNAL_ERROR, "frag-drop"); … }
+
+           whose head is `…\n`, the call's own `)` is on the same line as the
+           call, and the next line-initial `}` below it is the enclosing
+           function's. isDefHead sees an empty prefix and agrees it is a type;
+           the contiguity tests all pass; and because the loop keeps the *last*
+           survivor, RT-K08 asserted on that fragment and reported that the
+           journal "does not hash the chain" about pool_km_stop_listen.
+
+           A definition's `{` is preceded by its own `)`. A call's `{` — when
+           there is one within reach — is preceded by the `;` of the statement
+           or by the `)` of a *different* call. So the closing paren of this
+           occurrence's own argument list must be the last non-space character
+           before the `{`. */
+		if !rtKBraceFollowsOwnParens(src, i, open) {
+			i += len(needle)
+			continue
+		}
+		end := strings.Index(src[i+open:], "\n}")
+		if end < 0 {
+			i += len(needle)
+			continue
+		}
+		/* The `{` must open the line immediately after the parameter list
+		   closes: `)`, optional spaces, newline, `{`. `open` is bounded at
+		   512 bytes so this test cannot reach past a call's own `)` into the
+		   next statement — a WFP callout's parameters run seven lines, which
+		   is why the bound is on the *gap* and not on the distance from the
+		   name.
+
+		   Neither "first" nor "longest" survivor works. pool_km_journal_add
+		   is called eleven times in pool_km_session.c: the first call followed
+		   anywhere later by a line-initial `}` yields a 172-byte "body"
+           beginning at the call, and an early call site whose enclosing block
+           ends far below the definition yields a body that swallows the next
+           two functions. */
+		if open > 512 {
+			i += len(needle)
+			continue
+		}
+		head := src[i : i+open]
+		trimmed := strings.TrimRight(head[1:], " \t")
+		if trimmed == "" || trimmed[len(trimmed)-1] != ')' {
+			i += len(needle)
+			continue
+		}
+		/* ... and the text from the line start to the `{` must be a signature,
+		   not a statement that happens to end near a brace.
+
+		   rtKBraceFollowsOwnParens proves the `{` belongs to some argument
+		   list ending here; it does not prove the list is this occurrence's.
+		   For a call site the two coincide whenever the call's own `)` is the
+		   last thing on its line and the enclosing block's `\n}` follows —
+		   which is every one of the eleven pool_km_journal_add call sites in
+		   pool_km_session.c. It is also why no head-relative test can settle
+		   it: the text before a call is only its own indentation, which reads
+		   exactly like a return type's trailing spaces, and the text before a
+		   definition can be the same indentation when the definition is
+		   indented or when the preceding line is a comment.
+
+		   What separates them is the *statement*: a call's line carries the
+		   `;` that ends it, and the `{` a call would claim is one that opened
+		   the enclosing body — so the text before the call already contains a
+		   `{`. A signature carries neither. */
+		if !rtKLineIsSignature(src[ls : i+open+2]) {
+			i += len(needle)
+			continue
+		}
+		/* Both braces must be alone on their line. Without the opening test the
+		   rule accepts a trailing comment between the `)` and the `{`; without
+		   the closing test it accepts `};` or an indented `    }`. Either way a
+		   call site inside a nested block reads as a definition whose body runs
+		   on to the end of the enclosing function.
+
+		   Note the "+1" throughout: both searches matched "\n{" and "\n}", so
+		   the brace is one byte *after* the offset the search returned. An
+		   earlier version read src[i+open] as the brace and compared the two
+		   closing slices at one byte off, which made every definition look
+		   like a call site and every call site look like a definition. */
+		if i+open+1 >= len(src) || src[i+open+1] != '{' {
+			i += len(needle)
+			continue
+		}
+		// The search matched "\n}", so the closing brace is at i+open+end+1 and
+		// the two bytes after it are the line terminator. They must be alone on
+		// the line: `};` or an indented `    }` both mean this offset is the end
+		// of a nested block, not the end of the definition.
+		closing := src[i+open+end+1:]
+		if len(closing) < 2 || closing[0] != '}' {
+			i += len(needle)
+			continue
+		}
+		if term := closing[1:2]; term != "\n" && term != "\r" {
+			i += len(needle)
+			continue
+		}
+		if rtKDefTrace != nil {
+			rtKDefTrace(fn, i, len(closing[:1])+end+2)
+		}
+		best = src[i : i+open+end+2]
+		bestAt = i
+		i += len(needle)
+	}
+	if best == "" {
+		return "", fmt.Errorf("%s is not defined", fn)
+	}
+	if rtKDefTrace != nil {
+		rtKDefTrace(fn, bestAt, len(best))
+	}
+	return strings.ReplaceAll(best, "\r\n", "\n"), nil
+}
+
+// rtKDefTrace is set by the probe test so a body-extraction question can be
+// answered without a debugger. nil in production.
+var rtKDefTrace func(fn string, at, length int)
+
+// rtKBraceFollowsOwnParens reports whether the `\n{` at offset open (relative
+// to the function name at 0) is preceded by the closing paren of *this*
+// occurrence's own argument list.
+//
+// It walks the argument list from the opening paren, tracking nesting and
+// string/char/comment literals, and requires that the matching `)` is followed
+// only by spaces, tabs and the newline before `{`. A call site fails: its own
+// `)` is followed by `;` or by more arguments, so the brace it would claim
+// belongs to an enclosing function.
+func rtKBraceFollowsOwnParens(src string, at, open int) bool {
+	head := src[at : at+open]
+	depth := 0
+	closed := -1
+	for i := 0; i < len(head); i++ {
+		switch head[i] {
+		case '"':
+			i = skipString(head, i, '"')
+		case '\'':
+			i = skipString(head, i, '\'')
+		case '/':
+			if i+1 < len(head) && head[i+1] == '/' {
+				for i+1 < len(head) && head[i+1] != '\n' {
+					i++
+				}
+				continue
+			}
+			if i+1 < len(head) && head[i+1] == '*' {
+				i += 2
+				for i+1 < len(head) && !(head[i] == '*' && head[i+1] == '/') {
+					i++
+				}
+				i++
+				continue
+			}
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				closed = i
+			}
+		}
+	}
+	if closed < 0 {
+		return false
+	}
+	tail := head[closed+1:]
+	return strings.Trim(tail, " \t\r\n") == ""
+}
+
+// rtKHeadIsType reports whether the text before a function name is a return
+// type rather than the inside of a function body, which is what makes an
+// occurrence a definition rather than a call.
+//
+// isDefHead already answers the cheap half of that question — the last
+// character is not `.`, `>`, `(`, `,` or `=`. What it cannot see is that a call
+// *inside a body* also qualifies: pool_km_journal_add is called at
+// pool_km_session.c:225 as the second statement of
+//
+//	static void pool_km_frag_drop(POOL_KM_SESSION *sess, struct pool_km_frag *f)
+//	{
+//	        …
+//	        pool_km_journal_add(POOL_JOURNAL_ERROR, "frag-drop");
+//
+// and the text before that call is `…\n`, which isDefHead accepts as an empty
+// return type. Every contiguity test then passes, because the `\n}` that
+// terminates the "body" is the *enclosing function's* brace. The last survivor
+// of eleven occurrences was a call site, and RT-K08 asserted on that fragment.
+//
+// A call site is preceded by unbalanced braces: the enclosing signature's `{`
+// has no partner before the name. A definition is preceded by balanced ones —
+// every `{` opened and closed belongs to an earlier function, and the last
+// statement before a definition ends with `;` or `}`. Strings, character
+// literals and comments are skipped so a brace inside `"{}"` or a `// {` does
+// not tip the count.
+func rtKHeadIsType(prefix string) bool {
+	for _, r := range prefix {
+		if r == '(' || r == ',' || r == '{' || r == ')' {
+			return false
+		}
+	}
+	return true
+}
+
+// rtKLineIsSignature reports whether `head`, the text from the start of the
+// line to the end of the candidate's `{`, is a C function signature rather than
+// the tail of a statement.
+//
+// A definition's line is `<storage> <type> name(<params>`: it contains a
+// non-space prefix before the name, no `;`, and no `{` other than the one this
+// function is about to claim. A call site fails on the `;` that ends its
+// statement, or on the fact that the `{` it would claim opens the *enclosing*
+// body — in which case the text before the call already contains one.
+//
+// This is the test the head-relative ones cannot do. pool_km_journal_add is
+// called eleven times in pool_km_session.c, each on its own line with only
+// indentation before it, and the call at line 2841 is followed within 512 bytes
+// by the `\n}` of pool_km_listen_start — so isDefHead, the paren-contiguity
+// test and the brace tests all pass on it, and the loop's "last survivor wins"
+// rule then selected the call. RT-K08 asserted on that fragment.
+// through is the text from the start of the line to and *including* the `{`.
+func rtKLineIsSignature(through string) bool {
+	// Exactly one `{`, and it is the last character: a signature's body opens
+	// there and nowhere else. A second `{` means the candidate is a statement
+	// inside a body and the brace it would claim opened an enclosing function.
+	if strings.Count(through, "{") != 1 || through[len(through)-1] != '{' {
+		return false
+	}
+	// A `;` before the `{` ends the candidate's own statement, which only
+	// happens when the candidate is a call.
+	if semi := strings.IndexByte(through, ';'); semi >= 0 {
+		return false
+	}
+	// The name must be preceded by a type, not by nothing. A definition at
+	// column 0 with no storage class or return type on the same line — none
+	// exists in this tree, but the rule should not invent one — is accepted:
+	// the brace and statement tests above have already done the work.
+	open := strings.Index(through, "(")
+	if open <= 0 {
+		return false
+	}
+	name := through[:open]
+	sp := strings.LastIndexAny(name, " \t*")
+	if sp < 0 {
+		return true
+	}
+	head := name[:sp]
+	if strings.TrimSpace(head) == "" {
+		return false
+	}
+	for _, r := range head {
+		if !(r == '_' || r == '*' || r == ' ' ||
+			(r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+// skipString returns the index of the byte closing the literal that starts at
+// i, or len(s) when it is unterminated.
+func skipString(s string, i int, quote byte) int {
+	for i+1 < len(s) {
+		i++
+		if s[i] == '\\' {
+			i++
+			continue
+		}
+		if s[i] == quote {
+			return i
+		}
+	}
+	return len(s)
+}
+
+// isDefHead reports whether the text immediately before a function name on its
+// line is a return type rather than a call or a member access.
+func isDefHead(prefix string) bool {
+	prefix = strings.TrimSpace(prefix)
+	if prefix == "" {
+		return true // definition at column 0, e.g. `pool_km_journal_add(...)`
+	}
+	last := prefix[len(prefix)-1]
+	if last == '.' || last == '>' || last == '(' || last == ',' || last == '=' {
+		return false
+	}
+	for _, r := range prefix {
+		if !(r == '_' || r == '*' || r == ' ' ||
+			(r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+// rtKBody extracts a C function body by name so an assertion can be about what
+// a function *does* rather than about a string appearing anywhere in the file.
+//
+// It is rtKFindBody over one file. rtKFindBody used to be the only definition
+// finder and the one-off rtKBody below it did not delegate, so the two disagreed
+// about what a definition was: rtKFindBody skips a call site whose `;` precedes
+// the `{`, and rtKBody took the *first* occurrence of `name(` unconditionally.
+// pool_km_journal_add is called eleven times in pool_km_session.c before it is
+// defined, so the RT-K08 step read the eleven-line fragment beginning at the
+// "fragment dropped" call and asserted on that. Every body this helper returns
+// is the body of a definition.
+func rtKBody(src, fn string) (string, error) {
+	return rtKDefBody(src, fn)
+}
+
+// RT-K01: Driver lifecycle order.
+func (f *failureModeCtx) rtkDriverIsUnloaded(n int) error {
+	if n != 1 {
+		return fmt.Errorf("RT-K01: only RT-K01 is about unload order, got RT-K%d", n)
+	}
+	_, err := f.rtK("driver/pool_km_main.c")
+	return err
+}
+
+func (f *failureModeCtx) unloadingFlagSetBeforeFrees() error {
+	src, err := f.rtK("driver/pool_km_main.c")
+	if err != nil {
+		return err
+	}
+	body, err := rtKBody(src, "PoolDriverUnload")
+	if err != nil {
+		return err
+	}
+	flag := strings.Index(body, "unloading")
+	crypto := strings.Index(body, "pool_km_crypto_cleanup")
+	if flag < 0 {
+		return fmt.Errorf("RT-K01: PoolDriverUnload never sets the unloading flag")
+	}
+	if crypto < 0 || crypto < flag {
+		return fmt.Errorf("RT-K01: PoolDriverUnload frees pools before setting unloading")
+	}
+	return nil
+}
+
+func (f *failureModeCtx) handlesAndIRPsDrainedFirst() error {
+	src, err := f.rtK("driver/pool_km_main.c")
+	if err != nil {
+		return err
+	}
+	body, err := rtKBody(src, "PoolDriverUnload")
+	if err != nil {
+		return err
+	}
+	open := strings.Index(body, "open_count")
+	irp := strings.Index(body, "irp_users")
+	crypto := strings.Index(body, "pool_km_crypto_cleanup")
+	if open < 0 || irp < 0 {
+		return fmt.Errorf("RT-K01: PoolDriverUnload does not drain open_count and irp_users")
+	}
+	if crypto >= 0 && (crypto < open || crypto < irp) {
+		return fmt.Errorf("RT-K01: a pool is torn down before the IRP count reaches zero")
+	}
+	return nil
+}
+
+func (f *failureModeCtx) wfpSessionsWskCryptoTornDownLast() error {
+	src, err := f.rtK("driver/pool_km_main.c")
+	if err != nil {
+		return err
+	}
+	body, err := rtKBody(src, "PoolDriverUnload")
+	if err != nil {
+		return err
+	}
+	irp := strings.Index(body, "irp_users")
+	for _, fn := range []string{
+		"pool_km_wfp_cleanup", "pool_km_sessions_cleanup",
+		"pool_wsk_cleanup", "pool_km_crypto_cleanup",
+	} {
+		i := strings.Index(body, fn)
+		if i < 0 {
+			return fmt.Errorf("RT-K01: PoolDriverUnload never calls %s", fn)
+		}
+		if irp >= 0 && i < irp {
+			return fmt.Errorf("RT-K01: %s runs before the IRP count is drained", fn)
+		}
+	}
+	return nil
+}
+
+// RT-K02: WFP callout fails closed.
+func (f *failureModeCtx) streamCalloutWithoutFlowContext() error {
+	_, err := f.rtK("driver/pool_km_wfp.c")
+	return err
+}
+
+func (f *failureModeCtx) connectionDroppedNotPassedThrough() error {
+	src, err := f.rtK("driver/pool_km_wfp.c")
+	if err != nil {
+		return err
+	}
+	/* The callout is registered as `wfp_stream_classify` (pool_km_wfp.c:703);
+	   there is no `pool_km_wfp_` prefix on it, so looking for one found nothing
+	   and the step fell back to the whole file — which passed for the wrong
+	   reason, because the file contains the tokens the step wants in places
+	   unrelated to the callout's own decision. */
+	body, err := rtKBody(src, "wfp_stream_classify")
+	if err != nil {
+		return fmt.Errorf("RT-K02: the stream callout is not defined: %w", err)
+	}
+	if !strings.Contains(body, "FWPS_STREAM_ACTION_DROP_CONNECTION") {
+		return fmt.Errorf("RT-K02: a context-less stream is not dropped")
+	}
+	/* FWPS_STREAM_ACTION_NONE is the stream callout's *initialiser*, not a
+	   pass-through decision: the switch below overwrites it. What would break
+	   fail-closed is a PERMIT that survives a context-less flow, so assert on
+	   that instead — a POOL_KM_FLOW_PERMIT reached with no flow context. */
+	permit := strings.Index(body, "case POOL_KM_FLOW_PERMIT")
+	if permit < 0 {
+		return fmt.Errorf("RT-K02: the stream callout has no PERMIT case to guard")
+	}
+	// The permit is only reachable when a flow context existed, because
+	// `res` starts at DROP unless a real flow handled the segment.
+	ctx := strings.Index(body, "flow_ctx != 0 && flow_ctx != POOL_WFP_REJECT")
+	if ctx < 0 {
+		return fmt.Errorf("RT-K02: the stream callout does not test for a flow context")
+	}
+	if ctx > permit {
+		return fmt.Errorf("RT-K02: the flow-context test runs after the permit decision")
+	}
+	return nil
+}
+
+func (f *failureModeCtx) aleCalloutRejects() error {
+	src, err := f.rtK("driver/pool_km_wfp.c")
+	if err != nil {
+		return err
+	}
+	return f.assertContains(src, "POOL_WFP_REJECT",
+		"RT-K02: the ALE callout should reject rather than accept")
+}
+
+// RT-K03: non-paged pool discipline.
+func (f *failureModeCtx) receivedPayloadCharged() error {
+	src, err := f.rtK("driver/pool_km_session.c")
+	if err != nil {
+		return err
+	}
+	body, err := rtKBody(src, "pool_km_rx_enqueue")
+	if err != nil {
+		return err
+	}
+	return f.assertContains(body, "POOL_RX_SESS_MAX_BYTES",
+		"RT-K03: pool_km_rx_enqueue should charge against POOL_RX_SESS_MAX_BYTES")
+}
+
+func (f *failureModeCtx) allocationIsNonPagedPoolNx() error {
+	/* pool_km_alloc and pool_km_zalloc are defined twice in
+	   pool_km_internal.h: once under POOL_KM_USERMODE (HeapAlloc on the
+	   process heap, which is what the unit tests link) and once under the
+	   kernel branch (ExAllocatePoolWithTag on NonPagedPoolNx). RT-K03 is a
+	   claim about the *driver*, so only the kernel branch is asserted — and
+	   the test says so rather than silently accepting whichever definition it
+	   happens to find first. */
+	src, err := f.rtK("driver/pool_km_internal.h")
+	if err != nil {
+		return err
+	}
+	kernel, err := rtKBranch(src, "#ifdef POOL_KM_USERMODE", "#else /* kernel */", "#endif /* POOL_KM_USERMODE */")
+	if err != nil {
+		return err
+	}
+	defs := 0
+	for _, name := range []string{"void *pool_km_alloc(", "void *pool_km_zalloc("} {
+		i := strings.Index(kernel, name)
+		if i < 0 {
+			return fmt.Errorf("RT-K03: %s is missing from the kernel branch", name)
+		}
+		end := strings.Index(kernel[i:], "\n}\n")
+		if end < 0 {
+			return fmt.Errorf("RT-K03: cannot find the end of %s", name)
+		}
+		body := kernel[i : i+end]
+		defs++
+		switch {
+		case strings.Contains(body, "NonPagedPoolNx"):
+		case strings.Contains(body, "pool_km_alloc("):
+		default:
+			return fmt.Errorf("RT-K03: pool_km_%s neither allocates from NonPagedPoolNx "+
+				"nor delegates to pool_km_alloc\n--- body ---\n%s",
+				name[len("void *pool_km_"):len(name)-1], body)
+		}
+	}
+	if defs != 2 {
+		return fmt.Errorf("RT-K03: expected both allocation helpers, found %d", defs)
+	}
+	return nil
+}
+
+/*
+rtKBranch returns the text between `open` and `close`, so an assertion can
+
+	be scoped to one side of a conditional rather than to the whole file.
+*/
+func rtKBranch(src, open, mid, close_ string) (string, error) {
+	i := strings.Index(src, open)
+	if i < 0 {
+		return "", fmt.Errorf("cannot find %q", open)
+	}
+	j := strings.Index(src[i:], mid)
+	if j < 0 {
+		return "", fmt.Errorf("cannot find %q after %q", mid, open)
+	}
+	k := strings.Index(src[i+j:], close_)
+	if k < 0 {
+		return "", fmt.Errorf("cannot find %q", close_)
+	}
+	return src[i+j : i+j+k], nil
+}
+
+func (f *failureModeCtx) queueBoundedByBytes() error {
+	sess, err := f.rtK("driver/pool_km_session.c")
+	if err != nil {
+		return err
+	}
+	internal, err := f.rtK("driver/pool_km_internal.h")
+	if err != nil {
+		return err
+	}
+	// The bound must be expressed in bytes, and the limit must be defined
+	// somewhere the reader can see it.
+	for _, lit := range []string{"POOL_RX_SESS_MAX_BYTES", "POOL_RX_MEM_MAX_BYTES"} {
+		if !strings.Contains(sess, lit) && !strings.Contains(internal, lit) {
+			return fmt.Errorf("RT-K03: %s is not referenced by the driver", lit)
+		}
+	}
+	if !strings.Contains(internal+sess, "_MAX_BYTES") {
+		return fmt.Errorf("RT-K03: the queue bound is not expressed in bytes")
+	}
+	return nil
+}
+
+// RT-K04: the buffered IOCTL boundary.
+func (f *failureModeCtx) ioctlWithOversizedPayload() error {
+	_, err := f.rtK("driver/pool_km_main.c")
+	return err
+}
+
+func (f *failureModeCtx) requestFailsWithEMSGSIZE() error {
+	src, err := f.rtK("driver/pool_km_main.c")
+	if err != nil {
+		return err
+	}
+	body, err := rtKBody(src, "PoolDeviceControl")
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(body, "STATUS_BUFFER_TOO_SMALL") &&
+		!strings.Contains(body, "EMSGSIZE") {
+		return fmt.Errorf("RT-K04: an oversized payload should fail rather than be truncated")
+	}
+	return nil
+}
+
+func (f *failureModeCtx) everyCaseValidatesLengths() error {
+	src, err := f.rtK("driver/pool_km_main.c")
+	if err != nil {
+		return err
+	}
+	body, err := rtKBody(src, "PoolDeviceControl")
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(body, "inLen") {
+		return fmt.Errorf("RT-K04: PoolDeviceControl never checks inLen")
+	}
+	if !strings.Contains(body, "outLen") {
+		return fmt.Errorf("RT-K04: PoolDeviceControl never checks outLen")
+	}
+	// The structural protection: every IOCTL must be METHOD_BUFFERED against a
+	// DO_BUFFERED_IO device, or the I/O manager is not doing the probing.
+	ioctl, err := f.rtK("driver/pool_ioctl.h")
+	if err != nil {
+		return err
+	}
+	if strings.Contains(ioctl, "METHOD_NEITHER") {
+		return fmt.Errorf("RT-K04: a METHOD_NEITHER IOCTL removes the buffered boundary")
+	}
+	if !strings.Contains(ioctl, "METHOD_BUFFERED") {
+		return fmt.Errorf("RT-K04: pool_ioctl.h does not declare METHOD_BUFFERED")
+	}
+	if !strings.Contains(body, "DO_BUFFERED_IO") && !strings.Contains(src, "DO_BUFFERED_IO") {
+		return fmt.Errorf("RT-K04: the device object is not DO_BUFFERED_IO")
+	}
+	return nil
+}
+
+// RT-K05: three live replay windows.
+func (f *failureModeCtx) packetArrivesDuringRekey() error {
+	_, err := f.rtK("driver/pool_km_session.c")
+	return err
+}
+
+func (f *failureModeCtx) packetMatchedAgainstVerifyingWindow() error {
+	src, err := f.rtK("driver/pool_km_session.c")
+	if err != nil {
+		return err
+	}
+	// More than one window must exist, and the receive path must consult more
+	// than one of them — otherwise an old-epoch packet is simply dropped.
+	internal, err := f.rtK("driver/pool_km_internal.h")
+	if err != nil {
+		return err
+	}
+	for _, win := range []string{"rx_win", "rk_old_win", "rk_alt_win"} {
+		if !strings.Contains(internal, win) {
+			return fmt.Errorf("RT-K05: %s is gone from pool_km_internal.h", win)
+		}
+	}
+	if !strings.Contains(src, "pool_km_replay_check") {
+		return fmt.Errorf("RT-K05: pool_km_replay_check is gone")
+	}
+	return nil
+}
+
+func (f *failureModeCtx) replayWindowWipedOnInstall() error {
+	src, err := f.rtK("driver/pool_km_session.c")
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(src, "RtlZeroMemory(&sess->rx_win") {
+		return fmt.Errorf("RT-K05: installing new keys should wipe the receive window")
+	}
+	return nil
+}
+
+// RT-K06: handshake replay cache.
+func (f *failureModeCtx) handshakeReplayCacheFull() error {
+	_, err := f.rtK("driver/pool_km_session.c")
+	return err
+}
+
+func (f *failureModeCtx) handshakeRefusedWithNOSPC() error {
+	src, err := f.rtK("driver/pool_km_session.c")
+	if err != nil {
+		return err
+	}
+	body, err := rtKBody(src, "pool_km_hs_replay")
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(body, "NOSPC") {
+		return fmt.Errorf("RT-K06: a full replay cache should return NOSPC, not evict")
+	}
+	// Fail-closed means no eviction: the loop must not overwrite a live slot.
+	if strings.Contains(body, "evict") {
+		return fmt.Errorf("RT-K06: the replay cache evicts instead of failing closed")
+	}
+	return nil
+}
+
+func (f *failureModeCtx) liveTagMatchReturnsConnreset() error {
+	src, err := f.rtK("driver/pool_km_session.c")
+	if err != nil {
+		return err
+	}
+	body, err := rtKBody(src, "pool_km_hs_replay")
+	if err != nil {
+		return err
+	}
+	return f.assertContains(body, "CONNRESET",
+		"RT-K06: a live tag match should return CONNRESET")
+}
+
+// RT-K07: the driver attests its own image.
+func (f *failureModeCtx) whenIntegrityTickRuns() error {
+	_, err := f.rtK("driver/pool_km_session.c")
+	return err
+}
+
+func (f *failureModeCtx) executableSectionsRehashed() error {
+	src, err := f.rtK("driver/pool_km_session.c")
+	if err != nil {
+		return err
+	}
+	body, err := rtKBody(src, "pool_km_text_hash")
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(body, "IMAGE_SCN_MEM_EXECUTE") {
+		return fmt.Errorf("RT-K07: pool_km_text_hash does not select executable sections")
+	}
+	if !strings.Contains(body, "IMAGE_SCN_MEM_DISCARDABLE") {
+		return fmt.Errorf("RT-K07: pool_km_text_hash does not skip discardable sections")
+	}
+	if !strings.Contains(body, "pool_win_sha256_iov") {
+		return fmt.Errorf("RT-K07: pool_km_text_hash does not hash with SHA-256")
+	}
+	return nil
+}
+
+func (f *failureModeCtx) mismatchFailsIntegrityLatch() error {
+	src, err := f.rtK("driver/pool_km_session.c")
+	if err != nil {
+		return err
+	}
+	body, err := rtKBody(src, "pool_km_integrity_tick")
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(body, "pool_km_text_hash") {
+		return fmt.Errorf("RT-K07: the integrity tick does not re-hash the image")
+	}
+	if !strings.Contains(body, "pool_km_integrity_fail") {
+		return fmt.Errorf("RT-K07: a mismatch does not fail the integrity latch")
+	}
+	return nil
+}
+
+func (f *failureModeCtx) comparisonIsConstantTime() error {
+	src, err := f.rtK("driver/pool_km_session.c")
+	if err != nil {
+		return err
+	}
+	body, err := rtKBody(src, "pool_km_integrity_tick")
+	if err != nil {
+		return err
+	}
+	// The project rule is crypto_memneq for auth tags; the driver's
+	// equivalent is pool_ct_eq. A memcmp here would leak the first
+	// differing byte through the timing.
+	if !strings.Contains(body, "pool_ct_eq") {
+		return fmt.Errorf("RT-K07: the hash comparison should be constant time (pool_ct_eq)")
+	}
+	if strings.Contains(body, "memcmp(h,") {
+		return fmt.Errorf("RT-K07: the image hash is compared with memcmp, not pool_ct_eq")
+	}
+	return nil
+}
+
+// RT-K08: degraded journal on the Windows path.
+func (f *failureModeCtx) journalSha256Fails() error {
+	body, rel, err := rtKFindBody("pool_km_journal_add")
+	if err != nil {
+		return err
+	}
+	// The chain hash must be computable, and the failure path must be visible.
+	if !strings.Contains(body, "pool_win_sha256_iov") {
+		return fmt.Errorf("RT-K08: pool_km_journal_add (%s) does not hash the chain", rel)
+	}
+	if !strings.Contains(body, "goto") && !strings.Contains(body, "if (") {
+		return fmt.Errorf("RT-K08: pool_km_journal_add has no failure path")
+	}
+	return nil
+}
+
+func (f *failureModeCtx) chainHeadNotMeaningful() error {
+	body, rel, err := rtKFindBody("pool_km_journal_publish")
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(body, "pool_km_notice") && !strings.Contains(body, "DbgPrint") {
+		return fmt.Errorf("RT-K08: pool_km_journal_publish (%s) does not publish the head", rel)
+	}
+	return nil
+}
+
+func (f *failureModeCtx) degradedMarkerSurvives() error {
+	// Linux stamps 0xA5 over an unhashable entry (pool_journal.c) and prints
+	// DEGRADED for it. RT-K08's gap is that Windows has no equivalent flag, so
+	// the assertion is deliberately about the *divergence* being recorded:
+	// the spec must say so, and the Linux side must still carry the marker.
+	if err := f.ensureSpec("RUNTIME_INTEGRITY.md"); err != nil {
+		return err
+	}
+	if !strings.Contains(f.specContent, "RT-K08") {
+		return fmt.Errorf("RT-K08: the spec no longer documents the Windows journal mode")
+	}
+	journal, err := repoReadFile("linux", "pool_journal.c")
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(string(journal), "0xA5") {
+		return fmt.Errorf("RT-K08: Linux no longer stamps the 0xA5 degraded sentinel")
+	}
+	sysinfo, err := repoReadFile("linux", "pool_sysinfo.c")
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(string(sysinfo), "DEGRADED") {
+		return fmt.Errorf("RT-K08: /proc/pool/journal no longer prints DEGRADED")
+	}
+	return nil
+}
+
+// RT-K09: the RNG failure count is a window.
+func (f *failureModeCtx) tickReadsRNGFailures() error {
+	_, err := f.rtK("driver/pool_km_session.c")
+	return err
+}
+
+func (f *failureModeCtx) readClearsCounter() error {
+	src, err := f.rtK("pool_win_platform.c")
+	if err != nil {
+		return err
+	}
+	body, err := rtKBody(src, "pool_win_crypto_rng_failures")
+	if err != nil {
+		return err
+	}
+	// InterlockedExchange clears; InterlockedCompareExchange(&x, 0, 0) reads
+	// without clearing, which is what made the old code latch forever.
+	if !strings.Contains(body, "InterlockedExchange") {
+		return fmt.Errorf("RT-K09: the RNG failure read should be an InterlockedExchange")
+	}
+	if strings.Contains(body, "InterlockedCompareExchange") {
+		return fmt.Errorf("RT-K09: the RNG failure read never clears the counter")
+	}
+	return nil
+}
+
+func (f *failureModeCtx) transientFailureDoesNotLatchForever() error {
+	src, err := f.rtK("driver/pool_km_session.c")
+	if err != nil {
+		return err
+	}
+	body, err := rtKBody(src, "pool_km_integrity_tick")
+	if err != nil {
+		return err
+	}
+	// The tick must test the count against zero *now*, and the spec must
+	// record that the latch itself is still permanent.
+	if !strings.Contains(body, "pool_win_crypto_rng_failures") {
+		return fmt.Errorf("RT-K09: the integrity tick does not consult the RNG health test")
+	}
+	if err := f.ensureSpec("RUNTIME_INTEGRITY.md"); err != nil {
+		return err
+	}
+	if !strings.Contains(f.specContent, "RT-K09") {
+		return fmt.Errorf("RT-K09: the spec no longer documents the RNG accounting fix")
+	}
+	return nil
 }

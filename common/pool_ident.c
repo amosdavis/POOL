@@ -255,6 +255,15 @@ int pool_kel_make_rot(uint8_t ev[POOL_KEL_EVENT_LEN],
         return -1;
     if (!pool_ct_eq(d, st->next, 32))
         return -1;      /* not the key the log committed to */
+    /* MISC-11: the serial written here is st->sn + 1 and it becomes the
+     * event at index st->sn + 1, so the largest log the pair can hold is
+     * POOL_KEL_MAX_EVENTS events carrying serials 0 .. POOL_KEL_MAX_EVENTS-1.
+     * pool_kel_verify() rejects `count > POOL_KEL_MAX_EVENTS` and checks
+     * event i against serial i, which is the same limit expressed the other
+     * way round: the two must never disagree or a full-length log is
+     * accepted that the producer could not have written. Do not relax this
+     * to `>` — that emits serial POOL_KEL_MAX_EVENTS as a
+     * POOL_KEL_MAX_EVENTS + 1-th event, which the verifier then refuses. */
     if (st->sn + 1 >= POOL_KEL_MAX_EVENTS)
         return -1;
     memset(ev, 0, POOL_KEL_EVENT_LEN);
@@ -276,6 +285,11 @@ int pool_kel_verify(const uint8_t *kel, size_t len, struct pool_kel_state *st)
     if (!kel || len == 0 || len % POOL_KEL_EVENT_LEN)
         return -1;
     count = len / POOL_KEL_EVENT_LEN;
+    /* MISC-11: the same bound pool_kel_make_rot() enforces, read from this
+     * side. A log of POOL_KEL_MAX_EVENTS events carries serials
+     * 0 .. POOL_KEL_MAX_EVENTS-1 and the last one is checked against serial
+     * count-1 below, so this is exactly "the largest log the producer can
+     * write". POOL_KEL_MAX_LEN is the same limit in bytes. */
     if (count > POOL_KEL_MAX_EVENTS)
         return -1;
 
