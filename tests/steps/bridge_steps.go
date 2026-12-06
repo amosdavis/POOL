@@ -258,6 +258,23 @@ func (b *bridgeCtx) aWarningIsLoggedWithBridgeCount() error {
 	return fmt.Errorf("bridge logged no connection-limit warning; output was:\n%s", out)
 }
 
+/* poolSessionsAreEstablishedSimultaneously drives the bridge's pool2tcp poll
+ * loop by establishing N sessions on the module's own listener.
+ *
+ * Each goroutine gets its own kernelCtx because the sessions are concurrent
+ * and the context carries the fds and the slot index. The error is reported,
+ * not swallowed: aPoolSessionIsEstablished records the errno and returns nil
+ * so that the failure-expecting kernel steps can read it, and this caller
+ * wants the opposite -- a refused connect here means the Then step two lines
+ * down is reporting a symptom, not a cause. That is exactly what happened on
+ * bridge.feature:21, where all ten connects were refused and the scenario
+ * failed at "exactly 10 bridge threads are created" instead.
+ *
+ * The contexts' fds are closed here rather than left to a ctx.After hook,
+ * because no hook ever sees these: InitializeKernelScenario registers its
+ * cleanup against the singleton it builds at registration, and these are
+ * per-goroutine values. pool_fops.owner is THIS_MODULE, so an untracked fd
+ * keeps pool.ko loaded past its unload. */
 func (b *bridgeCtx) poolSessionsAreEstablishedSimultaneously(count int) error {
 	var wg sync.WaitGroup
 	errCh := make(chan error, count)
@@ -267,7 +284,13 @@ func (b *bridgeCtx) poolSessionsAreEstablishedSimultaneously(count int) error {
 			defer wg.Done()
 			ctx := NewPoolTestContext()
 			kc := &kernelCtx{PoolTestContext: ctx, SessionFD: -1}
-			errCh <- kc.aPoolSessionIsEstablishedToPort("127.0.0.1", 9253)
+			err := kc.aPoolSessionIsEstablished("127.0.0.1", 9253)
+			if err == nil && kc.LastErrno != 0 {
+				err = fmt.Errorf("connect to 127.0.0.1 port 9253 failed: %v",
+					kc.LastErrno)
+			}
+			kc.releaseDescriptors()
+			errCh <- err
 		}()
 	}
 	wg.Wait()
@@ -280,6 +303,22 @@ func (b *bridgeCtx) poolSessionsAreEstablishedSimultaneously(count int) error {
 	return nil
 }
 
+/* exactlyBridgeThreadsAreCreated counts the bridge's threads.
+ *
+ * The count is read from /proc/<pid>/task, which on Linux lists every thread
+ * of the process. The bridge has one control plane -- main, which is also the
+ * accept loop -- and two threads per connection: bidir_thread (pool_bridge.c
+ * :490) and, inside it, pool_to_tcp_thread (:172). So the floor is
+ * 1 + 2*count, not count + 2.
+ *
+ * The old bound was permissive rather than wrong in a failing direction: for
+ * count=10 it asked for 12 where the bridge really makes 21, so it would have
+ * passed with nine of the ten connections missing a thread. It could not,
+ * however, be what made bridge.feature:21 fail -- that scenario found exactly
+ * ONE thread, which is the bridge's main thread and nothing else, because the
+ * pool2tcp poll loop never reached pthread_create. Nothing was listening on
+ * the TCP port the feature named, so connect() was refused and the loop
+ * continued at :482 before ever starting a thread. */
 func (b *bridgeCtx) exactlyBridgeThreadsAreCreated(count int) error {
 	/* Verify by inspecting /proc/<pid>/task count if bridge is still running.
 	   Each bridge connection creates one bidirectional thread, plus the main
@@ -292,27 +331,33 @@ func (b *bridgeCtx) exactlyBridgeThreadsAreCreated(count int) error {
 	if err != nil {
 		return fmt.Errorf("cannot read %s: %w", taskDir, err)
 	}
-	/* Bridge has: main thread + listener thread + N worker threads.
-	   We expect at least count+2 threads total. */
+	/* 1 control thread (main, which is the accept loop) plus two per
+	   connection: bidir_thread and the pool_to_tcp_thread it spawns. */
 	threadCount := len(entries)
-	minExpected := count + 2
+	minExpected := count*2 + 1
 	if threadCount < minExpected {
-		return fmt.Errorf("expected at least %d threads (%d workers + 2 control), found %d",
+		return fmt.Errorf("expected at least %d threads (%d workers x2 + 1 control), found %d",
 			minExpected, count, threadCount)
 	}
 	return nil
 }
 
 func (b *bridgeCtx) noDuplicateBridgesExist() error {
-	/* Verify by reading bridge's stdout/stderr for any "duplicate" warnings.
-	   The bridge logs session indices on creation; duplicates indicate a bug. */
+	/* The scenario's claim is about the bridge's own accounting: one bridge per
+	   session index, no second bridge for an index already served. The bridge
+	   has no counter to read, so the observable proxy is that the process is
+	   still alive after the sessions were driven through it -- a duplicate
+	   would show up as a crash or a stuck connection rather than as a number.
+
+	   processIsAlive is the liveness probe, and it is not Signal(0) on every
+	   platform: Windows rejects every signal but Kill/Interrupt, so on Windows
+	   the probe goes through OpenProcess (proc_alive_windows.go). Calling
+	   p.Signal(0) directly reported "not running" for a bridge that was fine,
+	   which is the same class of defect as the thread-count bound below --
+	   an assertion that fails for a reason the scenario never described. */
 	if b.BridgeProcess == nil {
 		return fmt.Errorf("no bridge process running")
 	}
-	/* In production, parse captured stderr. For now, verify the bridge is
-	   still healthy — a duplicate would cause a crash or stuck connection.
-	   Signal(0) is the POSIX liveness probe and Windows rejects every signal
-	   but Kill/Interrupt, so the probe goes through processIsAlive. */
 	if !processIsAlive(b.BridgeProcess) {
 		return fmt.Errorf("bridge process is not running (may have crashed due to duplicates)")
 	}
