@@ -1,0 +1,34 @@
+=== RUN   TestDefBodyEndProbe
+    zz_probe2_test.go:72: PoolDriverUnload               name=10247   parenClose=10291   brace=10292   end=11124   expectedLen=879
+    zz_probe2_test.go:74:     brace-ctx="t)\n{\n" end-ctx=");\n}\n"
+    zz_probe2_test.go:79:     rtKBody ERR PoolDriverUnload is not defined
+    zz_probe2_test.go:72: PoolDeviceControl              name=2458    parenClose=2513    brace=2514    end=9382    expectedLen=6926
+    zz_probe2_test.go:74:     brace-ctx="p)\n{\n" end-ctx="s;\n}\n"
+    zz_probe2_test.go:79:     rtKBody ERR PoolDeviceControl is not defined
+    zz_probe2_test.go:72: wfp_stream_classify            name=12363   parenClose=12800   brace=12801   end=15230   expectedLen=2869
+    zz_probe2_test.go:74:     brace-ctx="t)\n{\n" end-ctx=" }\n}\n"
+    zz_probe2_test.go:79:     rtKBody ERR wfp_stream_classify is not defined
+    zz_probe2_test.go:72: pool_km_rx_enqueue             name=4396    parenClose=4512    brace=4513    end=5326    expectedLen=932
+    zz_probe2_test.go:74:     brace-ctx="n)\n{\n" end-ctx="1;\n}\n"
+    zz_probe2_test.go:79:     rtKBody ERR pool_km_rx_enqueue is not defined
+    zz_probe2_test.go:72: pool_km_hs_replay              name=46413   parenClose=46537   brace=46538   end=47344   expectedLen=933
+    zz_probe2_test.go:74:     brace-ctx="t)\n{\n" end-ctx="t;\n}\n"
+    zz_probe2_test.go:79:     rtKBody ERR pool_km_hs_replay is not defined
+    zz_probe2_test.go:72: pool_km_text_hash              name=16499   parenClose=16532   brace=16533   end=17681   expectedLen=1184
+    zz_probe2_test.go:74:     brace-ctx="])\n{\n" end-ctx=");\n}\n"
+    zz_probe2_test.go:79:     rtKBody ERR pool_km_text_hash is not defined
+    zz_probe2_test.go:72: pool_km_integrity_tick         name=17763   parenClose=17790   brace=17791   end=18486   expectedLen=725
+    zz_probe2_test.go:74:     brace-ctx="d)\n{\n" end-ctx=");\n}\n"
+    zz_probe2_test.go:79:     rtKBody ERR pool_km_integrity_tick is not defined
+    zz_probe2_test.go:72: pool_km_journal_add            name=7079    parenClose=7130    brace=8372    end=10994   expectedLen=3917
+    zz_probe2_test.go:74:     brace-ctx="\");\n        pool_km_credit_used(sess, ch, total);\n    }\n}\n\n/*\n * Adds one fragment: 8-byte header {be32 msg_id, be16 offset, be16 total}\n * then data. At most POOL_KM_FRAG_SLOTS messages are assembled at once; an\n * incomplete one is dropped after POOL_FRAG_TIMEOUT_MS, and when all slots\n * are busy the one started longest ago is evicted. Over TCP the fragments\n * of a message arrive in order, so each must continue where the last one\n * ended (no gaps or overlaps to track), and a message is complete when\n * its LAST_FRAG brings it to total_len.\n *\n * A message counts against its channel's credit in full when its first\n * fragment arrives (spec 14.1), so its reassembly buffer is memory the\n * receiver already promised.\n *\n * Returns 1 with the message in *out (still charged to rx_mem), 0 when\n * more fragments are needed, -1 when the fragment is refused (the message\n * it belongs to is dropped), -2 when a new message is past its channel's\n * credit (spec 14.5), -3 when there is no memory for it.\n */\nstatic int pool_km_frag_input(POOL_KM_SESSION *sess, uint16_t flags,\n                              uint8_t channel, const uint8_t *p, uint32_t plen,\n                              uint8_t **out, uint32_t *out_len, uint8_t *out_ch)\n{\n" end-ctx="0;\n}\n"
+    zz_probe2_test.go:79:     rtKBody ERR pool_km_journal_add is not defined
+    zz_probe2_test.go:72: pool_km_journal_publish        name=14310   parenClose=14338   brace=14339   end=15523   expectedLen=1215
+    zz_probe2_test.go:74:     brace-ctx="d)\n{\n" end-ctx=" }\n}\n"
+    zz_probe2_test.go:79:     rtKBody ERR pool_km_journal_publish is not defined
+    zz_probe2_test.go:72: pool_win_crypto_rng_failures   name=7571    parenClose=7604    brace=7605    end=8121    expectedLen=552
+    zz_probe2_test.go:74:     brace-ctx="d)\n{\n" end-ctx=");\n}\n"
+    zz_probe2_test.go:79:     rtKBody ERR pool_win_crypto_rng_failures is not defined
+--- PASS: TestDefBodyEndProbe (0.01s)
+PASS
+ok  	github.com/pool-protocol/pool/tests/steps	2.398s

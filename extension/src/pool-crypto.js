@@ -59,13 +59,12 @@ function hexToBytes(hex) {
 /* ---- HKDF-SHA256 (RFC 5869) ----
  *
  * Kernel: salt=zeros(32), single/multi block expand,
- * labels "pool-session-key" / "pool-hmac-key" / "pool-seq-key".
+ * labels "pool-session-key" / "pool-hmac-key".
  * crypto.subtle.deriveBits with HKDF gives the identical RFC 5869 output.
  */
 
 const HKDF_LABEL_SESSION = new TextEncoder().encode('pool-session-key');
 const HKDF_LABEL_HMAC    = new TextEncoder().encode('pool-hmac-key');
-const HKDF_LABEL_SEQ     = new TextEncoder().encode('pool-seq-key');
 
 export async function hkdf(ikm, salt, info, length) {
     const key = await crypto.subtle.importKey(
@@ -75,7 +74,12 @@ export async function hkdf(ikm, salt, info, length) {
     return new Uint8Array(bits);
 }
 
-/** Derive { session_key, hmac_key, seq_key } from the ECDH shared secret. */
+/** Derive { session_key, hmac_key } from the ECDH shared secret.
+ *
+ * L3-09: no third expansion. The kernel dropped 'pool-seq-key' because
+ * 32 bytes of live secret per session protected nothing — the sequence
+ * number comes from the CSPRNG (spec 4.5), not from a key — and the
+ * extension and the Windows driver have to agree with it. */
 export async function deriveKeys(sharedSecret) {
     if (sharedSecret.length !== POOL_KEY_SIZE)
         throw new Error('bad shared secret size');
@@ -84,9 +88,7 @@ export async function deriveKeys(sharedSecret) {
                                    HKDF_LABEL_SESSION, POOL_KEY_SIZE);
     const hmac_key = await hkdf(sharedSecret, salt,
                                 HKDF_LABEL_HMAC, POOL_KEY_SIZE);
-    const seq_key = await hkdf(sharedSecret, salt,
-                               HKDF_LABEL_SEQ, POOL_KEY_SIZE);
-    return { session_key, hmac_key, seq_key };
+    return { session_key, hmac_key };
 }
 
 /* ---- X25519 ----

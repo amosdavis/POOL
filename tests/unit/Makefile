@@ -7,17 +7,75 @@ CFLAGS += -std=c99 -Wall -Wextra -Werror -Wno-unused-function -I../../common
 
 COMMON := ../../common/pool_ed25519.c ../../common/pool_ident.c ../../common/pool_hs2.c
 
-.PHONY: check clean
+# pool_ident_sha256 / pool_hs2_hmac / pool_hs2_hkdf are declared by common/ and
+# defined by the platform (linux/pool_crypto.c in the module, pool_km_crypto.c in
+# the driver). Any test that links pool_hs2.c or pool_ident.c must supply them,
+# or the link fails. platform_hooks.c is that one copy; it used to be private to
+# test_v2_identity.c, which is why the other two tests did not link.
+HOOKS := platform_hooks.c
+
+.PHONY: check clean kstub-syntax
 
 test_credit: test_credit.c ../../common/pool_credit.c ../../common/pool_credit.h
 	$(CC) $(CFLAGS) -o $@ test_credit.c ../../common/pool_credit.c
 
-test_v2_identity: test_v2_identity.c $(COMMON) ../vectors/hs2_vectors.h
-	$(CC) $(CFLAGS) -o $@ test_v2_identity.c $(COMMON)
+test_v2_identity: test_v2_identity.c $(COMMON) $(HOOKS) ../vectors/hs2_vectors.h
+	$(CC) $(CFLAGS) -o $@ test_v2_identity.c $(HOOKS) $(COMMON)
 
-check: test_v2_identity test_credit
+# N02's anti-replay window. Self-contained: the window is three fields wide and
+# both engines (linux/pool_net.c and windows/driver/pool_km_session.c) keep it
+# in-module, so the test carries its own reference model and asserts on the
+# bitmap semantics rather than on the string "window".
+test_replay: test_replay.c
+	$(CC) $(CFLAGS) -o $@ test_replay.c
+
+check: test_v2_identity test_credit test_replay
 	./test_v2_identity
 	./test_credit
+	./test_replay
+
+# Syntax-check the module's translation units against kstub.h, the approximated
+# kernel API in this directory, plus kstub/ as the include root its <linux/*.h>
+# and <net/*.h> includes resolve through. There is no kernel header set on a
+# hosted toolchain, so this is the only way to compile the module's sources
+# where the BDD suite runs.
+#
+# -include kstub.h is what kstub/linux/kernel.h documents: the stub's
+# struct module and friends live in kstub.h and must be parsed before anything
+# else.
+#
+# Deliberately not part of `check`, and not -Werror: the three unit tests above
+# are the gate. Two reasons this stays a separate, non-fatal check. (1) It needs
+# the stub to track every kernel API linux/ uses, and a drift there is a note
+# about the stub rather than a bug in the code under test. (2) -Wno-unused-*
+# and -Wno-comment are needed because the stub and the module's own
+# stub-shaped helpers (pool_config.c's no-op config callbacks) trip them
+# without saying anything about correctness. What this target proves is that
+# the sources *parse* against a kernel-shaped API on a hosted toolchain.
+#
+# The module's own translation units, i.e. linux/Kbuild's pool-y minus the
+# common/ objects (those are compiled by the unit tests themselves). The
+# userspace tools in linux/ — poolctl.c, pool_test.c, poold.c — are excluded on
+# purpose: they include <arpa/inet.h> and <netdb.h>, which on MinGW drag in
+# winsock2.h and collide with the stub's own struct in_addr / in6_addr /
+# sockaddr. That is a hosted-libc artefact, not a kernel API question, and
+# kstub.h's comment at its type block already says the kernel's typedefs win
+# over the hosted ones.
+KSTUB_DIR := ../../linux
+KSTUB_SRC := pool_main.c pool_crypto.c pool_net.c pool_net_raw.c pool_session.c \
+             pool_data.c pool_telemetry.c pool_sysinfo.c pool_journal.c \
+             pool_mtu.c pool_config.c pool_discover.c pool_pqc.c pool_tpm.c \
+             pool_takeover.c
+KSTUB_SRC := $(patsubst %,$(KSTUB_DIR)/%,$(KSTUB_SRC))
+
+# -std=gnu11 rather than the c99 the three unit tests use: the stub's container
+# macros expand to typeof(), which c99 does not have, and linux/*.c is kernel
+# code to begin with.
+kstub-syntax:
+	$(CC) -O2 -g -std=gnu11 -Wall -Wextra -Wno-error -Wno-unused-parameter \
+	      -Wno-unused-function -Wno-comment -fsyntax-only \
+	      -include kstub.h -I../../linux -Ikstub -I../../common $(KSTUB_SRC)
 
 clean:
-	rm -f test_v2_identity test_v2_identity.exe test_credit test_credit.exe
+	rm -f test_v2_identity test_v2_identity.exe test_credit test_credit.exe \
+	      test_replay test_replay.exe platform_hooks.o

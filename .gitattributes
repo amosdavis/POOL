@@ -1,0 +1,76 @@
+# Line-ending policy.
+#
+# core.autocrlf is set on some contributor machines and not others, and with no
+# attributes here the repository's line endings depend on whoever commits last.
+# A CRLF shell script dies on the first backslash-r (`/bin/bash^M: bad
+# interpreter`), and make is equally unforgiving of CRLF in recipes, so the
+# shell/Makefile side of the tree is pinned to LF and everything else is left
+# to normalise on commit.
+
+# Default: normalise to LF in the repository, check out native.
+* text=auto
+
+# --- Pinned to LF: these break on a stray \r ---------------------------------
+# Both are invoked as ./script (or by CI's `bash script`), so a trailing \r
+# reaches the shebang interpreter and fails.
+*.sh    text eol=lf
+*.bash  text eol=lf
+*.py    text eol=lf
+*.mjs   text eol=lf
+*.go    text eol=lf
+
+# Make: GNU make reads recipes byte-for-byte; a trailing \r becomes part of the
+# command or of a variable's value.
+Makefile          text eol=lf
+*.mk              text eol=lf
+makefile          text eol=lf
+GNUmakefile       text eol=lf
+linux/Kbuild      text eol=lf
+
+# Debian control/recipe files: dpkg parses them strictly and the changelog's
+# first line is matched literally by dpkg-parsechangelog.
+debian/*          text eol=lf
+debian/changelog  text eol=lf
+debian/control    text eol=lf
+debian/rules      text eol=lf
+
+# Executable-with-a-shebang files that are not *.sh.
+macos/postinstall text eol=lf
+*.service         text eol=lf
+*.plist           text eol=lf
+*.inf             text eol=lf
+*.dkms            text eol=lf
+
+# --- Text, but keep the author's endings on checkout ------------------------
+# Windows-side sources are compiled by MSVC/MinGW and read by Notepad-class
+# tooling; CRLF on checkout costs nothing there and avoids noisy diffs.
+*.ps1   text eol=crlf
+*.cmd   text eol=crlf
+*.bat   text eol=crlf
+
+# --- Binary: never touched ---------------------------------------------------
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.gif   binary
+*.ico   binary
+*.pdf   binary
+*.exe   binary
+*.dll   binary
+*.sys   binary
+*.pdb   binary
+*.obj   binary
+*.lib   binary
+*.zip   binary
+*.xpi   binary
+*.crx   binary
+*.woff  binary
+*.woff2 binary
+
+# --- Diffs -------------------------------------------------------------------
+# Generated vectors and lock files: keep them out of review noise.
+tests/vectors/hs2_vectors.h  linguist-generated=true
+tests/go.sum                 linguist-generated=true -diff
+
+# Go source is machine-formatted; gofmt owns the whitespace.
+*.go diff=golang

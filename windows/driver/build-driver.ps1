@@ -5,7 +5,7 @@
 #>
 #Requires -Version 5.1
 param(
-    [string]$Version = '2.0.4',
+    [string]$Version = '2.0.5',
     [string]$WdkVersion = '10.0.28000.3231',
     [string]$CacheDir = $(if ($env:RUNNER_TEMP) { Join-Path $env:RUNNER_TEMP 'pool-wdk-cache' } else { Join-Path $env:TEMP 'pool-wdk-cache' }),
     [string]$OutDir = $PSScriptRoot,

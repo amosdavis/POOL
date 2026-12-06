@@ -259,7 +259,13 @@ int pool_crypto_random(uint8_t *buf, size_t len)
 
 uint32_t pool_win_crypto_rng_failures(void)
 {
-    return (uint32_t)InterlockedCompareExchange(&g_rng_failures, 0, 0);
+    /* W-T: a health test, not a lifetime total. The integrity tick runs
+     * every POOL_KM_INTEGRITY_BEATS heartbeats and refuses new sessions on
+     * any non-zero count, which latches integrity_compromised for good; read
+     * without clearing, one transient BCryptGenRandom failure would refuse
+     * every session the driver ever goes on to accept. Taking the count
+     * clears it, so each tick measures the interval since the last one. */
+    return (uint32_t)InterlockedExchange(&g_rng_failures, 0);
 }
 
 /* ---- Crypto: SHA-256 and HMAC-SHA256 over a list of buffers ---- */

@@ -726,9 +726,22 @@ export function stateValidPkt(state, pktType) {
                pktType === POOL_PKT_JOURNAL ||
                pktType === POOL_PKT_INTEGRITY;
     case POOL_STATE_REKEYING:
-        return pktType === POOL_PKT_REKEY ||
+        /* SESS-04: REKEYING is the window between installing new traffic keys
+         * and hearing the peer's, so traffic keeps flowing on the new keys and
+         * every packet an established peer may send is valid here. This must
+         * match common/pool_state.c POOL_STATE_REKEYING exactly — a narrower
+         * matrix here makes the bridge reject a good packet as a state
+         * mismatch, which the kernel accepts. */
+        return pktType === POOL_PKT_DATA ||
                pktType === POOL_PKT_ACK ||
-               pktType === POOL_PKT_CLOSE;
+               pktType === POOL_PKT_HEARTBEAT ||
+               pktType === POOL_PKT_REKEY ||
+               pktType === POOL_PKT_CLOSE ||
+               pktType === POOL_PKT_CONFIG ||
+               pktType === POOL_PKT_ROLLBACK ||
+               pktType === POOL_PKT_DISCOVER ||
+               pktType === POOL_PKT_JOURNAL ||
+               pktType === POOL_PKT_INTEGRITY;
     case POOL_STATE_CLOSING:
         return pktType === POOL_PKT_CLOSE || pktType === POOL_PKT_ACK;
     default:

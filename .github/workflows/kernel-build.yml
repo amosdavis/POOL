@@ -11,13 +11,28 @@ on:
     paths:
       - 'linux/**'
       - 'common/**'
+      - 'bridge/**'
+      - 'relay/**'
+      - 'shim/**'
+      - 'vault/**'
+      - 'scripts/check-architecture.sh'
 
 jobs:
   build-kernel-module:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # S8: the RT-X01 layering linter. It has been in the tree and never been
+      # run by anything -- no job, no Makefile target -- which is how a drift
+      # it was supposed to catch survived. Run it before the builds so a layer
+      # violation fails fast, and let a genuine failure fail the job.
+      #
+      # The script is mode 100755 in the index now (S6), so no chmod step.
+      - name: Architecture layering check (scripts/check-architecture.sh)
+        run: |
+          bash scripts/check-architecture.sh
 
       - name: Install kernel headers and build tools
         run: |
@@ -49,7 +64,7 @@ jobs:
         run: make -C vault
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: pool-build
           path: |

@@ -29,13 +29,9 @@ func (e *extensionCtx) runHarness(scenario string) error {
 			return fmt.Errorf("node not available: %v", err)
 		}
 	}
-	harness := filepath.Join("extension-test-harness.mjs")
+	harness := repoFileUp("extension-test-harness.mjs")
 	if _, err := os.Stat(harness); err != nil {
-		// when CWD is tests/steps, the harness lives in tests/
-		harness = filepath.Join("..", "extension-test-harness.mjs")
-		if _, err := os.Stat(harness); err != nil {
-			return fmt.Errorf("extension test harness not found")
-		}
+		return fmt.Errorf("extension test harness not found: %s", harness)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
@@ -86,16 +82,16 @@ func (e *extensionCtx) parseResult(scenario string) (*harnessResult, error) {
 
 func (e *extensionCtx) theExtensionSourceTreeIsPresent() error {
 	for _, p := range []string{
-		filepath.Join("extension", "manifest.json"),
-		filepath.Join("extension", "src", "pool-proto.js"),
-		filepath.Join("extension", "src", "pool-crypto.js"),
-		filepath.Join("extension", "src", "pool-client.js"),
-		filepath.Join("extension", "src", "gateway.js"),
-		filepath.Join("extension", "src", "proxy.js"),
-		filepath.Join("extension", "src", "pool-identity.js"),
-		filepath.Join("extension", "src", "pool-hs2.js"),
+		"extension/manifest.json",
+		"extension/src/pool-proto.js",
+		"extension/src/pool-crypto.js",
+		"extension/src/pool-client.js",
+		"extension/src/gateway.js",
+		"extension/src/proxy.js",
+		"extension/src/pool-identity.js",
+		"extension/src/pool-hs2.js",
 	} {
-		if _, err := repoReadFile(p); err != nil {
+		if _, err := repoReadRepoFile(p); err != nil {
 			return fmt.Errorf("missing extension file: %s", p)
 		}
 	}
@@ -174,16 +170,11 @@ func (e *extensionCtx) theManifestDeclaresAContentScript() error {
 }
 
 func readExtensionFile(name string) (string, error) {
-	for _, base := range []string{
-		filepath.Join("..", "extension"),
-		filepath.Join("..", "..", "extension"),
-	} {
-		data, err := os.ReadFile(filepath.Join(base, name))
-		if err == nil {
-			return string(data), nil
-		}
+	data, err := repoReadRepoFile(filepath.Join("extension", name))
+	if err != nil {
+		return "", fmt.Errorf("extension file not found: %s", name)
 	}
-	return "", fmt.Errorf("extension file not found: %s", name)
+	return string(data), nil
 }
 
 func (e *extensionCtx) theExtensionCryptoModuleIsLoaded() error {
@@ -283,18 +274,54 @@ func (e *extensionCtx) theSessionHMACAndSequenceKeysMatchTheKernelDerivation() e
 	return err
 }
 
-func (e *extensionCtx) theKernelLabelsSessionKeyHMACKeyAndSeqKeyAreUsed() error {
-	data, err := readExtensionFile("src/pool-crypto.js")
+/* theExtensionDerivesExactlyTheKernelHKDFLabels asserts which HKDF labels
+ * the extension actually derives keys under.
+ *
+ * This used to grep pool-crypto.js for the three label strings. That went
+ * green on prose: after L3-09 removed the third expansion, the only remaining
+ * occurrence of "pool-seq-key" was inside the comment explaining its removal,
+ * so the assertion held while asserting nothing and would have gone red the
+ * moment someone reworded that comment.
+ *
+ * It now asks the harness, which derives the keys for real and reports the
+ * labels it used (extension-test-harness.mjs 'hkdf-labels'). The scenario name
+ * keeps its history — the feature step text is unchanged — but the check is
+ * against behaviour: exactly the two labels the kernel derives, and no third.
+ */
+func (e *extensionCtx) theExtensionDerivesExactlyTheKernelHKDFLabels() error {
+	if err := e.runHarness("hkdf-labels"); err != nil {
+		return err
+	}
+	hr, err := e.parseResult("hkdf-labels")
 	if err != nil {
 		return err
 	}
-	for _, label := range []string{"pool-session-key", "pool-hmac-key",
-		"pool-seq-key"} {
-		if !strings.Contains(data, label) {
-			return fmt.Errorf("missing HKDF label %s", label)
+	for _, r := range hr.Results {
+		if r.Name != "hkdf-labels" {
+			continue
 		}
+		var detail struct {
+			Labels []string `json:"labels"`
+		}
+		if err := json.Unmarshal(r.Detail, &detail); err != nil {
+			return fmt.Errorf("hkdf-labels detail has no labels: %v", err)
+		}
+		want := []string{"pool-session-key", "pool-hmac-key"}
+		if len(detail.Labels) != len(want) {
+			return fmt.Errorf(
+				"extension derived %d HKDF labels %v, kernel derives %d %v "+
+					"(L3-09: the third expansion is gone from both)",
+				len(detail.Labels), detail.Labels, len(want), want)
+		}
+		for i, w := range want {
+			if detail.Labels[i] != w {
+				return fmt.Errorf("HKDF label %d is %q, want %q",
+					i, detail.Labels[i], w)
+			}
+		}
+		return nil
 	}
-	return nil
+	return fmt.Errorf("hkdf-labels scenario not reported by the harness")
 }
 
 func (e *extensionCtx) aNonceIsConstructedFromAnHMACKeyPrefixAndSequenceNumber() error {
@@ -547,8 +574,8 @@ func InitializeExtensionScenario(ctx *godog.ScenarioContext) {
 		e.keysAreDerivedFromAKnownSharedSecret)
 	ctx.Step(`^the session, HMAC and sequence keys match the kernel derivation$`,
 		e.theSessionHMACAndSequenceKeysMatchTheKernelDerivation)
-	ctx.Step(`^the kernel labels "([^"]*)", "([^"]*)" and "([^"]*)" are used$`,
-		e.theKernelLabelsSessionKeyHMACKeyAndSeqKeyAreUsed)
+	ctx.Step(`^the extension derives exactly the kernel's HKDF labels$`,
+		e.theExtensionDerivesExactlyTheKernelHKDFLabels)
 
 	ctx.Step(`^a nonce is constructed from an HMAC key prefix and sequence number$`,
 		e.aNonceIsConstructedFromAnHMACKeyPrefixAndSequenceNumber)
@@ -556,6 +583,12 @@ func InitializeExtensionScenario(ctx *godog.ScenarioContext) {
 		e.theNonceIsHMACKeyBytesFollowedByTheBigEndianSequence)
 
 	ctx.Step(`^a mock POOL server with kernel-identical handshake behavior$`,
+		e.aMockPOOLServerWithKernelIdenticalHandshakeBehavior)
+	/* extension.feature uses both spellings of the same Given. The shorter one
+	   is registered here rather than by loosening the pattern, so a future
+	   "kernel-identical *behaviour*" or "kernel-identical *everything*" still
+	   has to be written down. */
+	ctx.Step(`^a mock POOL server with kernel-identical behavior$`,
 		e.aMockPOOLServerWithKernelIdenticalHandshakeBehavior)
 	ctx.Step(`^the extension client connects and performs the handshake$`,
 		e.theExtensionClientConnectsAndPerformsTheHandshake)

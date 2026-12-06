@@ -45,8 +45,14 @@ static NTSTATUS pool_wsk_wait_irp(PIRP irp, PKEVENT ev, NTSTATUS call_st,
         }
         wait_st = KeWaitForSingleObject(ev, Executive, KernelMode, FALSE, pli);
         if (wait_st == STATUS_TIMEOUT) {
+            /* W-P: IoCancelIrp only asks. A provider that never completes a
+             * cancelled IRP would otherwise park the caller here for ever at
+             * PASSIVE_LEVEL, and all eleven call sites inherit that — the
+             * listen thread among them. The cancellation gets the same
+             * deadline the IRP itself had; a provider still silent after it
+             * is one we have to give up on. */
             IoCancelIrp(irp);
-            KeWaitForSingleObject(ev, Executive, KernelMode, FALSE, NULL);
+            KeWaitForSingleObject(ev, Executive, KernelMode, FALSE, pli);
             if (out_info)
                 *out_info = 0;
             return STATUS_IO_TIMEOUT;
@@ -605,7 +611,14 @@ int pool_wsk_accept(POOL_KM_SOCKET *listen_sock, POOL_KM_SOCKET **out_client,
     st = ldisp->WskAccept(listen_sock->sock, 0, NULL, NULL,
                           (PSOCKADDR)local_ss, (PSOCKADDR)remote_ss, irp);
     ExReleaseRundownProtection(&listen_sock->rundown);
-    st = pool_wsk_wait_irp(irp, &ev, st, 0, &info);
+    /*
+     * W-P: a deadline, not "wait for ever". timeout_ms 0 left this wait
+     * unbounded as well, so the listen thread sat in WskAccept with no way
+     * to notice stop_listen or unloading and pool_km_stop_listen's unbounded
+     * join of it (pool_km_session.c) never returned. Each expiry costs one
+     * pass of the accept loop, which re-checks both flags.
+     */
+    st = pool_wsk_wait_irp(irp, &ev, st, POOL_ACCEPT_POLL_MS, &info);
     IoFreeIrp(irp);
 
     if (!NT_SUCCESS(st) || !info) {

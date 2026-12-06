@@ -51,6 +51,12 @@ A secure transport protocol implemented as a Linux kernel module. POOL replaces 
 └─────────────────────────────────────────────────────┘
 ```
 
+A detailed, component-by-component explanation of the protocol and the
+diagram above — every box numbered C1–C48, with its layer, its source file and
+its responsibility — is in
+[`docs/architecture/protocol-architecture.md`](docs/architecture/protocol-architecture.md)
+([HTML edition](docs/architecture/protocol-architecture.html)).
+
 ## Protocol Specification
 
 See [`spec/PROTOCOL.md`](spec/PROTOCOL.md) for the complete protocol specification including packet format, handshake flow, crypto suite, addressing, telemetry, configuration, and journaling.
@@ -143,6 +149,24 @@ cat /proc/pool/sessions
 cat /proc/pool/telemetry
 cat /proc/pool/journal
 ```
+
+`/proc/pool/sessions` is one line per active session, eight whitespace-separated
+columns: `IDX PEER PORT STATE SENT RECV PKTS_SENT REKEYS`
+(`linux/pool_sysinfo.c:155-157`), the values being `bytes_sent bytes_recv
+packets_sent packets_since_rekey` (`:163-168`). `tools/pool_exporter.py`
+parses it **positionally** — `SESSION_COLUMNS` at `:36-45` is the single
+table of column names, zipped against the split fields (`:78`), with an
+arity check that names a mismatch on stderr and skips the row (`:65-77`) —
+so an inserted, dropped or reordered kernel column silently mislabels an
+exporter metric rather than failing to parse. Two names already mislabel:
+`packets_recv` is fed `bytes_recv`, because the file carries no received
+packet count (`:90`), and `pool_session_rtt_microseconds` is emitted as a
+constant `0` because there is no per-session RTT column (`:185-192`).
+`/proc/pool/telemetry` is positionally coupled too — the exporter looks for
+`key: value` lines (`parse_telemetry()`, `:100-119`) — but the kernel prints
+a *positional* header row for it instead
+(`IDX RTT(us) JITTER(us) LOSS(ppm) THRU(Mbps) MTU UPTIME(s)`,
+`linux/pool_sysinfo.c:192-194`), so no telemetry value is ever parsed today.
 
 ## Handshake Flow
 

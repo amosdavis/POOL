@@ -21,6 +21,21 @@ POOL (Protected Orchestrated Overlay Link) is a secure transport protocol implem
 | BDD tests | ✅ Complete | All step defs implemented across 8 feature files |
 | Specs/docs | ✅ Complete | 5 specs, README, man pages, completion plan |
 
+**Note (audit reconciliation):** some rows below have since been annotated
+in place where a claim stopped being true — §5.1 (post-quantum, downgraded
+to ⚠️ PARTIAL: `pool_pqc.c` is compiled in and called by nothing) and
+§9.4 (downgraded), plus notes under §6.8 and §8.1 and a qualifier on §9.2.
+The table above is left as written.
+
+Two cells in the table above are also stale on their own terms, recorded
+here rather than by editing the row:
+
+- **"Specs/docs — 5 specs"**: `spec/` now holds seven (`BEHAVIORAL_NUMBERS.md`
+  and `STALLED_PROTOCOLS.md` were added after the row was written).
+- **"BDD tests — All step defs implemented across 8 feature files"**:
+  `tests/features/` now holds fourteen, and three of them are new since —
+  `behavioral_number.feature`, `extension.feature` and `windows.feature`.
+
 ## Completion Plan
 
 ### Area 1: Kernel Module Gaps
@@ -110,6 +125,22 @@ These are features the spec promises but the code doesn't implement yet.
 - Created `pool_exporter.py`: Prometheus exporter reading /proc/pool/sessions and /proc/pool/telemetry
 - Exposes per-session and aggregate metrics on :9254/metrics
 - Health check endpoint on /health
+- **Note (S10):** the exporter parses `/proc/pool/sessions` *positionally* —
+  `SESSION_COLUMNS` is the single table of column names (`:36-45`), zipped
+  against the split fields (`:78`), with an arity check that names a mismatch
+  on stderr and skips the row (`:65-77`) — while the kernel prints
+  `IDX PEER PORT STATE SENT RECV PKTS_SENT REKEYS` with values
+  `bytes_sent bytes_recv packets_sent packets_since_rekey`
+  (`linux/pool_sysinfo.c:155-168`). A column change in the kernel therefore
+  silently mislabels rather than failing to parse. Two names already
+  mislabel: `packets_recv` is fed `bytes_recv` because the file carries no
+  received packet count (`:90`), and `pool_session_rtt_microseconds` is
+  emitted as a constant `0` because there is no per-session RTT column
+  (`:185-192`).
+  `/proc/pool/telemetry` is coupled the same way and worse: the exporter
+  looks for `key: value` lines (`parse_telemetry()`, `:100-119`) while the
+  kernel prints a positional header row for that file
+  (`linux/pool_sysinfo.c:192-194`), so no telemetry value is ever parsed today.
 
 #### 4.4 Security Hardening (Crypto Self-Tests) — ✅ DONE
 - Added HMAC-SHA256 known-answer test (RFC 4231 Test Case 2)
@@ -121,12 +152,26 @@ These are features the spec promises but the code doesn't implement yet.
 
 ### Area 5: Protocol Maturity
 
-#### 5.1 Cipher Negotiation / Post-quantum — ✅ DONE
+#### 5.1 Cipher Negotiation / Post-quantum — ⚠️ PARTIAL (written, compiled, never called)
 - Created `pool_pqc.c`: ML-KEM-768 (FIPS 203) software implementation
 - Full keygen/encaps/decaps with NTT, Barrett/Montgomery reduction
 - Hybrid key exchange: combined_ss = HKDF(x25519_ss || mlkem_ss, "pool-hybrid-v2")
-- Version negotiation: v1 = X25519-only, v2 = hybrid X25519 + ML-KEM-768
-- POOL_VERSION_PQC=2 constant added to pool.h and pool_proto.h
+- ~~Version negotiation: v1 = X25519-only, v2 = hybrid X25519 + ML-KEM-768~~
+  — superseded by §7.3: there is no negotiation. `POOL_VERSION` is 4 and
+  `POOL_VERSION_PQC` is **3**, not 2 ("hybrid X25519 + ML-KEM-768: reserved,
+  not implemented"; `common/pool_proto.h:26-27`, `linux/pool.h:26-27`)
+- `POOL_VERSION_PQC=2` constant added to pool.h and pool_proto.h — the
+  constant's value has since changed to 3
+- **Correction (audit L3-03/L3-04):** none of the seven `pool_pqc_*`
+  functions has a call site anywhere in `linux/`, `bridge/` or `windows/`.
+  `linux/Kbuild:8` compiles `pool_pqc.o` in, so the code ships as dead code.
+  The "PQC is enabled" test passes vacuously: `postQuantumCryptoIsEnabled()`
+  greps dmesg for "hybrid" and then reads a `/proc/pool/crypto` that the
+  module never creates, returning nil when the read fails
+  (`tests/steps/kernel_module_steps_linux.go:645-659`).
+  `mlkem_gen_poly_uniform()` was fail-soft (`& 0x0FFF`, ~19% biased against
+  q=3329) in a fail-hard module; it now returns `int`
+  (`linux/pool_pqc.c:242`).
 #### 5.2 Multi-Channel Multiplexing API — ✅ DONE
 - Added POOL_IOC_CHANNEL ioctl (command 8)
 - Subscribe/Unsubscribe/List operations
@@ -163,11 +208,14 @@ These are features the spec promises but the code doesn't implement yet.
 | 16 | **P0** | macOS/BSD support (3.2) | ✅ Done |
 | 17 | **P0** | IP proto 253 native (1.5) | ✅ Done |
 | 18 | **P0** | Peer discovery (5.3) | ✅ Done |
-| 19 | **P0** | Post-quantum crypto (5.1) | ✅ Done |
+| 19 | **P0** | Post-quantum crypto (5.1) | ⚠️ Partial — code written and compiled, zero call sites (see 5.1) |
 
 ## Phase 6: Failure Mode Hardening
 
 All 52 identified failure modes have been addressed across 8 implementation phases.
+(The count has since moved: `tests/features/failure_modes.feature` now
+carries 57 `Scenario:` blocks, and `spec/RUNTIME_INTEGRITY.md` carries 29
+runtime-integrity modes across 6 families.)
 
 ### 6.1 Memory Safety (8 fixes) — ✅ DONE
 - M01: Fragment reassembly buffer overflow bounds checking
@@ -195,7 +243,14 @@ All 52 identified failure modes have been addressed across 8 implementation phas
 
 ### 6.4 Network Failures (7 fixes) — ✅ DONE
 - N01: TCP connect timeout (10-second SO_SNDTIMEO)
-- N02: Anti-replay window (64-packet sliding window)
+- N02: Anti-replay window (64-packet sliding window) — **now a 64-bit
+  bitmap**, so a duplicate *inside* the window is rejected and not only a
+  packet below the floor (`pool_replay_check()`/`pool_replay_commit()`,
+  `linux/pool_net.c:241-268`; `struct pool_replay_window`,
+  `linux/pool_internal.h:114-120`). A bare range check
+  (`remote_seq < expected && expected - remote_seq > 64`) admitted a
+  duplicate again and again. The window is dropped on every key install
+  because the sequence start is re-drawn from the CSPRNG (L1-02).
 - N03: Half-open connection detection via keepalive
 - N04: Listen socket cleanup on module unload
 - N05: Raw IP socket permission check
@@ -230,8 +285,16 @@ All 52 identified failure modes have been addressed across 8 implementation phas
 
 ### 6.8 BDD Test Coverage (7 additions) — ✅ DONE
 - 52 BDD scenarios in `tests/features/failure_modes.feature`
+  (57 `Scenario:` blocks today)
 - Step definitions in `tests/steps/failure_mode_steps.go`
 - Coverage across all 8 failure categories
+- **Note:** `.github/workflows/behavioural-tests.yml` now runs the suite —
+  `go vet` (GOOS=linux and native) plus `go test ./...` from `tests/`, with
+  `Strict: true` in `tests/steps/godog_test.go:24` so an undefined or
+  pending step fails the run. It also builds and runs the C unit tests
+  (`tests/unit/`, including `test_replay`, which asserts the N02 anti-replay
+  bitmap on its semantics) and the extension harness. This replaces an
+  earlier state where nothing ran in CI.
 
 ## Phase 7: Design Tenet Enforcement
 
@@ -252,6 +315,12 @@ All 52 identified failure modes have been addressed across 8 implementation phas
 - Old function silently downgraded v2→v1 when peer was v1, violating fixed-cipher-suite tenet
 - New function refuses handshake with `-EPROTONOSUPPORT` if versions differ
 - Cross-version traffic handled by `pool_bridge` per §6.2 of SECURITY.md
+- **Note (audit L3-03):** the function is correct but unreachable — no call
+  site exists (§5.1), and its own header comment still claims it "falls back
+  to v1" (`linux/pool_pqc.c:21`) while the body refuses
+  (`:760-767`). The three failure-mode scenarios that cover it
+  (C05/C06/C07 in `tests/features/failure_modes.feature:37-56`) are
+  source-text greps over `pool_pqc.c`, not behavioural tests.
 
 ### 7.4 SECURITY.md §8 Cipher Agility Rewrite — ✅ DONE
 - Rewrote §8 to eliminate cipher negotiation language that contradicted §6.1
@@ -268,9 +337,23 @@ Four workflows covering all platforms:
 | Workflow | File | Trigger | Status |
 |----------|------|---------|--------|
 | Kernel Module Build | `kernel-build.yml` | push/PR to linux/, common/ | ✅ Passing |
-| Windows Build | `windows-build.yml` | push/PR to windows/, common/ | ✅ Passing |
-| macOS Build | `macos-build.yml` | push/PR to macos/, common/, bridge/, vault/, relay/ | ✅ Passing |
+| Windows Build | `windows-build.yml` | push/PR + workflow_dispatch + v* tags | ✅ Passing |
+| macOS Build | `macos-build.yml` | push/PR to macos/, common/, bridge/, vault/, relay/ + workflow_dispatch + v* tags | ✅ Passing |
 | Debian Package & APT Repo | `debian-package.yml` | push/PR + workflow_dispatch + v* tags | ✅ Passing |
+
+(The trigger column is as written when this table was made; the path filters
+have since been widened — `windows-build.yml` now also watches `bridge/`,
+`vault/`, `relay/`, several `linux/` files and the tools, and
+`macos-build.yml` and `windows-build.yml` both fire on `v*` tags.)
+
+- **Note:** there are now **seven** workflows — `attestation.yml`,
+  `behavioural-tests.yml` and `extension-build.yml` were added since this
+  table was written.
+- **Note (RT-X01):** the architecture-drift linter now runs in CI —
+  `kernel-build.yml` has an "Architecture layering check" step that invokes
+  `scripts/check-architecture.sh`, and the script's own path is in that
+  workflow's `paths:` filter. It exits 2 on linter misconfiguration as well
+  as 1 on drift.
 
 ### 8.2 Debian Packaging — ✅ DONE
 - `debian/` directory with 10 files (control, rules, changelog, copyright, compat, source/format, pool-dkms.dkms, pool-dkms.install, pool-tools.install, pool-tools.manpages)
@@ -303,6 +386,11 @@ Four workflows covering all platforms:
   - Session & State Tampering (RT-S01 through RT-S05)
   - Observability & Audit Tampering (RT-A01 through RT-A04)
   - Userspace & Adoption Tool Tampering (RT-U01 through RT-U05)
+- Two later families were added and are not counted above:
+  **RT-X01** (architecture drift, §2.5) and **RT-K01–RT-K09** (Windows
+  kernel path, §2.6), so the document now carries 30 modes. The RT-K IDs
+  were assigned by the reconciliation pass and are flagged provisional in
+  the spec until `tests/` cites them.
 - 8 binding design tenets (T1–T8):
   - T1: Continuous Runtime Attestation
   - T2: Behavioral Verification Over Binary Verification
@@ -313,29 +401,71 @@ Four workflows covering all platforms:
   - T7: Append-Only External Audit Logs
   - T8: Assume Compromise, Design for Detection
 - Mitigation matrix mapping all 20 failure modes to applicable tenets
+  (now **31 rows** — `RT-C01` plus a Windows variant, `RT-A02` plus a
+  Windows variant, `RT-X01`, and the nine `RT-K*` Windows modes were added
+  in the reconciliation pass; each `RT-K*` row names a `pool_km_*` or
+  `pool_win_*` artefact in its §2.6 entry. The implementation-priority
+  table is 17 rows, seven of which are new.)
 - Analysis of existing POOL mechanisms and their gaps under this threat model
 - Implementation priority roadmap (P0–P3)
 
-### 9.2 BDD Test Coverage — ✅ DONE
-- Created `tests/features/runtime_integrity.feature` (28 scenarios)
+### 9.2 BDD Test Coverage — ✅ DONE (run in CI, but text-matching)
+- Created `tests/features/runtime_integrity.feature` (47 scenarios; the
+  figure was 28 when this was written)
 - Created `tests/steps/runtime_integrity_steps.go` (step definitions)
 - Coverage across all 4 failure categories and all 8 tenets
 - Static analysis style tests verifying POOL code contains required mitigations
+- **Note:** "static analysis style" is doing real work here — these 47
+  scenarios grep source text rather than execute the module. They are run
+  in CI by `.github/workflows/behavioural-tests.yml` (`go test ./...` from
+  `tests/`, Strict), so "passes" means "the text is there". Three of the
+  `failure_modes.feature` scenarios (C05/C06/C07, over `pool_pqc.c`) pass
+  against code that nothing calls (§5.1).
 
 ### 9.3 Project Rules — ✅ DONE
 - Created `.github/copilot-instructions.md` with runtime integrity tenets
 - Ensures any future agent incorporates the tenets into design decisions
 
-### 9.4 Mitigation Implementation (P0–P3) — ✅ DONE
+### 9.4 Mitigation Implementation (P0–P3) — ⚠️ PARTIAL (RT-X01 unexecuted)
 - P0-1: Journal Merkle chain linking (`pool_journal.c`)
 - P0-2: Periodic crypto self-test re-execution every ~60s (`pool_crypto.c`, `pool_telemetry.c`)
 - P0-3: Compiler security flags (`-fstack-protector-strong`, `-Wformat-security`)
+  — present in `linux/Makefile:15` and gated in `linux/Kbuild:48-59` on
+  `CONFIG_STACKPROTECTOR[_STRONG]`. Since this pass every Makefile uses
+  `CFLAGS ?=` so `dpkg-buildflags` can supply its own set:
+  `bridge/`, `relay/`, `shim/`, `vault/` and `macos/` carry the full set
+  (`-Wextra` and `-Werror` included, `macos/Makefile:16-21` for the
+  `_FORTIFY_SOURCE`-at-`-O0` guard); only `windows/` stops short, at
+  `windows/Makefile:9` (`-Werror` behind `POOL_WERROR=1`, `:17-20`).
 - P0-4: Crypto behavioral spot-check with known-answer vectors (`pool_crypto.c`)
 - P1-1: Module `.text` CRC32 checksumming at init + heartbeat re-verify (`pool_main.c`)
 - P1-2: Shadow sequence counter with divergence detection (`pool_net.c`)
 - P1-3: Integrity alert: `/proc/pool/integrity`, `/proc/pool/attestation`, session refusal (`pool_sysinfo.c`, `pool_session.c`)
 - P1-4: Heartbeat state digest exchange via CRC32 (`pool_telemetry.c`, `pool_proto.h`)
-- P2-1: Peer crypto challenge-response via `POOL_PKT_INTEGRITY` 0xC (`pool_session.c`, `pool.h`, `pool_state.h`)
+- P2-1: Peer crypto challenge-response via `POOL_PKT_INTEGRITY` 0xC (`pool_session.c`, `pool.h`, `pool_state.c`)
 - P2-2: Attestation procfs with text CRC32, pubkey, status (`pool_sysinfo.c`)
 - P3-1: Added §9 Implementation Status to `RUNTIME_INTEGRITY.md`
-- P3-2: Added 9 BDD implementation verification scenarios + step definitions
+- P3-2: Added BDD implementation-verification scenarios + step definitions
+  (the `P0-1`…`P3-7` block, `tests/features/runtime_integrity.feature:328-441`;
+  the figure was 9 when this was written)
+- **Partly done:** of the nine `RT-K*` modes, §2.6 records two as fixed —
+  RT-K09 (the Windows RNG health count is now per interval, not per
+  lifetime) and RT-K01 (the driver's unload quiesce). The rest are gaps.
+  RT-X01's linter *is* wired in —
+  `kernel-build.yml` runs `scripts/check-architecture.sh` — so that row is
+  no longer outstanding.
+- **Note (any-port):** POOL can now front any TCP port a userspace listener
+  owns (`linux/pool_takeover.c`, built into `pool.ko` by `linux/Kbuild:8`,
+  documented in `docs/linux-any-port.md`). RT-K* does not cover the
+  takeover path — it names `pool.sys` and the user-mode engine only — so a
+  takeover-specific failure mode is still to be written.
+- **Note (L3-09):** every engine now derives **two** session keys.
+  `"pool-seq-key"` was removed from the kernel, the browser extension
+  (`extension/src/pool-crypto.js:66-90`) and the Windows driver
+  (`windows/driver/pool_km_crypto.c:104-129`), because nothing read the
+  third key and the sequence start comes from the CSPRNG. `spec/PROTOCOL.md`
+  §4.5 and RT-C05's note record the change. Two test assertions are still
+  stale — `tests/features/extension.feature:38` and
+  `tests/steps/extension_steps.go:277-289` both require the three labels,
+  contradicting `tests/extension-test-harness.mjs`'s
+  `ext.seq_key === undefined` — and belong to the BDD pass, not this one.

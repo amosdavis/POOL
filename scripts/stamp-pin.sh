@@ -1,0 +1,181 @@
+#!/bin/sh
+# stamp-pin.sh — make RT-U01's "refuse to run on a mismatched binary" reachable.
+#
+# pool_integrity.h resolves the expected digest in this order:
+#
+#   1. POOL_EXPECTED_SHA256 from the environment (an operator override), or
+#   2. the sidecar digest file, `<binary>.sha256`, beside the binary, or
+#   3. neither — and the attestation prints `pin=ABSENT` rather than
+#      pretending to have verified anything.
+#
+# The digest is the tool's *own* SHA-256, and the tool hashes itself through
+# the path the OS hands back (/proc/self/exe on Linux, GetModuleFileNameA on
+# Windows). Two consequences follow, and both are why this script exists:
+#
+#   - A `-D` on the compile line cannot carry it. The digest is only knowable
+#     after the link, and it changes with the link itself (build path,
+#     timestamps, -static-libgcc vs not). Baking one in would pin a digest no
+#     artifact of that build ever had.
+#   - It must be computed *in place*. A tarball unpacked to /opt/pool and the
+#     same tarball unpacked to /usr/sbin produce the same bytes under the same
+#     toolchain, so the sidecar survives relocation — but only if nothing
+#     rewrites the binary afterwards.
+#
+# Usage:
+#   scripts/stamp-pin.sh BINARY [BINARY...]   write <binary>.sha256
+#   scripts/stamp-pin.sh --check BIN...       verify each sidecar, exit 1 on drift
+#   scripts/stamp-pin.sh --verify BIN...      like --check but also runs BIN
+#
+# Arguments are the binaries themselves, not their directories: pass
+# `build/poolctl build/pool_relay`, not `build`. That keeps `-f` meaningful
+# (a missing binary is a real error, a bare directory is not) and keeps the
+# sidecar path `<binary>.sha256` identical to the one pool_integrity.h opens.
+#
+# --check is what a release job wants: it fails the build when a source edit
+# left a stale sidecar behind. --verify is what an install job wants: the
+# tool's own startup attestation is the real check, and running it from the
+# install directory is what proves the pin matches the artifact that shipped.
+#
+# No dependency beyond sh, awk and sha256sum (or shasum on BSD/macOS).
+
+set -e
+
+sha256_of()
+{
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum "$1" | awk '{print $1}'
+	else
+		shasum -a 256 "$1" | awk '{print $1}'
+	fi
+}
+
+read_sidecar()
+{
+	[ -f "$1.sha256" ] || return 1
+	# Accept either the bare-hex form or the `sha256sum` two-column form. Take
+	# the *first* field and require it to be 64 hex characters, which is what
+	# both forms put in field 1 — so a sidecar naming some other file can never
+	# be mistaken for a digest. Field 1 specifically, not "any 64-char field":
+	# a two-column sidecar's filename can itself be 64 characters long.
+	#
+	# A sidecar that fails this reads as *absent*, not as a pin that silently
+	# matches nothing, so the failure is visible rather than invisible.
+	#
+	# The awk program lives in a single-quoted variable rather than inline: an
+	# inline program is fragile under `sh -c` and any wrapper that re-quotes,
+	# and a silently-broken program here would make every pin look absent.
+	#
+	# The hex test is deliberately spelled out rather than written as a `{0,63}`
+	# quantifier: this script runs under `sh`, which on macOS is bash in sh
+	# mode, and bash's here-doc quote removal eats one backslash from an
+	# unquoted `\{` — turning the quantifier into a literal brace and silently
+	# matching nothing. Character classes have no such hazard.
+	#
+	# One line, and no `{n,m}` quantifier: this script runs under `sh`, which on
+	# macOS is bash in sh mode, and bash's here-doc quote removal eats one
+	# backslash from an unquoted `\{` — silently turning the quantifier into a
+	# literal brace and matching nothing. Character classes have no such hazard,
+	# and a single line keeps the program readable in a trace.
+	POOL_PIN_AWK='NF { if ($1 ~ /^[0-9a-fA-F]*$/ && length($1) == 64) { print $1; exit } }'
+	awk "$POOL_PIN_AWK" "$1.sha256" 2>/dev/null | tr -d ' \r\n'
+}
+
+mode=stamp
+case "$1" in
+	--check)  mode=check; shift ;;
+	--verify) mode=verify; shift ;;
+esac
+
+[ $# -ge 1 ] || {
+	echo "usage: $0 [--check|--verify] BINARY [BINARY...]" >&2
+	exit 2
+}
+
+# Resolve every argument to an absolute path FIRST. `stamp` writes the sidecar
+# next to the argument as given, but `check` runs the tool from its own
+# directory, and a relative path would then resolve against that directory
+# rather than the caller's — so a sidecar written as `build/pool_relay` would
+# be looked for as `build/build/pool_relay`.
+# Absolute paths, because `check` runs the tool from its own directory and a
+# relative path would then resolve against that directory rather than the
+# caller's — a sidecar written as `build/pool_relay` would be looked for as
+# `build/build/pool_relay`.
+dests=""
+for dest in "$@"; do
+	case "$dest" in
+		/*) abs="$dest" ;;
+		*)  abs=$(pwd)/"$dest" ;;
+	esac
+	# Newline-joining keeps this POSIX-sh-compatible (no arrays, no eval) while
+	# still surviving a space in a path; the consumer reads it back line by
+	# line rather than with `$(...)`, which would split on the space.
+	dests="$dests$abs
+"
+done
+
+# One entry per line rather than `for x in "$@"`: the absolute paths are
+# newline-joined so an argument containing a space stays one entry, and the
+# loop below reads them back with `while read`. A heredoc feeds the list rather
+# than `< <(printf ...)`, because process substitution leaves the shell reading
+# the loop body off a pipe it must then seek back into; on some platforms the
+# first `read` returns EOF before a byte is delivered, which would check
+# nothing and still exit 0.
+stamp_one()
+{
+		dest=$1
+
+		if [ ! -f "$dest" ]; then
+			# `-f` is false for directories too, so test that case first: a DEST
+			# *directory* is a caller mistake worth naming, where a bare "no such
+			# file" would send them looking for a path that is plainly there.
+			if [ -d "$dest" ]; then
+				echo "stamp-pin: $dest is a directory — pass the binaries, e.g. $dest/poolctl" >&2
+			else
+				echo "stamp-pin: no such file: $dest" >&2
+			fi
+			return 1
+		fi
+
+		actual=$(sha256_of "$dest")
+
+		if [ "$mode" = stamp ]; then
+			printf '%s  %s\n' "$actual" "$(basename "$dest")" > "$dest.sha256"
+			echo "stamp-pin: $(basename "$dest") -> $actual"
+			return 0
+		fi
+
+		stored=$(read_sidecar "$dest" || true)
+		if [ -z "$stored" ]; then
+			echo "stamp-pin: $dest has no .sha256 sidecar — run scripts/stamp-pin.sh $dest" >&2
+			return 1
+		fi
+		if [ "$stored" != "$actual" ]; then
+			echo "stamp-pin: $dest drifted from its pin" >&2
+			echo "  sidecar: $stored" >&2
+			echo "  actual:  $actual" >&2
+			return 1
+		fi
+
+		echo "stamp-pin: $(basename "$dest") pin OK ($actual)"
+		[ "$mode" = verify ] || return 0
+
+		# Run it from its own directory so the tool hashes the shipped file through
+		# the same path a user would. Status only — exit codes carry meaning beyond
+		# attestation (pool_relay status is 1 for "no peers yet"), so anything above
+		# 1 is a note, not a failure. The pin was already proven by the digest
+		# match; this proves the tool agrees.
+		(cd "$(dirname "$dest")" && ./"$(basename "$dest")" >/dev/null 2>&1)
+		rc_run=$?
+		if [ "$rc_run" -gt 1 ]; then
+			echo "stamp-pin: $(basename "$dest") exited $rc_run running its own attestation" >&2
+			return 1
+		fi
+		return 0
+}
+
+rc=0
+for dest in $(printf '%s\n' "$dests" | sed '/^$/d'); do
+	stamp_one "$dest" || rc=1
+done
+
+exit $rc

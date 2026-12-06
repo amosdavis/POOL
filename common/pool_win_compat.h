@@ -416,7 +416,12 @@ static void pool_win_sessions_copy(struct pool_session_list *slist,
                                    const struct pool_win_session_info *in,
                                    uint32_t avail)
 {
-    uint32_t n = (avail > slist->max_sessions) ? slist->max_sessions : avail;
+    /* W-O: a zero max_sessions means "give me what is there", as it does
+     * for the buffer allocated above (cap_cnt), not "nothing". Without
+     * this the ioctl fills the buffer and the caller is told count = 0;
+     * Linux clamps to the available count and never under-reports. */
+    uint32_t want = slist->max_sessions ? slist->max_sessions : avail;
+    uint32_t n = (avail > want) ? want : avail;
     struct pool_session_info *out =
         (struct pool_session_info *)(uintptr_t)slist->info_ptr;
     uint32_t i;
@@ -663,6 +668,7 @@ static int pool_win_km_ioctl(HANDLE h, unsigned long req, va_list ap)
         hdr.session_idx = rreq->session_idx;
         hdr.channel = rreq->channel;
         hdr.flags = rreq->flags;
+        hdr.timeout_ms = rreq->timeout_ms;
         hdr.length = want;
         ok = DeviceIoControl(h, IOCTL_POOL_RECV, &hdr, sizeof(hdr),
                              out_buf, (DWORD)out_sz, &ret_bytes, NULL);
@@ -921,6 +927,7 @@ static inline int pool_dev_ioctl(int fd, unsigned long req, ...)
         hdr.session_idx = rreq->session_idx;
         hdr.channel = rreq->channel;
         hdr.flags = rreq->flags;
+        hdr.timeout_ms = rreq->timeout_ms;
         hdr.length = want;
         cmd->cmd = POOL_CMD_RECV;
         cmd->len = sizeof(hdr);

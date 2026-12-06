@@ -101,12 +101,19 @@ int pool_km_hkdf_zero(const uint8_t *ikm, size_t ikm_len,
 
 /* ---- Session Key Derivation ---- */
 
-/* session, HMAC and sequence keys from shared_secret (HKDF, zero salt) */
+/* session and HMAC keys from shared_secret (HKDF, zero salt)
+ *
+ * L3-09: the third expansion ("pool-seq-key") is gone here too, matching
+ * linux/pool_crypto.c's pool_crypto_derive_keys(). It expanded into
+ * cs->seq_key and nothing ever read the field — 32 bytes of live secret per
+ * session protecting nothing, which widens the RT-C04 exfiltration surface
+ * for no benefit. The first sequence number is drawn from the CSPRNG instead
+ * (POOL_KM_SEQ_INIT_MASK below), so the expansion carried no information.
+ * The JS engine dropped it at the same time; all three now derive two. */
 int pool_km_derive_traffic_keys(POOL_KM_CRYPTO *cs)
 {
     static const uint8_t enc_label[]  = "pool-session-key";
     static const uint8_t hmac_label[] = "pool-hmac-key";
-    static const uint8_t seq_label[]  = "pool-seq-key";
 
     if (pool_km_hkdf_zero(cs->shared_secret, POOL_KEY_SIZE,
                           enc_label, sizeof(enc_label) - 1,
@@ -116,11 +123,6 @@ int pool_km_derive_traffic_keys(POOL_KM_CRYPTO *cs)
     if (pool_km_hkdf_zero(cs->shared_secret, POOL_KEY_SIZE,
                           hmac_label, sizeof(hmac_label) - 1,
                           cs->hmac_key, POOL_KEY_SIZE) != 0)
-        return -1;
-
-    if (pool_km_hkdf_zero(cs->shared_secret, POOL_KEY_SIZE,
-                          seq_label, sizeof(seq_label) - 1,
-                          cs->seq_key, POOL_KEY_SIZE) != 0)
         return -1;
 
     return 0;
@@ -255,15 +257,23 @@ int pool_km_packet_hmac_verify(const POOL_KM_CRYPTO *cs,
 
 /* ---- Handshake Proof-of-Work Puzzle Solver ---- */
 
-/* every 65536 tries: give up when unloading, else let other threads run */
+/*
+ * Every 65536 tries: give up when unloading, else let other threads run.
+ * W-A: the interval must be one that has not expired yet. A zero *relative*
+ * interval is already expired on arrival, so KeDelayExecutionThread returns
+ * at once and never yields — 16384 times inside a 2^30 budget, the search
+ * ran at full speed while this comment claimed otherwise. 10 us is long
+ * enough to hand the processor to another thread and short enough that a
+ * high-difficulty puzzle still finishes.
+ */
 static int pool_km_puzzle_keep_going(void)
 {
-    LARGE_INTEGER zero;
+    LARGE_INTEGER pause;
 
     if (InterlockedCompareExchange(&g_pool.unloading, 0, 0) != 0)
         return 0;
-    zero.QuadPart = 0;
-    KeDelayExecutionThread(KernelMode, FALSE, &zero);
+    pause.QuadPart = -100;          /* 10 us, relative (100 ns units) */
+    KeDelayExecutionThread(KernelMode, FALSE, &pause);
     return 1;
 }
 

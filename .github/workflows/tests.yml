@@ -55,6 +55,15 @@ jobs:
       - name: Unit tests
         run: make -C tests/unit check
 
+      # The syntax gate for the module's own translation units against the
+      # approximated kernel API in tests/unit/kstub.h. It is reachable by hand
+      # and deliberately outside `make check` (a stub drift is a note about the
+      # stub, not a bug in the code), so it needs a step of its own or it is
+      # never run at all — the same failure mode as the godog CLI job.
+      - name: Kernel source syntax gate (kstub)
+        working-directory: tests/unit
+        run: make -f Makefile kstub-syntax
+
       - name: Build the BDD suite
         working-directory: tests/steps
         run: go test -c -o pool-bdd.test .
