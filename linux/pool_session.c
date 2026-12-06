@@ -1159,10 +1159,12 @@ static int pool_hs_install(struct pool_session *sess, struct socket *sock,
             if (len < 0)
                 continue;
 
-            /* Match: other's local addr:port == sess's peer addr:port */
+            /* Match: other's local addr:port == sess's peer addr:port.
+             * peer_port is in host byte order (pool_net_peer_ip ntohs's
+             * it), so compare against the sockname port converted too. */
             if (ss.ss_family == AF_INET) {
                 struct sockaddr_in *sin = (struct sockaddr_in *)&ss;
-                if (sin->sin_port == sess->peer_port &&
+                if (ntohs(sin->sin_port) == sess->peer_port &&
                     memcmp(&sess->peer_addr[12], &sin->sin_addr, 4) == 0) {
                     sess->peer_sess_idx = i;
                     other->peer_sess_idx = sess_idx;
@@ -1172,7 +1174,7 @@ static int pool_hs_install(struct pool_session *sess, struct socket *sock,
                 }
             } else if (ss.ss_family == AF_INET6) {
                 struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&ss;
-                if (sin6->sin6_port == sess->peer_port &&
+                if (ntohs(sin6->sin6_port) == sess->peer_port &&
                     memcmp(sess->peer_addr, &sin6->sin6_addr, 16) == 0) {
                     sess->peer_sess_idx = i;
                     other->peer_sess_idx = sess_idx;
