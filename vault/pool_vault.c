@@ -157,6 +157,52 @@ static int vault_fullpath(char *out, size_t outsz,
 }
 
 /*
+ * Create every directory in `fullpath` up to, but not including, the last
+ * component — `mkdir -p` on the parent. O_CREAT creates the file and fails when
+ * a component of its path is missing; it does not create the components. So a
+ * push to "/incoming/test.dat" into a serve directory that holds only
+ * "test.dat"'s would-be parent's absence returned ENOENT, and the server
+ * answered VAULT_CMD_ERR for a path it could have made.
+ *
+ * Both the BDD suite and the usage text push to /incoming/, and neither the
+ * client's remote path nor the serve directory's own contents ever create it:
+ * "Receiving:" was absent from every run's log, which is what named this.
+ *
+ * Returns 0 if the parent exists or was created, -1 if it could not be made.
+ * EEXIST is success: another session may be storing a sibling path at the same
+ * moment, and mkdir's EEXIST says nothing about whether the directory is usable.
+ */
+static int vault_mkdir_parents(const char *fullpath)
+{
+    char tmp[VAULT_MAX_PATH];
+    size_t n, i;
+    int saved_errno = 0;
+
+    n = strlen(fullpath);
+    if (n == 0 || n >= sizeof(tmp))
+        return -1;
+    memcpy(tmp, fullpath, n + 1);
+
+    /* Walk to each '/' and create what precedes it. The final component is the
+     * file open() is about to make, so stop before it. */
+    for (i = 0; i < n; i++) {
+        if (tmp[i] != '/')
+            continue;
+        tmp[i] = '\0';
+        if (pool_mkdir(tmp, 0755) < 0 && errno != EEXIST) {
+            saved_errno = errno;
+            break;
+        }
+        tmp[i] = '/';
+    }
+    if (saved_errno) {
+        errno = saved_errno;
+        return -1;
+    }
+    return 0;
+}
+
+/*
  * Write all of buf to fd. A short write used to advance the byte counters as
  * though the whole buffer had landed, so a full disk reported success and a
  * silently truncated file was the only evidence. Loops over short writes and
@@ -737,6 +783,8 @@ static int cmd_serve(const char *directory)
                 }
 
                 fd = open(fullpath, O_WRONLY | O_CREAT | O_TRUNC | POOL_OPEN_BINARY, 0644);
+                if (fd < 0 && errno == ENOENT && vault_mkdir_parents(fullpath) == 0)
+                    fd = open(fullpath, O_WRONLY | O_CREAT | O_TRUNC | POOL_OPEN_BINARY, 0644);
                 if (fd < 0) {
                     struct vault_msg resp;
                     memset(&resp, 0, sizeof(resp));
