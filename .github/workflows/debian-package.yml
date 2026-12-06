@@ -128,6 +128,26 @@ jobs:
           test -x /usr/sbin/pool_exporter
           test -f /usr/lib/libpool_shim.so
           test -f /lib/systemd/system/pool-module.service
+          # RT-U01/L3-05: the pins must SURVIVE the package round-trip.
+          # debian/rules stamps a <tool>.sha256 beside every binary, and
+          # pool_integrity.h reads it back at startup; if the sidecar were
+          # dropped by dpkg, or drifted from the binary it names, every
+          # installed tool would print pin=ABSENT and RT-U01's refusal branch
+          # would be dead again -- the exact regression L3-05 describes.
+          # --check re-hashes each binary and compares, so it fails here
+          # rather than silently in the field.
+          scripts/stamp-pin.sh --check \
+            /usr/sbin/poolctl \
+            /usr/sbin/poold \
+            /usr/sbin/pool_test \
+            /usr/sbin/pool_bridge \
+            /usr/sbin/pool_migrate \
+            /usr/sbin/pool_vault \
+            /usr/sbin/pool_relay \
+            /usr/lib/libpool_shim.so
+          # And prove the installed tool AGREES with its own pin, which --check
+          # alone does not: it compares two files without asking the binary.
+          scripts/stamp-pin.sh --verify /usr/sbin/pool_bridge /usr/sbin/pool_relay
 
       - name: Upload Linux packages
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
