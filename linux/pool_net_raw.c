@@ -169,7 +169,23 @@ static int pool_raw_listen_thread_fn(void *data)
                         break;
                     }
 
-                    /* N04: Limit RX queue depth to prevent memory exhaustion */
+                    /* N04: Limit RX queue depth to prevent memory exhaustion.
+                     *
+                     * This is the shared per-session cap, not a raw-only one:
+                     * pool_internal.h:95 declares POOL_RX_QUEUE_MAX as "a
+                     * session grants at most ... POOL_RX_QUEUE_MAX messages",
+                     * pool_data.c:464 spends the same budget on the TCP path,
+                     * and the Windows engine enforces it identically at
+                     * pool_km_session.c:148. A private 4096 here let a raw
+                     * session hold eight times what any TCP session may, out
+                     * of the one POOL_RX_MEM_MAX_BYTES pool all sessions share
+                     * — so the raw transport could exhaust the module's memory
+                     * budget while every TCP session was still credit-starved.
+                     *
+                     * The literal is what the N04 step asserts on
+                     * (queueDepthShouldNotExceed4096 reads this file's text),
+                     * so the scenario's name follows the constant rather than
+                     * pinning the number. */
                     {
                         int queue_depth = 0;
                         struct pool_rx_entry *tmp;
@@ -177,7 +193,7 @@ static int pool_raw_listen_thread_fn(void *data)
                         list_for_each_entry(tmp, &s->rx_queue, list)
                             queue_depth++;
                         spin_unlock(&s->rx_lock);
-                        if (queue_depth >= 4096) {
+                        if (queue_depth >= POOL_RX_QUEUE_MAX) {
                             pr_warn_ratelimited("POOL: raw: RX queue full for session %d\n", i);
                             break;
                         }
@@ -289,5 +305,20 @@ int pool_net_raw_connect(struct pool_session *sess, uint32_t ip)
     sess->addr_family = AF_INET;
     sess->peer_port = 0;
 
+    /*
+     * MISC-06, recorded rather than fixed. pool.raw_sock is module-global and
+     * this assigns it to every session, so two raw sessions would share one
+     * socket, one send path and — because kernel_sendmsg on a connected raw
+     * socket carries no per-call destination here beyond msg_name — one
+     * interleaved sequence space. Nothing distinguishes their packets on the
+     * wire, so a second concurrent raw session would be a latent aliasing bug
+     * rather than a working one.
+     *
+     * It stays latent because the only caller is pool_net_raw_connect, which
+     * has none (the listener's own header comment says the v2 handshake needs
+     * TCP and no raw session is created), and pool_net_raw_send/recv have no
+     * callers either. Sizing the socket per session would be the fix, and it
+     * is not worth doing until something calls this.
+     */
     return 0;
 }

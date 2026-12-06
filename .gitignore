@@ -50,6 +50,15 @@ ri*.diff
 /tests/.out.txt
 /tests/.vet.txt
 
+# One-off `go test -v` captures, named after whatever probe produced them.
+# .probe/.probe2/.rtk were tracked until CLEAN-17: their generator,
+# tests/unit/zz_probe_test.go, has since been deleted, so nothing regenerates
+# them and nothing reads them — they were only ever a record of one run. The
+# pattern is ignored rather than just the three files removed, so the next
+# probe's capture lands here instead of becoming a fourth tracked orphan.
+/tests/.*.txt
+!/tests/.run.txt
+
 # Package staging and release payload (macos/Makefile pkgstage, debian build)
 /macos/pkgstage/
 *.pkg
@@ -82,3 +91,6 @@ ri*.diff
 
 # kbuild's out-of-tree scratch directory, should anyone build with O=
 /build5/
+
+# The heredoc carrier for multi-line commit messages, not repo content.
+/.commitmsg.txt
