@@ -394,6 +394,11 @@ def collect_mingw_libs(verify: bool) -> dict:
     """Resolve statically linked MinGW archives, hash them, and verify owning debs."""
     required_libs = [
         ("libgcc.a", []),
+        # libssp is linked statically by every Windows tool (windows/Makefile
+        # LIBSSP). If it were absent from the toolchain the link would fail, so
+        # listing it here records the archive in the SBOM and pins its hash
+        # instead of letting __stack_chk_fail arrive as an unbundled DLL import.
+        ("libssp.a", []),
         ("libwinpthread.a", ["libpthread.a"]),
         ("libmingw32.a", []),
         ("libmingwex.a", []),
@@ -402,6 +407,8 @@ def collect_mingw_libs(verify: bool) -> dict:
     optional_libs = [
         ("libgcc_eh.a", []),
         ("libmoldname.a", []),
+        # Supplied by the same -lssp pair; not every MinGW ships it.
+        ("libssp_nonshared.a", []),
     ]
 
     pkg_meta_cache: dict[str, tuple[str, str, str] | None] = {}
@@ -599,8 +606,12 @@ def collect_windows(version: str, require_bundled_libs: bool = False) -> dict:
             )
 
     if require_bundled_libs:
-        if mingw_count < 5:
-            raise RuntimeError(f"Expected >=5 verified MinGW static libraries in {mingw_path}, got {mingw_count}")
+        # >=6: libgcc, libwinpthread, libmingw32, libmingwex, libmsvcrt and
+        # libssp are all required by collect_mingw_libs, so the SBOM must carry
+        # six. The old bound of 5 let libssp drop out unnoticed — the exact
+        # archive whose absence made every tool import libssp-0.dll at runtime.
+        if mingw_count < 6:
+            raise RuntimeError(f"Expected >=6 verified MinGW static libraries in {mingw_path}, got {mingw_count}")
         if wdk_nuget_count < 2 or wdk_lib_count < 7:
             raise RuntimeError(
                 f"Expected >=2 WDK NuGet packages and >=7 static libs in {wdk_path}, "

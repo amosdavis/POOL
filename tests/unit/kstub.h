@@ -106,27 +106,25 @@ typedef long     loff_t;
 /* ssize_t, which <linux/types.h> gives the kernel and struct file's proc_read
  * and proc_write members are declared with (kstub.h's own struct file_ops
  * below, and seq_read()). stddef.h has size_t and ptrdiff_t but not this, so
- * under -std=gnu11 with no kernel headers the two members failed to parse. */
-#ifndef _SSIZE_T_T_
+ * under -std=gnu11 with no kernel headers the two members failed to parse.
+ *
+ * The host libc usually provides one already — MinGW's corecrt.h typedefs it
+ * __int64 under _WIN64, glibc's bits/types.h provides it from <stddef.h>/<bits/
+ * typesizes.h> — and a second typedef of the same name is a hard error even
+ * when the widths agree. So this is guarded on the macro each host actually
+ * sets, not on the identifier: `#ifndef ssize_t` never fires, because neither
+ * host declares it as a macro. The kernel's own is `long`, which is what the
+ * two struct members and seq_read() are declared with; on x86-64 the host's is
+ * also 64-bit, so whichever one wins the TU parses the same. */
+#if !defined(_SSIZE_T_T_) && !defined(_SSIZE_T_DEFINED) && !defined(__ssize_t_defined)
 #define _SSIZE_T_T_ 1
+typedef signed long ssize_t;
+#endif
+
 /* <limits.h> is what INT_MAX comes from, and pool_takeover.c clamps three
  * read/write lengths against it. stddef.h has size_t and ptrdiff_t but not
  * this, and the kernel's own <linux/kernel.h> pulls limits.h in. */
 #include <limits.h>
-/*
- * MinGW's <corecrt.h> already declares ssize_t as `long long`; the kernel's
- * <linux/types.h> gives it `__kernel_ssize_t`, i.e. long. Under -std=gnu11
- * with no kernel headers the two disagree and every struct whose members are
- * declared with it fails to parse. The kernel's width wins for the same
- * reason the other typedefs above do: linux/*.c is kernel code.
- *
- * corecrt.h guards on _SSIZE_T_DEFINED, not _SSIZE_T_T_, so defining this
- * guard is what stops the second, conflicting typedef. */
-#ifndef _SSIZE_T_DEFINED
-#define _SSIZE_T_DEFINED 1
-typedef signed long ssize_t;
-#endif
-#endif
 /* sparse address-space annotations. Without these, struct proc_ops' members
  * fail to parse and every proc_ops initialiser in the tree follows. */
 #ifndef __user
@@ -167,6 +165,44 @@ typedef unsigned int irqflags_t;
 #define MSG_MORE      0x8000
 #define MSG_EOR       0x80
 #define SHUT_RDWR     2
+/*
+ * The _IOC family, which <asm/ioctls.h> defines in the kernel and
+ * kstub/linux/ioctl.h is an empty stub for. pool.h's POOL_IOC_NONE / _R / _W
+ * / _RW call all four on the __KERNEL__ path, so without them every request
+ * number in the tree is an implicit declaration and every `case POOL_IOC_*:`
+ * in pool_ioctl is a case label that does not reduce to a constant.
+ *
+ * Linux's encoding, from <asm-generic/ioctls.h>: direction in the top two
+ * bits of the top byte, the size in bits 16-27, the type magic at 8, the
+ * number at 0. The size field is why _IOR/_IOW/_IOWR take a type rather than
+ * a length, and why POOL_IOC_NONE's size is 0.
+ */
+#ifndef _IOC_NONE
+#define _IOC_NRBITS     8
+#define _IOC_TYPEBITS   8
+#define _IOC_SIZEBITS   14
+#define _IOC_DIRBITS    2
+#define _IOC_NRMASK     ((1 << _IOC_NRBITS) - 1)
+#define _IOC_TYPEMASK   ((1 << _IOC_TYPEBITS) - 1)
+#define _IOC_SIZEMASK   ((1 << _IOC_SIZEBITS) - 1)
+#define _IOC_DIRMASK    ((1 << _IOC_DIRBITS) - 1)
+#define _IOC_NRSHIFT    0
+#define _IOC_TYPESHIFT  (_IOC_NRSHIFT + _IOC_NRBITS)
+#define _IOC_SIZESHIFT  (_IOC_TYPESHIFT + _IOC_TYPEBITS)
+#define _IOC_DIRSHIFT   (_IOC_SIZESHIFT + _IOC_SIZEBITS)
+#define _IOC_NONE       0U
+#define _IOC_WRITE      1U
+#define _IOC_READ       2U
+#define _IOC(dir, type, nr, size) \
+    (((dir)  << _IOC_DIRSHIFT) | ((type) << _IOC_TYPESHIFT) | \
+     ((nr)   << _IOC_NRSHIFT) | ((size) << _IOC_SIZESHIFT))
+#define _IOC_TYPECHECK(t) (sizeof(t))
+#define _IO(type, nr)             _IOC(_IOC_NONE, (type), (nr), 0)
+#define _IOR(type, nr, size)      _IOC(_IOC_READ, (type), (nr), _IOC_TYPECHECK(size))
+#define _IOW(type, nr, size)      _IOC(_IOC_WRITE, (type), (nr), _IOC_TYPECHECK(size))
+#define _IOWR(type, nr, size)     _IOC(_IOC_READ | _IOC_WRITE, (type), (nr), _IOC_TYPECHECK(size))
+#endif
+
 /* KERNEL_SOCKPTR is defined once, beside its sockptr_t typedef below. Two
  * definitions with different bodies are a silent redefinition (identical
  * redefinition is legal, so this only surfaced under -Werror). */
@@ -357,6 +393,17 @@ typedef unsigned int irqflags_t;
 #define TCP_ESTABLISHED 1
 #define POLL_IN   4
 #define SOCK_WAKE_WAITD 0
+
+/* Interface flags and the carrier test pool_discover.c applies when it picks
+ * the device an announce leaves by (IFF_UP|IFF_RUNNING, netif_carrier_ok,
+ * IFF_LOOPBACK, dev->ifindex).
+ *
+ * The full IFF_* table, netif_* helpers, struct net_device and every
+ * for_each_netdev* form live in the network block further down, next to the
+ * struct they read. Only the net_generic forward declaration and init_net are
+ * needed here, because for_each_netdev_rcu() names struct net_device before
+ * that block has defined it. */
+struct net_generic_stub;
 
 /* ---- byte order ---- */
 
@@ -1492,8 +1539,11 @@ struct tpm_chip { int nr_allocated_banks; void *allocated_banks;
                   struct device dev; };
 struct tpm_digest { uint16_t alg_id; unsigned char digest[64]; };
 struct tpm_pcr_read_out { unsigned char digest[64]; };
-/* The real one lives in the network block above, with the members
- * pool_takeover.c's receive-queue walk reads. */
+/* net_device and sk_buff are defined in the network block above: net_device
+ * with the flags/ifindex members pool_discover.c reads when it chooses the
+ * announce's source device, sk_buff with the fields pool_takeover.c's
+ * receive-queue walk reads. Repeating either here would be a second,
+ * differently-shaped definition of the same tag. */
 struct pci_dev { int k; };
 struct acpi_device { int k; };
 struct device_attribute { struct device_attribute *a; };

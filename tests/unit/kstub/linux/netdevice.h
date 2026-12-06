@@ -16,11 +16,10 @@
  * net_device -- the shape its own code reads -- rather than the host's.
  *
  * struct net_device, the IFF_* bits, netif_* and for_each_netdev* all live in
- * kstub.h, which is -include'd before anything else. */
+ * kstub.h, which is -include'd before anything else, so they are deliberately
+ * not repeated here. in.h is included as well: pool_discover.c reaches for the
+ * sockaddr/in_addr plumbing that net/if.h does not carry. */
 #include <linux/if.h>
+#include <linux/in.h>
 
-/* The loop the host's header would otherwise provide, under the name the
- * kernel gives it. pool_discover.c's pick walks the netdev list under
- * rcu_read_lock(), so this is the RCU form; the plain form is defined too,
- * because a future switch must not silently drop out. */
-#endif
+#endif /* _POOL_STUB_LINUX_NETDEVICE_H */
