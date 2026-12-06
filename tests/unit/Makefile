@@ -8,13 +8,12 @@ CFLAGS += -std=c99 -Wall -Wextra -Werror -Wno-unused-function -I../../common
 COMMON := ../../common/pool_ed25519.c ../../common/pool_ident.c ../../common/pool_hs2.c
 
 # -std=c99 asks glibc for strict C99, which drops the POSIX declarations
-# <unistd.h> would otherwise give -- readlink() among them. common/'s
-# headers set __USE_MISC to get it back, but a feature macro is only
-# honoured before glibc's first header fixes the mode, and test_v2_identity.c
-# and platform_hooks.c both include <string.h> or <stdio.h> before they get
-# there. -D_DEFAULT_SOURCE puts it on the command line, where it applies to
-# every translation unit; the guarded __USE_MISC in pool_integrity.h is then
-# a no-op and left as the belt to this brace.
+# <unistd.h> would otherwise give -- readlink() and getc_unlocked() among
+# them. A feature macro has to be on the command line or defined before
+# glibc's first header, and every translation unit here reaches a libc
+# header before it reaches common/pool_integrity.h, so the header cannot be
+# that place. _DEFAULT_SOURCE is the whole default feature set: it turns the
+# declarations back on without asking for anything else.
 CPPFLAGS ?=
 CPPFLAGS += -D_DEFAULT_SOURCE
 
