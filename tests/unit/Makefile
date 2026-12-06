@@ -36,10 +36,36 @@ test_v2_identity: test_v2_identity.c $(COMMON) $(HOOKS) ../vectors/hs2_vectors.h
 test_replay: test_replay.c
 	$(CC) $(CFLAGS) -o $@ test_replay.c
 
-check: test_v2_identity test_credit test_replay
+# Behavioural test for linux/pool_mlkem.c, POOL's FIPS 203 ML-KEM-768.
+#
+# Separate flags for two reasons. It links linux/pool_mlkem.c and linux's
+# kstub.h, so it needs -std=gnu11 (the stub's container macros use typeof())
+# and -include kstub.h; and it is kernel code compiled on a hosted toolchain,
+# so -Wno-comment and the unused-* suppressions apply here too. -Werror is
+# kept: unlike kstub-syntax this test *is* a gate, and it has real assertions
+# rather than a parse.
+#
+# $(CFLAGS) is passed first because a caller may override it; its -std=c99 is
+# then deliberately superseded by the -std=gnu11 that follows.
+#
+# mlkem768_golden.h holds keygen/encaps/decaps vectors generated from
+# PQClean's clean ml-kem-768 implementation. Without them this test could only
+# check that the KEM round-trips, which is what let the last seven zeta
+# constants and a basemul that applied one twiddle across 128 pairs go
+# unnoticed: the transform was self-consistent enough to round-trip in
+# principle and wrong in fact.
+PQC_FLAGS := -std=gnu11 -Wall -Wextra -Werror \
+	     -Wno-unused-function -Wno-unused-parameter -Wno-comment \
+	     -include kstub.h -I../../linux -Ikstub -I../../common
+
+test_pqc: test_pqc.c ../../linux/pool_mlkem.c mlkem768_golden.h
+	$(CC) $(CFLAGS) $(PQC_FLAGS) -o $@ test_pqc.c ../../linux/pool_mlkem.c
+
+check: test_v2_identity test_credit test_replay test_pqc
 	./test_v2_identity
 	./test_credit
 	./test_replay
+	./test_pqc
 
 # Syntax-check the module's translation units against kstub.h, the approximated
 # kernel API in this directory, plus kstub/ as the include root its <linux/*.h>
@@ -71,8 +97,8 @@ check: test_v2_identity test_credit test_replay
 KSTUB_DIR := ../../linux
 KSTUB_SRC := pool_main.c pool_crypto.c pool_net.c pool_net_raw.c pool_session.c \
              pool_data.c pool_telemetry.c pool_sysinfo.c pool_journal.c \
-             pool_mtu.c pool_config.c pool_discover.c pool_pqc.c pool_tpm.c \
-             pool_takeover.c
+             pool_mtu.c pool_config.c pool_discover.c pool_pqc.c pool_mlkem.c \
+             pool_tpm.c pool_takeover.c
 KSTUB_SRC := $(patsubst %,$(KSTUB_DIR)/%,$(KSTUB_SRC))
 
 # -std=gnu11 rather than the c99 the three unit tests use: the stub's container
@@ -85,4 +111,4 @@ kstub-syntax:
 
 clean:
 	rm -f test_v2_identity test_v2_identity.exe test_credit test_credit.exe \
-	      test_replay test_replay.exe platform_hooks.o
+	      test_replay test_replay.exe test_pqc test_pqc.exe platform_hooks.o

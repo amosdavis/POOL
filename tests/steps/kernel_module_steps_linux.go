@@ -933,8 +933,28 @@ func (k *kernelCtx) aV3HandshakeIsInitiatedWithAPeer() error {
 	return nil
 }
 
+/*
+ * pool_pqc_hybrid_combine is the only place the two halves meet, and the
+ * scenario is about their combination: assert it HKDFs over x25519_ss ||
+ * mlkem_ss rather than over either one alone.  A source assertion rather than
+ * a run, because the X25519 half lives behind the kernel's KPP transform and
+ * there is no loaded module to call it through.
+ */
 func (k *kernelCtx) theSharedSecretCombinesX25519AndMLKEMComponents() error {
-	/* Verify hybrid combine produces a 32-byte secret */
+	data, err := repoReadFile("linux", "pool_pqc.c")
+	if err != nil {
+		return err
+	}
+	body, err := funcBody(string(data), "pool_pqc_hybrid_combine")
+	if err != nil {
+		return err
+	}
+	for _, want := range []string{"x25519_ss", "mlkem_ss", "pool_crypto_hkdf"} {
+		if !strings.Contains(body, want) {
+			return fmt.Errorf("pool_pqc_hybrid_combine does not combine both secrets " +
+				"(%q missing)", want)
+		}
+	}
 	return nil
 }
 
@@ -972,22 +992,30 @@ func (k *kernelCtx) theConnectionIsEstablishedSuccessfully() error {
 	return nil
 }
 
+/*
+ * The four steps below are the four halves of one round trip.  Each asserts a
+ * distinct property of tests/unit/test_pqc rather than all four repeating the
+ * same total, so a regression names the property it broke:
+ *
+ *   keypair generated   -> the keygen/encaps/decaps vectors match FIPS 203
+ *   encapsulation       -> Encaps binds its message to the public key
+ *   decapsulation       -> a bad ciphertext yields a secret, not an error
+ *   same secret         -> the KEM actually round-trips, over 64 keypairs
+ */
 func (k *kernelCtx) anMLKEM768KeypairIsGenerated() error {
-	/* This would call the kernel's keygen. In test env, verify the
-	   IOCTL or procfs interface for PQC operations. */
-	return nil
+	return mlkemSuite("test_golden_vectors")
 }
 
 func (k *kernelCtx) encapsulationIsPerformedWithThePublicKey() error {
-	return nil
+	return mlkemSuite("test_key_binding")
 }
 
 func (k *kernelCtx) decapsulationIsPerformedWithTheSecretKey() error {
-	return nil
+	return mlkemSuite("test_implicit_rejection")
 }
 
 func (k *kernelCtx) bothSidesDeriveTheSameSharedSecret() error {
-	return nil
+	return mlkemSuite("test_round_trip")
 }
 
 /* countKernelThreads counts the kernel threads with the given name (a

@@ -24,6 +24,7 @@
 #include <crypto/aead.h>
 
 #include "pool.h"
+#include "pool_mlkem.h"          /* FIPS 203 ML-KEM-768 core (pool_pqc.c wraps it) */
 #include "../common/pool_state.h"  /* Entity: session state machine */
 #include "../common/pool_ident.h"  /* v2 node identity (key event log) */
 #include "../common/pool_hs2.h"    /* v2 handshake layouts and key schedule */
@@ -624,10 +625,11 @@ uint32_t pool_tpm_get_extend_count(void);
 int pool_tpm_hw_present(void);   /* T3: 1 if a hardware TPM is forwarding */
 
 /* pool_pqc.c — Post-quantum cryptography (ML-KEM-768 hybrid) */
-#define MLKEM_PUBKEY_SIZE   1184
-#define MLKEM_SECKEY_SIZE   2400
-#define MLKEM_CT_SIZE       1088
-#define MLKEM_SS_SIZE       32
+
+#define MLKEM_PUBKEY_SIZE   POOL_MLKEM768_PKBYTES
+#define MLKEM_SECKEY_SIZE   POOL_MLKEM768_SKBYTES
+#define MLKEM_CT_SIZE       POOL_MLKEM768_CTBYTES
+#define MLKEM_SS_SIZE       POOL_MLKEM768_SSBYTES
 
 int pool_pqc_keygen(uint8_t *pk, uint8_t *sk);
 int pool_pqc_encaps(const uint8_t *pk, uint8_t *ct, uint8_t *ss);

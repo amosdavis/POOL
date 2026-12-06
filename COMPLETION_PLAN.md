@@ -172,6 +172,30 @@ These are features the spec promises but the code doesn't implement yet.
   `mlkem_gen_poly_uniform()` was fail-soft (`& 0x0FFF`, ~19% biased against
   q=3329) in a fail-hard module; it now returns `int`
   (`linux/pool_pqc.c:242`).
+- **Correction (security report, 15 findings):** the arithmetic was not
+  correct, and nothing could have shown it. A port of the C to Python
+  recovered a matching shared secret in **0 of 25** round trips; the defects
+  were a zeta table wrong at indices 121–127, a `basemul` that applied one
+  twiddle across all 128 coefficient pairs, an inverse-NTT scale that was
+  plain 128⁻¹ rather than R²/128, a `poly_tomsg` band that excluded 2496, a
+  10-bit compress that let value 1024 spill into the next coefficient, a
+  decapsulator with no implicit rejection, a matrix generator built on
+  iterated SHA-256 rather than SampleNTT, and Encaps deriving neither its
+  secret nor its coins from `G(m ‖ H(pk))`.
+  - The arithmetic now lives in **`linux/pool_mlkem.c` / `.h`** as a pure FIPS
+    203 core: no crypto API, no allocator, no RNG. Everything random arrives
+    as `coins` on the entry point, which is what FIPS 203 permits (KeyGen 64
+    bytes, Encaps 32, Decaps none).
+  - **`linux/pool_pqc.c` is now the wrapper**: it draws the randomness, checks
+    `pool_crypto_rng()`'s health result *before* any arithmetic runs, allocates
+    one caller-owned workspace, and erases it on every exit path.
+  - **`tests/unit/test_pqc.c`** diffs the core against PQClean's clean
+    ml-kem-768 reference byte for byte (`tests/unit/mlkem768_golden.h`,
+    3 vectors: pk, sk, ct, ss and the implicit-rejection secret), then checks
+    round-trip over 64 keypairs, implicit rejection, public-key binding and
+    workspace reuse. Wired into `make -C tests/unit check`.
+  - The round-trip scenario in `tests/features/kernel_module.feature:192`
+    now runs that test instead of four step bodies that returned nil.
 #### 5.2 Multi-Channel Multiplexing API — ✅ DONE
 - Added POOL_IOC_CHANNEL ioctl (command 8)
 - Subscribe/Unsubscribe/List operations
@@ -316,11 +340,17 @@ runtime-integrity modes across 6 families.)
 - New function refuses handshake with `-EPROTONOSUPPORT` if versions differ
 - Cross-version traffic handled by `pool_bridge` per §6.2 of SECURITY.md
 - **Note (audit L3-03):** the function is correct but unreachable — no call
-  site exists (§5.1), and its own header comment still claims it "falls back
-  to v1" (`linux/pool_pqc.c:21`) while the body refuses
-  (`:760-767`). The three failure-mode scenarios that cover it
-  (C05/C06/C07 in `tests/features/failure_modes.feature:37-56`) are
-  source-text greps over `pool_pqc.c`, not behavioural tests.
+  site exists (§5.1). Its own header comment used to claim it "falls back
+  to v1" while the body refuses; that comment is fixed, and the version it
+  reports now comes from `POOL_VERSION_PQC` rather than a private literal
+  equal to 2 (`linux/pool_pqc.c`). Cross-version traffic handled by
+  `pool_bridge` per §6.2 of SECURITY.md.
+- **Note (security report):** the three failure-mode scenarios that cover it
+  (C05/C06/C07 in `tests/features/failure_modes.feature:36-58`) were
+  source-text greps over `pool_pqc.c` over a file whose arithmetic was wrong.
+  They are still greps — the wrapper is the layer that owns allocation and
+  RNG error handling — but they now also read `linux/pool_mlkem.c` for C05,
+  and the arithmetic itself has `tests/unit/test_pqc.c` behind it (§5.1).
 
 ### 7.4 SECURITY.md §8 Cipher Agility Rewrite — ✅ DONE
 - Rewrote §8 to eliminate cipher negotiation language that contradicted §6.1
@@ -419,8 +449,10 @@ have since been widened — `windows-build.yml` now also watches `bridge/`,
   scenarios grep source text rather than execute the module. They are run
   in CI by `.github/workflows/behavioural-tests.yml` (`go test ./...` from
   `tests/`, Strict), so "passes" means "the text is there". Three of the
-  `failure_modes.feature` scenarios (C05/C06/C07, over `pool_pqc.c`) pass
-  against code that nothing calls (§5.1).
+  `failure_modes.feature` scenarios (C05/C06/C07, over `pool_pqc.c` and
+  `pool_mlkem.c`) pass against code that nothing calls (§5.1) — though the
+  ML-KEM arithmetic they describe is the one part of that path with a
+  behavioural test behind it (`tests/unit/test_pqc.c`).
 
 ### 9.3 Project Rules — ✅ DONE
 - Created `.github/copilot-instructions.md` with runtime integrity tenets
