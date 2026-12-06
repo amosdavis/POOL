@@ -248,6 +248,41 @@ static void pool_rx_fatal(struct pool_session *sess, const char *why)
     sess->state = POOL_STATE_CLOSING;
 }
 
+/*
+ * Expire stale fragment reassembly buffers (5 second timeout, spec 14.1).
+ * A half-received message keeps its slot and its credit until it either
+ * completes or times out.
+ *
+ * Called at the bottom of the rx loop and again before the blocking
+ * receive. The second call is what makes the timeout real: a session that
+ * receives its last fragment and then nothing more blocks in
+ * pool_net_recv_packet and never reaches the bottom of the loop, so the
+ * "fragment timeout" the peer is waiting for would never be logged.
+ */
+static void pool_frag_sweep(struct pool_session *sess)
+{
+    int fi;
+
+    for (fi = 0; fi < ARRAY_SIZE(sess->frags); fi++) {
+        struct pool_frag_buf *fb = &sess->frags[fi];
+        if (fb->data && !fb->complete &&
+            time_after(jiffies,
+                       fb->start_jiffies + msecs_to_jiffies(5000))) {
+            uint8_t fch = fb->channel;
+            uint32_t ftot = fb->total_len;
+
+            pr_warn("POOL: fragment timeout msg_id=%u slot=%d "
+                    "(received %u/%u bytes)\n",
+                    fb->msg_id, fi, fb->received, fb->total_len);
+            kfree(fb->data);
+            memset(fb, 0, sizeof(*fb));
+            pool_journal_add(POOL_JOURNAL_ERROR, 0, 0, "frag-drop", 9);
+            /* spec 14.1: a dropped message's credit comes back */
+            pool_credit_used(sess, fch, ftot);
+        }
+    }
+}
+
 static int pool_rx_thread_fn(void *data)
 {
     struct pool_session *sess = data;
@@ -262,6 +297,11 @@ static int pool_rx_thread_fn(void *data)
         return -ENOMEM;
 
     while (!kthread_should_stop() && sess->active) {
+        /* Expire stale fragment reassembly buffers before the blocking
+         * receive: a session that receives nothing more would never reach
+         * the sweep at the bottom of the loop. */
+        pool_frag_sweep(sess);
+
         plen = POOL_MAX_PAYLOAD + POOL_TAG_SIZE;
         ret = pool_net_recv_packet(sess, &hdr, payload, &plen);
         if (ret < 0) {
@@ -576,27 +616,7 @@ static int pool_rx_thread_fn(void *data)
             break;
 
         /* Expire stale fragment reassembly buffers (5 second timeout) */
-        {
-            int fi;
-            for (fi = 0; fi < ARRAY_SIZE(sess->frags); fi++) {
-                struct pool_frag_buf *fb = &sess->frags[fi];
-                if (fb->data && !fb->complete &&
-                    time_after(jiffies,
-                               fb->start_jiffies + msecs_to_jiffies(5000))) {
-                    uint8_t fch = fb->channel;
-                    uint32_t ftot = fb->total_len;
-
-                    pr_warn("POOL: fragment timeout msg_id=%u slot=%d "
-                            "(received %u/%u bytes)\n",
-                            fb->msg_id, fi, fb->received, fb->total_len);
-                    kfree(fb->data);
-                    memset(fb, 0, sizeof(*fb));
-                    pool_journal_add(POOL_JOURNAL_ERROR, 0, 0, "frag-drop", 9);
-                    /* spec 14.1: a dropped message's credit comes back */
-                    pool_credit_used(sess, fch, ftot);
-                }
-            }
-        }
+        pool_frag_sweep(sess);
 
         /* MTU probe timeout and periodic re-probing */
         pool_mtu_probe_timeout(sess);

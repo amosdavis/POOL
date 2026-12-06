@@ -138,7 +138,12 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         if (pool.sessions[req.session_idx].takeover) {
             ret = -EBUSY; goto out_put;   /* an application socket owns it */
         }
-        kdata = kvmalloc(req.len, GFP_KERNEL);
+        /* A message larger than the caller's buffer must still be received,
+         * with the required size reported back: pool_data_recv overwrites
+         * *len with the queued entry's length whenever the buffer is too
+         * small. A buffer sized only to req.len would make that write run
+         * off the end. */
+        kdata = kvmalloc(POOL_MAX_PAYLOAD, GFP_KERNEL);
         if (!kdata) {
             ret = -ENOMEM; goto out_put;
         }
@@ -155,6 +160,14 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
                 kvfree(kdata);
                 ret = -EFAULT; goto out_put;
             }
+        } else if (ret == -EMSGSIZE) {
+            /* The buffer was too small: the entry stayed queued and *len
+             * now holds the size the message needs. pool_data_recv wrote
+             * that into kdata, which is sized for the whole payload
+             * rather than the caller's buffer, so it is valid — report it
+             * back so the application can retry with a bigger buffer. */
+            req.len = got;
+            copy_to_user((void __user *)arg, &req, sizeof(req));
         }
         kvfree(kdata);
         break;

@@ -136,6 +136,19 @@ int pool_data_send_fragmented(struct pool_session *sess, uint8_t channel,
         if (chunk > pool_data_mtu(sess) - sizeof(struct pool_frag_header))
             chunk = pool_data_mtu(sess) - sizeof(struct pool_frag_header);
 
+        /* Spec 14.1: the whole message is charged before its first packet
+         * goes out, and the sender waits when the peer has no credit left.
+         * The fragmented path used to send every fragment uncharged, so a
+         * message larger than the MTU never waited for credit and the
+         * receiver's credit-overrun fatal (which answers -ECONNRESET) fired
+         * on it. */
+        if (offset == 0) {
+            ret = pool_credit_charge(sess, channel, len,
+                                     (flags & POOL_SEND_NONBLOCK) != 0);
+            if (ret)
+                return ret;
+        }
+
         if (offset + chunk >= len)
             flags |= POOL_FLAG_LAST_FRAG;
 
