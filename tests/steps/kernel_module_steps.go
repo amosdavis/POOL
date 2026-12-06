@@ -250,7 +250,7 @@ func (k *kernelCtx) iAttemptToSendBytesOnTheSession(numBytes int) error {
 	type sendReq struct {
 		SessionIdx uint32
 		Channel    uint8
-		Flags      uint8
+		Flags      uint16
 		Reserved   uint16
 		Len        uint32
 		DataPtr    uint64
@@ -404,7 +404,7 @@ func (k *kernelCtx) allNBytesAreReceivedIntact(numBytes int) error {
 	type recvReq struct {
 		SessionIdx uint32
 		Channel    uint8
-		Flags      uint8
+		Flags      uint16
 		Reserved   uint16
 		Len        uint32
 		DataPtr    uint64
@@ -452,7 +452,7 @@ func (k *kernelCtx) thePeerSendsTheFirstFragmentButNoSubsequentFragments() error
 	type sendReq struct {
 		SessionIdx uint32
 		Channel    uint8
-		Flags      uint8
+		Flags      uint16
 		Reserved   uint16
 		Len        uint32
 		DataPtr    uint64
@@ -529,7 +529,7 @@ func (k *kernelCtx) iAttemptToReceiveIntoANByteBuffer(bufSize int) error {
 	type recvReq struct {
 		SessionIdx uint32
 		Channel    uint8
-		Flags      uint8
+		Flags      uint16
 		Reserved   uint16
 		Len        uint32
 		DataPtr    uint64
@@ -681,7 +681,7 @@ func (k *kernelCtx) nPacketsAreSentOnTheSession(count int) error {
 	type sendReq struct {
 		SessionIdx uint32
 		Channel    uint8
-		Flags      uint8
+		Flags      uint16
 		Reserved   uint16
 		Len        uint32
 		DataPtr    uint64

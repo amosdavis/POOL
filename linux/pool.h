@@ -221,7 +221,7 @@ struct pool_connect_req {
 struct pool_send_req {
     uint32_t session_idx;
     uint8_t  channel;
-    uint8_t  flags;
+    uint16_t flags;
     uint16_t reserved;
     uint32_t len;
     uint64_t data_ptr;  /* userspace pointer */
