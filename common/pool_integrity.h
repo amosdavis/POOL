@@ -27,6 +27,28 @@
 #ifndef _POOL_INTEGRITY_H
 #define _POOL_INTEGRITY_H
 
+#ifndef _WIN32
+    /*
+     * readlink() and ssize_t for pool_integrity_self_path() below.
+     *
+     * -std=c99 asks glibc for strict C99, which drops the POSIX
+     * declarations <unistd.h> would otherwise give -- readlink() among
+     * them. tests/unit asks for C99 and builds with -Werror, so it also
+     * passes -D_DEFAULT_SOURCE on the command line: a feature macro only
+     * counts before glibc's first header fixes the mode, and both
+     * test_v2_identity.c and platform_hooks.c include <string.h> or
+     * <stdio.h> before they reach here.
+     *
+     * The __USE_MISC this sets is what <unistd.h> itself tests when it
+     * declares readlink(), so it works from this position too -- as the
+     * belt for anything built without that -D. Guarded on __USE_MISC so a
+     * build already in that mode is untouched.
+     */
+    #if !defined(__USE_MISC)
+    #define __USE_MISC 1
+    #endif
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,19 +61,9 @@
 #endif
 #include <windows.h>
 #else
-/*
- * readlink() for /proc/self/exe; ssize_t comes with it.
- *
- * _POSIX_C_SOURCE, because the unit tests compile with
- * -std=c99, which asks glibc for strict C99 and drops the POSIX
- * declarations <unistd.h> would otherwise give. Without it
- * pool_integrity_self_path compiled with an implicit declaration of
- * readlink and -Werror turned that into an error, so `make -C tests/unit
- * check` never got past test_v2_identity.
- */
-#ifndef _POSIX_C_SOURCE
-#define _POSIX_C_SOURCE 200809L
-#endif
+/* readlink() for /proc/self/exe; ssize_t comes with it. The feature macro
+ * that makes glibc declare it is set at the top of this header, before any
+ * include can fix the mode. */
 #include <unistd.h>
 #endif
 
