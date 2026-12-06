@@ -13,10 +13,10 @@
 # steps/godog_test.go now sets Strict, so an undefined or pending step fails
 # the run instead of being counted and reported green.
 #
-#   CURRENT (measured with Strict on, GOOS=windows, ~60s):
+#   CURRENT (measured with Strict on, GOOS=windows, ~60s, 2026-12-06):
 #     go test -count=1 ./steps/
-#     -> 271 scenarios (231-237 passed, 34-40 failed, 0 undefined)
-#     -> 1378 steps (1239-1272 passed, 34-40 failed, 0 undefined, 72-99 skipped)
+#     -> 276 scenarios (245 passed, 31 failed, 0 undefined)
+#     -> 1408 steps (1318 passed, 31 failed, 0 undefined, 59 skipped)
 #     -> EXIT=1
 #
 # The pass/fail split moves by a scenario or two between runs because two steps
@@ -24,9 +24,15 @@
 # backlog decides) and the relay's status exit code. The number that must not
 # move is the undefined count: 0.
 #
-# None of the failures is a step that asserts and loses; every one is a step
-# that needs a process, a device node or a port this host does not have. See
-# the classification in .github/workflows/behavioural-tests.yml.
+# Not every failure is a missing environment, which is what this file used to
+# claim. Measured on the Linux runner (run 47644369850) five of the fourteen
+# failures are steps that assert and lose: three @kernel scenarios whose module
+# state the preceding group left behind, and two bridge scenarios that stop at
+# the POOL_IOC_CONNECT gate before MAX_BRIDGES is ever reached. The other nine
+# need a device node, a port, rmmod or dmesg this host does not have. Treat the
+# split as a reference point rather than a golden number; the classification per
+# platform lives in .github/workflows/behavioural-tests.yml, which is the file
+# that changes when a cause changes.
 #
 # Set GODOG_FORMAT=progress for the compact summary; the default pretty
 # formatter prints every step, which buries the summary a red run needs to
