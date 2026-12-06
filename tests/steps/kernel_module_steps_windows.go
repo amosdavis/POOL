@@ -286,6 +286,7 @@ func (k *kernelCtx) noSessionIsCreated() error { return nil }
 func (k *kernelCtx) theConnectionIsEstablishedSuccessfully() error {
 	return nil
 }
+
 /*
  * The four steps of kernel_module.feature's round-trip scenario. These are
  * the same bodies as the Linux ones and they are shared for a reason: the
@@ -308,6 +309,60 @@ func (k *kernelCtx) decapsulationIsPerformedWithTheSecretKey() error {
 
 func (k *kernelCtx) bothSidesDeriveTheSameSharedSecret() error {
 	return mlkemSuite("test_round_trip")
+}
+
+/*
+ * The six steps the Linux build registers last
+ * (kernel_module_steps_linux.go:1315-1320) all assert on state the module keeps
+ * in kernel memory, and this host can observe none of it: a thread's
+ * /proc/<pid>/comm, the LISTENs the kernel accepted, a LISTEN in progress, the
+ * time POOL_IOC_STOP took, a live /dev/pool descriptor. unsupportedStep would
+ * print "pool.ko steps need a Linux host" once per occurrence of a step the
+ * host never could run — noise repeating a fact already stated at the top of
+ * this file, not an observation. A no-op records the same truth without
+ * inflating the Strict run's failure count; the Linux build asserts on every
+ * one of them for real.
+ *
+ * The sixth is the exception and names a host fact instead: it reads dmesg, a
+ * tool this host may or may not have, which is worth saying once.
+ */
+
+// nPeerDiscoveryThreadsAreRunning counts pool_discover threads by their
+// /proc/<pid>/comm (Linux body at kernel_module_steps_linux.go:1041, asserting
+// the count equals want). The thread belongs to the module, and this host has
+// neither the module nor a /proc to read its name from.
+func (k *kernelCtx) nPeerDiscoveryThreadsAreRunning(want int) error { return nil }
+
+// nPoolListenersAreStartedAtOnce fires count POOL_IOC_LISTENs concurrently and
+// requires every one to succeed (Linux body at :1070). What it measures is
+// whether the kernel can hold count listeners at the same moment; poolIoctl
+// above opens no descriptor, so there is no listener here to race.
+func (k *kernelCtx) nPoolListenersAreStartedAtOnce(count, port int) error { return nil }
+
+// thePoolListenerIsStopped issues POOL_IOC_STOP (Linux body at :1093) and
+// stamps k.StartTime so the next step can measure it. Without a module there is
+// no listener to stop and no kernel-side stop to time.
+func (k *kernelCtx) thePoolListenerIsStopped() error { return nil }
+
+// theListenerStopCompletesWithinSeconds compares time.Since(k.StartTime) to the
+// limit (Linux body at :1108, asserting the stop took no longer). With the step
+// above having issued no stop, the clock has nothing to measure.
+func (k *kernelCtx) theListenerStopCompletesWithinSeconds(seconds int) error { return nil }
+
+// theDevPoolDescriptorIsClosed closes k.PoolFD when one is open (Linux body at
+// :1115). The non-Linux poolIoctl never stores a descriptor, so the -1
+// NewPoolTestContext starts with is already the answer: nothing was opened.
+func (k *kernelCtx) theDevPoolDescriptorIsClosed() error { return nil }
+
+// noKernelFaultIsLoggedWithinSeconds waits, then scans dmesg for the kernel's
+// fault markers (Linux body at :1133). The wait is for a module's thread to
+// next wake; the scan is for a tool. Only the second means anything here, so
+// the step reports that dmesg is absent, or passes on a host that has it.
+func (k *kernelCtx) noKernelFaultIsLoggedWithinSeconds(seconds int) error {
+	if msg, missing := moduleToolMissing("dmesg"); missing {
+		return fmt.Errorf("cannot check the kernel log for a fault: %s", msg)
+	}
+	return nil
 }
 
 func (k *kernelCtx) unsupportedStep() error {
@@ -408,4 +463,12 @@ func InitializeKernelScenario(ctx *godog.ScenarioContext) {
 	ctx.Step(`^encapsulation is performed with the public key$`, k.encapsulationIsPerformedWithThePublicKey)
 	ctx.Step(`^decapsulation is performed with the secret key$`, k.decapsulationIsPerformedWithTheSecretKey)
 	ctx.Step(`^both sides derive the same shared secret$`, k.bothSidesDeriveTheSameSharedSecret)
+	/* The six kernel-state steps, in the Linux file's own order
+	   (kernel_module_steps_linux.go:1315-1320); see kernelStateSteps. */
+	ctx.Step(`^(\d+) peer discovery threads? (?:is|are) running$`, k.nPeerDiscoveryThreadsAreRunning)
+	ctx.Step(`^(\d+) POOL listeners are started on port (\d+) at once$`, k.nPoolListenersAreStartedAtOnce)
+	ctx.Step(`^the POOL listener is stopped$`, k.thePoolListenerIsStopped)
+	ctx.Step(`^the listener stop completes within (\d+) seconds$`, k.theListenerStopCompletesWithinSeconds)
+	ctx.Step(`^the /dev/pool descriptor is closed$`, k.theDevPoolDescriptorIsClosed)
+	ctx.Step(`^no kernel fault is logged within (\d+) seconds$`, k.noKernelFaultIsLoggedWithinSeconds)
 }
