@@ -34,6 +34,7 @@ int pool_status_snapshot(struct pool_status_dto *out)
     out->node_pubkey8 = pool.node_pubkey;
     pool_ident_status(&out->ident_loaded, &out->ident_sn,
                       out->node_addr, out->aid);
+    out->kem_ready = pool.kem_present;
 
     /* Active-session count is read under sessions_lock for consistency. */
     mutex_lock(&pool.sessions_lock);
@@ -145,6 +146,8 @@ static int pool_proc_status_show(struct seq_file *m, void *v)
     pool_status_snapshot(&st);
 
     seq_printf(m, "POOL Protocol v%d\n", st.version);
+    seq_printf(m, "PQC (ML-KEM-768): %s\n",
+               st.kem_ready ? "ready (v3 sessions accepted)" : "absent (v3 refused)");
     seq_printf(m, "Status: %s\n", st.listening ? "listening" : "idle");
     seq_printf(m, "Listen port: %d\n", st.listen_port);
     seq_printf(m, "Active sessions: %d / %d\n", st.active_sessions, st.max_sessions);

@@ -181,7 +181,7 @@ Feature: POOL Kernel Module Robustness
     And no announce is received for 120 seconds
     Then the peer "192.168.1.20" is removed from the table
 
-  # 1.12 MEDIUM — Post-quantum hybrid key exchange (protocol version 3, reserved)
+  # 1.12 MEDIUM — Post-quantum key exchange (protocol version 3)
   @medium
   Scenario: Hybrid X25519 + ML-KEM-768 key exchange
     Given the POOL kernel module is loaded

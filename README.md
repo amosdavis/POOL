@@ -8,7 +8,7 @@ A secure transport protocol implemented as a Linux kernel module. POOL replaces 
 
 ## Features
 
-- **Mandatory mutual authentication** — X25519 ECDH key exchange on every connection
+- **Mandatory mutual authentication** — X25519 ECDH key exchange on every connection; protocol version 3 hybridises it with ML-KEM-768 (FIPS 203), chosen per connection with no negotiation
 - **Always-on encryption** — ChaCha20-Poly1305 AEAD, no plaintext mode
 - **Stateless handshake** — INIT → CHALLENGE (with proof-of-work puzzle) → RESPONSE → ACK; immune to SYN flood attacks
 - **HMAC-SHA256 on every packet** — prevents hijacking, injection, and replay

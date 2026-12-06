@@ -24,7 +24,7 @@
 /* ---- Protocol Constants ---- */
 
 #define POOL_VERSION            4   /* v2 identity and handshake (pool_hs2.h) + receive credit (spec 14) */
-#define POOL_VERSION_PQC        3   /* hybrid X25519 + ML-KEM-768: reserved, not implemented */
+#define POOL_VERSION_PQC        3   /* POOL_VERSION's handshake plus ML-KEM-768 in CHALLENGE/RESPONSE */
 #define POOL_HEADER_SIZE        80
 #define POOL_HMAC_SIZE          32  /* SHA-256 */
 #define POOL_SESSION_ID_SIZE    16  /* 128-bit */
@@ -36,6 +36,15 @@
 #define POOL_LISTEN_BACKLOG     128
 #define POOL_DEFAULT_MTU        1400
 #define POOL_MIN_MTU            512
+
+/* ML-KEM-768 (FIPS 203 §4.1) byte counts.  Duplicated from
+ * common/pool_proto.h for the same reason POOL_VERSION and the rest of the
+ * wire constants are: a consumer of this header must not have to reach for
+ * the platform-independent one.  Nothing here is tunable. */
+#define POOL_MLKEM768_PKBYTES    1184 /* (k=3) public key: t_hat || rho */
+#define POOL_MLKEM768_SKBYTES    2400 /* secret key: s_hat || t_hat || H(t_hat) || z */
+#define POOL_MLKEM768_CTBYTES    1088 /* ciphertext: 3 compressed polyvecs + 1 */
+#define POOL_MLKEM768_SSBYTES    32   /* shared secret */
 
 /* IPv4-mapped IPv6 address helpers: ::ffff:x.x.x.x */
 static inline void pool_ipv4_to_mapped(uint32_t ip4, uint8_t addr[16])
@@ -215,7 +224,7 @@ struct pool_connect_req {
     uint8_t  peer_addr[16]; /* IPv4: stored as ::ffff:x.x.x.x (IPv4-mapped) */
     uint16_t peer_port;
     uint8_t  addr_family;   /* AF_INET or AF_INET6 */
-    uint8_t  pool_version;  /* 0 or 4 = v4; 1 and 2 (no flow control) and 3 (PQC, not built) are refused */
+    uint8_t  pool_version;  /* 0 or 4 = v4; 3 = v2's handshake plus ML-KEM-768; 1 and 2 (no flow control) are refused */
     uint8_t  reserved[4];
     uint8_t  expect_addr[POOL_ADDR_SIZE]; /* peer's POOL address; all zero = any verified identity */
 };

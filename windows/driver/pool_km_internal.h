@@ -28,6 +28,13 @@
 #include "../../common/pool_ed25519.h"
 #include "../../common/pool_state.h"
 #include "../../common/pool_credit.h"
+/*
+ * FIPS 203 ML-KEM-768, for the v3 hybrid handshake.  This is the one
+ * linux/ translation unit the Windows engine compiles (windows/Makefile:
+ * ENGINE_SRCS); the arithmetic is dependency-free precisely so that both
+ * engines run the same numbers.
+ */
+#include "../../linux/pool_mlkem.h"
 #include "pool_ioctl.h"
 
 #ifndef BCRYPT_SHA256_ALGORITHM
@@ -61,7 +68,11 @@
 #define POOL_HS_MAX_PACKETS    24
 #define POOL_HS_INIT_WAIT_SEC  10
 #define POOL_HS_TOTAL_SEC      30
-#define POOL_HS_BUF_SIZE       (POOL_HS2_RESP_ID_FIXED + POOL_KEL_MAX_LEN)
+/* The larger of a CHALLENGE and a RESPONSE at the largest version spoken:
+ * the v3 RESPONSE, whose identity tail is 1088 bytes further out. See the
+ * same constant in linux/pool_internal.h, which is where the arithmetic is
+ * written out. */
+#define POOL_HS_BUF_SIZE       (POOL_HS2_RESP_ID_FIXED_V3 + POOL_KEL_MAX_LEN)
 #define POOL_HS_INIT_LEN       1200
 #define POOL_KEL_FLOORS        128
 #define POOL_RX_QUEUE_MAX      512
@@ -430,6 +441,10 @@ struct pool_km_credit {
 typedef struct _POOL_KM_SESSION {
     volatile LONG active;
     uint8_t  state;
+    /* The protocol version this session was established at, and the only
+     * one it accepts thereafter: POOL pins a version per endpoint and never
+     * negotiates one.  POOL_VERSION for v4, POOL_VERSION_PQC for v3. */
+    uint8_t  version;
     uint8_t  session_id[POOL_SESSION_ID_SIZE];
     uint8_t  peer_addr[16];
     uint16_t peer_port;
@@ -574,6 +589,12 @@ typedef struct _POOL_KM_GLOBAL {
 
     uint8_t  node_privkey[POOL_KEY_SIZE];
     uint8_t  node_pubkey[POOL_KEY_SIZE];
+    /* The responder's ML-KEM-768 keypair for v3, made at engine start and
+     * never persisted (RT-C03). kem_present is clear if that KeyGen failed,
+     * and a v3 connect is then refused rather than answered half-way. */
+    uint8_t  node_kem_pk[POOL_MLKEM768_PKBYTES];
+    uint8_t  node_kem_sk[POOL_MLKEM768_SKBYTES];
+    int      kem_present;
     uint8_t  node_addr[POOL_ADDR_SIZE];
 
     POOL_KM_MUTEX ident_lock;
@@ -657,6 +678,17 @@ int      pool_km_random(uint8_t *buf, size_t len);
 int      pool_km_x25519_keypair(uint8_t priv[32], uint8_t pub[32]);
 int      pool_km_x25519_shared(const uint8_t priv[32], const uint8_t pub[32],
                                uint8_t out[32]);
+/* v3 hybrid: the ML-KEM-768 side.  Each draws its own randomness and owns
+ * the workspace; see pool_km_crypto.c for why none of them can fail at the
+ * arithmetic. */
+int      pool_km_mlkem_keygen(uint8_t pk[POOL_MLKEM768_PKBYTES],
+                              uint8_t sk[POOL_MLKEM768_SKBYTES]);
+int      pool_km_mlkem_encaps(const uint8_t pk[POOL_MLKEM768_PKBYTES],
+                              uint8_t ct[POOL_MLKEM768_CTBYTES],
+                              uint8_t ss[POOL_MLKEM768_SSBYTES]);
+int      pool_km_mlkem_decaps(const uint8_t sk[POOL_MLKEM768_SKBYTES],
+                              const uint8_t ct[POOL_MLKEM768_CTBYTES],
+                              uint8_t ss[POOL_MLKEM768_SSBYTES]);
 int      pool_km_hkdf_zero(const uint8_t *ikm, size_t ikm_len,
                            const uint8_t *info, size_t info_len,
                            uint8_t *okm, size_t okm_len);

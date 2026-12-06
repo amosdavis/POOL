@@ -81,9 +81,11 @@ func (k *kernelCtx) theHandshakeIsRefusedWithVersionMismatch() error {
 // the loaded module.
 //
 // The parameter set is asserted as the *sizes*, not as a macro name: FIPS 203
-// ML-KEM-768 is k=3 with the byte sizes below, and those are the constants
-// linux/pool_mlkem.h publishes. A rename of the macro would not break this; a
-// change of parameter set would. The arithmetic itself is asserted by
+// ML-KEM-768 is k=3 with the byte sizes below. The four wire sizes live in
+// common/pool_proto.h, because common/pool_hs2.h needs them to lay out the v3
+// CHALLENGE and RESPONSE and linux/ sits below common/; linux/pool.h repeats
+// them for consumers of that header. A rename of the macro would not break
+// this; a change of parameter set would. The arithmetic itself is asserted by
 // tests/unit/test_pqc, which the round-trip scenario runs.
 func (k *kernelCtx) postQuantumCryptoIsEnabled() error {
 	data, err := repoReadFile("linux", "pool_mlkem.h")
@@ -96,12 +98,22 @@ func (k *kernelCtx) postQuantumCryptoIsEnabled() error {
 		"pool_mlkem768_encaps(",
 		"pool_mlkem768_decaps(",
 		"#define POOL_MLKEM_K           3",
-		"#define POOL_MLKEM768_PKBYTES   1184",
-		"#define POOL_MLKEM768_SKBYTES   2400",
-		"#define POOL_MLKEM768_CTBYTES   1088",
 	} {
 		if !strings.Contains(src, want) {
 			return fmt.Errorf("linux/pool_mlkem.h does not implement ML-KEM-768 (%q missing)", want)
+		}
+	}
+	proto, err := repoReadFile("common", "pool_proto.h")
+	if err != nil {
+		return err
+	}
+	for _, want := range []string{
+		"#define POOL_MLKEM768_PKBYTES    1184",
+		"#define POOL_MLKEM768_SKBYTES    2400",
+		"#define POOL_MLKEM768_CTBYTES    1088",
+	} {
+		if !strings.Contains(string(proto), want) {
+			return fmt.Errorf("common/pool_proto.h does not publish ML-KEM-768 (%q missing)", want)
 		}
 	}
 	return nil
@@ -288,10 +300,10 @@ func (k *kernelCtx) aV3HandshakeIsInitiatedWithAPeer() error {
 	return k.unsupportedStep()
 }
 func (k *kernelCtx) theSharedSecretCombinesX25519AndMLKEMComponents() error {
-	return k.unsupportedStep()
+	return sharedSecretCombinesX25519AndMLKEM()
 }
 func (k *kernelCtx) theSessionUsesTheHybridSharedSecret() error {
-	return k.unsupportedStep()
+	return sessionUsesKEMSecret()
 }
 func (k *kernelCtx) aPeerSendsAnINITWithProtocolVersion(v int) error {
 	return k.unsupportedStep()

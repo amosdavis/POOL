@@ -50,9 +50,16 @@ int pool_hs2_init_build(uint8_t *p, size_t len, const struct pool_hs2_init *m)
     return 0;
 }
 
-int pool_hs2_chal_parse(const uint8_t *p, size_t len, struct pool_hs2_chal *m)
+int pool_hs2_chal_parse(uint8_t version, const uint8_t *p, size_t len,
+                        struct pool_hs2_chal *m)
 {
-    if (len < POOL_HS2_CHAL_FIXED)
+    /* The KEM key sits between the fixed part and the KEL chunk, so the
+     * fixed part is simply longer in v3 and every offset inside it —
+     * including the two reserved-byte checks below — is unchanged. */
+    size_t fixed = pool_hs2_is_pq(version) ? POOL_HS2_CHAL_FIXED_V3
+                                           : POOL_HS2_CHAL_FIXED;
+
+    if (len < fixed)
         return -1;
     if (p[138] || p[139] || p[218] || p[219])
         return -2;
@@ -67,21 +74,29 @@ int pool_hs2_chal_parse(const uint8_t *p, size_t len, struct pool_hs2_chal *m)
     m->kel_total = pool_get_be32(p + 208);
     m->kel_offset = pool_get_be32(p + 212);
     m->chunk_len = pool_get_be16(p + 216);
-    if ((size_t)m->chunk_len != len - POOL_HS2_CHAL_FIXED)
+    if ((size_t)m->chunk_len != len - fixed)
         return -3;
     if ((uint64_t)m->kel_offset + m->chunk_len > m->kel_total)
         return -4;
-    m->chunk = p + POOL_HS2_CHAL_FIXED;
+    m->chunk = p + fixed;
+    m->kem_pk = pool_hs2_is_pq(version) ? p + POOL_HS2_CHAL_FIXED : NULL;
     return 0;
 }
 
-size_t pool_hs2_chal_build(uint8_t *p, size_t cap, const struct pool_hs2_chal *m)
+size_t pool_hs2_chal_build(uint8_t version, uint8_t *p, size_t cap,
+                           const struct pool_hs2_chal *m)
 {
-    size_t len = POOL_HS2_CHAL_FIXED + m->chunk_len;
+    int pq = pool_hs2_is_pq(version);
+    size_t fixed = pq ? POOL_HS2_CHAL_FIXED_V3 : POOL_HS2_CHAL_FIXED;
+    size_t len = fixed + m->chunk_len;
 
+    /* Refuse rather than emit a v3 CHALLENGE with no key: a zero-filled
+     * public key would parse and would still be wrong. */
+    if (pq && !m->kem_pk)
+        return 0;
     if (cap < len)
         return 0;
-    memset(p, 0, POOL_HS2_CHAL_FIXED);
+    memset(p, 0, fixed);
     memcpy(p, m->s, 32);
     memcpy(p + 32, m->addr_s, 32);
     pool_put_be64(p + 64, m->cert_sn);
@@ -93,14 +108,24 @@ size_t pool_hs2_chal_build(uint8_t *p, size_t cap, const struct pool_hs2_chal *m
     pool_put_be32(p + 208, m->kel_total);
     pool_put_be32(p + 212, m->kel_offset);
     pool_put_be16(p + 216, m->chunk_len);
+    if (pq)
+        memcpy(p + POOL_HS2_CHAL_FIXED, m->kem_pk, POOL_MLKEM768_PKBYTES);
     if (m->chunk_len)
-        memcpy(p + POOL_HS2_CHAL_FIXED, m->chunk, m->chunk_len);
+        memcpy(p + fixed, m->chunk, m->chunk_len);
     return len;
 }
 
-int pool_hs2_resp_parse(const uint8_t *p, size_t len, struct pool_hs2_resp *m)
+int pool_hs2_resp_parse(uint8_t version, const uint8_t *p, size_t len,
+                        struct pool_hs2_resp *m)
 {
-    if (len < POOL_HS2_RESP_BASE)
+    int pq = pool_hs2_is_pq(version);
+    /* The ciphertext goes in after `proof` and before the node identity
+     * block, so every offset in that block shifts by the same amount. */
+    size_t koff = pq ? POOL_MLKEM768_CTBYTES : 0;
+    size_t base = POOL_HS2_RESP_BASE + koff;
+    size_t idfix = POOL_HS2_RESP_ID_FIXED + koff;
+
+    if (len < base)
         return -1;
     if (p[110] || p[111])
         return -2;
@@ -112,36 +137,43 @@ int pool_hs2_resp_parse(const uint8_t *p, size_t len, struct pool_hs2_resp *m)
     m->difficulty = pool_get_be16(p + 108);
     m->nonce = pool_get_be64(p + 112);
     memcpy(m->proof, p + 120, 32);
+    m->kem_ct = pq ? p + POOL_HS2_RESP_BASE : NULL;
     m->cert_sn = 0;
     memset(m->cert_sig, 0, 64);
     m->kel_len = 0;
     m->kel = NULL;
 
     if (m->addr_c[0] != POOL_ADDR_TYPE_NODE)
-        return len == POOL_HS2_RESP_BASE ? 0 : -3;
+        return len == base ? 0 : -3;
 
-    if (len < POOL_HS2_RESP_ID_FIXED)
+    if (len < idfix)
         return -4;
-    if (p[226] || p[227])
+    if (p[226 + koff] || p[227 + koff])
         return -2;
-    m->cert_sn = pool_get_be64(p + 152);
-    memcpy(m->cert_sig, p + 160, 64);
-    m->kel_len = pool_get_be16(p + 224);
-    if ((size_t)m->kel_len != len - POOL_HS2_RESP_ID_FIXED)
+    m->cert_sn = pool_get_be64(p + 152 + koff);
+    memcpy(m->cert_sig, p + 160 + koff, 64);
+    m->kel_len = pool_get_be16(p + 224 + koff);
+    if ((size_t)m->kel_len != len - idfix)
         return -5;
-    m->kel = p + POOL_HS2_RESP_ID_FIXED;
+    m->kel = p + idfix;
     return 0;
 }
 
-size_t pool_hs2_resp_build(uint8_t *p, size_t cap, const struct pool_hs2_resp *m)
+size_t pool_hs2_resp_build(uint8_t version, uint8_t *p, size_t cap,
+                           const struct pool_hs2_resp *m)
 {
+    int pq = pool_hs2_is_pq(version);
     int node = m->addr_c[0] == POOL_ADDR_TYPE_NODE;
-    size_t len = node ? POOL_HS2_RESP_ID_FIXED + m->kel_len
-                      : POOL_HS2_RESP_BASE;
+    size_t koff = pq ? POOL_MLKEM768_CTBYTES : 0;
+    size_t base = POOL_HS2_RESP_BASE + koff;
+    size_t idfix = POOL_HS2_RESP_ID_FIXED + koff;
+    size_t len = node ? idfix + m->kel_len : base;
 
+    if (pq && !m->kem_ct)
+        return 0;
     if (cap < len)
         return 0;
-    memset(p, 0, node ? POOL_HS2_RESP_ID_FIXED : POOL_HS2_RESP_BASE);
+    memset(p, 0, node ? idfix : base);
     memcpy(p, m->e_c, 32);
     memcpy(p + 32, m->c, 32);
     memcpy(p + 64, m->addr_c, 32);
@@ -150,12 +182,14 @@ size_t pool_hs2_resp_build(uint8_t *p, size_t cap, const struct pool_hs2_resp *m
     pool_put_be16(p + 108, m->difficulty);
     pool_put_be64(p + 112, m->nonce);
     memcpy(p + 120, m->proof, 32);
+    if (pq)
+        memcpy(p + POOL_HS2_RESP_BASE, m->kem_ct, POOL_MLKEM768_CTBYTES);
     if (node) {
-        pool_put_be64(p + 152, m->cert_sn);
-        memcpy(p + 160, m->cert_sig, 64);
-        pool_put_be16(p + 224, m->kel_len);
+        pool_put_be64(p + 152 + koff, m->cert_sn);
+        memcpy(p + 160 + koff, m->cert_sig, 64);
+        pool_put_be16(p + 224 + koff, m->kel_len);
         if (m->kel_len)
-            memcpy(p + POOL_HS2_RESP_ID_FIXED, m->kel, m->kel_len);
+            memcpy(p + idfix, m->kel, m->kel_len);
     }
     return len;
 }
@@ -188,9 +222,10 @@ int pool_hs2_th0(const uint8_t e_c[32], const uint8_t c[32],
                  const uint8_t s[32], const uint8_t addr_s[32],
                  uint64_t cert_sn, const uint8_t cert_sig[64],
                  uint16_t difficulty, uint32_t epoch,
-                 const uint8_t client_ip[16], uint8_t th0[32])
+                 const uint8_t client_ip[16],
+                 const uint8_t *kem_pk, uint8_t th0[32])
 {
-    struct pool_iov v[11];
+    struct pool_iov v[12];
     uint8_t ts_be[8], sn_be[8], tail[6];
 
     pool_put_be64(ts_be, ts);
@@ -208,7 +243,12 @@ int pool_hs2_th0(const uint8_t e_c[32], const uint8_t c[32],
     IOV(8, cert_sig, 64);
     IOV(9, tail, 6);
     IOV(10, client_ip, 16);
-    return pool_ident_sha256(v, 11, th0);
+    /* Last, and only when there is one: the v2 digest is byte-identical to
+     * what it was before the KEM existed, which is what keeps every v2
+     * vector in tests/vectors/hs2-vectors.json valid. */
+    if (kem_pk)
+        IOV(11, kem_pk, POOL_MLKEM768_PKBYTES);
+    return pool_ident_sha256(v, kem_pk ? 12 : 11, th0);
 }
 
 int pool_hs2_seal_key(const uint8_t th0[32], const uint8_t es[32],
@@ -289,16 +329,25 @@ int pool_hs2_th2(const uint8_t th1[32], const uint8_t proof[32],
 
 int pool_hs2_master(const uint8_t th2[32], const uint8_t es[32],
                     const uint8_t ss[32], const uint8_t ee[32],
-                    const uint8_t se[32], uint8_t master[32])
+                    const uint8_t se[32],
+                    const uint8_t *kem_ss, uint8_t master[32])
 {
-    uint8_t ikm[128];
+    uint8_t ikm[160];
+    size_t ikm_len = 128;
     int ret;
 
     memcpy(ikm, es, 32);
     memcpy(ikm + 32, ss, 32);
     memcpy(ikm + 64, ee, 32);
     memcpy(ikm + 96, se, 32);
-    ret = pool_hs2_hkdf(th2, ikm, sizeof(ikm), lbl_master, master);
+    /* v3: the KEM secret joins the four X25519 results in the same HKDF.
+     * The length is the only difference between the two forms, which is
+     * why there is one label and one function rather than two of each. */
+    if (kem_ss) {
+        memcpy(ikm + 128, kem_ss, 32);
+        ikm_len = 160;
+    }
+    ret = pool_hs2_hkdf(th2, ikm, ikm_len, lbl_master, master);
     memset(ikm, 0, sizeof(ikm));
     return ret;
 }

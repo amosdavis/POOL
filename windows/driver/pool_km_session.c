@@ -34,6 +34,11 @@ struct pool_km_hs_keys {
     uint8_t es[32], ss[32], ee[32], se[32], k_seal[32];
     uint8_t proof[32], master[32], confirm[32];
     uint8_t e_priv[32], e_pub[32];
+    /* v3 only: the ML-KEM-768 shared secret, which joins es/ss/ee/se in
+     * pool_hs2_master().  NULL for v2, and the ikm length is what tells the
+     * two forms apart.  Mirrors struct pool_hs_keys on Linux. */
+    uint8_t kem_ss[POOL_MLKEM768_SSBYTES];
+    int     kem_used;
 };
 
 struct pool_km_hs_client {
@@ -41,6 +46,13 @@ struct pool_km_hs_client {
     struct pool_kel_state st;
     struct pool_hs2_chal ch;
     uint8_t s0[32], addr0[POOL_ADDR_SIZE], cert0[64];
+    /* The server's KEM public key, copied out of the first CHALLENGE: rx is
+     * reused by later rounds, and those rounds are checked against the
+     * first one's the same way s0/cert0 are. */
+    uint8_t kem_pk0[POOL_MLKEM768_PKBYTES];
+    /* Our ciphertext, sealed to that key. It leaves in the RESPONSE, built
+     * after the loop, so it cannot live in rx. */
+    uint8_t kem_ct[POOL_MLKEM768_CTBYTES];
     uint64_t sn0;
     uint8_t me_addr[POOL_ADDR_SIZE], me_cert[64];
     uint64_t me_sn;
@@ -1143,6 +1155,18 @@ int32_t pool_km_sessions_init(void)
     if (pool_km_x25519_keypair(g_pool.node_privkey, g_pool.node_pubkey) != 0)
         goto fail;
 
+    /*
+     * The responder's ML-KEM-768 keypair for v3, likewise RAM only (RT-C03).
+     * A failure here is not fatal: v4 sessions do not use it and a v3
+     * connect is refused rather than answered with half a KEM.
+     */
+    if (pool_km_mlkem_keygen(g_pool.node_kem_pk, g_pool.node_kem_sk) == 0) {
+        g_pool.kem_present = 1;
+    } else {
+        g_pool.kem_present = 0;
+        pool_km_alert("ML-KEM-768 keygen failed; v3 handshakes unavailable");
+    }
+
     KeInitializeEvent(&g_pool.hb_event, SynchronizationEvent, FALSE);
     InterlockedExchange(&g_pool.hb_stop, 0);
     if (pool_km_spawn_thread(pool_km_heartbeat_fn, NULL, &g_pool.hb_thread) != 0)
@@ -1224,6 +1248,10 @@ void pool_km_sessions_cleanup(void)
 
     RtlSecureZeroMemory(g_pool.node_privkey, sizeof(g_pool.node_privkey));
     RtlSecureZeroMemory(g_pool.node_pubkey, sizeof(g_pool.node_pubkey));
+    /* RT-C03 for the KEM: the secret key is RAM only and dies with the
+     * engine. The public key is left alone -- it is not secret. */
+    RtlSecureZeroMemory(g_pool.node_kem_sk, sizeof(g_pool.node_kem_sk));
+    g_pool.kem_present = 0;
 
     if (g_pool.journal) {
         struct pool_km_journal_entry *j;
@@ -1428,6 +1456,7 @@ static int32_t pool_km_kel_floor(const uint8_t aid[32], uint64_t sn, int update)
 /* ---- Plaintext Handshake Framing ---- */
 
 static int32_t pool_km_send_plain(POOL_KM_SOCKET *sock, uint8_t type,
+                                  uint8_t version,
                                   const uint8_t sid[POOL_SESSION_ID_SIZE],
                                   const void *payload, uint32_t plen,
                                   uint64_t *ts_out)
@@ -1445,7 +1474,7 @@ static int32_t pool_km_send_plain(POOL_KM_SOCKET *sock, uint8_t type,
         return POOL_WIN_ERR_GENERIC;
 
     hdr = (struct pool_header *)buf;
-    hdr->ver_type = pool_make_ver_type(POOL_VERSION, type);
+    hdr->ver_type = pool_make_ver_type(version, type);
     if (sid)
         memcpy(hdr->session_id, sid, POOL_SESSION_ID_SIZE);
     ts = pool_km_unix_ns();
@@ -1489,7 +1518,10 @@ static int32_t pool_km_recv_plain(POOL_KM_SOCKET *sock, struct pool_header *hdr,
 
 static void pool_km_hs_send_close(POOL_KM_SOCKET *sock, uint8_t err_code)
 {
-    (void)pool_km_send_plain(sock, POOL_PKT_CLOSE, NULL, &err_code, 1, NULL);
+    /* A refusal carries this engine's own version, as on Linux: the peer
+     * reads only the error byte. */
+    (void)pool_km_send_plain(sock, POOL_PKT_CLOSE, POOL_VERSION, NULL,
+                             &err_code, 1, NULL);
 }
 
 /* ---- Session Slot Allocation & Installation ---- */
@@ -1557,7 +1589,7 @@ static POOL_KM_SESSION *pool_km_session_alloc(int32_t *out_idx)
 }
 
 static int32_t pool_km_hs_install(POOL_KM_SESSION *sess, int32_t sess_idx,
-                                  POOL_KM_SOCKET *sock,
+                                  POOL_KM_SOCKET *sock, uint8_t version,
                                   const uint8_t sid[POOL_SESSION_ID_SIZE],
                                   const struct pool_km_hs_keys *k,
                                   const uint8_t remote_pub[32],
@@ -1568,6 +1600,9 @@ static int32_t pool_km_hs_install(POOL_KM_SESSION *sess, int32_t sess_idx,
 
     sess->sock = sock;
     sess->is_client = is_client;
+    /* The version the handshake ran at, fixed for the life of the session
+     * (POOL_KM_SESSION::version, as on Linux) */
+    sess->version = version;
     memcpy(sess->crypto.local_privkey, k->e_priv, POOL_KEY_SIZE);
     memcpy(sess->crypto.local_pubkey, k->e_pub, POOL_KEY_SIZE);
     memcpy(sess->crypto.remote_pubkey, remote_pub, POOL_KEY_SIZE);
@@ -1731,7 +1766,7 @@ static int32_t pool_km_send_packet(POOL_KM_SESSION *sess, uint8_t type,
     }
 
     hdr = (struct pool_header *)pkt;
-    hdr->ver_type = pool_make_ver_type(POOL_VERSION, type);
+    hdr->ver_type = pool_make_ver_type(sess->version, type);
     memcpy(hdr->session_id, sess->session_id, POOL_SESSION_ID_SIZE);
     hdr->timestamp = pool_km_be64(pool_km_mono_ns());
     hdr->channel = channel;
@@ -2432,13 +2467,15 @@ static int32_t pool_km_hs_on_init(POOL_KM_SOCKET *sock,
                                   uint8_t *rx, uint32_t plen,
                                   const uint8_t ip[16],
                                   uint8_t *tx,
-                                  struct pool_km_hs_keys *k)
+                                  struct pool_km_hs_keys *k,
+                                  uint8_t version)
 {
     struct pool_hs2_init in;
     struct pool_hs2_chal ch;
     uint64_t ts = pool_km_be64(hdr->timestamp);
     uint64_t now_ns = pool_km_unix_ns();
     uint32_t kel_len = 0, n = 0, cap;
+    uint16_t chal_fixed;
     size_t clen;
     int32_t ret;
 
@@ -2456,16 +2493,21 @@ static int32_t pool_km_hs_on_init(POOL_KM_SOCKET *sock,
             return POOL_WIN_ERR_CONNRESET;
     }
 
-    if (plen <= POOL_HS2_CHAL_FIXED)
-        return POOL_WIN_ERR_INVAL;
-
     if (!pool_km_hs_take_token()) {
         /* CHALLENGE rate limit (POOL_HS_CHAL_RATE) reached */
         pool_km_hs_send_close(sock, POOL_ERR_OVERLOAD);
         return POOL_WIN_ERR_GENERIC;
     }
 
-    cap = plen - POOL_HS2_CHAL_FIXED;
+    /* A v3 CHALLENGE names a second public key and is 1184 bytes longer,
+     * so it must fit inside the INIT that asked for it: pool_km_connect is
+     * the other half of that, opening v3 INITs 1184 bytes longer. */
+    chal_fixed = pool_hs2_is_pq(version) ? POOL_HS2_CHAL_FIXED_V3
+                                         : POOL_HS2_CHAL_FIXED;
+    if (plen <= chal_fixed)
+        return POOL_WIN_ERR_INVAL;
+
+    cap = plen - chal_fixed;
     if (cap > 0xFFFFu)
         cap = 0xFFFFu;
 
@@ -2483,6 +2525,10 @@ static int32_t pool_km_hs_on_init(POOL_KM_SOCKET *sock,
     ch.kel_offset = in.kel_offset;
     ch.chunk_len = (uint16_t)n;
     ch.chunk = rx;
+    /* The responder's KEM key rides in the CHALLENGE beside its X25519
+     * static and points into rx, as ch.chunk does; th0 binds it below. */
+    if (pool_hs2_is_pq(version))
+        ch.kem_pk = g_pool.node_kem_pk;
 
     ret = pool_km_hs_secret(ch.epoch, 1, k->secret);
     if (ret == 0 && pool_hs2_seed(k->secret, ip, ts, in.e_c, in.c, in.addr_c,
@@ -2490,7 +2536,7 @@ static int32_t pool_km_hs_on_init(POOL_KM_SOCKET *sock,
         ret = POOL_WIN_ERR_GENERIC;
     if (ret == 0 && pool_hs2_th0(in.e_c, in.c, in.addr_c, ts, ch.s, ch.addr_s,
                                  ch.cert_sn, ch.cert_sig, ch.difficulty,
-                                 ch.epoch, ip, k->th0) != 0)
+                                 ch.epoch, ip, ch.kem_pk, k->th0) != 0)
         ret = POOL_WIN_ERR_GENERIC;
     if (ret == 0 && pool_km_x25519_shared(g_pool.node_privkey, in.e_c, k->es) != 0)
         ret = POOL_WIN_ERR_CONNRESET;
@@ -2501,18 +2547,20 @@ static int32_t pool_km_hs_on_init(POOL_KM_SOCKET *sock,
     if (ret != 0)
         return ret;
 
-    clen = pool_hs2_chal_build(tx, POOL_HS_BUF_SIZE, &ch);
+    clen = pool_hs2_chal_build(version, tx, POOL_HS_BUF_SIZE, &ch);
     if (clen == 0 || clen > plen)
         return POOL_WIN_ERR_INVAL;
 
-    return pool_km_send_plain(sock, POOL_PKT_CHALLENGE, NULL, tx, (uint32_t)clen, NULL);
+    return pool_km_send_plain(sock, POOL_PKT_CHALLENGE, version, NULL, tx,
+                              (uint32_t)clen, NULL);
 }
 
 static int32_t pool_km_hs_on_response(POOL_KM_SOCKET *sock,
                                       const uint8_t *rx, uint32_t plen,
                                       const uint8_t ip[16],
                                       struct pool_km_hs_keys *k,
-                                      int *sock_owned)
+                                      int *sock_owned,
+                                      uint8_t version)
 {
     struct pool_hs2_resp r;
     struct pool_kel_state *cst = NULL;
@@ -2526,7 +2574,7 @@ static int32_t pool_km_hs_on_response(POOL_KM_SOCKET *sock,
     uint32_t me_kel_len = 0;
     int is_node;
 
-    if (pool_hs2_resp_parse(rx, plen, &r) != 0)
+    if (pool_hs2_resp_parse(version, rx, plen, &r) != 0)
         return POOL_WIN_ERR_CONNRESET;
 
     if (r.ts > now_ns + POOL_KM_HS_TS_WINDOW_NS ||
@@ -2551,7 +2599,9 @@ static int32_t pool_km_hs_on_response(POOL_KM_SOCKET *sock,
     if (ret != 0)
         return ret;
     if (pool_hs2_th0(r.e_c, r.c, r.addr_c, r.ts, g_pool.node_pubkey, me_addr,
-                     me_sn, me_cert, r.difficulty, r.epoch, ip, k->th0) != 0 ||
+                     me_sn, me_cert, r.difficulty, r.epoch, ip,
+                     pool_hs2_is_pq(version) ? g_pool.node_kem_pk : NULL,
+                     k->th0) != 0 ||
         pool_hs2_th1(k->th0, k->seed, r.nonce, k->th1) != 0)
         return POOL_WIN_ERR_GENERIC;
 
@@ -2565,6 +2615,22 @@ static int32_t pool_km_hs_on_response(POOL_KM_SOCKET *sock,
         !pool_ct_eq(k->proof, r.proof, POOL_HMAC_SIZE)) {
         pool_km_hs_send_close(sock, POOL_ERR_AUTH_FAIL);
         return POOL_WIN_ERR_CONNRESET;
+    }
+
+    /*
+     * The KEM half.  The ciphertext was sealed to the public key this
+     * engine published in its own CHALLENGE, so Decaps with the matching
+     * secret key recovers the initiator's secret; a ciphertext sealed to
+     * another key recovers a different one, which shows up as a master
+     * secret the ACK's confirm will not match.  FIPS 203 §7.3 makes
+     * Decaps total, so there is no error to check here.
+     */
+    if (pool_hs2_is_pq(version)) {
+        if (r.kem_ct == NULL)
+            return POOL_WIN_ERR_INVAL;
+        if (pool_km_mlkem_decaps(g_pool.node_kem_sk, r.kem_ct, k->kem_ss) != 0)
+            return POOL_WIN_ERR_GENERIC;
+        k->kem_used = 1;
     }
 
     if (pool_addr_check(r.addr_c) != 0)
@@ -2617,7 +2683,8 @@ static int32_t pool_km_hs_on_response(POOL_KM_SOCKET *sock,
         pool_hs2_th2(k->th1, r.proof, k->e_pub, sid, k->th2) != 0 ||
         pool_km_x25519_shared(k->e_priv, r.e_c, k->ee) != 0 ||
         pool_km_x25519_shared(k->e_priv, r.c, k->se) != 0 ||
-        pool_hs2_master(k->th2, k->es, k->ss, k->ee, k->se, k->master) != 0 ||
+        pool_hs2_master(k->th2, k->es, k->ss, k->ee, k->se,
+                        k->kem_used ? k->kem_ss : NULL, k->master) != 0 ||
         pool_hs2_confirm(k->th2, k->master, k->confirm) != 0) {
         InterlockedExchange(&sess->active, 0);
         return POOL_WIN_ERR_GENERIC;
@@ -2625,14 +2692,15 @@ static int32_t pool_km_hs_on_response(POOL_KM_SOCKET *sock,
 
     memcpy(ack, k->e_pub, 32);
     memcpy(ack + 32, k->confirm, 32);
-    ret = pool_km_send_plain(sock, POOL_PKT_ACK, sid, ack, sizeof(ack), NULL);
+    ret = pool_km_send_plain(sock, POOL_PKT_ACK, version, sid, ack,
+                             sizeof(ack), NULL);
     if (ret != 0) {
         InterlockedExchange(&sess->active, 0);
         return ret;
     }
 
     *sock_owned = 1;
-    ret = pool_km_hs_install(sess, sess_idx, sock, sid, k, r.e_c,
+    ret = pool_km_hs_install(sess, sess_idx, sock, version, sid, k, r.e_c,
                              r.addr_c, peer_sn, FALSE);
     if (ret < 0) {
         sess->sock = NULL;
@@ -2649,6 +2717,7 @@ static void pool_km_hs_serve(POOL_KM_SOCKET *sock, int *sock_owned)
     uint8_t *rx, *tx;
     uint8_t ip[16];
     uint64_t deadline_ns;
+    uint8_t hs_version;
     int npkt;
 
     *sock_owned = 0;
@@ -2671,7 +2740,7 @@ static void pool_km_hs_serve(POOL_KM_SOCKET *sock, int *sock_owned)
         uint64_t now_ns = pool_km_mono_ns();
         uint32_t wait_ms, plen = 0;
         int32_t rc;
-        uint8_t ptype;
+        uint8_t ptype, version;
 
         if (now_ns >= deadline_ns)
             break;
@@ -2685,19 +2754,33 @@ static void pool_km_hs_serve(POOL_KM_SOCKET *sock, int *sock_owned)
         if (rc != 0)
             break;
 
-        if (pool_pkt_version(&hdr) != POOL_VERSION) {
+        /*
+         * The version is the peer's opening statement, checked on the first
+         * packet and held for the rest of the handshake.  v4 is X25519
+         * alone; v3 is that handshake plus ML-KEM-768, and asking for it
+         * requires a responder keypair.
+         */
+        version = pool_pkt_version(&hdr);
+        if (npkt == 0 && version != POOL_VERSION &&
+            !(version == POOL_VERSION_PQC && g_pool.kem_present)) {
             pool_km_hs_send_close(sock, POOL_ERR_VERSION_MISMATCH);
             break;
         }
+        if (npkt > 0 && version != hs_version) {
+            pool_km_hs_send_close(sock, POOL_ERR_VERSION_MISMATCH);
+            break;
+        }
+        hs_version = version;
 
         ptype = pool_pkt_type(&hdr);
         if (ptype == POOL_PKT_INIT) {
-            rc = pool_km_hs_on_init(sock, &hdr, rx, plen, ip, tx, k);
+            rc = pool_km_hs_on_init(sock, &hdr, rx, plen, ip, tx, k, version);
             RtlSecureZeroMemory(k, sizeof(*k));
             if (rc != 0)
                 break;
         } else if (ptype == POOL_PKT_RESPONSE) {
-            rc = pool_km_hs_on_response(sock, rx, plen, ip, k, sock_owned);
+            rc = pool_km_hs_on_response(sock, rx, plen, ip, k, sock_owned,
+                                        version);
             if (*sock_owned)
                 sock = NULL;
             break;
@@ -2898,14 +2981,31 @@ int32_t pool_km_connect_ex(const struct pool_win_connect_req *req,
     POOL_KM_SESSION *sess = NULL;
     POOL_KM_SOCKET *sock = external_sock;
     uint8_t sid[POOL_SESSION_ID_SIZE];
-    uint32_t have = 0, init_len = POOL_HS_INIT_LEN, kel_total = 0;
+    uint32_t have = 0, init_len, kel_total = 0;
     uint64_t init_ts = 0, nonce = 0;
+    uint8_t version;
+    uint16_t chal_fixed;
     size_t len;
     uint32_t plen = 0;
     int round;
     int32_t ret, sess_idx = -1;
 
-    if (!req || (req->pool_version != 0 && req->pool_version != POOL_VERSION)) {
+    /* D: one fixed suite per version, no negotiation.  0 means the default,
+     * and asking for the PQC one also requires a responder keypair. */
+    if (!req) {
+        if (sock)
+            pool_wsk_close(sock);
+        return POOL_WIN_ERR_INVAL;
+    }
+    if (req->pool_version == 0)
+        version = POOL_VERSION;
+    else if (req->pool_version == POOL_VERSION ||
+             req->pool_version == POOL_VERSION_PQC)
+        version = req->pool_version;
+    else
+        version = 0xFF;               /* refused below */
+    if (version == 0xFF ||
+        (version == POOL_VERSION_PQC && !g_pool.kem_present)) {
         if (sock)
             pool_wsk_close(sock);
         return POOL_WIN_ERR_INVAL;
@@ -2965,13 +3065,24 @@ int32_t pool_km_connect_ex(const struct pool_win_connect_req *req,
     memcpy(in.c, c_pub, 32);
     memcpy(in.addr_c, c->me_addr, POOL_ADDR_SIZE);
 
+    /*
+     * A CHALLENGE is never longer than the INIT that asked for it, and a v3
+     * CHALLENGE names a second public key and is 1184 bytes longer.  So a v3
+     * client opens with the KEL budget a v2 client would have had, plus the
+     * room the KEM key now needs.
+     */
+    chal_fixed = pool_hs2_is_pq(version) ? POOL_HS2_CHAL_FIXED_V3
+                                         : POOL_HS2_CHAL_FIXED;
+    init_len = POOL_HS_INIT_LEN +
+               (pool_hs2_is_pq(version) ? POOL_MLKEM768_PKBYTES : 0);
+
     for (round = 0; round < POOL_HS_MAX_PACKETS - 1; round++) {
         in.kel_offset = have;
         if (pool_hs2_init_build(c->tx, init_len, &in) != 0) {
             ret = POOL_WIN_ERR_INVAL;
             goto out;
         }
-        ret = pool_km_send_plain(sock, POOL_PKT_INIT, NULL, c->tx,
+        ret = pool_km_send_plain(sock, POOL_PKT_INIT, version, NULL, c->tx,
                                  init_len, &init_ts);
         if (ret != 0)
             goto out;
@@ -2985,9 +3096,9 @@ int32_t pool_km_connect_ex(const struct pool_win_connect_req *req,
             ret = pool_km_close_code_to_err(c->rx, plen);
             goto out;
         }
-        if (pool_pkt_version(&hdr) != POOL_VERSION ||
+        if (pool_pkt_version(&hdr) != version ||
             pool_pkt_type(&hdr) != POOL_PKT_CHALLENGE ||
-            pool_hs2_chal_parse(c->rx, plen, &c->ch) != 0 ||
+            pool_hs2_chal_parse(version, c->rx, plen, &c->ch) != 0 ||
             c->ch.kel_offset != have) {
             ret = POOL_WIN_ERR_CONNRESET;
             goto out;
@@ -3008,12 +3119,20 @@ int32_t pool_km_connect_ex(const struct pool_win_connect_req *req,
             memcpy(c->s0, c->ch.s, 32);
             memcpy(c->addr0, c->ch.addr_s, POOL_ADDR_SIZE);
             memcpy(c->cert0, c->ch.cert_sig, 64);
+            if (c->ch.kem_pk)
+                memcpy(c->kem_pk0, c->ch.kem_pk, POOL_MLKEM768_PKBYTES);
             c->sn0 = c->ch.cert_sn;
         } else if (c->ch.kel_total != kel_total ||
                    c->ch.cert_sn != c->sn0 ||
                    !pool_ct_eq(c->ch.s, c->s0, 32) ||
                    !pool_ct_eq(c->ch.addr_s, c->addr0, POOL_ADDR_SIZE) ||
                    !pool_ct_eq(c->ch.cert_sig, c->cert0, 64)) {
+            ret = POOL_WIN_ERR_CONNRESET;
+            goto out;
+        } else if (pool_hs2_is_pq(version) &&
+                   (c->ch.kem_pk == NULL ||
+                    !pool_ct_eq(c->ch.kem_pk, c->kem_pk0,
+                                POOL_MLKEM768_PKBYTES))) {
             ret = POOL_WIN_ERR_CONNRESET;
             goto out;
         }
@@ -3026,7 +3145,7 @@ int32_t pool_km_connect_ex(const struct pool_win_connect_req *req,
             ret = POOL_WIN_ERR_CONNRESET;
             goto out;
         }
-        init_len = POOL_HS2_CHAL_FIXED + (kel_total - have);
+        init_len = chal_fixed + (kel_total - have);
         if (init_len > POOL_HS_BUF_SIZE)
             init_len = POOL_HS_BUF_SIZE;
         if (init_len < POOL_HS2_INIT_MIN)
@@ -3054,12 +3173,29 @@ int32_t pool_km_connect_ex(const struct pool_win_connect_req *req,
         pool_hs2_th0(in.e_c, in.c, in.addr_c, init_ts, c->ch.s,
                      c->ch.addr_s, c->ch.cert_sn, c->ch.cert_sig,
                      c->ch.difficulty, c->ch.epoch, c->ch.client_ip,
-                     c->k.th0) != 0 ||
+                     c->ch.kem_pk, c->k.th0) != 0 ||
         pool_hs2_seal_key(c->k.th0, c->k.es, c->k.k_seal) != 0 ||
         pool_km_open(c->k.k_seal, c->k.th0, 32, c->ch.sealed,
                      POOL_HS2_SEALED_LEN, c->k.seed) != 0) {
         ret = POOL_WIN_ERR_CONNRESET;
         goto out;
+    }
+
+    /*
+     * Seal to the KEM key the server just proved.  th0 binds it, so the
+     * seal opening above is what makes this ciphertext one the right secret
+     * key can open.
+     */
+    if (pool_hs2_is_pq(version)) {
+        if (c->ch.kem_pk == NULL) {
+            ret = POOL_WIN_ERR_INVAL;
+            goto out;
+        }
+        if (pool_km_mlkem_encaps(c->ch.kem_pk, c->kem_ct, c->k.kem_ss) != 0) {
+            ret = POOL_WIN_ERR_GENERIC;
+            goto out;
+        }
+        c->k.kem_used = 1;
     }
 
     if (c->ch.difficulty < POOL_HS2_DIFF_MIN ||
@@ -3089,14 +3225,16 @@ int32_t pool_km_connect_ex(const struct pool_win_connect_req *req,
     memcpy(r.cert_sig, c->me_cert, 64);
     r.kel_len = (uint16_t)c->me_kel_len;
     r.kel = c->me_kel;
+    if (pool_hs2_is_pq(version))
+        r.kem_ct = c->kem_ct;
 
-    len = pool_hs2_resp_build(c->tx, POOL_HS_BUF_SIZE, &r);
+    len = pool_hs2_resp_build(version, c->tx, POOL_HS_BUF_SIZE, &r);
     if (!len) {
         ret = POOL_WIN_ERR_INVAL;
         goto out;
     }
 
-    ret = pool_km_send_plain(sock, POOL_PKT_RESPONSE, NULL, c->tx,
+    ret = pool_km_send_plain(sock, POOL_PKT_RESPONSE, version, NULL, c->tx,
                              (uint32_t)len, NULL);
     if (ret != 0)
         goto out;
@@ -3110,7 +3248,8 @@ int32_t pool_km_connect_ex(const struct pool_win_connect_req *req,
         ret = pool_km_close_code_to_err(c->rx, plen);
         goto out;
     }
-    if (pool_pkt_type(&hdr) != POOL_PKT_ACK || plen != POOL_HS2_ACK_LEN) {
+    if (pool_pkt_type(&hdr) != POOL_PKT_ACK || plen != POOL_HS2_ACK_LEN ||
+        pool_pkt_version(&hdr) != version) {
         ret = POOL_WIN_ERR_CONNRESET;
         goto out;
     }
@@ -3120,6 +3259,7 @@ int32_t pool_km_connect_ex(const struct pool_win_connect_req *req,
         pool_km_x25519_shared(c->k.e_priv, c->rx, c->k.ee) != 0 ||
         pool_km_x25519_shared(c_priv, c->rx, c->k.se) != 0 ||
         pool_hs2_master(c->k.th2, c->k.es, c->k.ss, c->k.ee, c->k.se,
+                        c->k.kem_used ? c->k.kem_ss : NULL,
                         c->k.master) != 0 ||
         pool_hs2_confirm(c->k.th2, c->k.master, c->k.confirm) != 0 ||
         !pool_ct_eq(c->k.confirm, c->rx + 32, 32)) {
@@ -3136,8 +3276,8 @@ int32_t pool_km_connect_ex(const struct pool_win_connect_req *req,
         goto out;
     }
 
-    ret = pool_km_hs_install(sess, sess_idx, sock, sid, &c->k, c->rx,
-                             c->ch.addr_s, c->st.sn, TRUE);
+    ret = pool_km_hs_install(sess, sess_idx, sock, version, sid, &c->k,
+                             c->rx, c->ch.addr_s, c->st.sn, TRUE);
     if (ret < 0) {
         sess->sock = NULL;
         InterlockedExchange(&sess->active, 0);

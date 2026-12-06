@@ -31,8 +31,9 @@ non-negotiables:
 **Version.** The wire version is `POOL_VERSION 4` (`linux/pool.h:26`,
 `common/pool_proto.h`). v4 is the v2 identity/handshake described in
 `common/pool_hs2.h` *plus* mandatory receive credit (spec §14). `POOL_VERSION_PQC 3`
-(hybrid X25519 + ML-KEM-768) is **reserved and not implemented** — C32 compiles
-but no call site reaches it. A peer running any other version is refused with
+is that same handshake with an ML-KEM-768 key in the CHALLENGE and its
+ciphertext in the RESPONSE (spec §3.1): C32 now has call sites on both sides
+of the handshake, and a peer running any other version is refused with
 CLOSE `POOL_ERR_VERSION_MISMATCH` (0x0A) at its first INIT, before any puzzle
 work is spent.
 
@@ -102,7 +103,7 @@ dependency points inward toward the frame primitives, which is the rule
 │  C23 fragmentation         C24 credit / flow ctl   C25 MTU discovery              │
 │  C26 telemetry & heartbeat C27 audit journal       C28 config & rollback          │
 │  C29 peer discovery        C30 any-port takeover   C31 TPM / PCR hook             │
-│  C32 PQC hybrid — reserved, compiled, no call site                                │
+│  C32 PQC handshake (v3) — ML-KEM-768 in CHALLENGE/RESPONSE                          │
 │                                                                                   │
 └──────────────────────────────────────┬────────────────────────────────────────────┘
                                        ▼
@@ -182,7 +183,7 @@ satisfies a frame-layer rule.
 | C29 | peer discovery | component | `linux/pool_discover.c` | Three sources: multicast `239.253.0.1:9253`, peer exchange, static `/etc/pool/peers.conf`. |
 | C30 | any-port takeover | component | `linux/pool_takeover.c` | Answers the POOL handshake on any TCP port a userspace listener already owns, so nginx on 80 is a POOL service. Requires an identity; one protocol implementation, not two. |
 | C31 | TPM / PCR hook | component | `linux/pool_tpm.c` | Hardware root of trust placeholder; surfaced at `/proc/pool/tpm_pcr` and `/proc/pool/attestation`. |
-| C32 | PQC hybrid | component | `linux/pool_pqc.c` | X25519 + ML-KEM-768 hybrid, written and compiled, **not yet called**. Reserved for version 3. |
+| C32 | PQC handshake | component | `linux/pool_pqc.c`, `linux/pool_mlkem.c` | ML-KEM-768 (FIPS 203) beside X25519 for version 3: a static node keypair, encapsulated by the initiator into the RESPONSE. The arithmetic is `linux/pool_mlkem.c`; `pool_pqc.c` draws the randomness and owns the workspace. |
 
 **Band E — frame primitives.** The innermost layer: rules with no framework
 knowledge. Everything here is unit-testable without a kernel.
