@@ -51,11 +51,29 @@ ENGINE_HDRS = driver/pool_km_internal.h driver/pool_km_um.h driver/pool_ioctl.h 
               ../common/pool_ident.h ../common/pool_state.h ../common/pool_credit.h
 ENGINE_CFLAGS = -DPOOL_KM_USERMODE -D_WIN32_WINNT=0x0A00 -Idriver
 
+# install.ps1 requires both of these beside itself, but nothing in the tree
+# produced them: a fresh clone built every .exe and still failed the install
+# with "pool_behavioral_number.exe not found next to install.ps1". Neither is
+# tracked (no .exe is, and pool_exporter.py lives in tools/), so both need a
+# rule rather than a copy.
+PYTHON = python
+GO = go
+
 .PHONY: all tools clean test-service
 
-all: pool_service.exe $(TOOLS)
+all: pool_service.exe $(TOOLS) pool_behavioral_number.exe pool_exporter.py stamp
 
 tools: $(TOOLS)
+
+# Go build, statically linked like the C tools so it needs no runtime on the
+# target. Deliberately left out of the stamp target: pool_behavioral_number has
+# no self-check, so a sidecar it never reads would be inert.
+pool_behavioral_number.exe: ../tools/pool_behavioral_number/main.go ../tools/pool_behavioral_number/go.mod
+	cd ../tools/pool_behavioral_number && $(GO) build -o ../../windows/pool_behavioral_number.exe .
+
+# A script, not a binary — the "build" is placing it where install.ps1 looks.
+pool_exporter.py: ../tools/pool_exporter.py
+	cp ../tools/pool_exporter.py $@
 
 pool_service.exe: pool_win_platform.c pool_win_service.c $(ENGINE_SRCS) $(ENGINE_HDRS) ../common/pool_platform.h
 	$(CC) $(CFLAGS) $(ENGINE_CFLAGS) -o $@ pool_win_platform.c pool_win_service.c $(ENGINE_SRCS) $(SVC_LDFLAGS)
@@ -93,3 +111,27 @@ pool_test.exe: ../linux/pool_test.c ../linux/pool.h ../common/pool_win_compat.h 
 
 clean:
 	rm -f pool_service.exe pool_service_test.exe poolctl_test.exe pool_test_test.exe $(TOOLS)
+	rm -f pool_behavioral_number.exe pool_exporter.py
+	rm -f *.exe.sha256
+
+# Pin every shipped tool to its own digest (RT-U01/L3-05), the same way
+# bridge/, relay/, vault/, shim/ and linux/'s Makefiles do for the POSIX tree.
+#
+# This was missing here, and the symptom is the one L3-05 describes: a tool
+# prints its hash and proceeds, because there is no pin to compare against.
+# pool_service.exe hit it first — install.ps1 runs `pool_service.exe --install`
+# and the attestation reported pin=ABSENT, which is honest but means RT-U01's
+# refusal branch is dead on Windows.
+#
+# stamp-pin.sh names the sidecar after the file that exists, so on this tree
+# the sidecars are <tool>.exe.sha256 — which is what GetModuleFileNameA hands
+# back, and therefore what pool_integrity.h opens. Stamping the argument as
+# given would write poolctl.sha256 beside poolctl.exe and be missed.
+#
+# pool_behavioral_number.exe is a Go build (tools/pool_behavioral_number) with
+# no self-check of its own, so it is deliberately absent: a stamp it never
+# reads would be inert.
+stamp: $(TOOLS) pool_service.exe
+	-../scripts/stamp-pin.sh pool_service.exe $(TOOLS)
+
+.PHONY: stamp
