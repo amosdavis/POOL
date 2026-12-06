@@ -291,7 +291,10 @@ func (k *kernelCtx) theSendReturnsErrorCode(errName string) error {
 	   error name: EMSGSIZE" without the module ever being at fault. The kernel
 	   reports an over-long send as -EMSGSIZE (pool_main.c rejects req.len
 	   above POOL_MAX_PAYLOAD, and pool_net.c:107 refuses a payload that cannot
-	   fit under a tag); ENOSPC is the 65th-session case. */
+	   fit under a tag). EBUSY is the 65th-session case: the server-side
+	   refusal sends POOL_ERR_OVERLOAD on the wire and pool_hs_close_errno
+	   maps that to -EBUSY (pool_session.c:1116, :1583), so the feature file
+	   asks for EBUSY, not ENOSPC. */
 	switch errName {
 	case "ENOSPC":
 		expected = syscall.ENOSPC
@@ -482,6 +485,20 @@ func (k *kernelCtx) allNBytesAreReceivedIntact(numBytes int) error {
 	return nil
 }
 
+/* fragmentBytesToExpire is larger than one fragment's payload cap, which
+   is what makes a partial send leave a message to expire.
+
+   pool_data_send's PARTIAL branch caps a chunk at pool_data_frag_cap()
+   (pool_data.c:80) = the session's data MTU less sizeof(struct
+   pool_frag_header). At the default 1400-byte MTU that is
+   1400 - 80 - 16 - 8 = 1296 bytes. A send of 100 bytes is therefore
+   smaller than the cap: the chunk IS the whole message, the receiver
+   sees a fragment whose received() equals its total_len, nothing is left
+   incomplete, and pool_frag_sweep has nothing to expire — so "fragment
+   timeout" never appears in dmesg and the scenario fails for want of a
+   message nobody ever cut short. */
+const fragmentBytesToExpire = 4000
+
 func (k *kernelCtx) thePeerSendsTheFirstFragmentButNoSubsequentFragments() error {
 	/* pool_data_send fragments on *size*, never on a flag: it splits when
 	   len exceeds the session's data MTU and sets POOL_FLAG_FRAGMENT
@@ -494,7 +511,7 @@ func (k *kernelCtx) thePeerSendsTheFirstFragmentButNoSubsequentFragments() error
 		return fmt.Errorf("no pool FD open")
 	}
 
-	data := make([]byte, 100)
+	data := make([]byte, fragmentBytesToExpire)
 	for i := range data {
 		data[i] = byte(i % 256)
 	}
@@ -510,6 +527,19 @@ func (k *kernelCtx) thePeerSendsTheFirstFragmentButNoSubsequentFragments() error
 		iow(poolIOCMagic, poolIOCSend, unsafe.Sizeof(req)),
 		unsafe.Pointer(&req))
 	k.LastErrno = errno
+	if errno != 0 {
+		/* Say what the module answered. The old body discarded the errno
+		   and returned nil, so a refused send (no credit, a non-ESTABLISHED
+		   slot) looked identical to a partial send that worked. */
+		dm, derr := RunCommand("dmesg")
+		if derr == nil {
+			if tail := lastModuleLines(dm, 8); tail != "" {
+				return fmt.Errorf("the partial send failed: %v\nkernel says: %s",
+					errno, tail)
+			}
+		}
+		return fmt.Errorf("the partial send failed: %v", errno)
+	}
 	return nil
 }
 
@@ -517,20 +547,65 @@ func (k *kernelCtx) theFragmentBufferIsFreedAfterSeconds(seconds int) error {
 	/* Wait for the fragment timeout and verify via dmesg that the
 	   fragment timeout log message appeared. */
 	time.Sleep(time.Duration(seconds+1) * time.Second)
-	found, err := CheckDmesg("fragment timeout")
-	if err != nil {
-		return err
+	dm, derr := RunCommand("dmesg")
+	if derr == nil && strings.Contains(dm, "fragment timeout") {
+		return nil
 	}
-	if !found {
-		return fmt.Errorf("expected 'fragment timeout' in dmesg after %d seconds", seconds)
+	if derr != nil {
+		return fmt.Errorf("expected 'fragment timeout' in dmesg after %d "+
+			"seconds (dmesg unavailable: %v)", seconds, derr)
 	}
-	return nil
+	/*
+	 * Name the alternatives. "expected 'fragment timeout' in dmesg" alone
+	 * cannot tell an operator whether the module never logged it, the
+	 * send never went out, or there was nothing to expire — and the third
+	 * was the actual cause.
+	 */
+	if k.LastErrno != 0 {
+		return fmt.Errorf("expected 'fragment timeout' in dmesg after %d "+
+			"seconds, but the partial send failed first: %v\nkernel says: %s",
+			seconds, k.LastErrno, lastModuleLines(dm, 8))
+	}
+	return fmt.Errorf("expected 'fragment timeout' in dmesg after %d "+
+		"seconds\nkernel says: %s", seconds, lastModuleLines(dm, 8))
 }
 
+/* theFragmentSlotIsAvailableForNewMessages sends again and proves it.
+ *
+ * The claim is that the sweep's memset (pool_session.c:327) really handed
+ * the slot back. A bare `return nil` cannot show that: it passed even when
+ * the first send had not left a fragment at all. A second PARTIAL send of
+ * the same size is the proof — if the slot had not been reclaimed, the
+ * 16-entry reassembly table would still be full and this send would be
+ * refused with ENOSPC ("no free fragment reassembly slot", pool_data.c:274). */
 func (k *kernelCtx) theFragmentSlotIsAvailableForNewMessages() error {
-	/* After timeout, the slot should have been zeroed. This is verified
-	   indirectly: if we can send and receive a new fragmented message
-	   without ENOSPC on fragment slots, the slot was reclaimed. */
+	if k.PoolFD < 0 {
+		return fmt.Errorf("no pool FD open")
+	}
+	data := make([]byte, fragmentBytesToExpire)
+	for i := range data {
+		data[i] = byte(i % 256)
+	}
+	req := poolSendReq{
+		SessionIdx: uint32(k.SessionIdx),
+		Channel:    0,
+		Flags:      1 << 10, /* POOL_FLAG_PARTIAL */
+		Len:        uint32(len(data)),
+		DataPtr:    uint64(uintptr(unsafe.Pointer(&data[0]))),
+	}
+	_, _, _, errno := k.poolIoctl(poolIOCSend,
+		iow(poolIOCMagic, poolIOCSend, unsafe.Sizeof(req)),
+		unsafe.Pointer(&req))
+	k.LastErrno = errno
+	if errno != 0 {
+		dm, derr := RunCommand("dmesg")
+		if derr != nil {
+			return fmt.Errorf("the re-used fragment slot refused a send: %v "+
+				"(dmesg unavailable: %v)", errno, derr)
+		}
+		return fmt.Errorf("the re-used fragment slot refused a send: %v\n"+
+			"kernel says: %s", errno, lastModuleLines(dm, 8))
+	}
 	return nil
 }
 
@@ -610,14 +685,22 @@ func (k *kernelCtx) theReceiveSucceeds() error {
 	return nil
 }
 
+/* allNBytesMatchTheOriginalMessage checks the retry path's buffer.
+ *
+ * It read k.ReceivedData, which only allNBytesAreReceivedIntact writes; the
+ * retry path (iAttemptToReceiveIntoANByteBuffer) writes k.RecvBuf. The
+ * scenario "Retrying receive with correct buffer size succeeds" therefore
+ * compared an empty buffer and failed with "received 0 bytes, expected
+ * 1000" no matter how well the retry worked. The !linux twin in
+ * kernel_module_steps_windows.go already read RecvBuf. */
 func (k *kernelCtx) allNBytesMatchTheOriginalMessage(numBytes int) error {
-	if len(k.ReceivedData) < numBytes {
-		return fmt.Errorf("received %d bytes, expected %d", len(k.ReceivedData), numBytes)
+	if len(k.RecvBuf) < numBytes {
+		return fmt.Errorf("received %d bytes, expected %d", len(k.RecvBuf), numBytes)
 	}
 	for i := 0; i < numBytes; i++ {
-		if k.ReceivedData[i] != byte(i%256) {
+		if k.RecvBuf[i] != byte(i%256) {
 			return fmt.Errorf("data mismatch at byte %d: expected %d, got %d",
-				i, byte(i%256), k.ReceivedData[i])
+				i, byte(i%256), k.RecvBuf[i])
 		}
 	}
 	return nil
@@ -639,8 +722,18 @@ func (k *kernelCtx) thePeerProcessIsKilledWithoutSendingClose() error {
 		closeSessionSlot(k.SessionIdx)
 		k.SessionIdx = -1
 	}
+	/* Close the descriptor AND forget it. poolIoctl re-opens lazily only
+	   when k.PoolFD < 0 (see its guard), so a bare syscall.Close left a
+	   permanently stale number that every later ioctl in this scenario
+	   ran on: the next step asked for the session table and got EBADF
+	   with "bad file descriptor" instead of a count. */
 	if k.PoolFD >= 0 {
 		syscall.Close(k.PoolFD)
+		k.PoolFD = -1
+	}
+	if k.SessionFD >= 0 {
+		syscall.Close(k.SessionFD)
+		k.SessionFD = -1
 	}
 	return k.stopListenerQuietly()
 }
@@ -791,39 +884,77 @@ func (k *kernelCtx) thePeerDiscoveryServiceIsRunning() error {
 	return nil
 }
 
-/* theMulticastGroupIsJoined verifies group membership in /proc/net/igmp.
+/* theMulticastGroupIsJoined verifies group membership.
  *
- * Polls rather than reading once: the step runs seconds after the LISTEN
- * that joins, and the join has to survive an IGMPv3 query round trip and
- * the querier's group record before it shows up in the file. Reading once
- * raced that and reported the group missing while discovery was running.
+ * Polls /proc/net/igmp rather than reading once: the step runs seconds
+ * after the LISTEN that joins, and the join has to survive an IGMPv3 query
+ * round trip and the querier's group record before it shows up in the file.
+ * Reading once raced that and reported the group missing while discovery was
+ * running.
+ *
+ * /proc/net/igmp is the *per-interface* view, and the module joins a named
+ * interface — pool_discover_pick_ifaddr() prefers the first up, running,
+ * non-loopback device with carrier, and falls back to loopback
+ * (pool_discover.c:437-460). On a runner whose chosen interface is not the
+ * one the file dumps first, the join is real and the group is still absent
+ * from the part of the file this step read. The module says so itself on
+ * dmesg (pool_discover.c:561), so that is accepted as the other half of the
+ * evidence, and both halves are printed when neither is there.
  */
 func (k *kernelCtx) theMulticastGroupIsJoined(group string) error {
 	// No /proc/net/igmp means no IGMP to check; the join itself is
 	// covered by dmesg.
-	if _, err := os.Stat("/proc/net/igmp"); err != nil {
-		return nil
-	}
-
-	want := igmpHexFor(group)
-	if want == "" {
-		return fmt.Errorf("cannot render multicast group %q for /proc/net/igmp", group)
-	}
-
-	var data string
-	ok := WaitForCondition(10*time.Second, 250*time.Millisecond, func() bool {
-		b, err := ReadFile("/proc/net/igmp")
-		if err != nil {
-			return false
+	if _, err := os.Stat("/proc/net/igmp"); err == nil {
+		want := igmpHexFor(group)
+		if want == "" {
+			return fmt.Errorf("cannot render multicast group %q for /proc/net/igmp", group)
 		}
-		data = b
-		return strings.Contains(data, group) || strings.Contains(data, want)
-	})
-	if ok {
+
+		var data string
+		ok := WaitForCondition(10*time.Second, 250*time.Millisecond, func() bool {
+			b, err := ReadFile("/proc/net/igmp")
+			if err != nil {
+				return false
+			}
+			data = b
+			return strings.Contains(data, group) || strings.Contains(data, want)
+		})
+		if ok {
+			return nil
+		}
+		/*
+		 * The file did not show it. Before calling that a failure, ask the
+		 * module which interface it joined and whether it joined at all.
+		 * dmesg is read once more here rather than reusing the check above
+		 * so that every failure branch below can quote it.
+		 */
+		dm, derr := RunCommand("dmesg")
+		if derr != nil {
+			return fmt.Errorf("multicast group %s not found in /proc/net/igmp:\n%s\n"+
+				"(dmesg unavailable: %v)", group, strings.TrimSpace(data), derr)
+		}
+		if strings.Contains(dm, "joined 239.253.0.1") {
+			return nil
+		}
+		if strings.Contains(dm, "multicast join failed") {
+			return fmt.Errorf("the multicast join itself failed (dmesg):\n%s",
+				lastModuleLines(dm, 8))
+		}
+		return fmt.Errorf("multicast group %s not found in /proc/net/igmp:\n%s\n"+
+			"kernel says: %s", group, strings.TrimSpace(data), lastModuleLines(dm, 8))
+	}
+
+	/* No IGMP file to read: fall back to the module's own account. */
+	dm, derr := RunCommand("dmesg")
+	if derr != nil {
+		return fmt.Errorf("no /proc/net/igmp and no dmesg (%v): cannot tell "+
+			"whether %s was joined", derr, group)
+	}
+	if strings.Contains(dm, "joined 239.253.0.1") {
 		return nil
 	}
-	return fmt.Errorf("multicast group %s not found in /proc/net/igmp:\n%s",
-		group, strings.TrimSpace(data))
+	return fmt.Errorf("no /proc/net/igmp and no \"joined %s\" in dmesg:\n%s",
+		group, lastModuleLines(dm, 8))
 }
 
 /* igmpHexFor renders a dotted-quad IPv4 group the way /proc/net/igmp prints
@@ -1215,10 +1346,12 @@ func poolIOCStopIssued(fd int) {
  * scenario found the table full. Two symptoms came from that and neither
  * mentioned it:
  *
- *   - "Exceeding session limit returns ENOSPC" got EBUSY, because the 65th
+ *   - "Exceeding session limit returns EBUSY" got EBUSY, because the 65th
  *     connect was refused by a server whose own table was already full, and
  *     the refusal reaches the client as CLOSE OVERLOAD -> -EBUSY. The step
  *     asked for 65 sessions on a module that had been running for minutes.
+ *     (The scenario now asks for EBUSY: that is the errno the wire close
+ *     code maps to, and POOL_ERR_SESSION_FULL is sent by nothing.)
  *   - the vault's push got "Device or resource busy" from POOL_IOC_CONNECT.
  *
  * The takeover slots answer -EBUSY to CLOSE_SESS by design (an application

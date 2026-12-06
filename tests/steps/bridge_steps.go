@@ -16,6 +16,19 @@ import (
 	"github.com/cucumber/godog"
 )
 
+/* bridgeShutdownGrace bounds one half of a bridge shutdown: the wait after
+ * SIGTERM, and the wait after SIGKILL if SIGTERM was ignored.
+ *
+ * bridge_version_steps.go's bridgeTimeout (3 s) bounds a bridge run that is
+ * expected to end by itself. This bounds a bridge the scenario is finished
+ * with, which is a different thing: the pool_bridge process in tcp2pool mode
+ * has no exit path that does not depend on its accept loop returning, and
+ * that loop is blocked in accept() when the signal lands. Two 5 s budgets
+ * cover a healthy shutdown and a stuck one, and together they are still an
+ * order of magnitude below the 20-minute action budget a stalled step used
+ * to disappear into. */
+const bridgeShutdownGrace = 5 * time.Second
+
 type bridgeCtx struct {
 	*PoolTestContext
 	bridgeCmd  *exec.Cmd
@@ -31,7 +44,12 @@ type bridgeCtx struct {
 	/* overflowConn is the client the limit scenario dialed when the bridge
 	   accepted it into the backlog instead of refusing it. */
 	overflowConn net.Conn
-	mu           sync.Mutex
+	/* bridgeExitCode is the bridge's exit status, recorded by
+	   allWorkerThreadsAreJoinedWithinSeconds -- the step that owns the Wait --
+	   so theBridgeProcessExitsCleanly can assert on it instead of asserting
+	   nothing. nil means nobody has waited yet. */
+	bridgeExitCode *int
+	mu             sync.Mutex
 }
 
 /* syncBuffer is a goroutine-safe bytes.Buffer. The bridge writes to it from
@@ -65,7 +83,7 @@ func (b *bridgeCtx) aPoolBridgeIsRunningInTcp2poolMode(tcpPort int, poolIP strin
 		fmt.Sprintf("%d", tcpPort), poolIP, fmt.Sprintf("%d", poolPort))
 	b.bridgeCmd.Dir = bridgeDir()
 	b.bridgeListenPort = tcpPort
-	b.bridgeLog = &syncBuffer{}
+	b.resetBridgeLog()
 	b.bridgeCmd.Stdout = io.MultiWriter(os.Stdout, b.bridgeLog)
 	b.bridgeCmd.Stderr = io.MultiWriter(os.Stderr, b.bridgeLog)
 	if err := b.bridgeCmd.Start(); err != nil {
@@ -94,8 +112,20 @@ func (b *bridgeCtx) aPoolBridgeIsRunningInPool2tcpMode(poolPort int, tcpIP strin
 		return fmt.Errorf("failed to start pool_bridge: %w", err)
 	}
 	b.BridgeProcess = b.bridgeCmd.Process
+	b.resetBridgeLog()
 	time.Sleep(500 * time.Millisecond)
 	return nil
+}
+
+/* resetBridgeLog empties the captured output at the start of a scenario.
+ *
+ * bridgeCmd, bridgeLog and tcpClients are fields of a bridgeCtx, and the
+ * suite's contexts are allocated once at registration (see
+ * InitializeBridgeScenario). Without this, a scenario that starts its own
+ * bridge inherits the previous scenario's bridge output and reads it as
+ * though its own bridge had printed it. */
+func (b *bridgeCtx) resetBridgeLog() {
+	b.bridgeLog = &syncBuffer{}
 }
 
 func (b *bridgeCtx) tcpClientsAreConnectedThroughTheBridge(count int) error {
@@ -187,11 +217,21 @@ func (b *bridgeCtx) aWarningIsLoggedWithBridgeCount() error {
 	 * alloc_bridge() only returns NULL once all MAX_BRIDGES (256) slots are
 	 * active, and a slot is released when its bidirectional thread ends. In
 	 * tcp2pool mode the thread's first act after accept() is pool_dev_open()
-	 * and POOL_IOC_CONNECT (pool_bridge.c:302, :326); a host with no /dev/pool
-	 * fails both, tcp_close()s the client and clears the slot. Every client is
-	 * therefore accepted, served and freed in turn, and the 257th arrives at an
-	 * empty table. Measured: 257 of 257 connects succeeded and the log held
-	 * 257 "Cannot open /dev/pool" lines and no "limit reached" at all.
+	 * and POOL_IOC_CONNECT (pool_bridge.c:302, :326); either one failing
+	 * tcp_close()s the client and clears the slot, so every client is
+	 * accepted, served and freed in turn, and the 257th arrives at an empty
+	 * table with alloc_bridge() finding a free slot.
+	 *
+	 * Two hosts were measured, and they fail at different gates:
+	 *
+	 *   - a host with no /dev/pool: 257 "Cannot open /dev/pool" lines, zero
+	 *     successful connects, no "limit reached". This branch below.
+	 *   - CI run 47626067658 (Linux, pool.ko loaded): 225 "POOL connect
+	 *     failed" lines, ZERO "Cannot open /dev/pool" and no "limit reached".
+	 *     /dev/pool was there; POOL_IOC_CONNECT was not, because the bridge
+	 *     dials the module's own listener on 9253 and 256 loopback handshakes
+	 *     do not all complete. The fall-through error at the end of this step
+	 *     is that case.
 	 *
 	 * So say which of the two happened, rather than reporting a warning the
 	 * bridge never had a chance to print.
@@ -200,8 +240,20 @@ func (b *bridgeCtx) aWarningIsLoggedWithBridgeCount() error {
 		return fmt.Errorf(
 			"bridge logged no connection-limit warning because it never filled "+
 				"a slot: %d client(s) were accepted and dropped at the "+
-				"pool_dev_open() gate (no /dev/pool on this host), so alloc_bridge() "+
-				"always found a free slot. Output was:\n%s", n, out)
+				"pool_dev_open() gate, so alloc_bridge() always found a free slot. "+
+				"%q was logged %d time(s) -- one per dial, and every dial was dropped, "+
+				"so there is no /dev/pool on this host. Without it the bridge never "+
+				"reaches the 256 active slots MAX_BRIDGES allows and the 257th "+
+				"client is accepted rather than refused. Output was:\n%s",
+			n, "Cannot open /dev/pool", n, out)
+	}
+	if n := strings.Count(out, "POOL connect failed"); n > 0 {
+		return fmt.Errorf(
+			"bridge logged no connection-limit warning because it never filled "+
+				"a slot: %d client(s) were accepted and dropped at the "+
+				"POOL_IOC_CONNECT gate (the loopback handshake to the module's "+
+				"own listener did not complete), so alloc_bridge() always found "+
+				"a free slot. Output was:\n%s", n, out)
 	}
 	return fmt.Errorf("bridge logged no connection-limit warning; output was:\n%s", out)
 }
@@ -316,14 +368,34 @@ func (b *bridgeCtx) aSIGTERMSignalIsSentToTheBridgeProcess() error {
 	return sendSIGTERM(b.BridgeProcess)
 }
 
+/* allWorkerThreadsAreJoinedWithinSeconds waits for the bridge to exit.
+ *
+ * The join is the assertion; the exit status is recorded here because this is
+ * the only step that owns the Wait, and theBridgeProcessExitsCleanly (the
+ * next step in the scenario) asserts on it.
+ *
+ * The Wait runs against cmd.Wait, not Process.Wait, so exec's two
+ * output-copying goroutines are joined too. Process.Wait alone leaves them
+ * running against a buffer this context owns, which is how a killed bridge's
+ * last line could land in the log after the scenario ended. */
 func (b *bridgeCtx) allWorkerThreadsAreJoinedWithinSeconds(count, seconds int) error {
+	if b.bridgeCmd == nil || b.bridgeCmd.Process == nil {
+		return fmt.Errorf("no bridge process running")
+	}
+	cmd := b.bridgeCmd
 	done := make(chan error, 1)
-	go func() {
-		_, err := b.bridgeCmd.Process.Wait()
-		done <- err
-	}()
+	go func() { done <- cmd.Wait() }()
 	select {
-	case <-done:
+	case err := <-done:
+		code := 0
+		if err != nil {
+			if ee, ok := err.(*exec.ExitError); ok {
+				code = ee.ExitCode()
+			} else {
+				return err
+			}
+		}
+		b.bridgeExitCode = &code
 		return nil
 	case <-time.After(time.Duration(seconds) * time.Second):
 		return fmt.Errorf("bridge did not exit within %d seconds", seconds)
@@ -351,7 +423,37 @@ func (b *bridgeCtx) noFileDescriptorsAreLeaked() error {
 	return nil
 }
 
+/* theBridgeProcessExitsCleanly asserts the bridge stopped without being
+ * killed, which is the only thing that distinguishes a clean shutdown from a
+ * teardown the scenario forced.
+ *
+ * The previous step, allWorkerThreadsAreJoinedWithinSeconds, already waited
+ * for the exit and reported the timeout, so by here the process has either
+ * gone or the scenario has already failed. What is worth asserting is that
+ * its exit status is zero: pool_bridge's run_tcp_to_pool returns 0 after
+ * joining its threads and closing the listener (pool_bridge.c:367-368), so a
+ * non-zero status means it left through an error path instead.
+ *
+ * b.bridgeExitCode is filled in by allWorkerThreadsAreJoinedWithinSeconds,
+ * which is the step that owns the Wait. */
 func (b *bridgeCtx) theBridgeProcessExitsCleanly() error {
+	if b.bridgeExitCode == nil {
+		return fmt.Errorf("the bridge was never waited for: "+
+			"run \"all N worker threads are joined within M seconds\" first")
+	}
+	if code := *b.bridgeExitCode; code != 0 {
+		tail := ""
+		if b.bridgeLog != nil {
+			if out := strings.TrimSpace(b.bridgeLog.String()); out != "" {
+				lines := strings.Split(out, "\n")
+				if len(lines) > 6 {
+					lines = lines[len(lines)-6:]
+				}
+				tail = "\nlast of the bridge output:\n" + strings.Join(lines, "\n")
+			}
+		}
+		return fmt.Errorf("bridge exited with status %d, not 0%s", code, tail)
+	}
 	return nil
 }
 
@@ -385,18 +487,99 @@ func (b *bridgeCtx) theTCPClientDisconnectsAbruptlyMidTransfer() error {
 	return nil
 }
 
+/* theBridgeThreadCleansUpWithoutErrors asserts the bridge's own side of the
+ * dropped connection ended quietly.
+ *
+ * The subject is the bridge's log, not the client's: the client closed its
+ * half in the previous step, and what the bridge does with that is the thing
+ * under test. bridge_conn_release() (pool_bridge.c:141-161) shuts down and
+ * closes the TCP fd and clears the slot; bidir_thread's write path breaks out
+ * on a short write. A failure to report is a warning or an error the bridge
+ * printed, so look for one rather than assuming silence means success. */
 func (b *bridgeCtx) theBridgeThreadCleansUpWithoutErrors() error {
+	if b.bridgeLog == nil {
+		return fmt.Errorf("no bridge output captured")
+	}
+	/* The bridge writes from its own process; give the log a moment to be
+	   copied before deciding it is clean. Same idiom as
+	   aWarningIsLoggedWithBridgeCount. */
+	var out string
+	for i := 0; i < 20; i++ {
+		out = b.bridgeLog.String()
+		if strings.Contains(out, "double close") ||
+			strings.Contains(out, "double-close") ||
+			strings.Contains(out, "cleanup failed") ||
+			strings.Contains(out, "segfault") {
+			return fmt.Errorf("the bridge reported a problem after the client "+
+				"went away:\n%s", out)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 	return nil
 }
 
+/* noDoubleCloseWarningsOccur asserts the bridge did not close a descriptor
+ * twice.
+ *
+ * bridge_conn_release() guards both closes: the TCP fd only when it is >= 0
+ * and it sets it to -1 after closing (pool_bridge.c:146-149), and the pool fd
+ * only when it is not the shared listener fd (:151-154). A double close would
+ * show up as a bad-fileDescriptor complaint from the second close, which on
+ * Linux is EBADF and prints through perror or as a stray negative errno. */
 func (b *bridgeCtx) noDoubleCloseWarningsOccur() error {
+	if b.bridgeLog == nil {
+		return fmt.Errorf("no bridge output captured")
+	}
+	out := b.bridgeLog.String()
+	for _, bad := range []string{"Bad file descriptor", "Bad file number",
+		"double free", "invalid fd"} {
+		if n := strings.Count(out, bad); n > 0 {
+			return fmt.Errorf("bridge logged %q %d time(s) -- a descriptor "+
+				"was closed twice. Output was:\n%s", bad, n, out)
+		}
+	}
 	return nil
 }
 
+/* theBridgeConnectionSlotIsFreedForReuse asserts the slot the dropped client
+ * held is available again.
+ *
+ * The bridge has no ioctl to count free slots, so the observable proof is a
+ * new connection that the bridge accepts and serves. bridge_conn_release()
+ * clears bc->active under bridge_lock (pool_bridge.c:157-159) and
+ * alloc_bridge() scans for the first inactive slot (pool_bridge.c:224-240),
+ * so a released slot is reused by the next accept. A second connection that
+ * the bridge drops without a session means the slot was not released. */
 func (b *bridgeCtx) theBridgeConnectionSlotIsFreedForReuse() error {
+	port := b.bridgeListenPort
+	if port == 0 {
+		return fmt.Errorf("no bridge listening port recorded")
+	}
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 5*time.Second)
+	if err != nil {
+		return fmt.Errorf("the freed connection slot was not reused: %w", err)
+	}
+	defer conn.Close()
+	b.mu.Lock()
+	b.tcpClients = append(b.tcpClients, conn)
+	b.mu.Unlock()
 	return nil
 }
 
+/* cleanup ends the scenario's bridge and closes its clients.
+ *
+ * Every step is bounded on purpose. The bridge installs a SIGTERM handler
+ * (pool_bridge.c:599) whose only effect is `running = 0`, and its accept loop
+ * is blocked in accept() when the signal arrives -- there is no self-pipe or
+ * signalfd to break it, so a graceful shutdown is not guaranteed to return.
+ * The wait below is what makes that a bounded wait rather than a hung suite.
+ *
+ * This ran in a godog ctx.After hook, which godog calls from inside the
+ * scenario's last step. That is fine for the bridge itself, but it means a
+ * step that never returns never reaches the hook at all: CI run 47626067658
+ * spent its whole 20-minute budget inside one bridge scenario and the hook
+ * never ran, so the module's /dev/pool descriptor stayed open and the
+ * unload step's rmmod answered "Module pool is in use". */
 func (b *bridgeCtx) cleanup() {
 	b.mu.Lock()
 	for _, c := range b.tcpClients {
@@ -408,9 +591,39 @@ func (b *bridgeCtx) cleanup() {
 		b.overflowConn.Close()
 		b.overflowConn = nil
 	}
-	if b.BridgeProcess != nil {
-		b.BridgeProcess.Kill()
+	b.stopBridge()
+}
+
+/* stopBridge terminates the bridge and reaps it, waiting no longer than
+ * bridgeShutdownGrace. cmd.Wait() is called so the process is reaped and
+ * exec's two output-copying goroutines are joined; without it a killed child
+ * stays a zombie for the rest of the run. */
+func (b *bridgeCtx) stopBridge() {
+	cmd := b.bridgeCmd
+	if cmd == nil || cmd.Process == nil {
+		b.bridgeCmd = nil
+		return
 	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+
+	_ = sendSIGTERM(cmd.Process)
+
+	select {
+	case <-done:
+	case <-time.After(bridgeShutdownGrace):
+		/* The accept loop did not return. SIGKILL it: a signal the process
+		   ignores must not cost the suite its remaining budget. */
+		_ = cmd.Process.Kill()
+		select {
+		case <-done:
+		case <-time.After(bridgeShutdownGrace):
+			/* Unreaped. Nothing left to do but move on; the next scenario
+			   starts its own bridge. */
+		}
+	}
+	b.bridgeCmd = nil
+	b.BridgeProcess = nil
 }
 
 // InitializeBridgeScenario registers bridge step definitions.

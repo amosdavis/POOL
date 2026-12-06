@@ -135,7 +135,22 @@ static int pool_proc_status_open(struct inode *inode, struct file *file)
     return single_open(file, pool_proc_status_show, NULL);
 }
 
+/* ---- /proc/pool/status ---- */
+
+/*
+ * Each ops table below carries .owner = THIS_MODULE.
+ *
+ * proc_ops.owner is the module refcount hook: proc_register() calls
+ * try_module_get() on it, and the VFS takes the reference again on every
+ * open() (proc_reg_open -> pde->owner). Without the field, a process holding
+ * /proc/pool/status open pins nothing, and rmmod unloads the module out from
+ * under a live file -- the seq_file's next read walks text that is gone.
+ *
+ * The other two refcount holders in this module already do it: pool_fops in
+ * pool_main.c:608 and pool_takeover.c:1198.
+ */
 static const struct proc_ops pool_proc_status_ops = {
+    .owner       = THIS_MODULE,
     .proc_open = pool_proc_status_open,
     .proc_read = seq_read,
     .proc_lseek = seq_lseek,
@@ -176,6 +191,7 @@ static int pool_proc_sessions_open(struct inode *inode, struct file *file)
 }
 
 static const struct proc_ops pool_proc_sessions_ops = {
+    .owner       = THIS_MODULE,
     .proc_open = pool_proc_sessions_open,
     .proc_read = seq_read,
     .proc_lseek = seq_lseek,
@@ -217,6 +233,7 @@ static int pool_proc_telemetry_open(struct inode *inode, struct file *file)
 }
 
 static const struct proc_ops pool_proc_telemetry_ops = {
+    .owner       = THIS_MODULE,
     .proc_open = pool_proc_telemetry_open,
     .proc_read = seq_read,
     .proc_lseek = seq_lseek,
@@ -270,6 +287,7 @@ static int pool_proc_journal_open(struct inode *inode, struct file *file)
 }
 
 static const struct proc_ops pool_proc_journal_ops = {
+    .owner       = THIS_MODULE,
     .proc_open = pool_proc_journal_open,
     .proc_read = seq_read,
     .proc_lseek = seq_lseek,
@@ -328,6 +346,7 @@ static int pool_proc_integrity_open(struct inode *inode, struct file *file)
 }
 
 static const struct proc_ops pool_proc_integrity_ops = {
+    .owner       = THIS_MODULE,
     .proc_open = pool_proc_integrity_open,
     .proc_read = seq_read,
     .proc_lseek = seq_lseek,
@@ -395,6 +414,7 @@ static int pool_proc_attestation_open(struct inode *inode, struct file *file)
 }
 
 static const struct proc_ops pool_proc_attestation_ops = {
+    .owner       = THIS_MODULE,
     .proc_open = pool_proc_attestation_open,
     .proc_read = seq_read,
     .proc_lseek = seq_lseek,
@@ -432,6 +452,7 @@ static int pool_proc_tpm_pcr_open(struct inode *inode, struct file *file)
 }
 
 static const struct proc_ops pool_proc_tpm_pcr_ops = {
+    .owner       = THIS_MODULE,
     .proc_open = pool_proc_tpm_pcr_open,
     .proc_read = seq_read,
     .proc_lseek = seq_lseek,

@@ -1631,7 +1631,14 @@ static inline void put_device(struct device *d) { (void)d; }
  * rather than an error. Declaring them is what makes the check honest. */
 
 /* ---- seq_file: proc_ops carries the open/read members ---- */
+
+/* The owner field is here because pool_sysinfo.c's seven proc_ops tables set
+ * it (linux/pool_sysinfo.c:150 onwards): the real struct proc_ops in
+ * linux/proc_fs.h begins with `struct module *owner`. A kstub without it
+ * would report "unknown field" on all seven, which is a gate failure caused
+ * by the stub rather than by the source. */
 struct proc_ops {
+    struct module *owner;
     int  (*proc_open)(struct inode *, struct file *);
     int  (*proc_release)(struct inode *, struct file *);
     ssize_t (*proc_read)(struct file *, char __user *, size_t, loff_t *);

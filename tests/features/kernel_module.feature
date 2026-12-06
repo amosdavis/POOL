@@ -99,11 +99,20 @@ Feature: POOL Kernel Module Robustness
     And the session slot is freed
 
   # 1.8 MEDIUM — Session limit with no feedback
+  #
+  # EBUSY, not ENOSPC. A full table is refused with -ENOSPC only by the
+  # client-side path (pool_session.c:2057, when the *outbound* alloc fails);
+  # the server-side refusal always sends POOL_ERR_OVERLOAD on the wire
+  # (pool_session.c:1583) and pool_hs_close_errno maps that to -EBUSY
+  # (pool_session.c:1116), which is what a connect reports. POOL_ERR_SESSION_FULL
+  # (0x0B) is defined in pool.h:188 and mapped at pool_session.c:1117, but
+  # nothing ever sends it — the on-wire set has one capacity code, and
+  # adding one would be a wire change (pool_session.c:1574-1577).
   @medium
-  Scenario: Exceeding session limit returns ENOSPC
+  Scenario: Exceeding session limit returns EBUSY
     Given 64 POOL sessions are established
     When I attempt to establish a 65th session
-    Then the connection returns error code ENOSPC
+    Then the connection returns error code EBUSY
     And a warning is logged indicating the session limit
 
   # 1.9 MEDIUM — Loss rate telemetry
