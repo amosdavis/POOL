@@ -50,6 +50,21 @@ test_v2_identity: test_v2_identity.c $(COMMON) $(HOOKS) ../vectors/hs2_vectors.h
 test_replay: test_replay.c
 	$(CC) $(CFLAGS) -o $@ test_replay.c
 
+# The interception port list's parse (windows/driver/pool_wfp_ports.h), which
+# pool.sys runs from DriverEntry. It cannot be tested by loading the driver --
+# that wants a signed kernel image -- so this compiles the header the driver
+# includes rather than a copy of what is in it. The distinction is the whole
+# point: the harness used to carry a byte-for-byte copy of the loop and still
+# let a spin bug through, because the loop it copied hung on the first
+# comma-bearing element and the harness only printed, so a stall read as "no
+# output yet". This one asserts, and its exit status is the result.
+#
+# Plain $(CFLAGS), no special flags: portable C99 with no WDK types is what
+# lets the same file run here, in CI with cc, and under MSVC on a Windows box.
+test_wfp_ports: test_wfp_ports.c ../../windows/driver/pool_wfp_ports.h \
+                ../../windows/pool_win_ipc.h
+	$(CC) $(CFLAGS) -o $@ test_wfp_ports.c
+
 # Behavioural test for linux/pool_mlkem.c, POOL's FIPS 203 ML-KEM-768.
 #
 # Separate flags for two reasons. It links linux/pool_mlkem.c and linux's
@@ -75,11 +90,12 @@ PQC_FLAGS := -std=gnu11 -Wall -Wextra -Werror \
 test_pqc: test_pqc.c ../../linux/pool_mlkem.c mlkem768_golden.h
 	$(CC) $(CFLAGS) $(PQC_FLAGS) -o $@ test_pqc.c ../../linux/pool_mlkem.c
 
-check: test_v2_identity test_credit test_replay test_pqc
+check: test_v2_identity test_credit test_replay test_pqc test_wfp_ports
 	./test_v2_identity
 	./test_credit
 	./test_replay
 	./test_pqc
+	./test_wfp_ports
 
 # Syntax-check the module's translation units against kstub.h, the approximated
 # kernel API in this directory, plus kstub/ as the include root its <linux/*.h>
@@ -125,4 +141,5 @@ kstub-syntax:
 
 clean:
 	rm -f test_v2_identity test_v2_identity.exe test_credit test_credit.exe \
-	      test_replay test_replay.exe test_pqc test_pqc.exe platform_hooks.o
+	      test_replay test_replay.exe test_pqc test_pqc.exe \
+	      test_wfp_ports test_wfp_ports.exe platform_hooks.o

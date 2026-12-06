@@ -11,6 +11,9 @@ param(
     [switch]$SkipDriver,
     [switch]$InstallTestCert,
     [switch]$StartDriver,
+    # Forwarded to install-driver.ps1: the remote ports pool.sys intercepts.
+    # Defaults to the driver's own 9253, so leaving it alone changes nothing.
+    [int[]]$Ports = @(9253),
     [switch]$NonInteractive
 )
 
@@ -229,6 +232,7 @@ if ($installDriver) {
         $drvParams = @{}
         if ($InstallTestCert) { $drvParams['InstallTestCert'] = $true }
         if ($StartDriver)     { $drvParams['Start'] = $true }
+        if ($Ports)           { $drvParams['Ports'] = $Ports }
         & $helper @drvParams
     }
 } elseif (Test-Path $DriverDstDir) {
