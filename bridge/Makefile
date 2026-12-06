@@ -20,13 +20,29 @@ ifeq ($(OS),Windows_NT)
 LDFLAGS += -lws2_32 -lm
 endif
 
-all: pool_bridge pool_migrate
+all: pool_bridge pool_migrate stamp
 
 pool_bridge: pool_bridge.c ../linux/pool.h
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 pool_migrate: pool_migrate.c ../linux/pool.h
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
+
+# Pin the build-tree binaries too, not just the installed ones.
+#
+# The digest is the binary's own SHA-256, so it is only knowable after the
+# link — which is why every stamp here is post-link and why `install` stamps
+# separately (a different path is a different sidecar). Stamping the build
+# tree is what makes RT-U01 live for anyone who runs `make` and then runs the
+# tool in place, instead of printing pin=ABSENT and attesting nothing. The BDD
+# suite does exactly that: it builds with `make -C bridge` and drives
+# bridge/pool_bridge from the repo, so without this every scenario that reads
+# the tool's attestation sees an unpinned binary.
+#
+# The leading '-' keeps a tree without the script (or without sha256sum) from
+# failing the build; the tool then reports pin=ABSENT rather than lying.
+stamp: pool_bridge pool_migrate
+	-../scripts/stamp-pin.sh pool_bridge pool_migrate
 
 install: pool_bridge pool_migrate
 	install -m 755 pool_bridge /usr/sbin/
@@ -39,4 +55,4 @@ install: pool_bridge pool_migrate
 clean:
 	rm -f pool_bridge pool_migrate
 
-.PHONY: all install clean
+.PHONY: all stamp install clean

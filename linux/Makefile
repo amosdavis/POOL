@@ -25,14 +25,14 @@ ifeq ($(POOL_WERROR),1)
 TOOLS_WERROR := -Werror
 endif
 
-.PHONY: all clean install tools modules
+.PHONY: all clean install tools modules stamp
 
 all: tools modules
 
 modules:
 	$(MAKE) -C $(KDIR) M=$(PWD) modules
 
-tools: poolctl pool_test poold
+tools: poolctl pool_test poold stamp
 
 # Node identity (key event log + Ed25519): the same frame-layer sources the
 # module links, so the tool and the kernel check identities identically.
@@ -46,6 +46,19 @@ pool_test: pool_test.c pool.h
 
 poold: poold.c pool.h
 	$(CC) $(CFLAGS) -o poold poold.c
+
+# Pin the build-tree binaries too, not just the installed ones. See
+# bridge/Makefile for the full reasoning; the short version is that the digest
+# is the binary's own SHA-256, so it is only knowable after the link, and the
+# BDD suite builds with `make -C linux tools` and drives these from the repo.
+# Without this, linux/poolctl reports pin=ABSENT and RT-U01 attests nothing.
+#
+# poold.c and pool_takeover.c need kernel headers this repo cannot compile
+# outside Linux, so on a non-Linux host `tools` fails before reaching here and
+# the stamp is simply not made — which is the correct outcome, not a silent
+# pass.
+stamp: poolctl pool_test poold
+	-../scripts/stamp-pin.sh poolctl pool_test poold
 
 clean:
 	$(MAKE) -C $(KDIR) M=$(PWD) clean

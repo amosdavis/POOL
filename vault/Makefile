@@ -10,10 +10,17 @@ CFLAGS += -Werror
 endif
 LDFLAGS =
 
-all: pool_vault
+all: pool_vault stamp
 
 pool_vault: pool_vault.c ../linux/pool.h
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
+
+# See bridge/Makefile for why the build tree is stamped as well as the
+# installed tree: the BDD suite builds with `make -C vault` and drives
+# vault/pool_vault from the repo, so without this its attestation reports
+# pin=ABSENT and RT-U01 attests nothing.
+stamp: pool_vault
+	-../scripts/stamp-pin.sh pool_vault
 
 install: pool_vault
 	install -m 755 pool_vault /usr/sbin/
@@ -25,4 +32,4 @@ install: pool_vault
 clean:
 	rm -f pool_vault
 
-.PHONY: all install clean
+.PHONY: all stamp install clean
