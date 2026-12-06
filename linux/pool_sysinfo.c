@@ -100,6 +100,26 @@ int pool_journal_snapshot(int idx, struct pool_journal_dto *out)
 
 /* ---- /proc/pool/status ---- */
 
+/*
+ * Each ops table below carries .owner = THIS_MODULE.
+ *
+ * proc_ops.owner is the module refcount hook: proc_register() calls
+ * try_module_get() on it, and the VFS takes the reference again on every
+ * open() (proc_reg_open -> pde->owner). Without the field, a process holding
+ * /proc/pool/status open pins nothing, and rmmod unloads the module out from
+ * under a live file -- the seq_file's next read walks text that is gone.
+ *
+ * The other two refcount holders in this module already do it: pool_fops in
+ * pool_main.c:607 and the tcp_ulp_ops table in pool_takeover.c:1196.
+ *
+ * The field is named .owner, not .proc_owner. struct proc_ops in
+ * linux/proc_fs.h gives the function pointers the proc_ prefix and leaves
+ * the rest alone; a run against 7.0.0-1020-azure answered
+ * "error: 'const struct proc_ops' has no member named 'proc_owner'" on all
+ * seven tables, which stopped pool.ko building and made every module-backed
+ * scenario fail on a missing file rather than on behaviour.
+ */
+
 static int pool_proc_status_show(struct seq_file *m, void *v)
 {
     struct pool_status_dto st;
@@ -135,20 +155,6 @@ static int pool_proc_status_open(struct inode *inode, struct file *file)
     return single_open(file, pool_proc_status_show, NULL);
 }
 
-/* ---- /proc/pool/status ---- */
-
-/*
- * Each ops table below carries .owner = THIS_MODULE.
- *
- * proc_ops.owner is the module refcount hook: proc_register() calls
- * try_module_get() on it, and the VFS takes the reference again on every
- * open() (proc_reg_open -> pde->owner). Without the field, a process holding
- * /proc/pool/status open pins nothing, and rmmod unloads the module out from
- * under a live file -- the seq_file's next read walks text that is gone.
- *
- * The other two refcount holders in this module already do it: pool_fops in
- * pool_main.c:608 and pool_takeover.c:1198.
- */
 static const struct proc_ops pool_proc_status_ops = {
     .owner       = THIS_MODULE,
     .proc_open = pool_proc_status_open,
