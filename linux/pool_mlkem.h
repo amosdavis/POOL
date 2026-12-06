@@ -68,12 +68,23 @@ static inline void memzero_explicit(void *dst, size_t len)
  * consumers that include that header instead, exactly as it already
  * repeats POOL_VERSION and the other wire constants.
  *
- * The conditional include is the idiom common/pool_state.h and
- * common/pool_credit.h use: pool_proto.h also defines struct pool_header,
- * and a translation unit that has linux/pool.h has that struct already.
+ * Under the kernel that header is the reachable one -- the build has no
+ * -I pointing at common/ -- and linux/pool_mlkem.c includes this header
+ * on its own, so it has to be pulled in here rather than left to the
+ * caller.  Off-kernel, common/pool_proto.h is on the include path.
+ *
+ * Either way the guard is the idiom common/pool_state.h and
+ * common/pool_credit.h use: both headers define struct pool_header, and a
+ * translation unit that has one has the other already.
  */
+#ifdef __KERNEL__
+#ifndef _POOL_H
+#include "pool.h"
+#endif
+#else
 #ifndef _POOL_H
 #include "pool_proto.h"
+#endif
 #endif
 
 /* Randomness each operation consumes. */
