@@ -101,23 +101,29 @@ int pool_journal_snapshot(int idx, struct pool_journal_dto *out)
 /* ---- /proc/pool/status ---- */
 
 /*
- * Each ops table below carries .owner = THIS_MODULE.
+ * None of the seven ops tables below carries an .owner, and none can:
+ * struct proc_ops (linux/proc_fs.h) is proc_flags plus eleven proc_* pointers
+ * (ten without CONFIG_COMPAT) and no module field in ANY version -- it is
+ * absent in 5.8, when the struct was introduced, as well as 6.12 and 7.0.
+ * Two earlier runs answered "error: 'const struct proc_ops' has no member
+ * named 'proc_owner'" and then "'owner'" -- the second one only stopped the
+ * module building, which made every module-backed scenario fail on a missing
+ * pool.ko rather than on behaviour.
  *
- * proc_ops.owner is the module refcount hook: proc_register() calls
- * try_module_get() on it, and the VFS takes the reference again on every
- * open() (proc_reg_open -> pde->owner). Without the field, a process holding
- * /proc/pool/status open pins nothing, and rmmod unloads the module out from
- * under a live file -- the seq_file's next read walks text that is gone.
+ * The module pin is not a per-ops field at all. fs/proc/inode.c pins on the
+ * entry: proc_reg_open() calls use_pde(pde), which is
+ * atomic_inc_unless_negative(&pde->in_use), and unuse_pde() completes
+ * pde->pde_unload_completion when rmmod is waiting -- so a process holding
+ * /proc/pool/* open both pins the module and makes unload wait for it. That
+ * is why this module's other refcount holders need a field where the proc
+ * path needs none: pool_fops in pool_main.c:607 and the tcp_ulp_ops table in
+ * pool_takeover.c:1196 are struct file_operations and tcp_ulp_ops, both of
+ * which do declare .owner. Conflating the two is what put `.owner` here.
  *
- * The other two refcount holders in this module already do it: pool_fops in
- * pool_main.c:607 and the tcp_ulp_ops table in pool_takeover.c:1196.
- *
- * The field is named .owner, not .proc_owner. struct proc_ops in
- * linux/proc_fs.h gives the function pointers the proc_ prefix and leaves
- * the rest alone; a run against 7.0.0-1020-azure answered
- * "error: 'const struct proc_ops' has no member named 'proc_owner'" on all
- * seven tables, which stopped pool.ko building and made every module-backed
- * scenario fail on a missing file rather than on behaviour.
+ * Unload needs no help either. pool_exit() calls pool_sysinfo_cleanup()
+ * (pool_main.c:777), which proc_remove()s all seven entries, and
+ * proc_remove() drains in-flight readers before returning, so no callback
+ * runs on text that has been freed.
  */
 
 static int pool_proc_status_show(struct seq_file *m, void *v)
@@ -156,7 +162,6 @@ static int pool_proc_status_open(struct inode *inode, struct file *file)
 }
 
 static const struct proc_ops pool_proc_status_ops = {
-    .owner       = THIS_MODULE,
     .proc_open = pool_proc_status_open,
     .proc_read = seq_read,
     .proc_lseek = seq_lseek,
@@ -197,7 +202,6 @@ static int pool_proc_sessions_open(struct inode *inode, struct file *file)
 }
 
 static const struct proc_ops pool_proc_sessions_ops = {
-    .owner       = THIS_MODULE,
     .proc_open = pool_proc_sessions_open,
     .proc_read = seq_read,
     .proc_lseek = seq_lseek,
@@ -239,7 +243,6 @@ static int pool_proc_telemetry_open(struct inode *inode, struct file *file)
 }
 
 static const struct proc_ops pool_proc_telemetry_ops = {
-    .owner       = THIS_MODULE,
     .proc_open = pool_proc_telemetry_open,
     .proc_read = seq_read,
     .proc_lseek = seq_lseek,
@@ -293,7 +296,6 @@ static int pool_proc_journal_open(struct inode *inode, struct file *file)
 }
 
 static const struct proc_ops pool_proc_journal_ops = {
-    .owner       = THIS_MODULE,
     .proc_open = pool_proc_journal_open,
     .proc_read = seq_read,
     .proc_lseek = seq_lseek,
@@ -352,7 +354,6 @@ static int pool_proc_integrity_open(struct inode *inode, struct file *file)
 }
 
 static const struct proc_ops pool_proc_integrity_ops = {
-    .owner       = THIS_MODULE,
     .proc_open = pool_proc_integrity_open,
     .proc_read = seq_read,
     .proc_lseek = seq_lseek,
@@ -420,7 +421,6 @@ static int pool_proc_attestation_open(struct inode *inode, struct file *file)
 }
 
 static const struct proc_ops pool_proc_attestation_ops = {
-    .owner       = THIS_MODULE,
     .proc_open = pool_proc_attestation_open,
     .proc_read = seq_read,
     .proc_lseek = seq_lseek,
@@ -458,7 +458,6 @@ static int pool_proc_tpm_pcr_open(struct inode *inode, struct file *file)
 }
 
 static const struct proc_ops pool_proc_tpm_pcr_ops = {
-    .owner       = THIS_MODULE,
     .proc_open = pool_proc_tpm_pcr_open,
     .proc_read = seq_read,
     .proc_lseek = seq_lseek,
