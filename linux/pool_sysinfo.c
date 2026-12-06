@@ -102,28 +102,39 @@ int pool_journal_snapshot(int idx, struct pool_journal_dto *out)
 
 /*
  * None of the seven ops tables below carries an .owner, and none can:
- * struct proc_ops (linux/proc_fs.h) is proc_flags plus eleven proc_* pointers
- * (ten without CONFIG_COMPAT) and no module field in ANY version -- it is
- * absent in 5.8, when the struct was introduced, as well as 6.12 and 7.0.
- * Two earlier runs answered "error: 'const struct proc_ops' has no member
- * named 'proc_owner'" and then "'owner'" -- the second one only stopped the
- * module building, which made every module-backed scenario fail on a missing
- * pool.ko rather than on behaviour.
+ * struct proc_ops (linux/proc_fs.h) is proc_flags plus a set of proc_*
+ * function pointers -- eleven in 6.x and 7.0, ten in 5.9 -- and no module
+ * field in any version. It is absent in 5.6, where the struct was introduced,
+ * as well as 5.9, 6.12 and 7.0. Two earlier runs answered "error: 'const
+ * struct proc_ops' has no member named 'proc_owner'" and then "'owner'" -- the
+ * second one only stopped the module building, which made every module-backed
+ * scenario fail on a missing pool.ko rather than on behaviour. The kernel's own
+ * single_open_proc macro (include/linux/seq_file.h) emits exactly the shape
+ * these seven tables have -- no owner in either.
  *
- * The module pin is not a per-ops field at all. fs/proc/inode.c pins on the
- * entry: proc_reg_open() calls use_pde(pde), which is
+ * The refcount is not a per-ops field at all. fs/proc/inode.c synchronises on
+ * the entry: proc_reg_open() calls use_pde(pde), which is
  * atomic_inc_unless_negative(&pde->in_use), and unuse_pde() completes
- * pde->pde_unload_completion when rmmod is waiting -- so a process holding
- * /proc/pool/* open both pins the module and makes unload wait for it. That
- * is why this module's other refcount holders need a field where the proc
+ * pde->pde_unload_completion when a removal is waiting. Note what that buys
+ * and what it does not. Nothing on the proc path calls try_module_get, so an
+ * open /proc/pool/* does not pin the module -- the kernel says so outright in
+ * proc_reg_open's comment ("rmmod isn't blocked by opening file in /proc and
+ * sitting on the descriptor"). What it buys is that proc_remove() waits for
+ * in-flight readers and then force-calls ->proc_release on the rest, and after
+ * rundown in_use stays negative so the fd answers -ENOENT rather than walking
+ * freed text. Both halves matter here: the ->proc_release rundown calls is
+ * single_release, which is vmlinux text, not pool's, so even that path never
+ * touches a module symbol.
+ *
+ * This is why the module's other refcount holders need a field where the proc
  * path needs none: pool_fops in pool_main.c:607 and the tcp_ulp_ops table in
  * pool_takeover.c:1196 are struct file_operations and tcp_ulp_ops, both of
  * which do declare .owner. Conflating the two is what put `.owner` here.
  *
  * Unload needs no help either. pool_exit() calls pool_sysinfo_cleanup()
- * (pool_main.c:777), which proc_remove()s all seven entries, and
- * proc_remove() drains in-flight readers before returning, so no callback
- * runs on text that has been freed.
+ * (pool_main.c:777), which proc_remove()s all seven entries, and proc_remove()
+ * drains in-flight readers before returning, so no callback runs on text that
+ * has been freed.
  */
 
 static int pool_proc_status_show(struct seq_file *m, void *v)
