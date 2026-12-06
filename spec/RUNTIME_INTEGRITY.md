@@ -180,8 +180,8 @@ with Linux but owns the rest.
 - **Note:** Two labels are derived per epoch, not three, on **every**
   engine: `pool_crypto_derive_keys()` expands `"pool-session-key"` and
   `"pool-hmac-key"` only (pool_crypto.c:950-997). The third expansion
-  (`"pool-seq-key"`) was removed from all three implementations — the
-  kernel, the browser extension and the Windows driver
+  (`"pool-seq-key"`) was removed from the implementations that carried it —
+  the kernel and the Windows driver
   (`windows/driver/pool_km_crypto.c:113-129`, which now derives two keys
   and records why at `:104-112`) — because the sequence number comes from
   the CSPRNG (spec §4.5) and nothing read it.
@@ -308,10 +308,11 @@ with Linux but owns the rest.
   case (`common/pool_state.c:38-52`), not a default-0 one: REKEYING admits
   every packet an established peer may send, because the rekey is a window
   in which traffic keeps flowing on the new keys. The state is also inside
-  the heartbeat's T4 digest (`pool_telemetry.c:168-178`). The browser
-  extension mirrors this matrix in `extension/src/pool-proto.js:709-737`
-  and is out of step: its REKEYING case (`:728-731`) admits only REKEY, ACK
-  and CLOSE, so a third engine does not agree with either of the other two.
+  the heartbeat's T4 digest (`pool_telemetry.c:168-178`). The matrix is shared
+  rather than reimplemented: both callers call `pool_state_valid_pkt()` itself
+  — `linux/pool_session.c:396` and the Windows driver at
+  `windows/driver/pool_km_session.c:2374` — so no engine can drift from the
+  others.
 - **Gap:** All checks are in software and can be overlaid.
 
 ### 2.3 Observability & Audit Tampering

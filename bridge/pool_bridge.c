@@ -340,6 +340,7 @@ static int run_tcp_to_pool(uint16_t tcp_port,
         bc->session_idx = ret;
 
         printf("  bridge: TCP client → POOL session %d\n", ret);
+        fflush(stdout);     /* as on the pool2tcp path: readable while running */
         /* The slot is already active, so a failure here would leave an
          * "active" slot with no thread whose handle is 0 for shutdown to
          * join. Run the body here instead: it tears the connection down and
@@ -491,6 +492,11 @@ static int run_pool_to_tcp(uint16_t pool_port,
 
             printf("  bridge: POOL session %d → TCP %s:%d\n",
                    bc->session_idx, dest_str, tcp_port);
+            /* The harness counts these lines while the bridge is still
+               running, and msvcrt does not flush at the newline the way
+               glibc does, so the flush is explicit rather than left to
+               setvbuf's mode. */
+            fflush(stdout);
             /* Same as the TCP→POOL path: an unstarted thread must not leave an
              * active slot behind with a zero handle to join. */
             if (pthread_create(&bc->thread, NULL, bidir_thread, bc) != 0) {
@@ -600,6 +606,21 @@ int main(int argc, char **argv)
      * through /proc/self/exe. */
     if (pool_integrity_selfcheck_ex("pool_bridge", argv[0]) < 0)
         return 1;
+
+    /* Line-buffer stdout, so the BDD suite can read the bridge's log while
+     * the bridge is still running. The harness tees the bridge's output
+     * through a pipe (bridge_steps.go's io.MultiWriter), and a pipe is not
+     * a tty, so stdio fully buffers it: the bridge sat on its own
+     * "POOL session N" lines until 4 KiB had accumulated or it exited. A
+     * run whose step then timed out logged nothing at all, and CI had to
+     * guess whether the sessions had bridged.
+     *
+     * _IOLBF alone is enough on glibc, which flushes at the newline. msvcrt
+     * does not, and the Windows release build links this same file, so the
+     * per-line flush is what makes the behaviour the same on both. It costs
+     * one syscall per line, and the bridge prints one line per session and
+     * per event rather than per byte. */
+    setvbuf(stdout, NULL, _IOLBF, 0);
 
     signal(SIGINT, sighandler);
     signal(SIGTERM, sighandler);

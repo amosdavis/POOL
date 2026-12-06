@@ -140,6 +140,29 @@ for dest in "$@"; do
 "
 done
 
+# is_shared_object reports whether $1 is an ELF shared object rather than an
+# executable, which is the difference between "nothing to run" and "it ran and
+# failed". libpool_shim.so is built -shared with no main, so exec'ing it leaves
+# the shell holding a file with no entry point and it answers 126.
+#
+# The type is read from the ELF header rather than matched on a name, so a
+# future .so needs no edit here. readelf is not guaranteed on every host, so an
+# unreadable type falls through to running the file: a tool that cannot be
+# inspected must not become a silent skip.
+#
+# Byte offset 0x10 of an ELF header is e_type, half-word little-endian on the
+# machines this ships to; ET_DYN is 3. od is POSIX, so this adds no dependency
+# the script does not already have beyond sh, awk and sha256sum.
+is_shared_object()
+{
+	etype=$(od -An -tu2 -N2 -j16 "$1" 2>/dev/null | tr -d ' \n')
+	case "$etype" in
+		3) return 0 ;;   # ET_DYN: a shared object or a PIE
+		2) return 1 ;;   # ET_EXEC: a real executable
+		*) return 1 ;;   # unknown, or no od: run it and let the exit code speak
+	esac
+}
+
 # One entry per line rather than `for x in "$@"`: the absolute paths are
 # newline-joined so an argument containing a space stays one entry, and the
 # loop below reads them back with `while read`. A heredoc feeds the list rather
@@ -218,6 +241,22 @@ stamp_one()
 		# attestation (pool_relay status is 1 for "no peers yet"), so anything above
 		# 1 is a note, not a failure. The pin was already proven by the digest
 		# match; this proves the tool agrees.
+		#
+		# A shared library is not run. libpool_shim.so is -shared with no main
+		# (shim/Makefile:14, LD_PRELOAD code), so exec'ing it puts the shell in
+		# charge of a file with no entry point and it answers 126 — "cannot execute".
+		# That is a property of the artifact, not a broken install, and reading it
+		# as one failed the whole Debian build: every tool's pin was proven by the
+		# digest match on the line above, and then the library alone turned the job
+		# red with "exited 126 running its own attestation".
+		#
+		# The test is the ELF type rather than a name list, so a future .so needs
+		# no edit here. readelf is not guaranteed, so a missing readelf falls back
+		# to running the file: an unreadable type must not become a silent skip.
+		if is_shared_object "$dest"; then
+			echo "stamp-pin: $(basename "$dest") is a shared library — nothing to run"
+			return 0
+		fi
 		(cd "$(dirname "$dest")" && ./"$(basename "$dest")" >/dev/null 2>&1)
 		rc_run=$?
 		# A guard against the failure this is meant to catch, rather than a way of

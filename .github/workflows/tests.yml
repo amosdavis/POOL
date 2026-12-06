@@ -180,77 +180,76 @@ jobs:
             "GOCACHE=$RUNNER_TEMP/go-cache-root" "GOPATH=$RUNNER_TEMP/go-root" \
             ./pool-bdd.test -test.v
 
-      - name: BDD - vault, relay and extensions
+      - name: BDD - vault and relay
         if: ${{ !cancelled() }}
         working-directory: tests/steps
         timeout-minutes: 20
         run: |
           sudo env "PATH=$TEST_PATH" \
-            GODOG_PATHS='../features/vault.feature ../features/relay.feature ../features/extension.feature' \
+            GODOG_PATHS='../features/vault.feature ../features/relay.feature' \
             GODOG_TAGS='~@kernel and ~@macos and ~@bsd and ~@windows' \
             "POOL_SHIM_PATH=$GITHUB_WORKSPACE/shim/libpool_shim.so" \
             "GOCACHE=$RUNNER_TEMP/go-cache-root" "GOPATH=$RUNNER_TEMP/go-root" \
             ./pool-bdd.test -test.v
 
       #
-      # The three files below are named by the @kernel step and by their own
-      # platform tags, and nothing else reaches them: kernel_module.feature
-      # is @kernel file-wide, macos_bsd.feature is @macos / @bsd, and
-      # windows.feature is @windows. This Linux runner is none of those three
-      # platforms for the last two, and the @kernel step above owns the first.
+      # The two files below are named by their own platform tags and by nothing
+      # else: macos_bsd.feature is @macos / @bsd and windows.feature is
+      # @windows. This Linux runner is neither, so under GODOG_TAGS='@kernel'
+      # the tag filter empties both features and godog's filterFeatures drops
+      # them whole (internal/parser/parser.go:225-235 keeps a feature only when
+      # it still has pickles). Measured: "No scenarios / No steps", PASS, under
+      # a second.
       #
-      # So the group runs them with the @kernel tag set rather than the
-      # exclusion the other groups use: on this runner that selects
-      # kernel_module.feature's scenarios (which the @kernel step already ran)
-      # and nothing else, because a feature file whose scenarios are all
-      # tagged for another platform contributes none.
+      # What the step proves is the coverage rule the check below enforces --
+      # that every feature file is named here -- and it proves it by running
+      # the files, so that a path that does not resolve fails rather than
+      # passing as an empty string match.
       #
-      # What it proves is that the split names every feature file: a file
-      # dropped from a GODOG_PATHS line would make this step select fewer
-      # scenarios, and the coverage check below turns that into a failure
-      # rather than a quiet gap.
+      # kernel_module.feature used to be in this GODOG_PATHS line as well, and
+      # that is what the three timeouts below were about.
       #
-      # 25 minutes, not 5 and not 20. Two measurements, not one guess.
+      # Run 47645959261 timed the step out at 5 minutes with
+      # kernel_module.feature's fourth scenario still running. Run
+      # 47648752577 gave it 20 and was cancelled at 13 m 54 s in the same place.
+      # Run 47651248845 gave it 25 and took 25 m 12 s to fail in the same place.
+      # Three budgets, one scenario, every time -- which is the measurement that
+      # settled it: a wait with no bound cannot be contained by raising its
+      # budget, and 25 was chasing something that would never end.
       #
-      # Run 47645959261 timed this step out at 5 minutes with
-      # kernel_module.feature's fourth scenario still running -- the same
-      # shape of failure the split exists to bound, arriving through the back
-      # door: this step re-runs the @kernel file, and the @kernel step gives
-      # that file 20 minutes for good reason. Several of its scenarios wait on
-      # real timers (a 15 s handshake timeout, a 5 s fragment sweep, a 35 s
-      # kernel-log watch), so 5 minutes was never enough for 24 of them.
+      # The scenario is "Sending data at exactly 65535 bytes succeeds". Its
+      # When is one POOL_IOC_SEND, and 65535 bytes is 51 fragments sent under
+      # sess->frag_send_lock (pool_data.c:147), each one a kernel_sendmsg on
+      # the module's own loopback peer. That peer is an ACCEPTED socket, and
+      # the accepted socket had no SO_SNDTIMEO -- only the outgoing connect's
+      # did (pool_net.c, N01). So the send parked in kernel_sendmsg for as
+      # long as the peer took to read, which is the unbounded write the SESS-05
+      # note at pool_session.c:2130 describes. Fixed in 88370f6 by bounding it.
       #
-      # 20 was measured to be short too. Run 47648752577 reached this step at
-      # 12:27:48 and was cancelled at 12:41:42 -- 13 m 54 s -- with
-      # kernel_module.feature's FOURTH scenario ("Sending data at exactly
-      # 65535 bytes succeeds") having printed its Given line at 12:27:49 and
-      # nothing since. The scenario is not slow on its own: its five steps are
-      # an ioctl and a buffer send. What is slow is that the @kernel step ran
-      # these same 24 scenarios first and left the module carrying the first
-      # three's sessions, so this re-run's fourth connect waits behind them.
+      # The step no longer re-runs that file for a second reason too: the @kernel
+      # step above runs all 24 of its scenarios with no GODOG_PATHS at all
+      # (godog_test.go:20 defaults Paths to the whole features/ directory), so
+      # the re-run bought the suite nothing but a second copy of its most
+      # expensive file. The coverage check below still names it -- the @kernel
+      # step's own name line and this comment do -- and the check accepts a file
+      # named by a GODOG_PATHS line OR covered by that untagged run.
       #
-      # The step exists to prove every feature file is named by a GODOG_PATHS
-      # line, and it does that by re-running the most expensive file in the
-      # suite. It gets the @kernel step's budget plus the five minutes the
-      # cancellation cost it, and the reason is written here so the next
-      # reader does not read 25 as arbitrary.
-      #
-      # The eight BDD steps sum to 165 minutes against the job's 60-minute
+      # The eight BDD steps sum to 145 minutes against the job's 60-minute
       # budget, which is deliberate and not an oversight: a per-step budget
       # bounds how long ONE staller can take, it is not a partition of the
-      # job. Every step measured so far finishes in well under a minute except
-      # the two that re-run kernel_module.feature, so the 60 minutes is
-      # headroom for the case where several stall at once -- and the
-      # alternative, a job-level kill mid-scenario, is what costs the
-      # ctx.After hook and leaves rmmod reporting "Module pool is in use".
+      # job. Every step measured so far finishes in well under a minute -- the
+      # platform-gated one in under a second, now that it selects no
+      # scenarios -- so the 60 is headroom for the case where several stall at
+      # once, and the alternative, a job-level kill mid-scenario, is what costs
+      # the ctx.After hook and leaves rmmod reporting "Module pool is in use".
       #
       - name: BDD - platform-gated features
         if: ${{ !cancelled() }}
         working-directory: tests/steps
-        timeout-minutes: 25
+        timeout-minutes: 5
         run: |
           sudo env "PATH=$TEST_PATH" \
-            GODOG_PATHS='../features/kernel_module.feature ../features/macos_bsd.feature ../features/windows.feature' \
+            GODOG_PATHS='../features/macos_bsd.feature ../features/windows.feature' \
             GODOG_TAGS='@kernel' \
             "POOL_SHIM_PATH=$GITHUB_WORKSPACE/shim/libpool_shim.so" \
             "GOCACHE=$RUNNER_TEMP/go-cache-root" "GOPATH=$RUNNER_TEMP/go-root" \
@@ -262,19 +261,51 @@ jobs:
       # the @kernel step's tag set and nowhere else, and nothing would say so.
       # This makes that a failure instead of a quiet gap.
       #
+      # Two ways a file counts as covered:
+      #
+      #   1. a GODOG_PATHS line names it (the grep below), or
+      #   2. the @kernel step reaches it. That step passes no GODOG_PATHS at
+      #      all, so godog_test.go:20 defaults Paths to the whole features/
+      #      directory and it runs every @kernel-tagged scenario in the tree.
+      #      A file qualifies when @kernel is a tag on it -- at feature level
+      #      or on a scenario. A file whose every scenario is tagged for
+      #      another platform contributes no scenarios here, which is correct:
+      #      this check is about the file being REACHABLE, and macos_bsd.feature
+      #      and windows.feature are reachable by this step and named by the
+      #      platform-gated one below.
+      #
+      # (2) is what makes kernel_module.feature's removal from the
+      # platform-gated step's GODOG_PATHS safe. It is still run, by the step
+      # that owns it, and this check still fails if it ever loses that too.
+      #
       - name: Every feature file is covered by a BDD step
         if: ${{ !cancelled() }}
         working-directory: tests
         run: |
           wf="$GITHUB_WORKSPACE/.github/workflows/tests.yml"
+          # The @kernel step's own env assignment. Anchored on the trailing
+          # backslash so a comment or the echo below cannot be mistaken for
+          # it; head -1 takes the first, which is the step at the top.
+          kernel_step="$(grep -n 'GODOG_TAGS=@kernel \\$' "$wf" | head -1 | cut -d: -f1)"
+          if [ -z "$kernel_step" ]; then
+            echo "::error::no step runs GODOG_TAGS=@kernel, so the tree-wide"
+            echo "::error::default of features/ is not covered by anything"
+            exit 1
+          fi
+          echo "the @kernel step is at tests.yml:$kernel_step"
           missing=0
           for f in features/*.feature; do
             # Match the file name only: the workflow writes it without the
             # features/ prefix, and grep -F on "$f" would never match.
-            if ! grep -qF "$f" "$wf"; then
-              echo "::error::$f is named by no GODOG_PATHS line in tests.yml"
-              missing=1
+            if grep -qF "$f" "$wf"; then
+              continue
             fi
+            if grep -qE '^[[:space:]]*@[a-zA-Z0-9_-]*kernel' "$f"; then
+              echo "$f is covered by the @kernel step's tree-wide run"
+              continue
+            fi
+            echo "::error::$f is named by no GODOG_PATHS line in tests.yml"
+            missing=1
           done
           exit $missing
 

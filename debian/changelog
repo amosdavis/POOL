@@ -1,5 +1,11 @@
 pool (2.0.5-1) unstable; urgency=medium
 
+  * Remove the browser extension and its WebSocket and HTTP stack. POOL is
+    now kernel-level TCP-to-POOL only: linux/pool_takeover.c answers on any
+    TCP port a userspace listener owns, and the userspace tools speak POOL
+    over POOL_IOC_SEND/RECV. The MV3 client, its gateway.js WebSocket
+    transport, proxy.js HTTP engine, the extension build workflow and its
+    Node test harness are gone.
   * Windows kernel driver: carry POOL on ordinary outbound TCP connections
     to POOL ports with WFP stream callouts (section 13.2 socket
     interposition, no HTTP bridge), with an ephemeral client when no

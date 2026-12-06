@@ -23,7 +23,7 @@
  * the handshake starts after POOL_KM_FLOW_GRACE_MS.
  *
  * The client is this node when an identity is loaded, and otherwise an
- * ephemeral client (spec 5, type-2 address), as the browser extension is.
+ * ephemeral client (spec 5, type-2 address).
  *
  * Limits: the stack cannot hold back an application's sends (WFP defers
  * inbound data only), so up to POOL_KM_FLOW_TX_MAX bytes the POOL session

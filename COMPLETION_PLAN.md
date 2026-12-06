@@ -35,6 +35,8 @@ here rather than by editing the row:
 - **"BDD tests — All step defs implemented across 8 feature files"**:
   `tests/features/` now holds fourteen, and three of them are new since —
   `behavioral_number.feature`, `extension.feature` and `windows.feature`.
+  `extension.feature` has since gone with the browser extension, leaving
+  fourteen.
 
 ## Completion Plan
 
@@ -317,7 +319,7 @@ runtime-integrity modes across 6 families.)
   `Strict: true` in `tests/steps/godog_test.go:24` so an undefined or
   pending step fails the run. It also builds and runs the C unit tests
   (`tests/unit/`, including `test_replay`, which asserts the N02 anti-replay
-  bitmap on its semantics) and the extension harness. This replaces an
+  bitmap on its semantics). This replaces an
   earlier state where nothing ran in CI.
 
 ## Phase 7: Design Tenet Enforcement
@@ -377,7 +379,7 @@ have since been widened — `windows-build.yml` now also watches `bridge/`,
 `macos-build.yml` and `windows-build.yml` both fire on `v*` tags.)
 
 - **Note:** there are now **seven** workflows — `attestation.yml`,
-  `behavioural-tests.yml` and `extension-build.yml` were added since this
+  `behavioural-tests.yml` and `tests.yml` were added since this
   table was written.
 - **Note (RT-X01):** the architecture-drift linter now runs in CI —
   `kernel-build.yml` has an "Architecture layering check" step that invokes
@@ -492,12 +494,10 @@ have since been widened — `windows-build.yml` now also watches `bridge/`,
   takeover path — it names `pool.sys` and the user-mode engine only — so a
   takeover-specific failure mode is still to be written.
 - **Note (L3-09):** every engine now derives **two** session keys.
-  `"pool-seq-key"` was removed from the kernel, the browser extension
-  (`extension/src/pool-crypto.js:66-90`) and the Windows driver
+  `"pool-seq-key"` was removed from the kernel and from the Windows driver
   (`windows/driver/pool_km_crypto.c:104-129`), because nothing read the
   third key and the sequence start comes from the CSPRNG. `spec/PROTOCOL.md`
-  §4.5 and RT-C05's note record the change. Two test assertions are still
-  stale — `tests/features/extension.feature:38` and
-  `tests/steps/extension_steps.go:277-289` both require the three labels,
-  contradicting `tests/extension-test-harness.mjs`'s
-  `ext.seq_key === undefined` — and belong to the BDD pass, not this one.
+  §4.5 and RT-C05's note record the change. The two stale assertions that
+  contradicted this lived in `tests/features/extension.feature:38` and
+  `tests/steps/extension_steps.go:277-289`, and are gone with the browser
+  extension.

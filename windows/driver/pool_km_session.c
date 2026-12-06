@@ -2885,7 +2885,7 @@ static int32_t pool_km_close_code_to_err(const uint8_t *p, uint32_t plen)
  * WSK connection. external_sock is consumed either way. With
  * POOL_KM_CONNECT_EPHEMERAL_OK and no identity loaded, the client is an
  * ephemeral one (spec 5): a fresh static key C for this connection and the
- * type-2 address made from it, as the browser extension does.
+ * type-2 address made from it.
  */
 int32_t pool_km_connect_ex(const struct pool_win_connect_req *req,
                            POOL_KM_SOCKET *external_sock, uint32_t flags)

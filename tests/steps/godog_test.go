@@ -97,7 +97,6 @@ func TestFeatures(t *testing.T) {
 			InitializeFailureModeScenario(ctx)
 			InitializeRuntimeIntegrityScenario(ctx)
 			InitializeBehavioralNumberScenario(ctx)
-			InitializeExtensionScenario(ctx)
 			InitializeTPMPCRScenario(ctx)
 			InitializePhase1Scenario(ctx)
 			/*

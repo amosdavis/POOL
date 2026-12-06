@@ -98,7 +98,6 @@ name: Behavioural Tests
 #   GOOS=linux go vet ./...   -> clean, exit 0
 #   go vet ./...  (windows)   -> clean, exit 0
 #   go test ./...             -> builds and runs
-#   node tests/extension-test-harness.mjs -> exit 0, 33/33 sub-tests ok
 on:
   push:
     branches: [master]
@@ -257,16 +256,6 @@ jobs:
       - name: Kernel source syntax gate (kstub)
         working-directory: tests/unit
         run: make -f Makefile kstub-syntax
-
-      # Regression gate for the extension steps: the harness exercises the
-      # same step bodies the BDD suite drives, from Node.
-      - name: Set up Node
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: '22'
-
-      - name: Extension test harness
-        run: node tests/extension-test-harness.mjs
 
       # Per-feature step coverage. Not an assertion — Strict above already
       # fails on any undefined step — but it is the report that says *which*
