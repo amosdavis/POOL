@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -49,7 +50,24 @@ type bridgeCtx struct {
 	   so theBridgeProcessExitsCleanly can assert on it instead of asserting
 	   nothing. nil means nobody has waited yet. */
 	bridgeExitCode *int
-	mu             sync.Mutex
+	/* sinkLn and sinkConns are the TCP endpoint a pool2tcp bridge dials.
+	   pool2tcp mode opens no TCP listener of its own -- run_pool_to_tcp
+	   takes POOL_IOC_LISTEN and then connects out per session
+	   (pool_bridge.c:396, :484) -- so the destination port a scenario names
+	   is an endpoint the test has to own. With nothing bound there, every
+	   connect() is refused, the poll loop continues before pthread_create,
+	   and "exactly 10 bridge threads are created" sees one thread: the
+	   bridge's main thread, which is its poll loop. That is what
+	   bridge.feature:21 did for three CI runs. */
+	sinkLn    net.Listener
+	sinkConns []net.Conn
+	/* sessionCtxs are the per-goroutine kernel contexts poolSessionsAreEstablished
+	   Simultaneously opened. Their descriptors are closed in cleanup(): they
+	   outlive the step that made them, because the Then step that follows
+	   counts the bridge's threads and the sessions have to still be
+	   established for the count to be ten. */
+	sessionCtxs []*kernelCtx
+	mu          sync.Mutex
 }
 
 /* syncBuffer is a goroutine-safe bytes.Buffer. The bridge writes to it from
@@ -115,6 +133,48 @@ func (b *bridgeCtx) aPoolBridgeIsRunningInPool2tcpMode(poolPort int, tcpIP strin
 	b.resetBridgeLog()
 	time.Sleep(500 * time.Millisecond)
 	return nil
+}
+
+/* poolBridgeWithTCPSink starts the sink and then the bridge that dials it, so
+ * the bridge's destination is a port this process is holding.
+ *
+ * Port 0 asks the kernel for an ephemeral port. The scenario is about how
+ * many threads the bridge makes per session, not about the number 8081, and
+ * a port nothing binds is the reason it could not be measured: run_pool_to_tcp
+ * connects out per session and continues on refusal before it creates a
+ * thread, so with no listener the count stayed at 1 -- the bridge's main
+ * thread, which is its poll loop.
+ *
+ * The accepted connections are held open rather than served, because
+ * bidir_thread leaves as soon as its TCP read returns 0 (pool_bridge.c:191):
+ * a sink that closed each connection would let the threads exit before the
+ * Then step counted them. */
+func (b *bridgeCtx) poolBridgeWithTCPSink(poolPort int) error {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return fmt.Errorf("cannot bind the bridge's TCP sink: %w", err)
+	}
+	b.sinkLn = ln
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			b.mu.Lock()
+			b.sinkConns = append(b.sinkConns, c)
+			b.mu.Unlock()
+		}
+	}()
+	_, portStr, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		return fmt.Errorf("cannot read the sink's address: %w", err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		return fmt.Errorf("cannot read the sink's port: %w", err)
+	}
+	return b.aPoolBridgeIsRunningInPool2tcpMode(poolPort, "127.0.0.1", port)
 }
 
 /* resetBridgeLog empties the captured output at the start of a scenario.
@@ -274,13 +334,24 @@ func (b *bridgeCtx) aWarningIsLoggedWithBridgeCount() error {
  * because no hook ever sees these: InitializeKernelScenario registers its
  * cleanup against the singleton it builds at registration, and these are
  * per-goroutine values. pool_fops.owner is THIS_MODULE, so an untracked fd
- * keeps pool.ko loaded past its unload. */
+ * keeps pool.ko loaded past its unload.
+ *
+ * The fds are kept until cleanup() rather than released inside the goroutine.
+ * run_pool_to_tcp bridges a session only while the module reports it
+ * POOL_STATE_ESTABLISHED (pool_bridge.c:418), on a poll that sleeps 100 ms
+ * between sweeps (:503). A session whose slot is closed the instant its
+ * connect returns is therefore rarely still ESTABLISHED in the tick that
+ * would bridge it, and ten connects that open and immediately close can
+ * produce far fewer than ten bridge connections however good the sink is.
+ * Holding the descriptors makes "10 sessions are established simultaneously"
+ * mean what the scenario says. */
 func (b *bridgeCtx) poolSessionsAreEstablishedSimultaneously(count int) error {
 	var wg sync.WaitGroup
 	errCh := make(chan error, count)
+	made := make([]*kernelCtx, count)
 	for i := 0; i < count; i++ {
 		wg.Add(1)
-		go func() {
+		go func(idx int) {
 			defer wg.Done()
 			ctx := NewPoolTestContext()
 			kc := &kernelCtx{PoolTestContext: ctx, SessionFD: -1}
@@ -289,12 +360,22 @@ func (b *bridgeCtx) poolSessionsAreEstablishedSimultaneously(count int) error {
 				err = fmt.Errorf("connect to 127.0.0.1 port 9253 failed: %v",
 					kc.LastErrno)
 			}
-			kc.releaseDescriptors()
+			/* Recorded, not closed: the Then step counts the bridge's
+			 * threads and the module has to still report these sessions as
+			 * established for the bridge to have bridged them. */
+			made[idx] = kc
 			errCh <- err
-		}()
+		}(i)
 	}
 	wg.Wait()
 	close(errCh)
+	for _, kc := range made {
+		if kc != nil {
+			b.mu.Lock()
+			b.sessionCtxs = append(b.sessionCtxs, kc)
+			b.mu.Unlock()
+		}
+	}
 	for err := range errCh {
 		if err != nil {
 			return err
@@ -631,11 +712,32 @@ func (b *bridgeCtx) cleanup() {
 		c.Close()
 	}
 	b.tcpClients = nil
+	/* The sink goes last, after the bridge: closing the listener first would
+	   make the bridge's in-flight connect() fail and it would tear its
+	   threads down before stopBridge could reap them. */
+	for _, c := range b.sinkConns {
+		c.Close()
+	}
+	b.sinkConns = nil
+	sink := b.sinkLn
+	b.sinkLn = nil
 	b.mu.Unlock()
+	if sink != nil {
+		sink.Close()
+	}
 	if b.overflowConn != nil {
 		b.overflowConn.Close()
 		b.overflowConn = nil
 	}
+	/* The sessions go after the bridge: they are what the module still reports
+	   as established, and closing them first would take the sessions out
+	   from under a bridge that is being torn down. */
+	b.mu.Lock()
+	for _, kc := range b.sessionCtxs {
+		kc.releaseDescriptors()
+	}
+	b.sessionCtxs = nil
+	b.mu.Unlock()
 	b.stopBridge()
 }
 
@@ -682,6 +784,7 @@ func InitializeBridgeScenario(ctx *godog.ScenarioContext) {
 
 	ctx.Step(`^a pool_bridge is running in tcp2pool mode on TCP port (\d+) to POOL "([^"]*)" port (\d+)$`, b.aPoolBridgeIsRunningInTcp2poolMode)
 	ctx.Step(`^a pool_bridge is running in pool2tcp mode on POOL port (\d+) to TCP "([^"]*)" port (\d+)$`, b.aPoolBridgeIsRunningInPool2tcpMode)
+	ctx.Step(`^a pool_bridge is running in pool2tcp mode on POOL port (\d+) to a TCP sink$`, b.poolBridgeWithTCPSink)
 	ctx.Step(`^(\d+) TCP clients are connected through the bridge$`, b.tcpClientsAreConnectedThroughTheBridge)
 	ctx.Step(`^a (\w+) TCP client attempts to connect on port (\d+)$`, b.aTCPClientAttemptsToConnectOnPort)
 	ctx.Step(`^the (\w+) client receives a connection refused or reset$`, b.theClientReceivesAConnectionRefusedOrReset)
