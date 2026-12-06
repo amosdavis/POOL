@@ -5,6 +5,13 @@ pool_bridge \- TCP to POOL protocol bridge
 .B pool_bridge
 .I mode
 .I args...
+.br
+.B pool_bridge
+.I args...
+.B \-\-pool\-version
+.I N
+.I mode
+.I args...
 .SH DESCRIPTION
 .B pool_bridge
 provides transparent bridging between TCP connections and POOL sessions.
@@ -12,21 +19,47 @@ This enables legacy TCP applications to communicate over POOL without
 modification.
 .SH MODES
 .TP
-.B tcp2pool \fItcp_port pool_ip pool_port\fR
+.B tcp2pool \fItcp_port pool_ip [pool_port] [--pool\-version N]\fR
 Listen for TCP connections on
 .I tcp_port
 and forward each to a POOL session at
 .IR pool_ip:pool_port .
+.I pool_port
+defaults to the module's POOL listen port.
 .TP
 .B pool2tcp \fIpool_port tcp_ip tcp_port\fR
 Listen for POOL sessions on
 .I pool_port
 and forward each to a TCP connection at
 .IR tcp_ip:tcp_port .
+.SH OPTIONS
+.TP
+.B \-\-pool\-version \fIN\fR
+Protocol version the bridge puts on each outbound POOL connect request.
+Defaults to 4, which is POOL_VERSION; POOL_VERSION_PQC (3) is also accepted.
+Any other value is refused before the mode is dispatched and the bridge exits
+non-zero.
+.IP
+.B 4
+\- X25519 with ChaCha20-Poly1305, Ed25519 node identity and receive credit.
+The version the module speaks.
+.IP
+.B 3
+\- hybrid X25519 + ML-KEM-768 (post-quantum). Reserved, not built: the
+bridge says so on stderr, and a module without it refuses the connect with
+\fB\-EPROTONOSUPPORT\fR.
+.PP
+There is no negotiation. The bridge picks the version, the endpoints answer
+with the one fixed cipher suite for it (PROTOCOL.md, section 13.9).
 .SH EXAMPLES
 Bridge local port 8080 to POOL peer at 10.0.0.2:9253:
 .RS
 .B pool_bridge tcp2pool 8080 10.0.0.2 9253
+.RE
+.PP
+Bridge the same link, asking explicitly for the reserved PQC v3 suite:
+.RS
+.B pool_bridge tcp2pool 8080 10.0.0.2 9253 \-\-pool\-version 3
 .RE
 .PP
 Receive POOL sessions and forward to local HTTP server:
@@ -35,7 +68,10 @@ Receive POOL sessions and forward to local HTTP server:
 .RE
 .SH THREAD MODEL
 Each bridged connection gets a dedicated worker thread with bidirectional
-data relay. Maximum concurrent bridges is configurable (default: 64).
+data relay. At most
+.BR MAX_BRIDGES " (256, bridge/pool_bridge.c)"
+bridges are active at once; the 257th client is dropped and the bridge logs
+the count it had reached.
 .SH SEE ALSO
 .BR poolctl (8),
 .BR pool_migrate (8)
