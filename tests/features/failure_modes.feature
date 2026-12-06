@@ -415,7 +415,7 @@ Feature: POOL Failure Mode Mitigations
     Then it should be counted as a protocol error via telemetry
     And no crash or memory corruption should occur
 
-  # ---- Category 7: Windows kernel path (RT-K01 - RT-K09) ----
+  # ---- Category 8: Windows kernel path (RT-K01 - RT-K09) ----
   #
   # W01-W04 above all target pool_service.exe, the userspace service. Nothing
   # in this file used to touch pool.sys, so the Windows *kernel* path had no
@@ -505,3 +505,69 @@ Feature: POOL Failure Mode Mitigations
     When the integrity tick reads the RNG failure count
     Then the read clears the counter for the next tick
     And a single transient failure does not latch permanently on the count alone
+
+  # ---- Category 9: the Linux takeover path (RT-T01 - RT-T06) ----
+  #
+  # RT-K* above names pool.sys and the user-mode engine. Nothing here used to
+  # touch linux/pool_takeover.c, the 1,475 lines that let POOL front any TCP
+  # port a userspace listener owns. That path is different in kind from every
+  # family in this file: its decision is made per connection, at runtime, from
+  # bytes the peer chose -- so a wrong answer is a wrong answer about *this*
+  # stream, and nothing above would have noticed.
+  #
+  # RT-T01's decision table is RUN rather than described:
+  # tests/unit/test_tko_verdict.c includes linux/pool_takeover.c and calls
+  # pool_tko_verdict(), the same distinction that makes the RT-K02
+  # port-list scenario worth having over the print-only harness it replaced.
+  # The other five modes are source assertions, because what they describe --
+  # a reference taken in one function and dropped in another -- is not
+  # reachable from a hosted toolchain.
+
+  @platform @linux @kernel @rtt
+  Scenario: RT-T01 - The per-connection verdict is the module's own listener's
+    Given the POOL Linux takeover path
+    When the verdict is run against its own decision table
+    Then the verdict is one predicate, not a second weaker one on this path
+    And a version 4 INIT inside the payload bounds and the P10 window is POOL
+    And anything else is plain TCP, consuming none of the application's bytes
+
+  @platform @linux @kernel @rtt
+  Scenario: RT-T02 - The sniff bound is finite and re-tested at every exit
+    Given the POOL Linux takeover path
+    When a blocking read finds only part of an INIT header
+    Then the wait is bounded by POOL_TKO_SNIFF_MS
+    And the deadline is armed at the first partial observation and latched
+    And a decision made elsewhere, or a cleared parameter, wakes the waiter
+
+  @platform @linux @kernel @rtt
+  Scenario: RT-T03 - A socket that already carries a ULP is never watched
+    Given the POOL Linux takeover path
+    When a listener's child is probed at LISTEN to SYN_RECV
+    Then a child that already carries a ULP is left alone
+    And the "pool" ULP is installed by the module, not by setsockopt
+    And the refusal is silent, so the limit is documented rather than counted
+
+  @platform @linux @kernel @rtt
+  Scenario: RT-T04 - Every reference the takeover path takes has a drop site
+    Given the POOL Linux takeover path
+    When the module is unloaded with a takeover socket open
+    Then exit waits on the call count every proto hook increments
+    And a queued handshake reuses the reference its queue site took
+    And the ksock pins the module because it has no struct file
+    And the ULP's module reference is put by tcp_cleanup_ulp, not twice
+
+  @platform @linux @kernel @rtt
+  Scenario: RT-T05 - The takeover parameter is re-read at every decision
+    Given the POOL Linux takeover path
+    When the takeover parameter is cleared
+    Then a connection being sniffed is downgraded at once, not at its deadline
+    And new children are not watched any more
+    And sessions already carrying POOL are left to close
+
+  @platform @linux @kernel @rtt
+  Scenario: RT-T06 - A closed takeover session keeps its slot until close
+    Given the POOL Linux takeover path
+    When pool_session_close runs on a takeover session
+    Then the session ends and the slot is not freed
+    And the device answers EBUSY rather than driving the application's stream
+    And module exit frees every takeover slot nothing else would

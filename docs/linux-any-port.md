@@ -176,3 +176,13 @@ HTTP server and a Python echo server:
   45-130 ms before (the VM emulates its CPU; direct TCP there takes 2-3 ms)
 
 The module also builds against Ubuntu 24.04's 6.8 kernel headers.
+
+Hosted tests cover the decision table above without a kernel:
+`tests/unit/test_tko_verdict.c` includes `linux/pool_takeover.c` and calls
+`pool_tko_verdict()` directly, so every row of "How a connection is decided"
+is executed by `make -C tests/unit check` rather than only read
+(`RT-T01`/`RT-T02` in `spec/RUNTIME_INTEGRITY.md` §2.7). The remaining rows of
+that family — the sniff bound, the reference disciplines and the slot
+lifecycle — are source assertions in `tests/features/failure_modes.feature`,
+because a reference taken in one function and dropped in another is not
+reachable from a hosted toolchain.
