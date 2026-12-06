@@ -9,13 +9,17 @@ COMMON := ../../common/pool_ed25519.c ../../common/pool_ident.c ../../common/poo
 
 # -std=c99 asks glibc for strict C99, which drops the POSIX declarations
 # <unistd.h> would otherwise give -- readlink() and getc_unlocked() among
-# them. A feature macro has to be on the command line or defined before
-# glibc's first header, and every translation unit here reaches a libc
-# header before it reaches common/pool_integrity.h, so the header cannot be
-# that place. _DEFAULT_SOURCE is the whole default feature set: it turns the
-# declarations back on without asking for anything else.
-CPPFLAGS ?=
-CPPFLAGS += -D_DEFAULT_SOURCE
+# them. A feature macro has to be in effect before glibc's first header, and
+# every translation unit here reaches a libc header before it reaches
+# common/pool_integrity.h, so the header is not that place.
+#
+# -D_DEFAULT_SOURCE restores the whole default feature set, and goes into
+# CFLAGS rather than a CPPFLAGS line of its own: the environment already has
+# CPPFLAGS set to the empty string, so `CPPFLAGS ?=` adopts "" and
+# `CPPFLAGS +=` appends to that -- and make does not re-run the recursive
+# assignment, so the flag would silently be dropped from the command line.
+# CFLAGS is appended the same way one line above and does reach cc.
+CFLAGS += -D_DEFAULT_SOURCE
 
 # pool_ident_sha256 / pool_hs2_hmac / pool_hs2_hkdf are declared by common/ and
 # defined by the platform (linux/pool_crypto.c in the module, pool_km_crypto.c in
