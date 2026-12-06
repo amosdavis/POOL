@@ -36,22 +36,22 @@ Feature: POOL Failure Mode Mitigations
   @crypto
   Scenario: C05 - PQC CBD uses aligned memory access
     Given a POOL PQC context
-    When mlkem_cbd_eta2 processes an input buffer
-    Then it should use memcpy for 32-bit reads instead of pointer casts
+    When the noise sampler processes an input buffer
+    Then it should read each 32-bit word without a pointer cast
     And it should not cause unaligned access faults on ARM
 
   @crypto
-  Scenario: C06 - PQC encaps and decaps propagate HKDF errors
+  Scenario: C06 - PQC operations propagate their error codes
     Given a POOL PQC context
-    When HKDF fails during ML-KEM encapsulation
+    When the RNG fails during ML-KEM key generation
     Then the error code should be propagated to the caller
-    When HKDF fails during ML-KEM decapsulation
+    When the RNG fails during ML-KEM encapsulation
     Then the error code should be propagated to the caller
 
   @crypto
-  Scenario: C07 - PQC keygen fails if SHA256 allocation fails
+  Scenario: C07 - PQC keygen fails if its workspace allocation fails
     Given a POOL PQC context
-    When crypto_alloc_shash for SHA256 fails during keygen
+    When the workspace allocation fails during keygen
     Then keygen should return the allocation error code
     And no partial secret key should be generated
 

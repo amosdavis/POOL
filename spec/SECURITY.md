@@ -421,9 +421,20 @@ than a bug: the version is reserved until the bridge can carry it.
 From the integrity side, `linux/pool_pqc.c` is compiled in by
 `linux/Kbuild:8` and nothing in `linux/`, `bridge/` or `windows/` calls any
 of its seven functions, so it is unexercised by construction and raises no
-RT-C0* failure mode of its own. Its header comment still claims
-`pool_pqc_check_version()` "falls back to v1" (`linux/pool_pqc.c:21`); the
-function refuses with `-EPROTONOSUPPORT` instead (`:760-767`).
+RT-C0* failure mode of its own. Its header comment claimed
+`pool_pqc_check_version()` "falls back to v1" while the function refuses with
+`-EPROTONOSUPPORT`; the comment is fixed, and `pool_pqc_get_version()` now
+reports `POOL_VERSION_PQC` rather than a private literal equal to 2, so the
+version the module advertises and the version the headers publish are the
+same number.
+
+The arithmetic behind those seven functions was split out to
+`linux/pool_mlkem.c` — a FIPS 203 core with no allocator, no crypto API and
+no RNG, taking its randomness as an argument — and `linux/pool_pqc.c` is
+now the wrapper that draws it and owns the error paths. That split is what
+gave the KEM a behavioural test (`tests/unit/test_pqc.c`, which diffs the
+core against PQClean's reference implementation byte for byte) in place of
+the source-text greps it had before; see §5.1 of `COMPLETION_PLAN.md`.
 
 ### 8.2 Version Compatibility (replaces "Negotiation Rules")
 

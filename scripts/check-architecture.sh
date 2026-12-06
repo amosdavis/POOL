@@ -79,6 +79,12 @@ declare -a MAPPING=(
   "linux/poold.c:container"
   "linux/pool_main.c:container"
   "linux/pool_internal.h:framework"
+  "linux/pool_mlkem.h:framework"  # FIPS 203 contract header. Same layer as
+                                   # pool_internal.h, which re-exports its
+                                   # sizes; its consumers (pool_pqc.c,
+                                   # pool_mlkem.c) are components, so the
+                                   # declared component->framework edge
+                                   # covers them.
   "linux/pool_takeover.c:component"   # any-port takeover (docs/linux-any-port.md)
   "macos:framework"
   "windows:framework"

@@ -13,11 +13,17 @@ type failureModeCtx struct {
 	*PoolTestContext
 	sourceFile  string
 	sourceCode  string
+	/* coreCode is linux/pool_mlkem.c, the FIPS 203 arithmetic that
+	 * pool_pqc.c wraps. Loaded by "a POOL PQC context" alongside the
+	 * wrapper so a scenario can assert on whichever layer owns the
+	 * property it describes. */
+	coreCode    string
 	specContent string
 	lastErr     error
-	// cbdBody caches the extracted body of mlkem_cbd_eta2 so C05's three
-	// steps all assert against the same slice of source rather than
-	// re-deriving it (and so a memcpy elsewhere in the file cannot stand in).
+	// cbdBody caches the extracted body of the noise sampler so C05's
+	// three steps all assert against the same slice of source rather than
+	// re-deriving it (and so a byte-wise load elsewhere in the file cannot
+	// stand in).
 	cbdBody string
 }
 
@@ -199,8 +205,20 @@ func (f *failureModeCtx) aRateLimitedRekeyInfoShouldBeLogged() error {
 	return nil
 }
 
+// aPoolPQCContext loads both halves of the post-quantum path: the wrapper
+// (linux/pool_pqc.c), which owns allocation and RNG error handling, and the
+// FIPS 203 arithmetic (linux/pool_mlkem.c), which owns the lattice and the
+// hash functions. The three PQC failure modes each belong to one of them.
 func (f *failureModeCtx) aPoolPQCContext() error {
-	return f.loadSource("pool_pqc.c")
+	if err := f.loadSource("pool_pqc.c"); err != nil {
+		return err
+	}
+	data, err := repoReadFile("linux", "pool_mlkem.c")
+	if err != nil {
+		return fmt.Errorf("source file pool_mlkem.c not found: %w", err)
+	}
+	f.coreCode = string(data)
+	return nil
 }
 
 // funcBody extracts a function body from C source: the text from the first
@@ -335,32 +353,42 @@ func countBetween(src, needle string) int {
 	return strings.Count(src, needle)
 }
 
-func (f *failureModeCtx) mlkemCbdEta2ProcessesInputBuffer() error {
-	body, err := funcBody(f.sourceCode, "mlkem_cbd_eta2")
+// mlkemNoiseSamplerProcessesInputBuffer extracts the body of the centered
+// binomial sampler from the arithmetic core.
+//
+// The words are assembled byte by byte rather than read with memcpy into a
+// uint32_t. Both are alignment-safe, which is what C05 asked for, but only
+// the byte-wise form is also endian-neutral: memcpy of a native u32 gives a
+// byte-swapped value on a big-endian host, and the CBD would then pair the
+// wrong bits without ever faulting.
+func (f *failureModeCtx) mlkemNoiseSamplerProcessesInputBuffer() error {
+	body, err := funcBody(f.coreCode, "pool_poly_getnoise")
 	if err != nil {
 		return fmt.Errorf("C05: %w", err)
 	}
 	f.cbdBody = body
-	if !strings.Contains(body, "MLKEM_N / 8") {
-		return fmt.Errorf("C05: CBD should consume the buffer 4 bytes at a time " +
-			"(MLKEM_N / 8 iterations)")
+	if !strings.Contains(body, "POOL_MLKEM_N / 8") {
+		return fmt.Errorf("C05: the noise sampler should consume the buffer 4 bytes " +
+			"at a time (POOL_MLKEM_N / 8 iterations)")
 	}
-	if !strings.Contains(body, "memcpy(&t, buf + 4 * i, sizeof(t))") {
-		return fmt.Errorf("C05: CBD should read each word with memcpy, not a cast")
+	if !strings.Contains(body, "buf[4 * i] | ((u32)buf[4 * i + 1] << 8)") {
+		return fmt.Errorf("C05: the noise sampler should assemble each word byte by " +
+			"byte, not by casting a pointer or memcpy-ing into a uint32_t")
 	}
 	return nil
 }
 
-// shouldUseMemcpyFor32BitReads asserts C05 on the *body* of
-// mlkem_cbd_eta2 rather than on the whole file: a memcpy elsewhere in
-// pool_pqc.c would satisfy a file-wide search and still leave the CBD loop
+// shouldRead32BitWordsWithoutPointerCasts asserts C05 on the *body* of the
+// noise sampler rather than on the whole file: a byte-wise load elsewhere in
+// pool_mlkem.c would satisfy a file-wide search and still leave the CBD loop
 // doing pointer casts.
-func (f *failureModeCtx) shouldUseMemcpyFor32BitReads() error {
+func (f *failureModeCtx) shouldRead32BitWordsWithoutPointerCasts() error {
 	if f.cbdBody == "" {
-		return f.mlkemCbdEta2ProcessesInputBuffer()
+		return f.mlkemNoiseSamplerProcessesInputBuffer()
 	}
-	if !strings.Contains(f.cbdBody, "memcpy(&t, buf + 4 * i, sizeof(t))") {
-		return fmt.Errorf("C05: CBD should use memcpy for alignment safety")
+	if strings.Contains(f.cbdBody, "(const uint32_t *)") {
+		return fmt.Errorf("C05: the noise sampler should not cast a pointer to "+
+			"uint32_t *; a memcpy would do, and byte-wise loads do better")
 	}
 	return nil
 }
@@ -368,131 +396,125 @@ func (f *failureModeCtx) shouldUseMemcpyFor32BitReads() error {
 func (f *failureModeCtx) shouldNotCauseUnalignedAccessOnARM() error {
 	body := f.cbdBody
 	if body == "" {
-		body = f.sourceCode
+		body = f.coreCode
 	}
 	if n := strings.Count(body, "*(const uint32_t *)(buf"); n > 0 {
-		return fmt.Errorf("C05: %d unaligned pointer cast(s) in the CBD loop; "+
+		return fmt.Errorf("C05: %d unaligned pointer cast(s) in the noise sampler; "+
 			"ARM faults on these", n)
 	}
 	return nil
 }
 
-func (f *failureModeCtx) hkdfFailsDuringEncapsulation() error {
-	body, err := funcBody(f.sourceCode, "pool_pqc_encaps")
+/*
+ * rngFails asserts C06's "When" half for one entry point: the wrapper's only
+ * source of error is a rejected RNG draw, so the property under test is that
+ * the arithmetic runs only when the draw succeeded.
+ */
+func (f *failureModeCtx) rngFailsIn(fn string) error {
+	body, err := funcBody(f.sourceCode, fn)
 	if err != nil {
 		return fmt.Errorf("C06: %w", err)
 	}
-	if !strings.Contains(body, "pool_crypto_hkdf") {
-		return fmt.Errorf("C06: pool_pqc_encaps should derive its shared secret " +
-			"with pool_crypto_hkdf")
-	}
-	if countBetween(body, "pool_crypto_hkdf") != 1 {
-		return fmt.Errorf("C06: pool_pqc_encaps calls pool_crypto_hkdf %d times, "+
-			"expected 1", countBetween(body, "pool_crypto_hkdf"))
+	if !strings.Contains(body, "ret = pool_crypto_rng(") {
+		return fmt.Errorf("C06: %s should assign the RNG result to ret; a rejected "+
+			"health test otherwise reports success", fn)
 	}
 	return nil
 }
 
+func (f *failureModeCtx) rngFailsDuringKeyGeneration() error {
+	return f.rngFailsIn("pool_pqc_keygen")
+}
+
 // errorCodePropagatedToCaller asserts C06 for both halves. The step text is
-// shared by the encaps and the decaps scenario, so each is checked against
-// the function that owns it: a single file-wide "if (ret) goto out;" would be
+// shared by the keygen and the encaps scenario, so each is checked against
+// the function that owns it: a single file-wide "if (!ret)" would be
 // satisfied by either function alone.
 func (f *failureModeCtx) errorCodePropagatedToCaller() error {
-	for _, fn := range []string{"pool_pqc_encaps", "pool_pqc_decaps"} {
+	for _, fn := range []string{"pool_pqc_keygen", "pool_pqc_encaps"} {
 		body, err := funcBody(f.sourceCode, fn)
 		if err != nil {
 			return fmt.Errorf("C06: %w", err)
 		}
-		if !strings.Contains(body, "ret = pool_crypto_hkdf") {
-			return fmt.Errorf("C06: %s should assign the HKDF result to ret", fn)
+		draw := strings.Index(body, "ret = pool_crypto_rng(")
+		if draw < 0 {
+			return fmt.Errorf("C06: %s should assign the RNG result to ret", fn)
 		}
-		// The assignment must be immediately followed by the propagate-and-exit,
-		// otherwise the failure is computed and then overwritten.
-		after := body[strings.Index(body, "ret = pool_crypto_hkdf"):]
-		branch := after[strings.Index(after, ";")+1:]
-		if !strings.Contains(branch, "if (ret)") ||
-			!strings.Contains(branch, "goto out;") {
-			return fmt.Errorf("C06: %s should `if (ret) goto out;` right after the "+
-				"HKDF call; the error is currently computed and then dropped", fn)
+		/*
+		 * The arithmetic must be gated on that result. pool_mlkem768_*
+		 * cannot fail, so the whole error contract of this file is "do not
+		 * run the core on a rejected draw"; a call that is not inside the
+		 * `if (!ret)` branch defeats it.
+		 */
+		guard := strings.Index(body[draw:], "if (!ret)")
+		core := strings.Index(body[draw:], "pool_mlkem768_")
+		if guard < 0 || core < 0 || guard > core {
+			return fmt.Errorf("C06: %s should call the ML-KEM core only inside "+
+				"`if (!ret)`, right after the RNG draw; the error is currently "+
+				"computed and then dropped", fn)
 		}
 	}
 	return nil
 }
 
-func (f *failureModeCtx) hkdfFailsDuringDecapsulation() error {
-	body, err := funcBody(f.sourceCode, "pool_pqc_decaps")
-	if err != nil {
-		return fmt.Errorf("C06: %w", err)
-	}
-	if !strings.Contains(body, "ret = pool_crypto_hkdf") {
-		return fmt.Errorf("C06: pool_pqc_decaps should assign the HKDF result to ret")
-	}
-	return nil
+func (f *failureModeCtx) rngFailsDuringEncapsulation() error {
+	return f.rngFailsIn("pool_pqc_encaps")
 }
 
-func (f *failureModeCtx) cryptoAllocShashForSha256FailsDuringKeygen() error {
+// workspaceAllocationFailsDuringKeygen asserts C07's "When" half: the
+// workspace is the one allocation keygen makes, and its failure has to be
+// reported rather than substituted around.
+func (f *failureModeCtx) workspaceAllocationFailsDuringKeygen() error {
 	body, err := funcBody(f.sourceCode, "pool_pqc_keygen")
 	if err != nil {
 		return fmt.Errorf("C07: %w", err)
 	}
-	if !strings.Contains(body, `crypto_alloc_shash("sha256"`) {
-		return fmt.Errorf("C07: pool_pqc_keygen should allocate SHA256 via " +
-			"crypto_alloc_shash")
+	if !strings.Contains(body, "kmalloc(sizeof(*s), GFP_KERNEL)") {
+		return fmt.Errorf("C07: pool_pqc_keygen should allocate its workspace with " +
+			"kmalloc")
 	}
 	return nil
 }
 
-// keygenShouldReturnAllocationError asserts C07 on the keygen body: the IS_ERR
-// branch must yield PTR_ERR, not a generic -ENOMEM that loses which transform
-// was missing.
+// keygenShouldReturnAllocationError asserts C07 on the keygen body: a failed
+// workspace allocation returns -ENOMEM before the RNG is consulted, so no
+// partial key is published.
 func (f *failureModeCtx) keygenShouldReturnAllocationError() error {
 	body, err := funcBody(f.sourceCode, "pool_pqc_keygen")
 	if err != nil {
 		return fmt.Errorf("C07: %w", err)
 	}
-	if !strings.Contains(body, "if (IS_ERR(sha))") {
-		return fmt.Errorf("C07: pool_pqc_keygen should test the shash with IS_ERR")
-	}
-	if !strings.Contains(body, "ret = PTR_ERR(sha)") {
-		return fmt.Errorf("C07: keygen should return the SHA256 alloc error via " +
-			"PTR_ERR(sha), not a substituted -ENOMEM")
+	alloc := strings.Index(body, "kmalloc(sizeof(*s), GFP_KERNEL)")
+	ret := strings.Index(body, "return -ENOMEM")
+	if alloc < 0 || ret < 0 || ret < alloc {
+		return fmt.Errorf("C07: pool_pqc_keygen should `return -ENOMEM` when the " +
+			"workspace allocation fails, before drawing any randomness")
 	}
 	return nil
 }
 
-// noPartialSecretKeyShouldBeGenerated asserts that every error path in
-// pool_pqc_keygen leaves through `goto out;` and that the out: label frees
-// rather than returns. A bare `return ret;` inside the body would leak the
-// polyvecs the failure path is meant to release.
+// noPartialSecretKeyShouldBeGenerated asserts the cleanup half of C07: the
+// workspace is the only heap object keygen holds, and every exit path erases
+// it before freeing, so neither a rejected draw nor a failed allocation leaves
+// secret-bearing bytes for the slab allocator's next tenant.
 func (f *failureModeCtx) noPartialSecretKeyShouldBeGenerated() error {
 	body, err := funcBody(f.sourceCode, "pool_pqc_keygen")
 	if err != nil {
 		return fmt.Errorf("C07: %w", err)
 	}
-	if strings.Count(body, "goto out;") < 2 {
-		return fmt.Errorf("C07: pool_pqc_keygen has %d `goto out;`; the alloc "+
-			"failure must leave through the shared cleanup, not return in place",
-			strings.Count(body, "goto out;"))
+	if !strings.Contains(body, "memzero_explicit(&s->ws, sizeof(s->ws))") {
+		return fmt.Errorf("C07: pool_pqc_keygen should erase the workspace before " +
+			"freeing it; it holds every secret-bearing intermediate")
 	}
-	outIdx := strings.LastIndex(body, "\nout:")
-	if outIdx < 0 {
-		return fmt.Errorf("C07: pool_pqc_keygen has no `out:` label; the error " +
-			"paths have nowhere to release the partial key")
+	if !strings.Contains(body, "memzero_explicit(s->coins, sizeof(s->coins))") {
+		return fmt.Errorf("C07: pool_pqc_keygen should erase the coins too; the " +
+			"second half is the implicit-rejection key z")
 	}
-	cleanup := body[outIdx:]
-	if !strings.Contains(cleanup, "kfree(") {
-		return fmt.Errorf("C07: the out: label should free the polyvecs, so a " +
+	zero := strings.Index(body, "memzero_explicit(&s->ws")
+	free := strings.Index(body, "kfree(s)")
+	if zero < 0 || free < 0 || zero > free {
+		return fmt.Errorf("C07: pool_pqc_keygen should erase before kfree, so a " +
 			"failed keygen leaves no partial secret behind")
-	}
-	// The `return` must come *after* the frees: a keygen that returned from
-	// the label's top would leak the polyvecs its own error paths jump to it
-	// for. `return ret;` at the label's head is the ordering this catches.
-	if r := strings.Index(cleanup, "return ret;"); r >= 0 {
-		firstFree := strings.Index(cleanup, "kfree(")
-		if firstFree >= 0 && r < firstFree {
-			return fmt.Errorf("C07: the out: label returns before freeing; a failed " +
-				"keygen would leak")
-		}
 	}
 	return nil
 }
@@ -1449,13 +1471,13 @@ func InitializeFailureModeScenario(ctx *godog.ScenarioContext) {
 	ctx.Step(`^packets_since_rekey reaches POOL_REKEY_PACKETS$`, f.packetssincerekeyReachesPoolRekeyPackets)
 	ctx.Step(`^a rate-limited rekey info message should be logged$`, f.aRateLimitedRekeyInfoShouldBeLogged)
 	ctx.Step(`^a POOL PQC context$`, f.aPoolPQCContext)
-	ctx.Step(`^mlkem_cbd_eta2 processes an input buffer$`, f.mlkemCbdEta2ProcessesInputBuffer)
-	ctx.Step(`^it should use memcpy for 32-bit reads instead of pointer casts$`, f.shouldUseMemcpyFor32BitReads)
+	ctx.Step(`^the noise sampler processes an input buffer$`, f.mlkemNoiseSamplerProcessesInputBuffer)
+	ctx.Step(`^it should read each 32-bit word without a pointer cast$`, f.shouldRead32BitWordsWithoutPointerCasts)
 	ctx.Step(`^it should not cause unaligned access faults on ARM$`, f.shouldNotCauseUnalignedAccessOnARM)
-	ctx.Step(`^HKDF fails during ML-KEM encapsulation$`, f.hkdfFailsDuringEncapsulation)
+	ctx.Step(`^the RNG fails during ML-KEM key generation$`, f.rngFailsDuringKeyGeneration)
 	ctx.Step(`^the error code should be propagated to the caller$`, f.errorCodePropagatedToCaller)
-	ctx.Step(`^HKDF fails during ML-KEM decapsulation$`, f.hkdfFailsDuringDecapsulation)
-	ctx.Step(`^crypto_alloc_shash for SHA256 fails during keygen$`, f.cryptoAllocShashForSha256FailsDuringKeygen)
+	ctx.Step(`^the RNG fails during ML-KEM encapsulation$`, f.rngFailsDuringEncapsulation)
+	ctx.Step(`^the workspace allocation fails during keygen$`, f.workspaceAllocationFailsDuringKeygen)
 	ctx.Step(`^keygen should return the allocation error code$`, f.keygenShouldReturnAllocationError)
 	ctx.Step(`^no partial secret key should be generated$`, f.noPartialSecretKeyShouldBeGenerated)
 
