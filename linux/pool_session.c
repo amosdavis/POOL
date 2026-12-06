@@ -337,6 +337,9 @@ static int pool_rx_thread_fn(void *data)
                                 list_add_tail(&peer_entry->list, &peer->rx_queue);
                                 spin_unlock(&peer->rx_lock);
                                 wake_up_interruptible(&peer->rx_wait);
+                                pr_info("POOL: relay: sess %d -> sess %d (%u bytes)\n",
+                                        sess - pool.sessions,
+                                        sess->peer_sess_idx, assembled_len);
                             } else {
                                 kfree(peer_entry);
                             }
@@ -1163,6 +1166,8 @@ static int pool_hs_install(struct pool_session *sess, struct socket *sock,
                     memcmp(&sess->peer_addr[12], &sin->sin_addr, 4) == 0) {
                     sess->peer_sess_idx = i;
                     other->peer_sess_idx = sess_idx;
+                    pr_info("POOL: loopback pairing: sess %d <-> sess %d\n",
+                            sess_idx, i);
                     break;
                 }
             } else if (ss.ss_family == AF_INET6) {
@@ -1171,6 +1176,8 @@ static int pool_hs_install(struct pool_session *sess, struct socket *sock,
                     memcmp(sess->peer_addr, &sin6->sin6_addr, 16) == 0) {
                     sess->peer_sess_idx = i;
                     other->peer_sess_idx = sess_idx;
+                    pr_info("POOL: loopback pairing: sess %d <-> sess %d\n",
+                            sess_idx, i);
                     break;
                 }
             }
