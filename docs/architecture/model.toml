@@ -60,6 +60,11 @@ frame      = { rank = 4, description = "Foundational primitives: state machine, 
 "linux/pool_test.c"        = "component"
 "linux/pool_tpm.c"         = "component"
 "linux/pool_internal.h"    = "framework"
+# The FIPS 203 ML-KEM-768 core. The header is the contract pool_internal.h
+# re-exports its sizes from, so it sits at the same layer; the two .c files
+# are components that consume it over the declared component->framework edge.
+"linux/pool_mlkem.h"       = "framework"
+"linux/pool_mlkem.c"       = "component"
 "linux/Kbuild"             = "framework"
 "linux/Makefile"           = "framework"
 "macos"                    = "framework"
