@@ -105,8 +105,47 @@ if ($existing) {
         Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
         $existing.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(20))
     }
-    & sc.exe delete $ServiceName | Out-Null
-    Start-Sleep -Seconds 1
+    # Report the delete rather than discarding it: this script runs elevated in
+    # a fresh window whose output vanishes on close, and "Access is denied"
+    # here is the whole explanation for a later CreateService 1073.
+    $delOut = & sc.exe delete $ServiceName 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "sc.exe delete ${ServiceName}: $delOut"
+    }
+}
+
+# A stopped service does not mean a stopped process. `sc.exe delete` removes the
+# service registration, but the process it was running keeps going — and Windows
+# holds an image file open against every running process, so the Copy-Item below
+# fails with "being used by another process" and the whole install aborts before
+# it replaces anything.
+#
+# That is not hypothetical: this host had POOLProtocol deleted by an earlier run
+# while pool_service.exe (started at 01:28) was still up, so the next install
+# died at line 113 with the service already gone and nothing to stop it. The
+# three Stop-Service calls above cannot help, because each is guarded by
+# Get-Service and the service no longer existed.
+#
+# Kill by image path rather than by name: the process may be a *different*
+# POOL's pool_service.exe (Program Files vs a dev tree), and only the one living
+# in $InstallDir blocks the copy.
+foreach ($stale in (Get-Process -Name 'pool_service' -ErrorAction SilentlyContinue)) {
+    if ($stale.Path -and
+        $stale.Path.StartsWith($InstallDir, [StringComparison]::OrdinalIgnoreCase)) {
+        Write-Host "Stopping orphaned pool_service.exe (PID $($stale.Id)) ..."
+        Stop-Process -Id $stale.Id -Force -ErrorAction SilentlyContinue
+    }
+}
+# The delete above is asynchronous: DeleteService marks the service for
+# deletion and the SCM only removes it once the last handle closes, so a
+# fixed one-second sleep is a race rather than a wait. When it loses, the
+# service is still registered underneath and pool_service.exe --install
+# fails with CreateService 1073 (ERROR_SERVICE_EXISTS) -- install.ps1 then
+# throws *after* every file has been copied, so a perfectly good install
+# reports failure. Poll the actual condition instead of guessing a duration.
+for ($i = 0; $i -lt 20; $i++) {
+    if (-not (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 250
 }
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
@@ -134,6 +173,47 @@ if ($installBridge) {
     Copy-Item -Path $bridgeSrc -Destination $bridgeDst -Force
 } elseif (Test-Path $bridgeDst) {
     Remove-Item -Path $bridgeDst -Force
+}
+
+# RT-U01 sidecars. Each tool resolves its pin from a digest file named after its
+# own image, so the sidecar must sit beside the installed binary under the same
+# name (poolctl.exe -> poolctl.exe.sha256), not the build-tree name. Without it
+# every installed tool reports "pin=ABSENT" and the self-integrity refusal
+# branch in pool_integrity.h stays dead in production, which is exactly the
+# failure the tenet exists to prevent. Optional by design: a tree built without
+# `make stamp` still installs, it just attests nothing.
+foreach ($tool in $ToolFiles) {
+    $sidecar = Join-Path $PSScriptRoot "$tool.sha256"
+    $sidecarDst = Join-Path $InstallDir "$tool.sha256"
+    if ($installTools) {
+        if (Test-Path $sidecar) {
+            Copy-Item -Path $sidecar -Destination $sidecarDst -Force
+        } elseif (Test-Path $sidecarDst) {
+            Remove-Item -Path $sidecarDst -Force -ErrorAction SilentlyContinue
+        }
+    } elseif (Test-Path $sidecarDst) {
+        Remove-Item -Path $sidecarDst -Force -ErrorAction SilentlyContinue
+    }
+}
+
+$bridgeSidecar = Join-Path $PSScriptRoot "$BridgeFile.sha256"
+$bridgeSidecarDst = Join-Path $InstallDir "$BridgeFile.sha256"
+if ($installBridge) {
+    if (Test-Path $bridgeSidecar) {
+        Copy-Item -Path $bridgeSidecar -Destination $bridgeSidecarDst -Force
+    } elseif (Test-Path $bridgeSidecarDst) {
+        Remove-Item -Path $bridgeSidecarDst -Force
+    }
+} elseif (Test-Path $bridgeSidecarDst) {
+    Remove-Item -Path $bridgeSidecarDst -Force
+}
+
+$svcSidecar = Join-Path $PSScriptRoot 'pool_service.exe.sha256'
+$svcSidecarDst = Join-Path $InstallDir 'pool_service.exe.sha256'
+if (Test-Path $svcSidecar) {
+    Copy-Item -Path $svcSidecar -Destination $svcSidecarDst -Force
+} elseif (Test-Path $svcSidecarDst) {
+    Remove-Item -Path $svcSidecarDst -Force
 }
 
 if ($installDriver) {
@@ -169,15 +249,40 @@ if ($entries -notcontains $InstallDir) {
     Write-Host "Added $InstallDir to system PATH."
 }
 
+# pool_service.exe writes its self-integrity attestation to stderr on every
+# run, and under $ErrorActionPreference='Stop' PowerShell promotes the first
+# stderr line to a terminating error -- so a completely successful --install
+# aborted here, with the attestation line as the error message. That message
+# names neither the failing step nor the exit code, which is why this looked
+# like an integrity failure rather than a scripting artifact. Scope the Stop
+# to the call and let $LASTEXITCODE be the sole arbiter of success.
 $TargetExe = Join-Path $InstallDir 'pool_service.exe'
-& $TargetExe --install
-if ($LASTEXITCODE -ne 0) {
-    throw "pool_service.exe --install exited with code $LASTEXITCODE."
+$prevEAP = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+try {
+    & $TargetExe --install
+    $installRc = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = $prevEAP
+}
+if ($installRc -ne 0) {
+    throw "pool_service.exe --install exited with code $installRc."
 }
 
-Start-Service -Name $ServiceName
+# Get-Service throws a non-terminating-to-terminating error when the name is
+# unknown, and under $ErrorActionPreference='Stop' that aborts the install with
+# "Cannot open POOLProtocol service" -- a message that names the symptom, not
+# the cause. Resolve it explicitly so a missing registration is reported as
+# what it is, and bound the start with a poll so a slow SCM shows as a timeout.
+$svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+if (-not $svc) {
+    throw "$ServiceName is not registered; pool_service.exe --install reported success but the service is absent."
+}
+if ($svc.Status -ne 'Running') {
+    Start-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(20))
+}
 $svc = Get-Service -Name $ServiceName
-$svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
 Write-Host "POOL service installed and running at $TargetExe."
 if ($installTools) {
     Write-Host "POOL CLI tools installed in $InstallDir."

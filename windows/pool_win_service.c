@@ -525,10 +525,21 @@ static VOID WINAPI service_main(DWORD argc, LPWSTR *argv)
     report_status(SERVICE_STOPPED, 0);
 }
 
+/* A reinstall used to die here. CreateServiceW fails when the service already
+ * exists (1073) or is still being removed (1072, ERROR_SERVICE_MARKED_FOR_
+ * DELETE) because DeleteService only marks the service -- the SCM frees it once
+ * the last handle closes. install.ps1 deletes the service immediately before
+ * calling us, so a reinstall raced the SCM and reported failure on every
+ * second install of the same host. Both codes mean "the service is ours, it is
+ * just not creatable yet", so adopt the existing registration and re-point its
+ * image path at the binary we were just given -- which is what the caller
+ * actually wants from --install. */
 static int service_install(void)
 {
     SC_HANDLE scm, svc;
     WCHAR path[MAX_PATH];
+    DWORD err;
+    int attempt;
 
     if (!GetModuleFileNameW(NULL, path, MAX_PATH))
         return 1;
@@ -539,12 +550,49 @@ static int service_install(void)
         return 1;
     }
 
-    svc = CreateServiceW(scm, POOL_SERVICE_NAME, POOL_DISPLAY_NAME,
-                         SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS,
-                         SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
-                         path, NULL, NULL, NULL, NULL, NULL);
+    for (attempt = 0; attempt < 20; attempt++) {
+        svc = CreateServiceW(scm, POOL_SERVICE_NAME, POOL_DISPLAY_NAME,
+                             SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS,
+                             SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+                             path, NULL, NULL, NULL, NULL, NULL);
+        if (svc)
+            break;
+        err = GetLastError();
+        if (err != ERROR_SERVICE_EXISTS && err != ERROR_SERVICE_MARKED_FOR_DELETE) {
+            fprintf(stderr, "CreateService failed: %lu\n", err);
+            CloseServiceHandle(scm);
+            return 1;
+        }
+        if (err == ERROR_SERVICE_MARKED_FOR_DELETE) {
+            /* Still being freed -- give the SCM a moment and retry. */
+            Sleep(250);
+            continue;
+        }
+
+        /* Already registered: repoint it rather than failing. */
+        svc = OpenServiceW(scm, POOL_SERVICE_NAME,
+                           SERVICE_CONFIG_DESCRIPTION | SERVICE_CHANGE_CONFIG |
+                           SERVICE_START | SERVICE_QUERY_STATUS);
+        if (!svc) {
+            fprintf(stderr, "CreateService failed: %lu, and the existing "
+                            "service could not be opened\n", err);
+            CloseServiceHandle(scm);
+            return 1;
+        }
+        if (!ChangeServiceConfigW(svc, SERVICE_WIN32_OWN_PROCESS,
+                                  SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+                                  path, NULL, NULL, NULL, NULL, NULL, NULL)) {
+            fprintf(stderr, "ChangeServiceConfig failed: %lu\n", GetLastError());
+            CloseServiceHandle(svc);
+            CloseServiceHandle(scm);
+            return 1;
+        }
+        break;
+    }
+
     if (!svc) {
-        fprintf(stderr, "CreateService failed: %lu\n", GetLastError());
+        fprintf(stderr, "CreateService failed: service still marked for "
+                        "deletion after retries\n");
         CloseServiceHandle(scm);
         return 1;
     }
