@@ -1787,6 +1787,701 @@ func InitializeFailureModeScenario(ctx *godog.ScenarioContext) {
 	ctx.Step(`^the read clears the counter for the next tick$`, f.readClearsCounter)
 	ctx.Step(`^a single transient failure does not latch permanently on the count alone$`,
 		f.transientFailureDoesNotLatchForever)
+
+	// Linux takeover path (RT-T01 - RT-T06). See Category 9 of the feature
+	// file: the verdict is built and run, the other five modes are source
+	// assertions because a reference taken in one function and dropped in
+	// another is not reachable from a hosted toolchain.
+	ctx.Step(`^the POOL Linux takeover path$`, f.poolLinuxTakeoverPath)
+	ctx.Step(`^the verdict is run against its own decision table$`, f.tkoVerdictIsRun)
+	ctx.Step(`^the verdict is one predicate, not a second weaker one on this path$`,
+		f.tkoVerdictIsOnePredicate)
+	ctx.Step(`^a version 4 INIT inside the payload bounds and the P10 window is POOL$`,
+		f.tkoVerdictPoolCases)
+	ctx.Step(`^anything else is plain TCP, consuming none of the application's bytes$`,
+		f.tkoVerdictTcpCases)
+	ctx.Step(`^a blocking read finds only part of an INIT header$`, f.tkoSniffSource)
+	ctx.Step(`^the wait is bounded by POOL_TKO_SNIFF_MS$`, f.tkoSniffIsBounded)
+	ctx.Step(`^the deadline is armed at the first partial observation and latched$`,
+		f.tkoSniffDeadlineLatches)
+	ctx.Step(`^a decision made elsewhere, or a cleared parameter, wakes the waiter$`,
+		f.tkoSniffWaitIsWakeable)
+	ctx.Step(`^a listener's child is probed at LISTEN to SYN_RECV$`, f.tkoProbeSource)
+	ctx.Step(`^a child that already carries a ULP is left alone$`, f.tkoProbeLeavesUlpAlone)
+	ctx.Step(`^the "pool" ULP is installed by the module, not by setsockopt$`,
+		f.tkoUlpIsModuleOwned)
+	ctx.Step(`^the refusal is silent, so the limit is documented rather than counted$`,
+		f.tkoProbeRefusalIsSilent)
+	ctx.Step(`^the module is unloaded with a takeover socket open$`, f.tkoUnloadSource)
+	ctx.Step(`^exit waits on the call count every proto hook increments$`,
+		f.tkoExitWaitsOnCallCount)
+	ctx.Step(`^a queued handshake reuses the reference its queue site took$`,
+		f.tkoWorkReusesQueueSiteRef)
+	ctx.Step(`^the ksock pins the module because it has no struct file$`,
+		f.tkoKsockPinsTheModule)
+	ctx.Step(`^the ULP's module reference is put by tcp_cleanup_ulp, not twice$`,
+		f.tkoUlpReleaseDoesNotDoublePut)
+	ctx.Step(`^the takeover parameter is cleared$`, f.tkoParamSource)
+	ctx.Step(`^a connection being sniffed is downgraded at once, not at its deadline$`,
+		f.tkoParamDowngradesAWaitingSniff)
+	ctx.Step(`^new children are not watched any more$`, f.tkoParamStopsWatching)
+	ctx.Step(`^sessions already carrying POOL are left to close$`,
+		f.tkoParamLeavesLiveSessions)
+	ctx.Step(`^pool_session_close runs on a takeover session$`, f.tkoCloseSource)
+	ctx.Step(`^the session ends and the slot is not freed$`, f.tkoCloseEndsNotFrees)
+	ctx.Step(`^the device answers EBUSY rather than driving the application's stream$`,
+		f.tkoDeviceAnswersEbusy)
+	ctx.Step(`^module exit frees every takeover slot nothing else would$`,
+		f.tkoExitFreesTakeoverSlots)
+}
+
+/* ---- Linux takeover path (RT-T01 - RT-T06) ---- */
+
+// poolLinuxTakeoverPath loads the three sources the RT-T scenarios assert
+// against. pool_takeover.c owns the decision; pool_session.c and pool_main.c
+// own the slot lifecycle RT-T06 describes, and an assertion about
+// pool_session_close that read only pool_takeover.c would be about a function
+// it does not contain.
+func (f *failureModeCtx) poolLinuxTakeoverPath() error {
+	files := []string{"pool_takeover.c", "pool_session.c", "pool_main.c"}
+	f.sourceFile = "linux/" + files[0]
+	var b strings.Builder
+	for _, rel := range files {
+		data, err := repoReadRepoFile("linux/" + rel)
+		if err != nil {
+			return fmt.Errorf("RT-T: cannot read linux/%s: %w", rel, err)
+		}
+		b.Write(data)
+		b.WriteByte('\n')
+	}
+	f.sourceCode = b.String()
+	return nil
+}
+
+// tkoSrc is a scoped read of one linux/ source, for assertions about a single
+// function's body rather than the tree as a whole.
+func (f *failureModeCtx) tkoSrc(rel string) (string, error) {
+	data, err := repoReadRepoFile("linux/" + rel)
+	if err != nil {
+		return "", fmt.Errorf("RT-T: cannot read linux/%s: %w", rel, err)
+	}
+	return string(data), nil
+}
+
+// tkoBody extracts one function's body from linux/pool_takeover.c with the
+// same definition finder the RT-K family uses (rtKDefBody), so "this function
+// does X" is an assertion about its definition and not about the first place
+// its name appears -- which for these functions is usually a comment.
+func (f *failureModeCtx) tkoBody(fn string) (string, error) {
+	src, err := f.tkoSrc("pool_takeover.c")
+	if err != nil {
+		return "", err
+	}
+	body, err := rtKBody(src, fn)
+	if err != nil {
+		return "", fmt.Errorf("RT-T: %s is not defined: %w", fn, err)
+	}
+	return body, nil
+}
+
+// tkoOut is the verdict harness's output, kept so that a scenario's three
+// claims about the decision table are three assertions against what ran rather
+// than three restatements of one exit status. The same arrangement
+// portParseOut makes for the RT-K02 port-list parse.
+var tkoOut string
+
+// tkoVerdictIsRun builds and runs tests/unit/test_tko_verdict.c.
+//
+// That harness INCLUDES linux/pool_takeover.c and calls pool_tko_verdict(),
+// the static predicate every other step in this family can only read about.
+// It is the difference the RT-K02 port-list scenario exists to record: a
+// byte-identical copy of a loop in a print-only harness proved nothing, and a
+// source-text match on this predicate would prove even less, because the
+// predicate is a decision and a decision has cases.
+func (f *failureModeCtx) tkoVerdictIsRun() error {
+	src, err := f.tkoSrc("pool_takeover.c")
+	if err != nil {
+		return err
+	}
+	if _, err := rtKBody(src, "pool_tko_verdict"); err != nil {
+		return fmt.Errorf("RT-T01: the harness includes pool_takeover.c, which no " +
+			"longer defines pool_tko_verdict")
+	}
+	test, err := repoReadRepoFile("tests/unit/test_tko_verdict.c")
+	if err != nil {
+		return fmt.Errorf("RT-T01: cannot read tests/unit/test_tko_verdict.c: %w", err)
+	}
+	// The include is the whole point of the harness. If it is ever replaced
+	// by a copy of the predicate, the cases below stop being cases about the
+	// module and this step should say so rather than pass quietly.
+	if err := f.assertContains(string(test), `#include "../../linux/pool_takeover.c"`,
+		"RT-T01: the verdict harness should include the module's own source, " +
+			"or it is testing a copy of the verdict rather than the verdict"); err != nil {
+		return err
+	}
+
+	cc, err := findCC()
+	if err != nil {
+		return err
+	}
+	dir, err := os.MkdirTemp("", "pool-tko-verdict")
+	if err != nil {
+		return fmt.Errorf("RT-T01: cannot make a build directory: %w", err)
+	}
+	defer os.RemoveAll(dir)
+
+	exe := filepath.Join(dir, "test_tko_verdict")
+	if runtime.GOOS == "windows" {
+		exe += ".exe"
+	}
+	// The Makefile's CFLAGS + TKO_FLAGS, so this and `make -C tests/unit
+	// check` cannot disagree about what compiles. -O2 is not decoration: at
+	// -O0 every static in the included translation unit survives, and the
+	// dozen pool_* functions the module calls but no stub defines then have
+	// to be resolved. At -O2 the ones nothing here reaches are dropped and
+	// the link needs only pool_tko_verdict itself.
+	//
+	// -Wno-array-bounds is a kstub.h artefact (READ_ONCE through a cast GCC
+	// reads as indexing a zero-length array), not a licence: everything else
+	// is still -Werror.
+	build := exec.Command(cc, "-O2", "-g", "-std=gnu11", "-Wall", "-Wextra",
+		"-Werror", "-Wno-unused-function", "-Wno-unused-parameter",
+		"-Wno-comment", "-Wno-array-bounds", "-include", "kstub.h",
+		"-I"+repoPath("linux"), "-I"+repoPath("tests", "unit", "kstub"),
+		"-I"+repoPath("common"),
+		"-o", exe, repoPath("tests", "unit", "test_tko_verdict.c"))
+	build.Dir = repoPath("tests", "unit")
+	if out, err := build.CombinedOutput(); err != nil {
+		return fmt.Errorf("RT-T01: %s could not build the verdict harness: %w\n%s",
+			cc, err, out)
+	}
+
+	out, err := exec.Command(exe).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("RT-T01: the verdict failed its own cases: %w\n%s", err, out)
+	}
+	if !strings.Contains(strings.TrimSpace(string(out)), "failure(s)") {
+		return fmt.Errorf("RT-T01: the verdict harness printed no summary:\n%s", out)
+	}
+	tkoOut = string(out)
+	return nil
+}
+
+// tkoVerdictCase asserts that one named case ran and printed `want`.
+func (f *failureModeCtx) tkoVerdictCase(name, want string) error {
+	if tkoOut == "" {
+		return fmt.Errorf("RT-T01: the verdict was never run")
+	}
+	for _, line := range strings.Split(tkoOut, "\n") {
+		if !strings.Contains(line, name) {
+			continue
+		}
+		if !strings.HasPrefix(strings.TrimSpace(line), "ok") {
+			return fmt.Errorf("RT-T01: the case %q did not pass: %s", name, line)
+		}
+		if !strings.Contains(line, "-> "+want) {
+			return fmt.Errorf("RT-T01: %q should decide %s: %s", name, want, line)
+		}
+		return nil
+	}
+	return fmt.Errorf("RT-T01: the verdict reported no case %q\n%s", name, tkoOut)
+}
+
+// RT-T01: one predicate, shared with the module's own listener.
+func (f *failureModeCtx) tkoVerdictIsOnePredicate() error {
+	body, err := f.tkoBody("pool_tko_verdict")
+	if err != nil {
+		return err
+	}
+	// The three checks the module's listener applies, in the order the file
+	// applies them. A second, weaker copy of any of them on the any-port path
+	// is what RT-T01 is about.
+	for _, needle := range []string{
+		"(POOL_VERSION << 4) | POOL_PKT_INIT",
+		"plen < POOL_HS2_INIT_MIN || plen > POOL_HS_BUF_SIZE",
+		"POOL_HS2_TS_WINDOW_SEC",
+	} {
+		if err := f.assertContains(body, needle,
+			"RT-T01: the verdict should apply the listener's own check"); err != nil {
+			return err
+		}
+	}
+	// And the caller must consult it rather than deciding for itself.
+	settle, err := f.tkoBody("pool_tko_settle")
+	if err != nil {
+		return err
+	}
+	return f.assertContains(settle, "pool_tko_verdict(h, n)",
+		"RT-T01: pool_tko_settle should reach its verdict through pool_tko_verdict")
+}
+
+func (f *failureModeCtx) tkoVerdictPoolCases() error {
+	for _, c := range [][2]string{
+		{"a whole INIT header", "POOL"},
+		{"payload_len at the minimum", "POOL"},
+		{"payload_len at the buffer size", "POOL"},
+		{"timestamp at -30 s exactly", "POOL"},
+		{"timestamp at +30 s exactly", "POOL"},
+	} {
+		if err := f.tkoVerdictCase(c[0], c[1]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (f *failureModeCtx) tkoVerdictTcpCases() error {
+	for _, c := range [][2]string{
+		{"the first byte is HTTP", "TCP"},
+		{"the first byte is a TLS record", "TCP"},
+		{"version 4 but a DATA packet", "TCP"},
+		{"INIT but the wrong version", "TCP"},
+		{"payload_len one above the buffer", "TCP"},
+		{"timestamp 1 ns past -30 s", "TCP"},
+	} {
+		if err := f.tkoVerdictCase(c[0], c[1]); err != nil {
+			return err
+		}
+	}
+	// "Consuming none of the bytes": the peek walks the receive queue without
+	// dequeuing, so a plain-TCP decision costs the application nothing.
+	peek, err := f.tkoBody("pool_tko_peek_locked")
+	if err != nil {
+		return err
+	}
+	if err := f.assertContains(peek, "skb_copy_bits",
+		"RT-T01: the peek should copy out of the queue, not take from it"); err != nil {
+		return err
+	}
+	return f.assertNotContains(peek, "skb_unlink",
+		"RT-T01: the peek should not dequeue: a plain-TCP decision must leave " +
+			"the bytes for tcp_recvmsg")
+}
+
+// RT-T02: the sniff bound.
+func (f *failureModeCtx) tkoSniffSource() error {
+	_, err := f.tkoBody("pool_tko_wait_bytes")
+	return err
+}
+
+func (f *failureModeCtx) tkoSniffIsBounded() error {
+	body, err := f.tkoBody("pool_tko_wait_bytes")
+	if err != nil {
+		return err
+	}
+	if err := f.assertContains(body, "POOL_TKO_SNIFF_MS",
+		"RT-T02: the wait should be bounded by the documented sniff constant"); err != nil {
+		return err
+	}
+	// The bound must apply only once part of a header is there: with nothing
+	// received yet, a blocking read waits as long as SO_RCVTIMEO says.
+	return f.assertContains(body, "if (have > 0)",
+		"RT-T02: the sniff bound should apply to a partial header, not to an " +
+			"empty stream")
+}
+
+func (f *failureModeCtx) tkoSniffDeadlineLatches() error {
+	body, err := f.tkoBody("pool_tko_settle")
+	if err != nil {
+		return err
+	}
+	if err := f.assertContains(body, "if (!t->first_jiffies)",
+		"RT-T02: the deadline should be armed once, at the first partial " +
+			"observation"); err != nil {
+		return err
+	}
+	if err := f.assertContains(body, "t->first_jiffies = jiffies | 1",
+		"RT-T02: the latch should survive a zero-valued jiffies"); err != nil {
+		return err
+	}
+	// Re-tested at every exit rather than trusted from one wake-up.
+	return f.assertContains(body, "time_after_eq(jiffies, t->first_jiffies",
+		"RT-T02: the deadline should be re-evaluated, not trusted from one wake-up")
+}
+
+func (f *failureModeCtx) tkoSniffWaitIsWakeable() error {
+	body, err := f.tkoBody("pool_tko_wait_bytes")
+	if err != nil {
+		return err
+	}
+	for _, needle := range []string{
+		"READ_ONCE(t->state) != POOL_TKO_WATCH",
+		"!READ_ONCE(pool_tko_on)",
+	} {
+		if err := f.assertContains(body, needle,
+			"RT-T02: the wait should wake on a decision made elsewhere and on " +
+				"a cleared parameter"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RT-T03: the ULP is POOL's alone, and losing the race is silent.
+func (f *failureModeCtx) tkoProbeSource() error {
+	_, err := f.tkoBody("pool_tko_probe")
+	return err
+}
+
+func (f *failureModeCtx) tkoProbeLeavesUlpAlone() error {
+	body, err := f.tkoBody("pool_tko_probe")
+	if err != nil {
+		return err
+	}
+	if err := f.assertContains(body, "if (icsk->icsk_ulp_ops ||",
+		"RT-T03: the probe should not take a socket that already carries a ULP"); err != nil {
+		return err
+	}
+	// sk_prot != sk_prot_creator is the same refusal from the other side: a
+	// socket whose protocol someone else has already replaced is not POOL's.
+	return f.assertContains(body, "READ_ONCE(sk->sk_prot) != sk->sk_prot_creator",
+		"RT-T03: the probe should refuse a socket whose sk_prot is not its creator's")
+}
+
+func (f *failureModeCtx) tkoUlpIsModuleOwned() error {
+	ulp, err := f.tkoSrc("pool_takeover.c")
+	if err != nil {
+		return err
+	}
+	if err := f.assertContains(ulp, `.name    = "pool"`,
+		`RT-T03: the ULP should be named "pool", the way kTLS names itself`); err != nil {
+		return err
+	}
+	init, err := f.tkoBody("pool_tko_ulp_init")
+	if err != nil {
+		return err
+	}
+	return f.assertContains(init, "-EOPNOTSUPP",
+		"RT-T03: setsockopt(TCP_ULP, \"pool\") should be refused, so only the " +
+			"module installs the ULP")
+}
+
+func (f *failureModeCtx) tkoProbeRefusalIsSilent() error {
+	body, err := f.tkoBody("pool_tko_probe")
+	if err != nil {
+		return err
+	}
+	// The honest half of RT-T03: every early-out is a bare `return`, so a
+	// host whose listeners are all behind a sockmap looks exactly like a host
+	// with no POOL clients. The limit is in docs/linux-any-port.md. If a
+	// counter is ever added here, this step should fail and be rewritten
+	// rather than left passing on nothing.
+	if err := f.assertNotContains(body, "pr_",
+		"RT-T03: the probe's refusal is silent; if it starts logging, the " +
+			"documented limit becomes a counted one"); err != nil {
+		return err
+	}
+	doc, err := repoReadRepoFile("docs/linux-any-port.md")
+	if err != nil {
+		return fmt.Errorf("RT-T03: cannot read docs/linux-any-port.md: %w", err)
+	}
+	if err := f.assertContains(string(doc), "sockmap",
+		"RT-T03: the displacement limit should be recorded where an operator " +
+			"will look for it"); err != nil {
+		return err
+	}
+
+	// The same shape one level up, at module init: on a kernel older than 6.6
+	// -- or without RCU Tasks -- the whole file's #else arm compiles the path
+	// to five stubs, and the only evidence is one pr_info. Nothing counts it,
+	// and /proc/pool reports an idle module rather than an unsupported one.
+	src, err := f.tkoSrc("pool_takeover.c")
+	if err != nil {
+		return err
+	}
+	stub, err := rtKBody(src, "pool_takeover_exit")
+	if err != nil {
+		return fmt.Errorf("RT-T03: the pre-6.6 arm is not defined: %w", err)
+	}
+	// rtKBody returns the head plus the body, so an empty stub is the
+	// signature and two braces. Test it as "contains no statement" rather
+	// than as an exact string, which is what the claim actually is.
+	rest := strings.TrimSpace(
+		strings.TrimPrefix(strings.TrimSpace(stub), "pool_takeover_exit(void)"))
+	if strings.Trim(rest, "{} \t\r\n") != "" {
+		return fmt.Errorf("RT-T03: the pre-6.6 arm's pool_takeover_exit is no "+
+			"longer empty; if that path grew real work, RT-T03's "+
+			"whole-feature-silently-absent case needs revisiting:\n%s", stub)
+	}
+	return f.assertContains(src,
+		"POOL: POOL on any port needs kernel 6.6 or later with RCU Tasks",
+		"RT-T03: the compiled-out arm should say so once at load, which is "+
+			"the only place it says so at all")
+}
+
+// RT-T04: the reference discipline.
+func (f *failureModeCtx) tkoUnloadSource() error {
+	_, err := f.tkoBody("pool_takeover_exit")
+	return err
+}
+
+func (f *failureModeCtx) tkoExitWaitsOnCallCount() error {
+	// pool_takeover_exit is defined TWICE -- the RCU Tasks arm at the tail of
+	// the #ifdef and an empty stub in the pre-6.6 #else -- and rtKDefBody
+	// keeps the last definition, which is the empty one. So this reads the
+	// file rather than one body: the wait is a fact about the arm that ships
+	// on a 6.6 kernel, and the stub is a fact of its own (see RT-T03).
+	src, err := f.tkoSrc("pool_takeover.c")
+	if err != nil {
+		return err
+	}
+	if err := f.assertContains(src,
+		"wait_var_event(&pool_tko_calls, !atomic_read(&pool_tko_calls));",
+		"RT-T04: exit should wait for the calls that loaded its function "+
+			"pointers before a socket was handed back"); err != nil {
+		return err
+	}
+	if err := f.assertContains(src, "WRITE_ONCE(pool_tko_draining, 1);",
+		"RT-T04: exit should set the draining flag before waiting, so a call "+
+			"already in flight is not left to wake a condition nobody "+
+			"re-tests"); err != nil {
+		return err
+	}
+	// Every proto hook must be counted, or the wait above proves nothing.
+	for _, fn := range []string{
+		"pool_tko_recvmsg", "pool_tko_sendmsg", "pool_tko_ioctl",
+		"pool_tko_getsockopt", "pool_tko_close", "pool_tko_splice_eof",
+	} {
+		hook, err := f.tkoBody(fn)
+		if err != nil {
+			return err
+		}
+		if err := f.assertContains(hook, "pool_tko_enter()",
+			"RT-T04: "+fn+" is a proto hook and should be counted"); err != nil {
+			return err
+		}
+		if err := f.assertContains(hook, "pool_tko_leave(",
+			"RT-T04: "+fn+" should drop the count it took"); err != nil {
+			return err
+		}
+	}
+	// The count is unexported, which is why a hung rmmod is diagnosed from
+	// lsmod rather than from the module. Recorded, not fixed.
+	if _, err := f.tkoSrc("pool_sysinfo.c"); err != nil {
+		return err
+	}
+	sys, err := f.tkoSrc("pool_sysinfo.c")
+	if err != nil {
+		return err
+	}
+	return f.assertNotContains(sys, "pool_tko_calls",
+		"RT-T04: pool_tko_calls is exported nowhere, so a stuck drain is not " +
+			"visible under /proc/pool -- if that changes, RT-T04's gap closes")
+}
+
+func (f *failureModeCtx) tkoWorkReusesQueueSiteRef() error {
+	body, err := f.tkoBody("pool_tko_settle")
+	if err != nil {
+		return err
+	}
+	if err := f.assertContains(body, "t->work_held = pool_tko_enter()",
+		"RT-T02/TKO-02: the queue site should record the reference it took"); err != nil {
+		return err
+	}
+	if err := f.assertContains(body, "queue_work(pool.wq, &t->work)",
+		"TKO-02: the handshake should be queued, not run inline"); err != nil {
+		return err
+	}
+	work, err := f.tkoBody("pool_tko_work_fn")
+	if err != nil {
+		return err
+	}
+	if err := f.assertContains(work, "t->work_held ? true : pool_tko_enter()",
+		"TKO-02: the work should REUSE the queue site's reference; two enters " +
+			"against one leave stranded the count and hung rmmod"); err != nil {
+		return err
+	}
+	return f.assertContains(work, "pool_tko_leave(held)",
+		"TKO-02: the work should drop the reference exactly once")
+}
+
+func (f *failureModeCtx) tkoKsockPinsTheModule() error {
+	body, err := f.tkoBody("pool_tko_ksock")
+	if err != nil {
+		return err
+	}
+	if err := f.assertContains(body, "sock_create_lite",
+		"TKO-03: the ksock should be a lite socket -- the application's own " +
+			"socket belongs to the application"); err != nil {
+		return err
+	}
+	if err := f.assertContains(body, "try_module_get(THIS_MODULE)",
+		"TKO-03: a sock_create_lite'd socket has no struct file, so the ksock " +
+			"must pin the module itself"); err != nil {
+		return err
+	}
+	// The reason it has to: pool_tko_kops carries no .owner.
+	src, err := f.tkoSrc("pool_takeover.c")
+	if err != nil {
+		return err
+	}
+	return f.assertContains(src, "pool_tko_kops[i].owner = NULL",
+		"TKO-03: pool_tko_kops should declare no owner, which is the whole " +
+			"reason pool_tko_ksock takes the reference")
+}
+
+func (f *failureModeCtx) tkoUlpReleaseDoesNotDoublePut() error {
+	body, err := f.tkoBody("pool_tko_ulp_release")
+	if err != nil {
+		return err
+	}
+	if err := f.assertContains(body, "pool_tko_put(t)",
+		"TKO-09: the release still owes t's refcount -- the kernel's " +
+			"module_put does not release it"); err != nil {
+		return err
+	}
+	// The bug this closes: putting the MODULE reference here as well as in
+	// tcp_cleanup_ulp warned on every socket and clamped lsmod at -1.
+	return f.assertNotContains(body, "module_put(THIS_MODULE)",
+		"TKO-09: tcp_cleanup_ulp puts the ULP's module reference itself; " +
+			"putting it here too warned on every socket that reached this")
+}
+
+// RT-T05: the parameter.
+func (f *failureModeCtx) tkoParamSource() error {
+	src, err := f.tkoSrc("pool_takeover.c")
+	if err != nil {
+		return err
+	}
+	return f.assertContains(src, "module_param_named(takeover, pool_tko_on, bool, 0644)",
+		"RT-T05: the parameter should stay 0644, so the state is readable " +
+			"rather than only the intent")
+}
+
+func (f *failureModeCtx) tkoParamDowngradesAWaitingSniff() error {
+	body, err := f.tkoBody("pool_tko_wait_bytes")
+	if err != nil {
+		return err
+	}
+	return f.assertContains(body, "!READ_ONCE(pool_tko_on)",
+		"RT-T05: a cleared parameter should wake a sniffing reader at once, " +
+			"not leave it to the 250 ms deadline")
+}
+
+func (f *failureModeCtx) tkoParamStopsWatching() error {
+	body, err := f.tkoBody("pool_tko_probe")
+	if err != nil {
+		return err
+	}
+	return f.assertContains(body, "!READ_ONCE(pool_tko_on)",
+		"RT-T05: the probe should re-read the parameter, so clearing it stops " +
+			"new watches immediately")
+}
+
+func (f *failureModeCtx) tkoParamLeavesLiveSessions() error {
+	// The knob's own documented semantics: it gates the decision, not the
+	// sessions. pool_tko_settle consults it once, at the decision, and the
+	// teardown paths never do.
+	body, err := f.tkoBody("pool_tko_settle")
+	if err != nil {
+		return err
+	}
+	if err := f.assertContains(body, "ok = READ_ONCE(pool_tko_on)",
+		"RT-T05: the parameter belongs in the verdict's precondition"); err != nil {
+		return err
+	}
+	teardown, err := f.tkoBody("pool_tko_teardown")
+	if err != nil {
+		return err
+	}
+	return f.assertNotContains(teardown, "pool_tko_on",
+		"RT-T05: teardown should not consult the parameter -- a session " +
+			"already carrying POOL goes on until its application closes")
+}
+
+// RT-T06: the slot outlives the session.
+func (f *failureModeCtx) tkoCloseSource() error {
+	src, err := f.tkoSrc("pool_session.c")
+	if err != nil {
+		return err
+	}
+	_, err = rtKBody(src, "pool_session_close")
+	return err
+}
+
+func (f *failureModeCtx) tkoCloseEndsNotFrees() error {
+	src, err := f.tkoSrc("pool_session.c")
+	if err != nil {
+		return err
+	}
+	body, err := rtKBody(src, "pool_session_close")
+	if err != nil {
+		return fmt.Errorf("RT-T06: pool_session_close is not defined: %w", err)
+	}
+	if err := f.assertContains(body, "if (sess->takeover)",
+		"RT-T06: pool_session_close should special-case a takeover session"); err != nil {
+		return err
+	}
+	// The branch returns without freeing, which is the whole of TKO-11: the
+	// slot stays the application's until it closes its socket.
+	idx := strings.Index(body, "if (sess->takeover)")
+	tail := body[idx:]
+	end := strings.Index(tail, "\n    }\n")
+	if end < 0 {
+		return fmt.Errorf("RT-T06: cannot find the end of the takeover branch " +
+			"in pool_session_close")
+	}
+	branch := tail[:end]
+	if err := f.assertContains(branch, "return",
+		"RT-T06: the takeover branch should return, so the slot survives"); err != nil {
+		return err
+	}
+	return f.assertNotContains(branch, "pool_session_free(sess)",
+		"RT-T06: the takeover branch should not free the slot -- the " +
+			"application's socket is still reading it")
+}
+
+func (f *failureModeCtx) tkoDeviceAnswersEbusy() error {
+	src, err := f.tkoSrc("pool_main.c")
+	if err != nil {
+		return err
+	}
+	// Five call sites guard on the slot, in three shapes: the ioctl path
+	// reaches the slot through pool.sessions[] and the list/close paths
+	// through a local `s`. All of them have to answer rather than fall
+	// through to a handler that reports success and does nothing.
+	for _, shape := range []string{
+		"pool.sessions[req.session_idx].takeover",
+		"pool.sessions[idx].takeover",
+		"s->takeover",
+	} {
+		if err := f.assertContains(src, shape,
+			"TKO-10: /dev/pool should refuse to drive a takeover session "+
+				"through every path that can reach one"); err != nil {
+			return err
+		}
+	}
+	guards := strings.Count(src, ".takeover)") + strings.Count(src, "->takeover)")
+	if guards < 5 {
+		return fmt.Errorf("TKO-10: expected the -EBUSY guards on SEND, RECV, "+
+			"LIST, CHANNELS and CLOSE_SESS, found %d takeover tests", guards)
+	}
+	return f.assertContains(src, "ret = -EBUSY",
+		"TKO-10: a takeover session should answer EBUSY, not succeed silently")
+}
+
+func (f *failureModeCtx) tkoExitFreesTakeoverSlots() error {
+	src, err := f.tkoSrc("pool_main.c")
+	if err != nil {
+		return err
+	}
+	body, err := rtKBody(src, "pool_exit")
+	if err != nil {
+		return fmt.Errorf("RT-T06: pool_exit is not defined: %w", err)
+	}
+	if err := f.assertContains(body, "pool_session_close_takeover_all()",
+		"TKO-11: an application may never close its socket, so module exit is " +
+			"the only route that frees a takeover slot"); err != nil {
+		return err
+	}
+	// And it must run while the ULP has quiesced, or t is not live any more.
+	flush := strings.Index(body, "flush_workqueue")
+	tko := strings.Index(body, "pool_session_close_takeover_all()")
+	if flush >= 0 && tko > flush {
+		return fmt.Errorf("TKO-11: the takeover slots should be closed before " +
+			"the workqueue is flushed, not after")
+	}
+	return nil
 }
 
 /* ---- Windows kernel path (RT-K01 - RT-K09) ---- */
