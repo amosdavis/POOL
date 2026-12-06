@@ -129,6 +129,12 @@ struct pool_session {
     struct pool_tko *takeover; /* an application socket carries it (pool_takeover.c) */
     uint8_t  peer_closed;      /* the peer ended the session with CLOSE */
 
+    /* Loopback relay: the index of the peer session in the same module.
+     * When set, DATA received by this session is also queued on the peer's
+     * rx_queue, so the sender can recv it back. Set only when both
+     * endpoints are in this module (loopback test topology). */
+    int      peer_sess_idx;    /* -1 if no peer in this module */
+
     struct pool_crypto_state crypto;
 
     /* Peer identity proven by the v2 handshake */
@@ -491,7 +497,7 @@ void pool_takeover_wake(struct pool_session *sess);
 
 /* pool_data.c */
 int pool_data_send(struct pool_session *sess, uint8_t channel,
-                   const void *data, uint32_t len, uint8_t flags);
+                   const void *data, uint32_t len, uint16_t flags);
 int pool_data_recv(struct pool_session *sess, uint8_t channel,
                    void *buf, uint32_t *len, int timeout_ms);
 int pool_data_send_fragmented(struct pool_session *sess, uint8_t channel,

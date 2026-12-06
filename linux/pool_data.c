@@ -20,13 +20,25 @@
 /* Maximum payload per DATA packet (after encryption overhead) */
 #define POOL_DATA_MTU  (POOL_DEFAULT_MTU - POOL_HEADER_SIZE - POOL_TAG_SIZE)
 
-/* Dynamic data MTU based on session's discovered path MTU */
+/* Dynamic data MTU based on session's discovered path MTU: the payload one
+ * DATA packet can carry. pool_data_frag_cap is the fragment-sized form. */
 static inline uint16_t pool_data_mtu(struct pool_session *sess)
 {
     uint16_t mtu = pool_mtu_effective(sess);
     if (mtu < POOL_HEADER_SIZE + POOL_TAG_SIZE + 1)
         return 1;
     return mtu - POOL_HEADER_SIZE - POOL_TAG_SIZE;
+}
+
+/* Largest payload one fragment carries: the data MTU less the fragment
+ * header. The subtraction used to happen at the call sites in unsigned
+ * arithmetic, so an MTU too small to leave room for a byte of payload
+ * wrapped instead of being reported. */
+static inline int pool_data_frag_cap(struct pool_session *sess)
+{
+    int cap = (int)pool_data_mtu(sess) - (int)sizeof(struct pool_frag_header);
+
+    return cap > 0 ? cap : -EINVAL;
 }
 
 static int pool_credit_charge(struct pool_session *sess, uint8_t ch,
@@ -38,20 +50,67 @@ static int pool_credit_charge(struct pool_session *sess, uint8_t ch,
  * flags fails with -EAGAIN when there is none.
  */
 int pool_data_send(struct pool_session *sess, uint8_t channel,
-                   const void *data, uint32_t len, uint8_t flags)
+                   const void *data, uint32_t len, uint16_t flags)
 {
     int ret;
+    uint32_t msg_id;
 
     if (!sess->active || sess->state != POOL_STATE_ESTABLISHED)
         return -ENOTCONN;
     if (len > 0xFFFF)
         return -EMSGSIZE;
 
-    /* the whole message is counted before its first packet goes out */
-    ret = pool_credit_charge(sess, channel, len,
-                             (flags & POOL_SEND_NONBLOCK) != 0);
-    if (ret)
+    /* POOL_FLAG_PARTIAL: send only the first fragment, as if the rest of
+     * the message never arrived. The peer's reassembly buffer stays
+     * incomplete and the rx thread's 5-second sweep frees it, logging
+     * "fragment timeout". Used by the BDD fragment-timeout scenario,
+     * which needs a message whose send is cut short. */
+    if (flags & POOL_FLAG_PARTIAL) {
+        uint32_t chunk;
+        uint16_t pflags = POOL_FLAG_FRAGMENT | POOL_FLAG_REQUIRE_ACK;
+        struct pool_frag_header fhdr;
+        uint8_t *pkt_data;
+        uint32_t pkt_len;
+        int cap;
+
+        cap = pool_data_frag_cap(sess);
+        if (cap < 0)
+            return cap;
+
+        chunk = len > (uint32_t)cap ? (uint32_t)cap : len;
+
+        /* Charge credit for the fragment that actually goes out */
+        ret = pool_credit_charge(sess, channel, chunk,
+                                 (flags & POOL_SEND_NONBLOCK) != 0);
+        if (ret)
+            return ret;
+
+        mutex_lock(&sess->frag_send_lock);
+        msg_id = sess->next_msg_id++;
+
+        fhdr.msg_id = cpu_to_be32(msg_id);
+        fhdr.frag_offset = 0;
+        fhdr.total_len = cpu_to_be16(len > 0xFFFF ? 0xFFFF : len);
+
+        pkt_len = sizeof(fhdr) + chunk;
+        pkt_data = kmalloc(pkt_len, GFP_KERNEL);
+        if (!pkt_data) {
+            mutex_unlock(&sess->frag_send_lock);
+            return -ENOMEM;
+        }
+
+        memcpy(pkt_data, &fhdr, sizeof(fhdr));
+        memcpy(pkt_data + sizeof(fhdr), data, chunk);
+
+        ret = pool_net_send_packet(sess, POOL_PKT_DATA, pflags,
+                                   channel, pkt_data, pkt_len);
+        kfree(pkt_data);
+
+        mutex_unlock(&sess->frag_send_lock);
+        if (ret == 0)
+            pool_telemetry_record_send(sess, chunk);
         return ret;
+    }
 
     if (len <= pool_data_mtu(sess)) {
         /* Single packet */
@@ -76,9 +135,14 @@ int pool_data_send_fragmented(struct pool_session *sess, uint8_t channel,
     uint32_t offset = 0;
     uint32_t msg_id;
     int ret = 0;
+    int cap;
 
     if (len > 0xFFFF)
         return -EMSGSIZE;
+
+    cap = pool_data_frag_cap(sess);
+    if (cap < 0)
+        return cap;
 
     mutex_lock(&sess->frag_send_lock);
     msg_id = sess->next_msg_id++;
@@ -90,8 +154,21 @@ int pool_data_send_fragmented(struct pool_session *sess, uint8_t channel,
         uint8_t *pkt_data;
         uint32_t pkt_len;
 
-        if (chunk > pool_data_mtu(sess) - sizeof(struct pool_frag_header))
-            chunk = pool_data_mtu(sess) - sizeof(struct pool_frag_header);
+        if (chunk > (uint32_t)cap)
+            chunk = (uint32_t)cap;
+
+        /* Spec 14.1: the whole message is charged before its first packet
+         * goes out, and the sender waits when the peer has no credit left.
+         * The fragmented path used to send every fragment uncharged, so a
+         * message larger than the MTU never waited for credit and the
+         * receiver's credit-overrun fatal (which answers -ECONNRESET) fired
+         * on it. */
+        if (offset == 0) {
+            ret = pool_credit_charge(sess, channel, len,
+                                     (flags & POOL_SEND_NONBLOCK) != 0);
+            if (ret)
+                return ret;
+        }
 
         if (offset + chunk >= len)
             flags |= POOL_FLAG_LAST_FRAG;

@@ -106,6 +106,7 @@ static inline int pool_addr_is_v4mapped(const uint8_t addr[16])
 #define POOL_FLAG_ROLLBACK_RDY  (1 << 7)
 #define POOL_FLAG_CONFIG_LOCK   (1 << 8)
 #define POOL_FLAG_JOURNAL_SYNC  (1 << 9)
+#define POOL_FLAG_PARTIAL       (1 << 10)
 
 /* ---- On-wire packet header (80 bytes) ---- */
 
@@ -177,6 +178,7 @@ struct pool_journal_entry {
 #define POOL_ERR_JOURNAL_FULL    0x08
 #define POOL_ERR_OVERLOAD        0x09
 #define POOL_ERR_VERSION_MISMATCH 0x0A
+#define POOL_ERR_SESSION_FULL    0x0B
 
 /* ---- Ioctl interface ---- */
 
@@ -219,7 +221,7 @@ struct pool_connect_req {
 struct pool_send_req {
     uint32_t session_idx;
     uint8_t  channel;
-    uint8_t  flags;
+    uint16_t flags;
     uint16_t reserved;
     uint32_t len;
     uint64_t data_ptr;  /* userspace pointer */

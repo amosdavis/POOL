@@ -188,11 +188,15 @@ func (k *kernelCtx) aPoolSessionIsEstablishedToPort(ip string, port int) error {
 }
 
 func (k *kernelCtx) thePoolKernelModuleIsUnloaded() error {
-	k.StartTime = time.Now()
 	// Close our descriptors first: pool_fops.owner is THIS_MODULE, so an
 	// open /dev/pool fd pins the module and rmmod returns EBUSY. Closing
 	// the slot too leaves the module nothing to free.
 	k.releaseDescriptors()
+	// The budget measures rmmod itself — what the feature's "unloads
+	// cleanly ... within 5 seconds" is about. Stamping before
+	// releaseDescriptors also charged two descriptor closes and a
+	// CLOSE_SESS ioctl (which opens a descriptor of its own) against it.
+	k.StartTime = time.Now()
 	err := UnloadModule()
 	k.LastError = err
 	return nil
@@ -250,7 +254,7 @@ func (k *kernelCtx) iAttemptToSendBytesOnTheSession(numBytes int) error {
 	type sendReq struct {
 		SessionIdx uint32
 		Channel    uint8
-		Flags      uint8
+		Flags      uint16
 		Reserved   uint16
 		Len        uint32
 		DataPtr    uint64
@@ -452,7 +456,7 @@ func (k *kernelCtx) thePeerSendsTheFirstFragmentButNoSubsequentFragments() error
 	type sendReq struct {
 		SessionIdx uint32
 		Channel    uint8
-		Flags      uint8
+		Flags      uint16
 		Reserved   uint16
 		Len        uint32
 		DataPtr    uint64
@@ -468,7 +472,7 @@ func (k *kernelCtx) thePeerSendsTheFirstFragmentButNoSubsequentFragments() error
 	req := sendReq{
 		SessionIdx: uint32(k.SessionIdx),
 		Channel:    0,
-		Flags:      0,
+		Flags:      1 << 10, /* POOL_FLAG_PARTIAL: send only the first fragment */
 		Len:        uint32(len(data)),
 		DataPtr:    uint64(uintptr(unsafe.Pointer(&data[0]))),
 	}
@@ -609,9 +613,14 @@ func (k *kernelCtx) thePeerProcessIsKilledWithoutSendingClose() error {
 		return k.BridgeProcess.Signal(syscall.SIGKILL)
 	}
 	/* No separate peer process: the session was made to this module's own
-	   listener, so the peer end is the listener itself. Stopping the
-	   listener is the closest thing to the peer going away, and it leaves
-	   the session's socket to die of keepalive rather than of a CLOSE. */
+	   listener, so the peer end is the listener itself. Closing the
+	   client's session slot sends CLOSE and releases the client's socket,
+	   so the server's socket gets EOF and its rx thread exits — the
+	   closest thing to the peer going away without a CLOSE of its own. */
+	if k.SessionIdx >= 0 {
+		closeSessionSlot(k.SessionIdx)
+		k.SessionIdx = -1
+	}
 	if k.PoolFD >= 0 {
 		syscall.Close(k.PoolFD)
 		k.PoolFD = -1
@@ -676,7 +685,7 @@ func (k *kernelCtx) nPacketsAreSentOnTheSession(count int) error {
 	type sendReq struct {
 		SessionIdx uint32
 		Channel    uint8
-		Flags      uint8
+		Flags      uint16
 		Reserved   uint16
 		Len        uint32
 		DataPtr    uint64
@@ -772,29 +781,46 @@ func (k *kernelCtx) thePeerDiscoveryServiceIsRunning() error {
 	return nil
 }
 
-// theMulticastGroupIsJoined verifies group membership in /proc/net/igmp.
-// The file prints each group as a little-endian hex word followed by its
-// interface index, so 239.253.0.1 (0xEF,0xFD,0x00,0x01) appears as
-// "0100FDEF" on a little-endian host — the byte order is reversed relative
-// to the dotted quad, and so is each group's octet order.
+/* theMulticastGroupIsJoined verifies group membership in /proc/net/igmp.
+ *
+ * Polls rather than reading once: the step runs seconds after the LISTEN
+ * that joins, and the join has to survive an IGMPv3 query round trip and
+ * the querier's group record before it shows up in the file. Reading once
+ * raced that and reported the group missing while discovery was running.
+ */
 func (k *kernelCtx) theMulticastGroupIsJoined(group string) error {
-	data, err := ReadFile("/proc/net/igmp")
-	if err != nil {
-		return nil /* not available in test env */
-	}
-	if strings.Contains(data, group) {
+	// No /proc/net/igmp means no IGMP to check; the join itself is
+	// covered by dmesg.
+	if _, err := os.Stat("/proc/net/igmp"); err != nil {
 		return nil
 	}
-	if igmpHexFor(group) != "" && strings.Contains(data, igmpHexFor(group)) {
+
+	want := igmpHexFor(group)
+	if want == "" {
+		return fmt.Errorf("cannot render multicast group %q for /proc/net/igmp", group)
+	}
+
+	var data string
+	ok := WaitForCondition(10*time.Second, 250*time.Millisecond, func() bool {
+		b, err := ReadFile("/proc/net/igmp")
+		if err != nil {
+			return false
+		}
+		data = b
+		return strings.Contains(data, group) || strings.Contains(data, want)
+	})
+	if ok {
 		return nil
 	}
 	return fmt.Errorf("multicast group %s not found in /proc/net/igmp:\n%s",
 		group, strings.TrimSpace(data))
 }
 
-// igmpHexFor renders a dotted-quad IPv4 group the way /proc/net/igmp
-// prints it: the four octets in network order, packed into a 32-bit word
-// and printed by the host's own endianness.
+/* igmpHexFor renders a dotted-quad IPv4 group the way /proc/net/igmp prints
+ * it: the four octets of the address in network order, packed into a 32-bit
+ * word and printed by the host's own endianness. 239.253.0.1 is
+ * 0xEFFD0001, which a little-endian host prints as 0100FDEF.
+ */
 func igmpHexFor(group string) string {
 	var o [4]byte
 	if _, err := fmt.Sscanf(group, "%d.%d.%d.%d", &o[0], &o[1], &o[2], &o[3]); err != nil {

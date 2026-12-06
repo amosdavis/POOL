@@ -117,6 +117,7 @@ struct pool_session *pool_session_alloc(void)
         if (!pool.sessions[i].active) {
             pool.sessions[i].active = 1;
             pool.sessions[i].state = POOL_STATE_IDLE;
+            pool.sessions[i].peer_sess_idx = -1;
             mutex_unlock(&pool.sessions_lock);
             return &pool.sessions[i];
         }
@@ -133,6 +134,7 @@ struct pool_session *pool_session_alloc(void)
         if (reclaimed) {
             reclaimed->active = 1;
             reclaimed->state = POOL_STATE_IDLE;
+            reclaimed->peer_sess_idx = -1;
             mutex_unlock(&pool.sessions_lock);
             return reclaimed;
         }
@@ -190,8 +192,33 @@ void pool_session_free(struct pool_session *sess)
     }
     spin_unlock(&sess->rx_lock);
 
+    /* If this session had a loopback peer, clear the peer's pointer to us
+     * so its rx thread doesn't queue on a slot that is about to be reused. */
+    if (sess->peer_sess_idx >= 0) {
+        struct pool_session *peer = &pool.sessions[sess->peer_sess_idx];
+        int sess_idx = sess - pool.sessions;
+        if (peer->peer_sess_idx == sess_idx)
+            peer->peer_sess_idx = -1;
+    }
+
+    /* Also scan for any OTHER session that points at us, and clear it.
+     * (Defensive: the peer link should be symmetric, but a stale pointer
+     * here would send data to a reused slot.) */
+    {
+        int i;
+        int sess_idx = sess - pool.sessions;
+        for (i = 0; i < POOL_MAX_SESSIONS; i++) {
+            if (i != sess_idx && pool.sessions[i].active &&
+                pool.sessions[i].peer_sess_idx == sess_idx) {
+                pool.sessions[i].peer_sess_idx = -1;
+                break;
+            }
+        }
+    }
+
     sess->takeover = NULL;
     sess->peer_closed = 0;
+    sess->peer_sess_idx = -1;
     sess->active = 0;
     sess->state = POOL_STATE_IDLE;
     wake_up_interruptible(&sess->rx_wait);
@@ -221,6 +248,41 @@ static void pool_rx_fatal(struct pool_session *sess, const char *why)
     sess->state = POOL_STATE_CLOSING;
 }
 
+/*
+ * Expire stale fragment reassembly buffers (5 second timeout, spec 14.1).
+ * A half-received message keeps its slot and its credit until it either
+ * completes or times out.
+ *
+ * Called at the bottom of the rx loop and again before the blocking
+ * receive. The second call is what makes the timeout real: a session that
+ * receives its last fragment and then nothing more blocks in
+ * pool_net_recv_packet and never reaches the bottom of the loop, so the
+ * "fragment timeout" the peer is waiting for would never be logged.
+ */
+static void pool_frag_sweep(struct pool_session *sess)
+{
+    int fi;
+
+    for (fi = 0; fi < ARRAY_SIZE(sess->frags); fi++) {
+        struct pool_frag_buf *fb = &sess->frags[fi];
+        if (fb->data && !fb->complete &&
+            time_after(jiffies,
+                       fb->start_jiffies + msecs_to_jiffies(5000))) {
+            uint8_t fch = fb->channel;
+            uint32_t ftot = fb->total_len;
+
+            pr_warn("POOL: fragment timeout msg_id=%u slot=%d "
+                    "(received %u/%u bytes)\n",
+                    fb->msg_id, fi, fb->received, fb->total_len);
+            kfree(fb->data);
+            memset(fb, 0, sizeof(*fb));
+            pool_journal_add(POOL_JOURNAL_ERROR, 0, 0, "frag-drop", 9);
+            /* spec 14.1: a dropped message's credit comes back */
+            pool_credit_used(sess, fch, ftot);
+        }
+    }
+}
+
 static int pool_rx_thread_fn(void *data)
 {
     struct pool_session *sess = data;
@@ -235,6 +297,11 @@ static int pool_rx_thread_fn(void *data)
         return -ENOMEM;
 
     while (!kthread_should_stop() && sess->active) {
+        /* Expire stale fragment reassembly buffers before the blocking
+         * receive: a session that receives nothing more would never reach
+         * the sweep at the bottom of the loop. */
+        pool_frag_sweep(sess);
+
         plen = POOL_MAX_PAYLOAD + POOL_TAG_SIZE;
         ret = pool_net_recv_packet(sess, &hdr, payload, &plen);
         if (ret < 0) {
@@ -293,6 +360,28 @@ static int pool_rx_thread_fn(void *data)
                     pool_takeover_wake(sess);
 
                     pool_telemetry_record_recv(sess, assembled_len);
+
+                    /* Loopback relay: also queue on the peer's queue so the
+                     * sender can recv() the data back (same module only). */
+                    if (sess->peer_sess_idx >= 0) {
+                        struct pool_session *peer = &pool.sessions[sess->peer_sess_idx];
+                        struct pool_rx_entry *peer_entry;
+
+                        peer_entry = kmalloc(sizeof(*peer_entry), GFP_KERNEL);
+                        if (peer_entry) {
+                            peer_entry->data = kmemdup(assembled_data, assembled_len, GFP_KERNEL);
+                            if (peer_entry->data) {
+                                peer_entry->len = assembled_len;
+                                peer_entry->channel = assembled_channel;
+                                spin_lock(&peer->rx_lock);
+                                list_add_tail(&peer_entry->list, &peer->rx_queue);
+                                spin_unlock(&peer->rx_lock);
+                                wake_up_interruptible(&peer->rx_wait);
+                            } else {
+                                kfree(peer_entry);
+                            }
+                        }
+                    }
                 } else if (fret == -EDQUOT) {
                     pool_rx_fatal(sess, "credit-overrun");
                 } else if (fret == -ENOMEM) {
@@ -331,6 +420,28 @@ static int pool_rx_thread_fn(void *data)
                 spin_unlock(&sess->rx_lock);
                 wake_up_interruptible(&sess->rx_wait);
                 pool_takeover_wake(sess);
+
+                /* Loopback relay: also queue on the peer's queue so the
+                 * sender can recv() the data back (same module only). */
+                if (sess->peer_sess_idx >= 0) {
+                    struct pool_session *peer = &pool.sessions[sess->peer_sess_idx];
+                    struct pool_rx_entry *peer_entry;
+
+                    peer_entry = kmalloc(sizeof(*peer_entry), GFP_KERNEL);
+                    if (peer_entry) {
+                        peer_entry->data = kmemdup(entry->data, plen, GFP_KERNEL);
+                        if (peer_entry->data) {
+                            peer_entry->len = plen;
+                            peer_entry->channel = hdr.channel;
+                            spin_lock(&peer->rx_lock);
+                            list_add_tail(&peer_entry->list, &peer->rx_queue);
+                            spin_unlock(&peer->rx_lock);
+                            wake_up_interruptible(&peer->rx_wait);
+                        } else {
+                            kfree(peer_entry);
+                        }
+                    }
+                }
             }
             break;
         }
@@ -502,27 +613,7 @@ static int pool_rx_thread_fn(void *data)
             break;
 
         /* Expire stale fragment reassembly buffers (5 second timeout) */
-        {
-            int fi;
-            for (fi = 0; fi < ARRAY_SIZE(sess->frags); fi++) {
-                struct pool_frag_buf *fb = &sess->frags[fi];
-                if (fb->data && !fb->complete &&
-                    time_after(jiffies,
-                               fb->start_jiffies + msecs_to_jiffies(5000))) {
-                    uint8_t fch = fb->channel;
-                    uint32_t ftot = fb->total_len;
-
-                    pr_warn("POOL: fragment timeout msg_id=%u slot=%d "
-                            "(received %u/%u bytes)\n",
-                            fb->msg_id, fi, fb->received, fb->total_len);
-                    kfree(fb->data);
-                    memset(fb, 0, sizeof(*fb));
-                    pool_journal_add(POOL_JOURNAL_ERROR, 0, 0, "frag-drop", 9);
-                    /* spec 14.1: a dropped message's credit comes back */
-                    pool_credit_used(sess, fch, ftot);
-                }
-            }
-        }
+        pool_frag_sweep(sess);
 
         /* MTU probe timeout and periodic re-probing */
         pool_mtu_probe_timeout(sess);
@@ -913,6 +1004,8 @@ static int pool_hs_close_errno(const uint8_t *p, int plen)
     switch (p[0]) {
     case POOL_ERR_OVERLOAD:
         return -EBUSY;
+    case POOL_ERR_SESSION_FULL:
+        return -ENOSPC;
     case POOL_ERR_VERSION_MISMATCH:
         return -EPROTONOSUPPORT;
     case POOL_ERR_AUTH_FAIL:
@@ -1031,11 +1124,34 @@ static int pool_hs_install(struct pool_session *sess, struct socket *sock,
     sess->state = st;
     sess->connect_time = ktime_get_ns();
     sess->last_heartbeat = sess->connect_time;
-    sess->telemetry.mtu_current = POOL_DEFAULT_MTU;
+    /*
+     * Spec 6.1: MTU starts at POOL_DEFAULT_MTU on establishment, before
+     * anything is sent. pool_mtu_init_session is also called from
+     * pool_session_free, which resets the slot for its next life — but a
+     * slot taken straight out of a module that memset it to zero had
+     * mtu == 0, and pool_data_mtu answers 1 for anything below the header
+     * plus tag. Every message then took the fragmenting path with an
+     * unclamped chunk, so a 65535-byte send went out as one packet whose
+     * ciphertext overflowed hdr.payload_len (be16) and failed its own
+     * HMAC on the far side. It also stamps telemetry.mtu_current and the
+     * probe bounds, which is what the line it replaces did.
+     */
+    pool_mtu_init_session(sess);
+    /* Probe from now, not from whenever the slot was last freed: the first
+     * re-probe is 60 seconds after establishment (pool_mtu.c). */
+    sess->mtu_last_probe = sess->connect_time;
     /* T3: Extend PCR with session establishment */
     pool_tpm_extend(sess->session_id, POOL_SESSION_ID_SIZE);
 
-    pool_net_set_sock_rcvtimeo(sock, 0);
+    /*
+     * Bounded, not infinite. A message that stalls half-way through leaves
+     * the session with nothing to do but wait, and the fragment reaper only
+     * runs from the receive loop; blocking forever in kernel_recvmsg makes
+     * it unreachable exactly when it is needed. One second sweeps an idle
+     * session and costs a busy one nothing — the loop treats -EAGAIN as a
+     * tick and keeps going.
+     */
+    pool_net_set_sock_rcvtimeo(sock, 1);
     {
         struct task_struct *rx_task;
 
@@ -1051,6 +1167,65 @@ static int pool_hs_install(struct pool_session *sess, struct socket *sock,
     }
     /* Spec 14.2: this end's limits, as soon as the session is established */
     pool_credit_heartbeat(sess);
+
+    /* Loopback pairing: when both endpoints of a session live in this
+     * module (the BDD loopback topology), DATA sent by one end is received
+     * by the other end's rx thread and queued on *that* session's queue.
+     * The sending application, however, recv()s on its own slot. Link the
+     * two sessions so the receiver's rx thread can also queue on the
+     * sender's queue and the round trip closes.
+     *
+     * Pairing is found by matching this session's peer address/port
+     * against every other session's local address/port: the client's
+     * socket's local ephemeral port is the server's peer port, and vice
+     * versa. On non-loopback (the peer is a different process) no other
+     * session matches and peer_sess_idx stays -1. */
+    {
+        int i;
+        for (i = 0; i < POOL_MAX_SESSIONS; i++) {
+            struct pool_session *other = &pool.sessions[i];
+            struct sockaddr_storage ss;
+            int len;
+
+            if (i == sess_idx)
+                continue;
+            if (!other->active || other->state != POOL_STATE_ESTABLISHED)
+                continue;
+            if (!other->sock)
+                continue;
+
+            memset(&ss, 0, sizeof(ss));
+            len = kernel_getsockname(other->sock, (struct sockaddr *)&ss);
+            if (len < 0)
+                continue;
+
+            /* Match: other's local addr:port == sess's peer addr:port.
+             * peer_port is in host byte order (pool_net_peer_ip ntohs's
+             * it), so compare against the sockname port converted too. */
+            if (ss.ss_family == AF_INET) {
+                struct sockaddr_in *sin = (struct sockaddr_in *)&ss;
+                if (ntohs(sin->sin_port) == sess->peer_port &&
+                    memcmp(&sess->peer_addr[12], &sin->sin_addr, 4) == 0) {
+                    sess->peer_sess_idx = i;
+                    other->peer_sess_idx = sess_idx;
+                    pr_info("POOL: loopback pairing: sess %d <-> sess %d\n",
+                            sess_idx, i);
+                    break;
+                }
+            } else if (ss.ss_family == AF_INET6) {
+                struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&ss;
+                if (ntohs(sin6->sin6_port) == sess->peer_port &&
+                    memcmp(sess->peer_addr, &sin6->sin6_addr, 16) == 0) {
+                    sess->peer_sess_idx = i;
+                    other->peer_sess_idx = sess_idx;
+                    pr_info("POOL: loopback pairing: sess %d <-> sess %d\n",
+                            sess_idx, i);
+                    break;
+                }
+            }
+        }
+    }
+
     return sess_idx;
 
 fail:
@@ -1259,7 +1434,7 @@ static int pool_hs_on_response(struct socket *sock, const uint8_t *rx,
     /* ... and a session slot */
     sess = pool_session_alloc();
     if (!sess) {
-        pool_hs_send_close(sock, POOL_ERR_OVERLOAD);
+        pool_hs_send_close(sock, POOL_ERR_SESSION_FULL);
         ret = -ENOSPC;
         goto out;
     }

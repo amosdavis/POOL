@@ -27,6 +27,10 @@
 #define POOL_HANDSHAKE_TIMEOUT_SEC   10
 #define POOL_RESPONSE_TIMEOUT_SEC    30
 
+/* The ceiling one packet's payload can be: hdr.payload_len is be16, so a
+ * longer payload would wrap and go out short. */
+#define POOL_NET_MAX_PAYLOAD         0xFFFF
+
 /* Forward declarations */
 static void pool_net_set_keepalive(struct socket *sock);
 
@@ -138,6 +142,19 @@ int pool_net_send_packet_locked(struct pool_session *sess, uint8_t type,
         mutex_unlock(&sess->crypto_lock);
         if (ret) {
             kfree(enc_payload);
+            goto out_unlock;
+        }
+        /*
+         * payload_len travels as be16, and the tag the AEAD appends pushes
+         * the ciphertext past it whenever the payload is already near the
+         * ceiling. Refuse rather than wrap: a wrapped length still sends,
+         * still verifies as far as the header goes, and desynchronises the
+         * stream on the far side, which reads the rest of the packet as the
+         * next one.
+         */
+        if (enc_len > POOL_NET_MAX_PAYLOAD) {
+            kfree(enc_payload);
+            ret = -EMSGSIZE;
             goto out_unlock;
         }
         hdr.payload_len = cpu_to_be16(enc_len);
@@ -359,6 +376,16 @@ static int pool_listen_thread_fn(void *data)
 
         pr_debug("POOL: accepted incoming connection\n");
         pool_net_set_nodelay(new_sock);
+        /*
+         * Keepalive on the accepted socket too, not only on the listener
+         * and on outgoing ones. SO_KEEPALIVE is inherited from the listen
+         * socket at accept(), but tcp_sock_set_keepidle/intvl/cnt are not,
+         * so an accepted connection kept probing on the kernel's 7200
+         * second default and a peer that died without a CLOSE stayed
+         * ESTABLISHED for two hours. The listener's own keepalive covers
+         * the listen socket, which has no peer to keep.
+         */
+        pool_net_set_keepalive(new_sock);
         /* The handshake runs on the workqueue (pool_session_accept) */
         ret = pool_session_accept_async(new_sock);
         if (ret < 0) {
@@ -613,7 +640,12 @@ int pool_net_send_plain(struct socket *sock, uint8_t type,
     uint64_t ts;
     int ret;
 
-    if (!sock || payload_len < 0 || payload_len > POOL_MAX_PAYLOAD)
+    /*
+     * payload_len travels as be16 (pool_proto.h), so 65535 is the ceiling
+     * whether or not POOL_MAX_PAYLOAD is ever widened: refuse above it
+     * rather than wrap.
+     */
+    if (!sock || payload_len < 0 || payload_len > POOL_NET_MAX_PAYLOAD)
         return -EINVAL;
 
     /* Header and payload in one write: one segment, no Nagle delay */
