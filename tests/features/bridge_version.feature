@@ -18,10 +18,10 @@ Feature: pool_bridge Cross-Version Protocol Adapter
     Then the POOL connect request uses protocol version 4
     And no warning is emitted about unsupported versions
 
-  Scenario: --pool-version 3 requests PQC hybrid v3
+  Scenario: --pool-version 3 requests the post-quantum v3 suite
     When I run pool_bridge with "--pool-version 3"
     Then the POOL connect request uses protocol version 3
-    And a log message is emitted indicating PQC hybrid mode
+    And a log message is emitted indicating PQC mode
 
   Scenario: --pool-version 0 is rejected
     When I run pool_bridge with "--pool-version 0"

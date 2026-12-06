@@ -194,6 +194,7 @@ $sources = @(
     'windows\driver\pool_km_flow.c',
     'windows\driver\pool_km_wfp.c',
     'windows\pool_win_platform.c',
+    'linux\pool_mlkem.c',
     'common\pool_ed25519.c',
     'common\pool_ident.c',
     'common\pool_hs2.c',

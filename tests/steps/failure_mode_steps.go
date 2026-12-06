@@ -230,6 +230,63 @@ func (f *failureModeCtx) aPoolPQCContext() error {
 // funcBody extracts a function body from C source: the text from the first
 // `name(` that is followed by a `{` before the first `;` (so call sites and
 // prototypes are skipped) up to the matching line-initial `}`.
+// theSessionUsesTheHybridSharedSecret asserts the KEM secret reaches the key
+// schedule rather than merely being computed: an encapsulate whose output is
+// dropped would still pass every other scenario. Asserted from source on both
+// sides, which is also the check that the Linux and Windows handshakes stayed
+// in step.
+func sessionUsesKEMSecret() error {
+	for _, f := range []struct{ dir, name string }{
+		{"linux", "pool_session.c"},
+		{"windows/driver", "pool_km_session.c"},
+	} {
+		data, err := repoReadFile(f.dir, f.name)
+		if err != nil {
+			return err
+		}
+		src := string(data)
+		for _, want := range []string{"kem_ss", "kem_used ?"} {
+			if !strings.Contains(src, want) {
+				return fmt.Errorf("%s does not use the KEM secret in the key schedule (%q missing)",
+					f.name, want)
+			}
+		}
+	}
+	return nil
+}
+
+// sharedSecretCombinesX25519AndMLKEM asserts the two halves meet in the
+// handshake key schedule, not in the PQC module: pool_hs2_th0 hashes kem_pk
+// in after the X25519 material so a swapped KEM key fails the seal open, and
+// pool_hs2_master HKDFs kem_ss together with es|ss|ee|se so a wrong KEM
+// secret fails the ACK's confirm. The bytes themselves are pinned by
+// tests/unit/test_v2_identity.c against hs2-vectors.json.
+func sharedSecretCombinesX25519AndMLKEM() error {
+	data, err := repoReadFile("common", "pool_hs2.c")
+	if err != nil {
+		return err
+	}
+	th0, err := funcBody(string(data), "pool_hs2_th0")
+	if err != nil {
+		return err
+	}
+	for _, want := range []string{"kem_pk", "POOL_MLKEM768_PKBYTES"} {
+		if !strings.Contains(th0, want) {
+			return fmt.Errorf("pool_hs2_th0 does not bind the KEM key (%q missing)", want)
+		}
+	}
+	master, err := funcBody(string(data), "pool_hs2_master")
+	if err != nil {
+		return err
+	}
+	for _, want := range []string{"es", "ss", "ee", "se", "kem_ss", "lbl_master"} {
+		if !strings.Contains(master, want) {
+			return fmt.Errorf("pool_hs2_master does not combine both secrets (%q missing)", want)
+		}
+	}
+	return nil
+}
+
 func funcBody(src, name string) (string, error) {
 	i := strings.Index(src, name+"(")
 	if i < 0 {

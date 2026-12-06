@@ -307,9 +307,9 @@ future — are compromised.
 
 **Long-term resolution:**
 
-- Develop POOL v2 with a post-quantum key exchange (e.g., ML-KEM/Kyber as
-  standardized in FIPS 203, or X25519+ML-KEM hybrid). See §7 for version
-  transition guidance.
+- A post-quantum handshake now exists (`POOL_VERSION_PQC` 3, ML-KEM-768 in
+  version 2's CHALLENGE and RESPONSE). See §7 for what it does and does not
+  buy, and §7 for version transition guidance.
 
 ### 5.2 ChaCha20-Poly1305 (Symmetric Encryption) Broken
 
@@ -397,14 +397,14 @@ for runtime negotiation between endpoints.
 | ID | AEAD | Key Exchange | MAC | Protocol Version |
 |----|------|-------------|-----|------------------|
 | 0x01 | ChaCha20-Poly1305 | X25519 | HMAC-SHA256 | v1 (historical; superseded) |
-| 0x02 | ChaCha20-Poly1305 | X25519 + ML-KEM-768 | HMAC-SHA256 | v3 (hybrid PQ; reserved, not implemented) |
+| 0x02 | ChaCha20-Poly1305 | X25519 + ML-KEM-768 | HMAC-SHA256 | v3 (post-quantum handshake; §3.1 of `spec/PROTOCOL.md`) |
 
 The wire version is a 4-bit field of the packet header
 (`ver_type`, upper nibble, `common/pool_proto.h:107`), not a separate suite
 byte, and the identifiers above are documentation only — no C source reads
 them. The numbering does not track the code's: `POOL_VERSION` is **4** (the
-version in use) and `POOL_VERSION_PQC` is **3**, "hybrid X25519 + ML-KEM-768:
-reserved, not implemented" (`common/pool_proto.h:26-27`,
+version in use) and `POOL_VERSION_PQC` is **3**, "v2 handshake plus an
+ML-KEM-768 hybrid key exchange" (`common/pool_proto.h:26-27`,
 `linux/pool.h:26-27`). The post-quantum suite is v3, not v2.
 
 Additional identifiers (e.g., AES-256-GCM variants) would only be assigned
@@ -415,13 +415,21 @@ when a concrete protocol version requires them.
 future PQ version is **additive, not a fallback**. Adding ML-KEM does not
 give an endpoint a second option to fall back to; it gives the bridge
 something to bridge *to*. That is what §6.2 assumes — the bridge
-terminates one version and initiates another — and it is why
-`POOL_VERSION_PQC` existing without a single call site is coherent rather
-than a bug: the version is reserved until the bridge can carry it.
+terminates one version and initiates another — and the bridge now does:
+`--pool-version 3` selects `POOL_VERSION_PQC` for outbound connections
+(`bridge/pool_bridge.c:630`), and a module asked for v3 without a
+responder keypair refuses the connect rather than falling back.
 From the integrity side, `linux/pool_pqc.c` is compiled in by
-`linux/Kbuild:8` and nothing in `linux/`, `bridge/` or `windows/` calls any
-of its seven functions, so it is unexercised by construction and raises no
-RT-C0* failure mode of its own. Its header comment claimed
+`linux/Kbuild:8` and four of its seven functions are now reached:
+`pool_pqc_keygen` at load (`linux/pool_main.c:708`),
+`pool_pqc_responder_ready` on a v3 connect (`linux/pool_main.c:103`),
+and `pool_pqc_encaps`/`pool_pqc_decaps` on the two sides of the handshake
+(`linux/pool_session.c:2109`, `:1582`). The three that remain uncalled are
+the accessors (`pool_pqc_enabled`, `pool_pqc_get_version`,
+`pool_pqc_check_version`), so v3 is exercised on the wire and does raise
+RT-C0* failure modes — chiefly RT-C02 (HMAC bypass) and RT-C03 (key
+extraction), since the node's ML-KEM secret key now lives in module memory
+for the life of the load. Its header comment claimed
 `pool_pqc_check_version()` "falls back to v1" while the function refuses with
 `-EPROTONOSUPPORT`; the comment is fixed, and `pool_pqc_get_version()` now
 reports `POOL_VERSION_PQC` rather than a private literal equal to 2, so the
@@ -480,20 +488,20 @@ residual security.
 
 **Long-term resolution:**
 
-- A post-quantum protocol version (reserved as v3, `POOL_VERSION_PQC`,
-  "not implemented") must be designed with a fully post-quantum crypto
-  suite:
-  - **Key exchange:** ML-KEM (FIPS 203) or hybrid X25519+ML-KEM
+- A post-quantum key exchange now exists — `POOL_VERSION_PQC` 3 adds ML-KEM-768
+  to version 2's handshake (§3.1 of `spec/PROTOCOL.md`) — but it is *hybrid*:
+  X25519 is still in the key schedule, and X25519 alone does not survive a
+  quantum adversary. A fully post-quantum version would need:
+  - **Key exchange:** ML-KEM alone (FIPS 203), dropping X25519
   - **AEAD:** AES-256-GCM (quantum-resistant at 256-bit key length under
     Grover's algorithm, providing 128-bit post-quantum security)
   - **HMAC:** HMAC-SHA3-256 or KMAC-256
 - The 4-bit version field supports up to 15 protocol versions, providing
   room for this transition.
 
-Note that the suite above is *fully* post-quantum, while
-`POOL_VERSION_PQC`'s comment describes "hybrid X25519 + ML-KEM-768" —
-X25519 alone does not survive a quantum adversary. The reserved version is
-the weaker of the two; §8.1 records which one the wire number refers to.
+Note that the suite above is *fully* post-quantum, while `POOL_VERSION_PQC`
+is hybrid X25519 + ML-KEM-768 — the weaker of the two. §8.1 records which one
+the wire number refers to.
 
 ### 5.5 HKDF-SHA256 (Key Derivation) Broken
 

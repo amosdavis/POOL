@@ -287,9 +287,10 @@ footer .fi{max-width:1180px;margin:0 auto;display:flex;flex-wrap:wrap;gap:1rem;j
   <p>The wire version is <code>POOL_VERSION 4</code> (<code>linux/pool.h:26</code>,
      <code>common/pool_proto.h</code>). Version 4 is the v2 identity and handshake
      described in <code>common/pool_hs2.h</code> <em>plus</em> mandatory receive credit
-     (spec §14). <code>POOL_VERSION_PQC 3</code> — hybrid X25519 with ML-KEM-768 — is
-     <strong>reserved and not implemented</strong>: <a href="#c32">C32</a> compiles, but no
-     call site reaches it. A peer running any other version is refused with
+     (spec §14). <code>POOL_VERSION_PQC 3</code> is that same handshake with an
+     ML-KEM-768 key in the CHALLENGE and its ciphertext in the RESPONSE (spec
+     §3.1): <a href="#c32">C32</a> now has call sites on both sides of the
+     handshake. A peer running any other version is refused with
      CLOSE <code>POOL_ERR_VERSION_MISMATCH</code> (0x0A) at its first INIT, before any
      puzzle work is spent.</p>
   <p><strong>Transport.</strong> POOL runs over a TCP overlay (default; the handshake is
@@ -398,7 +399,7 @@ footer .fi{max-width:1180px;margin:0 auto;display:flex;flex-wrap:wrap;gap:1rem;j
     <article class="comp" id="c29"><div class="comp-top"><span class="cid">C29</span><span class="lchip l-component">component</span></div><h4>Peer discovery</h4><div class="src">linux/pool_discover.c</div><p>Three sources: multicast 239.253.0.1:9253, peer exchange, and static /etc/pool/peers.conf. Each peer records its source, so a stale static entry is distinguishable.</p></article>
     <article class="comp" id="c30"><div class="comp-top"><span class="cid">C30</span><span class="lchip l-component">component</span></div><h4>Any-port takeover</h4><div class="src">linux/pool_takeover.c</div><p>Answers the POOL handshake on any TCP port a userspace listener already owns, so nginx on 80 is a POOL service. Requires an identity; one protocol implementation, not two.</p></article>
     <article class="comp" id="c31"><div class="comp-top"><span class="cid">C31</span><span class="lchip l-component">component</span></div><h4>TPM / PCR hook</h4><div class="src">linux/pool_tpm.c</div><p>Hardware root of trust placeholder, surfaced at /proc/pool/tpm_pcr and /proc/pool/attestation.</p></article>
-    <article class="comp" id="c32"><div class="comp-top"><span class="cid">C32</span><span class="lchip l-component">component</span></div><h4>PQC hybrid (reserved)</h4><div class="src">linux/pool_pqc.c</div><p>X25519 + ML-KEM-768 hybrid — written and compiled, with no call site. Reserved for version 3.</p></article>
+    <article class="comp" id="c32"><div class="comp-top"><span class="cid">C32</span><span class="lchip l-component">component</span></div><h4>PQC handshake</h4><div class="src">linux/pool_pqc.c, linux/pool_mlkem.c</div><p>ML-KEM-768 (FIPS 203) beside X25519 for version 3: a static node keypair, encapsulated by the initiator into the RESPONSE. The arithmetic is linux/pool_mlkem.c; pool_pqc.c draws the randomness and owns the workspace.</p></article>
   </div>
 </div>
 

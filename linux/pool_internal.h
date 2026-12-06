@@ -137,6 +137,16 @@ struct pool_session {
     int      active;
     uint8_t  state;
     uint8_t  transport;   /* POOL_TRANSPORT_TCP or POOL_TRANSPORT_RAW */
+    /*
+     * The protocol version this session was established at, and the only
+     * version it will accept thereafter. POOL pins a version per endpoint
+     * and never negotiates one, so the handshake fixes it and every packet
+     * in both directions carries it: the header's upper nibble on send, and
+     * the same nibble compared on receive. POOL_VERSION for a v4 session,
+     * POOL_VERSION_PQC for a v3 one whose CHALLENGE and RESPONSE carry the
+     * ML-KEM-768 material.
+     */
+    uint8_t  version;
     uint8_t  session_id[POOL_SESSION_ID_SIZE];
     uint8_t  peer_addr[16]; /* IPv4: stored as ::ffff:x.x.x.x */
     uint16_t peer_port;
@@ -234,7 +244,22 @@ struct pool_session {
 #define POOL_HS_MAX_PACKETS    24    /* packets read from one socket before RESPONSE */
 #define POOL_HS_INIT_WAIT_SEC  10    /* first INIT must arrive within this (N01) */
 #define POOL_HS_TOTAL_SEC      30    /* whole server-side handshake, puzzle included */
-#define POOL_HS_BUF_SIZE       (POOL_HS2_RESP_ID_FIXED + POOL_KEL_MAX_LEN)
+/*
+ * One buffer serves the CHALLENGE we build and the RESPONSE we parse, so
+ * it has to cover whichever is larger at the largest version we speak.
+ *
+ *   v2 RESPONSE  RESP_ID_FIXED + KEL_MAX_LEN          =  228 + 13568 = 13796
+ *   v3 RESPONSE  RESP_ID_FIXED_V3 + KEL_MAX_LEN       = 1316 + 13568 = 14884
+ *   v3 CHALLENGE CHAL_FIXED_V3 + chunk, chunk capped by the buffer
+ *
+ * The v3 CHALLENGE therefore has 14884 - 1404 = 13480 bytes of KEL chunk,
+ * 96 bytes less per chunk than v2's. That is the cheap side of the trade:
+ * the alternative was sizing this for a full-length v3 chunk, 14972, which
+ * is the same order-2 allocation either way but buys a larger chunk only
+ * by shrinking nothing. 14884 also stays inside 16384, so this is the same
+ * order-2 allocation it was before the KEM existed.
+ */
+#define POOL_HS_BUF_SIZE       (POOL_HS2_RESP_ID_FIXED_V3 + POOL_KEL_MAX_LEN)
 #define POOL_HS_INIT_LEN       1200  /* our first INIT: room for 4 KEL events */
 #define POOL_KEL_FLOORS        256   /* AIDs whose highest KEL sn we remember */
 
@@ -309,6 +334,21 @@ struct pool_state {
      * The node identity's current signing key certifies it. */
     uint8_t  node_privkey[POOL_KEY_SIZE];
     uint8_t  node_pubkey[POOL_KEY_SIZE];
+
+    /*
+     * Responder key for the v3 hybrid: ML-KEM-768, likewise made at every
+     * module load and likewise RAM only.  The responder is the side that
+     * holds the KEM keypair, because that is the side the initiator has to
+     * be told about before it can encapsulate, and the CHALLENGE is where
+     * the responder already introduces itself.
+     *
+     * kem_present is 1 only if the KeyGen at module load succeeded.  A v3
+     * handshake against a module without one fails rather than degrading to
+     * v2, because a fixed suite does not fall back.
+     */
+    uint8_t  node_kem_pk[POOL_MLKEM768_PKBYTES];
+    uint8_t  node_kem_sk[POOL_MLKEM768_SKBYTES];
+    int      kem_present;
     uint8_t  node_addr[POOL_ADDR_SIZE];    /* zero until an identity loads */
 
     /* Node identity (POOL_IOC_SET_IDENTITY): verified key event log */
@@ -372,6 +412,7 @@ struct pool_status_dto {
     uint64_t ident_sn;
     uint8_t  node_addr[POOL_ADDR_SIZE];
     uint8_t  aid[32];
+    int      kem_ready;           /* v3: an ML-KEM-768 key is loaded */
 };
 
 struct pool_session_dto {
@@ -466,7 +507,15 @@ int pool_net_tcp_connect(const uint8_t addr[16], uint8_t addr_family,
 int pool_net_peer_ip(struct socket *sock, uint8_t ip16[16], uint16_t *port,
                      uint8_t *family);
 /* Handshake packets: no session, no encryption, zero HMAC field */
-int pool_net_send_plain(struct socket *sock, uint8_t type,
+/*
+ * The version goes on the wire in every plaintext packet, so the caller
+ * names the version rather than the header picking one.  Plaintext
+ * exchanges before a session exists are always POOL_VERSION (INIT,
+ * CHALLENGE, RESPONSE, ACK); POOL_VERSION_PQC is passed once a session is
+ * established at v3, whose DATA must say so too or the peer's receive check
+ * rejects it.
+ */
+int pool_net_send_plain(struct socket *sock, uint8_t type, uint8_t version,
                         const uint8_t session_id[POOL_SESSION_ID_SIZE],
                         const void *payload, int payload_len,
                         uint64_t *ts_out);
@@ -514,8 +563,13 @@ void pool_session_free(struct pool_session *sess);
 int pool_session_install_keys(struct pool_session *sess);
 /* SESS-04: the peer sends under new keys — the rekey has settled */
 void pool_session_rekey_settled(struct pool_session *sess);
+/*
+ * version is POOL_VERSION or POOL_VERSION_PQC and is the version this
+ * endpoint asks for: it goes in the INIT, and a peer answering with the
+ * other one is refused rather than talked down.
+ */
 int pool_session_connect(const uint8_t peer_addr[16], uint8_t addr_family,
-                         uint16_t port,
+                         uint16_t port, uint8_t version,
                          const uint8_t expect_addr[POOL_ADDR_SIZE]);
 int pool_session_accept(struct socket *client_sock);
 int pool_session_accept_async(struct socket *client_sock);
@@ -631,14 +685,26 @@ int pool_tpm_hw_present(void);   /* T3: 1 if a hardware TPM is forwarding */
 #define MLKEM_CT_SIZE       POOL_MLKEM768_CTBYTES
 #define MLKEM_SS_SIZE       POOL_MLKEM768_SSBYTES
 
+/*
+ * The three KEM operations.  Each allocates its own workspace, draws what it
+ * needs from pool_crypto_rng(), and erases it before returning, so a caller
+ * hands over buffers and nothing else.  KeyGen runs once at module load
+ * (pool_main.c), Encaps on the initiator's side of a v3 handshake and
+ * Decaps on the responder's (pool_session.c).
+ *
+ * There is no pool_pqc_hybrid_combine(): the two shared secrets are combined
+ * where the master secret is derived, in pool_hs2_master(), so that the KEM
+ * result is bound to the handshake transcript by the same th2 that binds the
+ * four X25519 results.  A separate HKDF over x25519_ss || mlkem_ss took no
+ * transcript and left the KEM secret bound to nothing.
+ */
 int pool_pqc_keygen(uint8_t *pk, uint8_t *sk);
 int pool_pqc_encaps(const uint8_t *pk, uint8_t *ct, uint8_t *ss);
 int pool_pqc_decaps(const uint8_t *sk, const uint8_t *ct, uint8_t *ss);
-int pool_pqc_hybrid_combine(const uint8_t *x25519_ss,
-                            const uint8_t *mlkem_ss,
-                            uint8_t *combined_ss);
 int pool_pqc_enabled(void);
 int pool_pqc_get_version(void);
 int pool_pqc_check_version(int peer_version);
+/* 1 once the module-load KeyGen has produced a responder keypair. */
+int pool_pqc_responder_ready(void);
 
 #endif /* _POOL_INTERNAL_H */

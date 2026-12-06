@@ -545,7 +545,7 @@ static void usage(void)
         "  --pool-version N   POOL protocol version for outbound connections (default: 4)\n"
         "                     4 = v4 (X25519 + ChaCha20-Poly1305, Ed25519 node identity,\n"
         "                         receive credit)\n"
-        "                     3 = v3 (hybrid X25519 + ML-KEM-768, PQC; reserved, not built)\n\n"
+        "  3 = v3 (X25519 + ML-KEM-768; the peer must hold a KEM key)\n\n"
         "Addresses can be IPv4 (10.4.4.101) or IPv6 (::1, [2001:db8::1])\n\n"
         "Examples:\n"
         "  pool_bridge tcp2pool 8080 10.4.4.101 9253\n"
@@ -634,16 +634,16 @@ int main(int argc, char **argv)
              * spoken. */
             if (v != POOL_VERSION && v != POOL_VERSION_PQC) {
                 fprintf(stderr,
-                        "pool_bridge: --pool-version must be %d (%d, PQC, is reserved)\n",
+                        "pool_bridge: --pool-version must be %d or %d\n",
                         POOL_VERSION, POOL_VERSION_PQC);
                 return 1;
             }
             g_pool_version = (uint8_t)v;
             if (g_pool_version == POOL_VERSION_PQC)
                 fprintf(stderr,
-                        "pool_bridge: requesting POOL v3 (PQC hybrid) for "
-                        "outbound connections; a module without it refuses "
-                        "the connect\n");
+                        "pool_bridge: requesting POOL v3 (PQC: X25519 + "
+                        "ML-KEM-768) for outbound connections; a module that "
+                        "loaded no KEM key refuses the connect\n");
         }
     }
 
