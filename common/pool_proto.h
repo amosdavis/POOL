@@ -79,6 +79,7 @@
 #define POOL_FLAG_ROLLBACK_RDY  (1 << 7)
 #define POOL_FLAG_CONFIG_LOCK   (1 << 8)
 #define POOL_FLAG_JOURNAL_SYNC  (1 << 9)
+#define POOL_FLAG_PARTIAL       (1 << 10)
 
 /* ---- Session States ---- */
 

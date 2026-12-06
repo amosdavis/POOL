@@ -468,7 +468,7 @@ func (k *kernelCtx) thePeerSendsTheFirstFragmentButNoSubsequentFragments() error
 	req := sendReq{
 		SessionIdx: uint32(k.SessionIdx),
 		Channel:    0,
-		Flags:      0,
+		Flags:      1 << 10, /* POOL_FLAG_PARTIAL: send only the first fragment */
 		Len:        uint32(len(data)),
 		DataPtr:    uint64(uintptr(unsafe.Pointer(&data[0]))),
 	}

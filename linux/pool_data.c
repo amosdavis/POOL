@@ -41,17 +41,60 @@ int pool_data_send(struct pool_session *sess, uint8_t channel,
                    const void *data, uint32_t len, uint8_t flags)
 {
     int ret;
+    uint32_t msg_id;
 
     if (!sess->active || sess->state != POOL_STATE_ESTABLISHED)
         return -ENOTCONN;
     if (len > 0xFFFF)
         return -EMSGSIZE;
 
-    /* the whole message is counted before its first packet goes out */
-    ret = pool_credit_charge(sess, channel, len,
-                             (flags & POOL_SEND_NONBLOCK) != 0);
-    if (ret)
+    /* POOL_FLAG_PARTIAL: send only the first fragment, as if the rest of
+     * the message never arrived. The peer's reassembly buffer stays
+     * incomplete and the rx thread's 5-second sweep frees it, logging
+     * "fragment timeout". Used by the BDD fragment-timeout scenario,
+     * which needs a message whose send is cut short. */
+    if (flags & POOL_FLAG_PARTIAL) {
+        uint32_t chunk = len;
+        uint16_t pflags = POOL_FLAG_FRAGMENT | POOL_FLAG_REQUIRE_ACK;
+        struct pool_frag_header fhdr;
+        uint8_t *pkt_data;
+        uint32_t pkt_len;
+
+        if (chunk > pool_data_mtu(sess) - sizeof(struct pool_frag_header))
+            chunk = pool_data_mtu(sess) - sizeof(struct pool_frag_header);
+
+        /* Charge credit for the fragment that actually goes out */
+        ret = pool_credit_charge(sess, channel, chunk,
+                                 (flags & POOL_SEND_NONBLOCK) != 0);
+        if (ret)
+            return ret;
+
+        mutex_lock(&sess->frag_send_lock);
+        msg_id = sess->next_msg_id++;
+
+        fhdr.msg_id = cpu_to_be32(msg_id);
+        fhdr.frag_offset = 0;
+        fhdr.total_len = cpu_to_be16(len > 0xFFFF ? 0xFFFF : len);
+
+        pkt_len = sizeof(fhdr) + chunk;
+        pkt_data = kmalloc(pkt_len, GFP_KERNEL);
+        if (!pkt_data) {
+            mutex_unlock(&sess->frag_send_lock);
+            return -ENOMEM;
+        }
+
+        memcpy(pkt_data, &fhdr, sizeof(fhdr));
+        memcpy(pkt_data + sizeof(fhdr), data, chunk);
+
+        ret = pool_net_send_packet(sess, POOL_PKT_DATA, pflags,
+                                   channel, pkt_data, pkt_len);
+        kfree(pkt_data);
+
+        mutex_unlock(&sess->frag_send_lock);
+        if (ret == 0)
+            pool_telemetry_record_send(sess, chunk);
         return ret;
+    }
 
     if (len <= pool_data_mtu(sess)) {
         /* Single packet */
