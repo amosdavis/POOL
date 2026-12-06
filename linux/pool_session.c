@@ -124,19 +124,24 @@ struct pool_session *pool_session_alloc(void)
     }
 
     /*
-     * Every slot is taken. Before refusing, take back the ones whose
-     * sessions have already ended — otherwise a suite that opens and closes
-     * sessions never sees a slot come free again.
+     * Every slot is taken. Take back the ones whose sessions have already
+     * ended — otherwise a suite that opens and closes sessions never sees a
+     * slot come free again. pool_session_reclaim frees at most one, so keep
+     * calling it until nothing is left to free: a full table used to drain a
+     * single slot per refused connect, and a BDD run that opens a couple of
+     * hundred sessions logged "session limit reached" on every one of them
+     * long after the sessions that filled the table were gone.
      */
-    {
-        struct pool_session *reclaimed = pool_session_reclaim();
+    while (pool_session_reclaim())
+        ;
 
-        if (reclaimed) {
-            reclaimed->active = 1;
-            reclaimed->state = POOL_STATE_IDLE;
-            reclaimed->peer_sess_idx = -1;
+    for (i = 0; i < POOL_MAX_SESSIONS; i++) {
+        if (!pool.sessions[i].active) {
+            pool.sessions[i].active = 1;
+            pool.sessions[i].state = POOL_STATE_IDLE;
+            pool.sessions[i].peer_sess_idx = -1;
             mutex_unlock(&pool.sessions_lock);
-            return reclaimed;
+            return &pool.sessions[i];
         }
     }
 
@@ -1937,8 +1942,38 @@ out:
 
 /* ---- Close ---- */
 
+/*
+ * Close the loopback peer of a session too, if it is still up.
+ *
+ * On the BDD loopback topology one connect makes two sessions in this
+ * module: the client's and the one the module's own listener accepts. Only
+ * the client's index ever reaches userspace — pool_session_accept's return
+ * is dropped by pool_accept_work_fn — so closing the client's slot left the
+ * accepted one holding a slot with nothing to free it. Two sessions in, one
+ * out, and 64 slots ran out inside a handful of scenarios.
+ *
+ * The peer link is symmetric (pool_hs_install sets both directions), so
+ * this finds the accepted side by the same pointer that relays its data.
+ * sess_idx is taken first because pool_session_free clears the link.
+ */
+static void pool_session_close_peer(int sess_idx)
+{
+    struct pool_session *peer;
+    int peer_idx = pool.sessions[sess_idx].peer_sess_idx;
+
+    if (peer_idx < 0 || peer_idx >= POOL_MAX_SESSIONS)
+        return;
+    peer = &pool.sessions[peer_idx];
+    if (peer->peer_sess_idx != sess_idx)
+        return;   /* the link is not symmetric any more; leave it alone */
+
+    pool_session_close(peer);
+}
+
 void pool_session_close(struct pool_session *sess)
 {
+    int sess_idx = sess - pool.sessions;
+
     if (!sess->active)
         return;
 
@@ -1967,6 +2002,7 @@ void pool_session_close(struct pool_session *sess)
 
     pool_session_free(sess);
     mutex_unlock(&sess->lock);
+    pool_session_close_peer(sess_idx);
 }
 
 /* The application closed the socket that carried the session */
