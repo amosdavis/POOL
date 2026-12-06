@@ -1206,7 +1206,17 @@ static int pool_hs_install(struct pool_session *sess, struct socket *sock,
 
             /* Match: other's local addr:port == sess's peer addr:port.
              * peer_port is in host byte order (pool_net_peer_ip ntohs's
-             * it), so compare against the sockname port converted too. */
+             * it), so compare against the sockname port converted too.
+             *
+             * An already-paired session is skipped. On loopback the client
+             * and the accepted side of one connect are both in this module
+             * and the accepted side's peer address is the client's, so
+             * without this the first match wins for every later session too
+             * — twenty simultaneous connects all paired with sess 7 while
+             * the other nineteen pairs went unlinked and their data went
+             * nowhere. */
+            if (other->peer_sess_idx >= 0)
+                continue;
             if (ss.ss_family == AF_INET) {
                 struct sockaddr_in *sin = (struct sockaddr_in *)&ss;
                 if (ntohs(sin->sin_port) == sess->peer_port &&
