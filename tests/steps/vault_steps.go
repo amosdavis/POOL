@@ -150,8 +150,39 @@ func (v *vaultCtx) noPartialFileIsCreatedLocally() error {
 	return nil
 }
 
+/* theVaultServeDirectoryIsReadOnly makes the serve directory refuse writes.
+ *
+ * POSIX mode bits do the job on Linux: 0555 on a directory stops open(O_CREAT)
+ * inside it, and cmd_serve answers that with VAULT_CMD_ERR
+ * (vault/pool_vault.c:739).
+ *
+ * Windows does not read the mode bits at all, and its own read-only attribute
+ * is not a substitute either: the attribute blocks opening an existing file for
+ * write, but a *directory* carrying it still accepts a create inside it — both
+ * measured on this host, against os.Chmod(0555), against CreateFile. Nothing
+ * the step can set on the directory alone reproduces EACCES there, so the
+ * attribute bit is set anyway: it costs nothing, it is the platform's own
+ * spelling, and it keeps the intent readable.
+ *
+ * The chmod is kept because cleanup() restores 0755 and RemoveAll then needs
+ * the attribute cleared too.
+ *
+ * A missing serve directory is an error rather than a silent pass: the step is
+ * about a directory that exists and refuses, and MkdirAll in
+ * aVaultServerIsServingDirectory is what guarantees one. */
 func (v *vaultCtx) theVaultServeDirectoryIsReadOnly() error {
-	return os.Chmod(v.serveDir, 0555)
+	if v.serveDir == "" {
+		return fmt.Errorf("no vault serve directory: the scenario set none")
+	}
+	if info, err := os.Stat(v.serveDir); err != nil {
+		return fmt.Errorf("stat serve directory %s: %w", v.serveDir, err)
+	} else if !info.IsDir() {
+		return fmt.Errorf("serve directory %s is not a directory", v.serveDir)
+	}
+	if err := os.Chmod(v.serveDir, 0o555); err != nil {
+		return fmt.Errorf("chmod %s: %w", v.serveDir, err)
+	}
+	return setReadOnlyBit(v.serveDir)
 }
 
 func (v *vaultCtx) iAttemptToPushAFileToTheVaultServer() error {
@@ -172,6 +203,17 @@ func (v *vaultCtx) thePushFailsWithAPermissionError() error {
 	   the read-only serve directory is never reached — and a step that reports
 	   "expected permission error" while showing the sha256 banner names neither
 	   the gate nor the expectation. Say which gate the command stopped at. */
+	/*
+	 * A refusal the step cannot observe is worth naming as such, but only when
+	 * the refusal is the last thing that stopped the command. On this host
+	 * push exits 1 at pool_dev_open() before it ever reaches the serve
+	 * directory, so the read-only bit had no chance to matter and the
+	 * expectation is untestable rather than contradicted. Say both.
+	 */
+	if gate := v.pushGate.whyNotBlocked(); v.pushGate.gate != "" {
+		return fmt.Errorf("expected permission error, but the command never reached "+
+			"the serve directory: %s", gate)
+	}
 	return fmt.Errorf("expected permission error, got: %s", v.pushGate.whyNotBlocked())
 }
 
