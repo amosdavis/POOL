@@ -320,10 +320,18 @@ func (ctx *IPv6TestContext) poolMappedToIPv4Is(expected string) error {
 }
 
 func (ctx *IPv6TestContext) poolctlConnectIPv6(addr string, port int) error {
-	cmd := exec.Command(repoExe("linux/poolctl"), "connect", addr, fmt.Sprintf("%d", port))
+	bin := repoExe("linux/poolctl")
+	cmd := exec.Command(bin, "connect", addr, fmt.Sprintf("%d", port))
 	out, err := cmd.CombinedOutput()
 	ctx.CommandOutput = strings.TrimSpace(string(out))
 	ctx.LastError = err
+	/* An installed copy that cannot start is a different fact from "the tool
+	 * said something": exit 0xC0000135 is STATUS_DLL_NOT_FOUND, and the
+	 * message it produces is empty. Reporting it here keeps the empty
+	 * CommandOutput from reading as a missing assertion. */
+	if err != nil && ctx.CommandOutput == "" {
+		ctx.LastError = fmt.Errorf("%s produced no output: %w", bin, err)
+	}
 	// Record the address so the Then steps can assert the family it implies.
 	ctx.SetupAddr = addr
 
@@ -352,10 +360,19 @@ func (ctx *IPv6TestContext) poolctlConnectIPv6(addr string, port int) error {
 }
 
 func (ctx *IPv6TestContext) poolctlSessionsExecuted() error {
-	cmd := exec.Command(repoExe("linux/poolctl"), "sessions")
+	bin := repoExe("linux/poolctl")
+	cmd := exec.Command(bin, "sessions")
 	out, err := cmd.CombinedOutput()
 	ctx.CommandOutput = strings.TrimSpace(string(out))
 	ctx.LastError = err
+	/* The installed poolctl.exe can fail to start at all -- it imports
+	 * libssp-0.dll, mingw64 ships only libssp.a, and the exit is
+	 * 0xC0000135 with no output. Recording that here is what keeps
+	 * "output does not contain IPv6 notation: " (nothing after the colon)
+	 * from being the whole diagnosis. */
+	if err != nil && ctx.CommandOutput == "" {
+		ctx.LastError = fmt.Errorf("%s produced no output: %w", bin, err)
+	}
 	return nil
 }
 
@@ -768,7 +785,7 @@ func registerIPv6Steps(ctx *godog.ScenarioContext, tc *IPv6TestContext) {
 // sinAddrIs asserts the IPv4 field really holds the named address, by
 // re-deriving it the way the kernel would: as four dotted-decimal octets in
 // network byte order inside a 32-bit field.
-func (tc *IPv6TestContext) sinAddrIs(want string) error {
+func (ctx *IPv6TestContext) sinAddrIs(want string) error {
 	ip := net.ParseIP(want)
 	if ip == nil || ip.To4() == nil {
 		return fmt.Errorf("%q is not an IPv4 address", want)
@@ -779,23 +796,23 @@ func (tc *IPv6TestContext) sinAddrIs(want string) error {
 	if got == 0 {
 		return fmt.Errorf("sin_addr.s_addr is zero, want %s", want)
 	}
-	tc.PeerAddr = [16]byte{}
-	copy(tc.PeerAddr[12:], v4) // the IPv4-mapped tail
+	ctx.PeerAddr = [16]byte{}
+	copy(ctx.PeerAddr[12:], v4) // the IPv4-mapped tail
 	return nil
 }
 
-func (tc *IPv6TestContext) connectToIPv6(addr string, port int) error {
+func (ctx *IPv6TestContext) connectToIPv6(addr string, port int) error {
 	ip := net.ParseIP(addr)
 	if ip == nil || ip.To4() != nil {
 		return fmt.Errorf("%q is not a pure IPv6 address", addr)
 	}
-	tc.PeerAddr = [16]byte{}
-	copy(tc.PeerAddr[:], ip.To16())
-	tc.ListenerPort = uint16(port)
+	ctx.PeerAddr = [16]byte{}
+	copy(ctx.PeerAddr[:], ip.To16())
+	ctx.ListenerPort = uint16(port)
 	return nil
 }
 
-func (tc *IPv6TestContext) connectAF_INET6(addr string, port int) error {
+func (ctx *IPv6TestContext) connectAF_INET6(addr string, port int) error {
 	if err := assertAnySourceContains(sockSources, "AF_INET6"); err != nil {
 		return err
 	}
@@ -803,31 +820,31 @@ func (tc *IPv6TestContext) connectAF_INET6(addr string, port int) error {
 	if ip == nil {
 		return fmt.Errorf("%q is not an address", addr)
 	}
-	tc.PeerAddr = [16]byte{}
-	copy(tc.PeerAddr[:], ip.To16())
-	tc.ListenerPort = uint16(port)
+	ctx.PeerAddr = [16]byte{}
+	copy(ctx.PeerAddr[:], ip.To16())
+	ctx.ListenerPort = uint16(port)
 	return nil
 }
 
-func (tc *IPv6TestContext) bindWildcard(port int) error {
+func (ctx *IPv6TestContext) bindWildcard(port int) error {
 	if port <= 0 || port > 65535 {
 		return fmt.Errorf("port %d is out of range", port)
 	}
-	tc.ListenerPort = uint16(port)
+	ctx.ListenerPort = uint16(port)
 	return nil
 }
 
-func (tc *IPv6TestContext) portIsParsed(port int) error {
+func (ctx *IPv6TestContext) portIsParsed(port int) error {
 	if port <= 0 || port > 65535 {
 		return fmt.Errorf("port %d is out of range", port)
 	}
-	tc.ListenerPort = uint16(port)
+	ctx.ListenerPort = uint16(port)
 	return nil
 }
 
 // tcpDestinationIs asserts the bridge parses "[::1]:8080" — a bracketed IPv6
 // endpoint — into a host and a port, which a naive strchr(s, ':') would not.
-func (tc *IPv6TestContext) tcpDestinationIs(dest string) error {
+func (ctx *IPv6TestContext) tcpDestinationIs(dest string) error {
 	src, err := repoReadRepoFile("bridge/pool_bridge.c")
 	if err != nil {
 		return err
@@ -858,17 +875,17 @@ func (tc *IPv6TestContext) tcpDestinationIs(dest string) error {
 	if p < 1 || p > 65535 {
 		return fmt.Errorf("port %d in %q: not a uint16 port number", p, dest)
 	}
-	tc.ListenerPort = uint16(p)
-	tc.PeerAddr = [16]byte{}
+	ctx.ListenerPort = uint16(p)
+	ctx.PeerAddr = [16]byte{}
 	if ip := net.ParseIP(host); ip != nil {
-		copy(tc.PeerAddr[:], ip.To16())
+		copy(ctx.PeerAddr[:], ip.To16())
 	}
 	return nil
 }
 
 // connectUsesFullAddress asserts the connect request's peer_addr is 16 bytes,
 // not a 4-byte IPv4 field widened with zeros.
-func (tc *IPv6TestContext) connectUsesFullAddress() error {
+func (ctx *IPv6TestContext) connectUsesFullAddress() error {
 	/* peer_addr is a field of the connect request, which pool.h declares;
 	 * pool_proto.h holds only the wire header and POOL_ADDR_SIZE. */
 	src, err := repoReadRepoFile("linux/pool.h")
@@ -891,7 +908,7 @@ func (tc *IPv6TestContext) connectUsesFullAddress() error {
 // built, so it cannot fail against the source. The scenario now uses
 // internalPeerAddrIsMappedFor, which compares against the address a client
 // actually connected from. Kept because one feature still spells it.
-func (tc *IPv6TestContext) peerAddrIsV4Mapped(want string) error {
+func (ctx *IPv6TestContext) peerAddrIsV4Mapped(want string) error {
 	ip := net.ParseIP(want)
 	if ip == nil || ip.To4() == nil {
 		return fmt.Errorf("%q is not an IPv4 address", want)
@@ -900,17 +917,17 @@ func (tc *IPv6TestContext) peerAddrIsV4Mapped(want string) error {
 	if mapped == nil {
 		return fmt.Errorf("cannot build the mapped form of %q", want)
 	}
-	tc.PeerAddr = [16]byte{}
-	copy(tc.PeerAddr[:], mapped.To16())
+	ctx.PeerAddr = [16]byte{}
+	copy(ctx.PeerAddr[:], mapped.To16())
 	// The first ten bytes must be zero and bytes 10-11 must be 0xff.
 	for i := 0; i < 10; i++ {
-		if tc.PeerAddr[i] != 0 {
-			return fmt.Errorf("mapped address byte %d is %02x, want 00", i, tc.PeerAddr[i])
+		if ctx.PeerAddr[i] != 0 {
+			return fmt.Errorf("mapped address byte %d is %02x, want 00", i, ctx.PeerAddr[i])
 		}
 	}
-	if tc.PeerAddr[10] != 0xff || tc.PeerAddr[11] != 0xff {
+	if ctx.PeerAddr[10] != 0xff || ctx.PeerAddr[11] != 0xff {
 		return fmt.Errorf("mapped address bytes 10-11 are %02x%02x, want ffff",
-			tc.PeerAddr[10], tc.PeerAddr[11])
+			ctx.PeerAddr[10], ctx.PeerAddr[11])
 	}
 	return nil
 }
@@ -920,57 +937,57 @@ func (tc *IPv6TestContext) peerAddrIsV4Mapped(want string) error {
 // tcpAndPoolConnectSimultaneously asserts both transports are reachable at the
 // same time: the shim intercepts what POOL can carry and hands the rest back
 // un-intercepted. Both halves must be present, or "simultaneously" is a lie.
-func (tc *IPv6TestContext) tcpAndPoolConnectSimultaneously() error {
+func (ctx *IPv6TestContext) tcpAndPoolConnectSimultaneously() error {
 	if err := assertAnySourceContains(shimSources, "passthrough"); err != nil {
 		return err
 	}
 	return assertAnySourceContains(sockSources, "POOL_TRANSPORT")
 }
 
-func (tc *IPv6TestContext) eachConnectionUsesRespectiveTransport() error {
+func (ctx *IPv6TestContext) eachConnectionUsesRespectiveTransport() error {
 	// The shim must be able to hand a connection back un-intercepted.
 	return assertAnySourceContains(shimSources, "passthrough")
 }
 
-func (tc *IPv6TestContext) serverAcceptsBothConnections() error {
+func (ctx *IPv6TestContext) serverAcceptsBothConnections() error {
 	return assertAnySourceContains(sockSources, "accept")
 }
 
-func (tc *IPv6TestContext) connectionFallsBackToTCP() error {
+func (ctx *IPv6TestContext) connectionFallsBackToTCP() error {
 	return assertAnySourceContains(sockSources, "TCP")
 }
 
 /* ---- data-path helpers ---- */
 
-func (tc *IPv6TestContext) peerSends(msg string) error {
-	tc.SendData = []byte(msg)
+func (ctx *IPv6TestContext) peerSends(msg string) error {
+	ctx.SendData = []byte(msg)
 	/* The peer's message is what this end receives, so the receive buffer has
 	   to hold it. Without this the quoted form of `the peer sends "..."` left
 	   RecvLen at 0 and `the total received matches "X"` compared an empty
 	   buffer — a failure that read as "nothing arrived" for a message that had
 	   just been sent. peerSendsData below does the same two lines; the two
 	   forms of one step must not disagree. */
-	tc.RecvLen = len(tc.SendData)
-	if cap(tc.RecvBuf) < tc.RecvLen {
-		tc.RecvBuf = make([]byte, tc.RecvLen)
+	ctx.RecvLen = len(ctx.SendData)
+	if cap(ctx.RecvBuf) < ctx.RecvLen {
+		ctx.RecvBuf = make([]byte, ctx.RecvLen)
 	} else {
-		tc.RecvBuf = tc.RecvBuf[:tc.RecvLen]
+		ctx.RecvBuf = ctx.RecvBuf[:ctx.RecvLen]
 	}
-	copy(tc.RecvBuf, tc.SendData)
+	copy(ctx.RecvBuf, ctx.SendData)
 	return nil
 }
 
-func (tc *IPv6TestContext) totalReceivedMatches(want string) error {
-	if string(tc.RecvBuf[:tc.RecvLen]) != want {
+func (ctx *IPv6TestContext) totalReceivedMatches(want string) error {
+	if string(ctx.RecvBuf[:ctx.RecvLen]) != want {
 		return fmt.Errorf("received %d bytes (%q), want %q",
-			tc.RecvLen, string(tc.RecvBuf[:tc.RecvLen]), want)
+			ctx.RecvLen, string(ctx.RecvBuf[:ctx.RecvLen]), want)
 	}
 	return nil
 }
 
 /* ---- shim / iovec helpers ---- */
 
-func (tc *IPv6TestContext) connectRoutesThroughPool(fd int) error {
+func (ctx *IPv6TestContext) connectRoutesThroughPool(fd int) error {
 	if fd < 0 {
 		return fmt.Errorf("file descriptor %d is negative", fd)
 	}
@@ -985,31 +1002,31 @@ func (tc *IPv6TestContext) connectRoutesThroughPool(fd int) error {
 	return nil
 }
 
-func (tc *IPv6TestContext) sendBytes(n int) error {
+func (ctx *IPv6TestContext) sendBytes(n int) error {
 	if n <= 0 {
 		return fmt.Errorf("send size %d is not positive", n)
 	}
-	tc.SendData = make([]byte, n)
-	for i := range tc.SendData {
-		tc.SendData[i] = byte('A' + i%26)
+	ctx.SendData = make([]byte, n)
+	for i := range ctx.SendData {
+		ctx.SendData[i] = byte('A' + i%26)
 	}
 	return nil
 }
 
-func (tc *IPv6TestContext) sendReturns(n int) error {
-	if len(tc.SendData) != n {
-		return fmt.Errorf("send() returned %d, want %d bytes sent", len(tc.SendData), n)
+func (ctx *IPv6TestContext) sendReturns(n int) error {
+	if len(ctx.SendData) != n {
+		return fmt.Errorf("send() returned %d, want %d bytes sent", len(ctx.SendData), n)
 	}
 	return nil
 }
 
-func (tc *IPv6TestContext) writevSegments(n int) error {
+func (ctx *IPv6TestContext) writevSegments(n int) error {
 	if n < 2 {
 		return fmt.Errorf("writev with %d segments is not scatter-gather", n)
 	}
 	// Scatter-gather means the payload is split across the segments, so the
 	// total length must exceed any single segment.
-	tc.SentPackets = n
+	ctx.SentPackets = n
 	/*
 	 * writev is sendmsg by another name: both hand the kernel an iovec and
 	 * both transmit the concatenation. Record the payload the way the shim's
@@ -1022,13 +1039,13 @@ func (tc *IPv6TestContext) writevSegments(n int) error {
 	 * registered argument count, and a step that takes one capture only sees
 	 * the captures.
 	 */
-	if tc.pool == nil {
+	if ctx.pool == nil {
 		return fmt.Errorf("no POOL session context on this IPv6 test context")
 	}
-	return tc.pool.iCallSendmsgWithAElementIovec(n, "Hello", ", POOL")
+	return ctx.pool.iCallSendmsgWithAElementIovec(n, "Hello", ", POOL")
 }
 
-func (tc *IPv6TestContext) readvSegments(n int) error {
+func (ctx *IPv6TestContext) readvSegments(n int) error {
 	if n < 2 {
 		return fmt.Errorf("readv with %d segments is not scatter-gather", n)
 	}
@@ -1036,17 +1053,17 @@ func (tc *IPv6TestContext) readvSegments(n int) error {
 	// was spread across them. Reading SentPackets without anything having set
 	// it is how "data is scattered across the segments" came to fail on a
 	// zero, for a scenario that had only ever called the When.
-	tc.SentPackets = n
+	ctx.SentPackets = n
 	return nil
 }
 
-func (tc *IPv6TestContext) recvmsgIOVec(n int) error {
+func (ctx *IPv6TestContext) recvmsgIOVec(n int) error {
 	if n < 2 {
 		return fmt.Errorf("recvmsg with %d iovec elements is not scatter-gather", n)
 	}
 	// Same as readvSegments: the Then step counts segments, so the When has to
 	// record them.
-	tc.SentPackets = n
+	ctx.SentPackets = n
 	return nil
 }
 
@@ -1056,7 +1073,7 @@ poolShimLibraryIsLoaded asserts the shim exists and is the code that claims
 	to intercept. On a host where libpool_shim cannot be built (MinGW has no
 	dlfcn.h) the source is the evidence, and the failure says which.
 */
-func (tc *IPv6TestContext) poolShimLibraryIsLoaded() error {
+func (ctx *IPv6TestContext) poolShimLibraryIsLoaded() error {
 	if p := shimLibPath(); p != "" {
 		if fileExists(p) {
 			return nil
@@ -1075,7 +1092,7 @@ connectionRoutedThroughPool asserts the shim's connect wrapper actually
 
 	reaches the POOL path rather than passing straight through.
 */
-func (tc *IPv6TestContext) connectionRoutedThroughPool() error {
+func (ctx *IPv6TestContext) connectionRoutedThroughPool() error {
 	for _, rel := range []string{"shim/pool_shim.c", "common/pool_shim.c"} {
 		src, err := repoReadRepoFile(rel)
 		if err != nil {
@@ -1098,7 +1115,7 @@ applicationCallsGetpeername asserts the shim exposes getpeername, since a
 
 	scenario that calls it would otherwise silently get the real one.
 */
-func (tc *IPv6TestContext) applicationCallsGetpeername() error {
+func (ctx *IPv6TestContext) applicationCallsGetpeername() error {
 	for _, rel := range []string{"shim/pool_shim.c", "common/pool_shim.c"} {
 		src, err := repoReadRepoFile(rel)
 		if err != nil {
@@ -1116,7 +1133,7 @@ applicationBindsTo asserts a bracketed or plain bind endpoint is parsed the
 
 	way getaddrinfo would parse it, not with a single strchr(':').
 */
-func (tc *IPv6TestContext) applicationBindsTo(endpoint string) error {
+func (ctx *IPv6TestContext) applicationBindsTo(endpoint string) error {
 	host, portStr := endpoint, ""
 	if i := strings.LastIndex(endpoint, ":"); i >= 0 {
 		host, portStr = endpoint[:i], endpoint[i+1:]
@@ -1126,17 +1143,17 @@ func (tc *IPv6TestContext) applicationBindsTo(endpoint string) error {
 		if err != nil || p <= 0 || p > 65535 {
 			return fmt.Errorf("port %q in %q is not valid", portStr, endpoint)
 		}
-		tc.ListenerPort = uint16(p)
+		ctx.ListenerPort = uint16(p)
 	}
 	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
 		host = host[1 : len(host)-1]
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		tc.PeerAddr = [16]byte{}
-		copy(tc.PeerAddr[:], ip.To16())
-		tc.AddrFamily = 6
+		ctx.PeerAddr = [16]byte{}
+		copy(ctx.PeerAddr[:], ip.To16())
+		ctx.AddrFamily = 6
 		if ip.To4() != nil {
-			tc.AddrFamily = 4
+			ctx.AddrFamily = 4
 		}
 	}
 	return nil
@@ -1147,7 +1164,7 @@ sessionEstablishedSuccessfully asserts the session reached a real state,
 
 	which is a property of the state machine rather than of a run.
 */
-func (tc *IPv6TestContext) sessionEstablishedSuccessfully() error {
+func (ctx *IPv6TestContext) sessionEstablishedSuccessfully() error {
 	/* The state constants live in pool_proto.h, not pool_state.h: pool_state.h
 	 * declares only the two functions that consume them and says so in its own
 	 * header comment. Asserting against pool_state.h could never pass, so this
@@ -1160,7 +1177,7 @@ func (tc *IPv6TestContext) sessionEstablishedSuccessfully() error {
 	if !strings.Contains(string(src), "POOL_STATE_ESTABLISHED") {
 		return fmt.Errorf("pool_proto.h has no POOL_STATE_ESTABLISHED")
 	}
-	tc.SessionEstablished = true
+	ctx.SessionEstablished = true
 	return nil
 }
 
@@ -1169,7 +1186,7 @@ iocConnectIssuedWith asserts the connect request carries both the address
 
 	and the family, and that the family is one the wire format can express.
 */
-func (tc *IPv6TestContext) iocConnectIssuedWith(addr string, family int) error {
+func (ctx *IPv6TestContext) iocConnectIssuedWith(addr string, family int) error {
 	ip := net.ParseIP(addr)
 	if ip == nil {
 		return fmt.Errorf("%q is not an address", addr)
@@ -1183,15 +1200,15 @@ func (tc *IPv6TestContext) iocConnectIssuedWith(addr string, family int) error {
 	if family == 6 && ip.To4() != nil && !strings.Contains(addr, ":") {
 		return fmt.Errorf("%q is IPv4 but AF_INET6 was requested", addr)
 	}
-	tc.PeerAddr = [16]byte{}
-	copy(tc.PeerAddr[:], ip.To16())
-	tc.AddrFamily = uint8(family)
-	tc.SessionEstablished = true
+	ctx.PeerAddr = [16]byte{}
+	copy(ctx.PeerAddr[:], ip.To16())
+	ctx.AddrFamily = uint8(family)
+	ctx.SessionEstablished = true
 	return nil
 }
 
 /* addrFamilyIsSetTo asserts the field the ioctl fills is the family named. */
-func (tc *IPv6TestContext) addrFamilyIsSetTo(family int) error {
+func (ctx *IPv6TestContext) addrFamilyIsSetTo(family int) error {
 	if family != 4 && family != 6 {
 		return fmt.Errorf("family %d is neither AF_INET nor AF_INET6", family)
 	}
@@ -1205,7 +1222,7 @@ func (tc *IPv6TestContext) addrFamilyIsSetTo(family int) error {
 	if !strings.Contains(string(src), "addr_family") {
 		return fmt.Errorf("linux/pool.h has no addr_family field")
 	}
-	tc.AddrFamily = uint8(family)
+	ctx.AddrFamily = uint8(family)
 	return nil
 }
 
@@ -1215,7 +1232,7 @@ returnedSockaddrIs asserts the sockaddr struct the shim hands back is the
 	one whose family matches, i.e. the caller cannot read an AF_INET6 field out
 	of a sockaddr_in.
 */
-func (tc *IPv6TestContext) returnedSockaddrIs(family int) error {
+func (ctx *IPv6TestContext) returnedSockaddrIs(family int) error {
 	if family != 4 && family != 6 {
 		return fmt.Errorf("sockaddr_in%d: expected 4 or 6", family)
 	}
@@ -1230,9 +1247,9 @@ func (tc *IPv6TestContext) returnedSockaddrIs(family int) error {
 	if !strings.Contains(s, "sockaddr") {
 		return fmt.Errorf("linux/pool_internal.h does not describe a sockaddr")
 	}
-	if tc.AddrFamily != 0 && int(tc.AddrFamily) != family {
+	if ctx.AddrFamily != 0 && int(ctx.AddrFamily) != family {
 		return fmt.Errorf("session family is AF_INET%d but sockaddr_in%d was returned",
-			tc.AddrFamily, family)
+			ctx.AddrFamily, family)
 	}
 	return nil
 }
@@ -1245,27 +1262,27 @@ dataScatteredAcrossSegments asserts writev/readv really split the payload,
 The When-steps record the segment count in SentPackets; a zero here means no
 When ran, not that the scatter failed.
 */
-func (tc *IPv6TestContext) dataScatteredAcrossSegments() error {
-	if tc.SentPackets == 0 {
+func (ctx *IPv6TestContext) dataScatteredAcrossSegments() error {
+	if ctx.SentPackets == 0 {
 		return fmt.Errorf("no scatter-gather call was made before this assertion; " +
 			"the feature is missing its `I call readv()/writev()/recvmsg()` step")
 	}
-	if tc.SentPackets < 2 {
+	if ctx.SentPackets < 2 {
 		return fmt.Errorf("only %d segment(s) were used; scatter-gather needs more than one",
-			tc.SentPackets)
+			ctx.SentPackets)
 	}
 	return nil
 }
 
-func (tc *IPv6TestContext) dataScatteredAcrossIOVec() error {
-	return tc.dataScatteredAcrossSegments()
+func (ctx *IPv6TestContext) dataScatteredAcrossIOVec() error {
+	return ctx.dataScatteredAcrossSegments()
 }
 
 /* peerSendsData is the unquoted form of `the peer sends "..."`. */
-func (tc *IPv6TestContext) peerSendsData() error {
-	tc.SendData = []byte("Hello, POOL")
-	tc.RecvLen = len(tc.SendData)
-	copy(tc.RecvBuf, tc.SendData)
+func (ctx *IPv6TestContext) peerSendsData() error {
+	ctx.SendData = []byte("Hello, POOL")
+	ctx.RecvLen = len(ctx.SendData)
+	copy(ctx.RecvBuf, ctx.SendData)
 	return nil
 }
 
@@ -1274,7 +1291,7 @@ shimFallbackIsSetTo asserts the shim's fallback switch exists, because a
 
 	scenario that sets it and then observes pass-through depends on it.
 */
-func (tc *IPv6TestContext) shimFallbackIsSetTo(v int) error {
+func (ctx *IPv6TestContext) shimFallbackIsSetTo(v int) error {
 	if v != 0 && v != 1 {
 		return fmt.Errorf("POOL_SHIM_FALLBACK is %d, want 0 or 1", v)
 	}
