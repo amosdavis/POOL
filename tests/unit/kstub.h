@@ -478,6 +478,8 @@ static inline void  kfree(const void *p) { (void)p; }
  * warned "no return statement in function returning non-void". */
 static inline void  kvfree(const void *p) { (void)p; }
 static inline void  kmem_cache_free(void *c, void *p) { (void)c; (void)p; }
+/* Also suppresses linux/pool_mlkem.h's own copy when it is pulled in here. */
+#define POOL_MLKEM_HOST_MEMZERO
 static inline void  memzero_explicit(void *p, size_t n) { memset(p, 0, n); }
 static inline int   crypto_memneq(const void *a, const void *b, size_t n)
 { return memcmp(a, b, n); }

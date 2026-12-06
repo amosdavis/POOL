@@ -45,9 +45,10 @@ non-zero.
 The version the module speaks.
 .IP
 .B 3
-\- hybrid X25519 + ML-KEM-768 (post-quantum). Reserved, not built: the
-bridge says so on stderr, and a module without it refuses the connect with
-\fB\-EPROTONOSUPPORT\fR.
+\- X25519 plus ML-KEM-768 (post-quantum): version 4's handshake with the
+responder's static KEM key in the CHALLENGE and its ciphertext in the
+RESPONSE. The bridge says so on stderr, and a module that loaded no KEM key
+refuses the connect with \fB\-EPROTONOSUPPORT\fR.
 .PP
 There is no negotiation. The bridge picks the version, the endpoints answer
 with the one fixed cipher suite for it (PROTOCOL.md, section 13.9).
@@ -57,7 +58,7 @@ Bridge local port 8080 to POOL peer at 10.0.0.2:9253:
 .B pool_bridge tcp2pool 8080 10.0.0.2 9253
 .RE
 .PP
-Bridge the same link, asking explicitly for the reserved PQC v3 suite:
+Bridge the same link, asking explicitly for the post-quantum v3 suite:
 .RS
 .B pool_bridge tcp2pool 8080 10.0.0.2 9253 \-\-pool\-version 3
 .RE

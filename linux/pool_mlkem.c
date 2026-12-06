@@ -14,9 +14,13 @@
  * the wording is ambiguous, the comment says which reading was taken.
  */
 
-#include <linux/types.h>
-#include <linux/string.h>
-
+/*
+ * The kernel types and memzero_explicit this transcription is written in
+ * come from pool_mlkem.h, which supplies the stdint spellings off-kernel.
+ * Everything here is integer arithmetic over fixed-width words, so the
+ * Windows engine builds this same translation unit (windows/Makefile:
+ * ENGINE_SRCS) and checks it against the same FIPS 203 vectors.
+ */
 #include "pool_mlkem.h"
 
 /* ------------------------------------------------------------------ */

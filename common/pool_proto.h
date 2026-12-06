@@ -24,8 +24,21 @@
 /* ---- Protocol Constants ---- */
 
 #define POOL_VERSION            4   /* v2 identity and handshake (pool_hs2.h) + receive credit (spec 14) */
-#define POOL_VERSION_PQC        3   /* hybrid X25519 + ML-KEM-768: reserved, not implemented */
+#define POOL_VERSION_PQC        3   /* v2 handshake plus an ML-KEM-768 hybrid key exchange */
 #define POOL_KEY_SIZE           32  /* X25519 / ChaCha20 key */
+
+/* ---- ML-KEM-768 (FIPS 203) sizes ----
+ *
+ * Owned here rather than in linux/pool_mlkem.h because common/pool_hs2.h
+ * needs them to lay out the v3 CHALLENGE and RESPONSE, and common/ sits
+ * above linux/ in the architecture model — an include the other way would
+ * be drift. linux/pool_mlkem.h includes this header and aliases them, so
+ * there is still one number per concept. FIPS 203 section 4.1 fixes all
+ * four; nothing here is tunable. */
+#define POOL_MLKEM768_PKBYTES    1184 /* (k=3) public key: t_hat || rho */
+#define POOL_MLKEM768_SKBYTES    2400 /* secret key: s_hat || t_hat || H(t_hat) || z */
+#define POOL_MLKEM768_CTBYTES    1088 /* ciphertext: 3 compressed polyvecs + 1 */
+#define POOL_MLKEM768_SSBYTES    32   /* shared secret */
 #define POOL_NONCE_SIZE         12  /* ChaCha20-Poly1305 */
 #define POOL_TAG_SIZE           16  /* Poly1305 */
 #define POOL_HMAC_SIZE          32  /* HMAC-SHA256 */

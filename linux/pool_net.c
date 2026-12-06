@@ -129,7 +129,7 @@ int pool_net_send_packet_locked(struct pool_session *sess, uint8_t type,
     if (payload_len > POOL_MAX_PAYLOAD - POOL_TAG_SIZE)
         return -EMSGSIZE;
     memset(&hdr, 0, sizeof(hdr));
-    hdr.ver_type = (POOL_VERSION << 4) | (type & 0x0F);
+    hdr.ver_type = (sess->version << 4) | (type & 0x0F);
     hdr.flags = cpu_to_be16(flags);
     memcpy(hdr.session_id, sess->session_id, POOL_SESSION_ID_SIZE);
     hdr.timestamp = cpu_to_be64(ktime_get_ns());
@@ -333,8 +333,9 @@ int pool_net_recv_packet(struct pool_session *sess,
     /* L1-05 / P13: every end refuses a packet of any other version. The
      * handshake refuses it with CLOSE VERSION_MISMATCH; on an established
      * session there is nothing left to negotiate, so refuse it here the
-     * way the raw transport already does. */
-    if (((hdr->ver_type >> 4) & 0x0F) != POOL_VERSION)
+     * way the raw transport already does. The version compared against is
+     * this session's own, which is the version its handshake fixed. */
+    if (((hdr->ver_type >> 4) & 0x0F) != sess->version)
         return -EPROTOTYPE;
 
     plen = be16_to_cpu(hdr->payload_len);
@@ -761,12 +762,16 @@ int pool_net_peer_ip(struct socket *sock, uint8_t ip16[16], uint16_t *port,
 }
 
 /*
- * Handshake packets (v2): sent before a session exists, so no
+ * Handshake packets (v2/v3): sent before a session exists, so no
  * encryption, a zero HMAC field and zero seq/ack. The header timestamp is
  * the sender's wall clock in nanoseconds: the server checks an INIT's
  * against its own (spec 13.8, P10). ts_out returns the value sent.
+ *
+ * The version is a parameter rather than a module constant because the same
+ * function carries both the handshake, which is always POOL_VERSION on the
+ * wire, and the session's own DATA/CLOSE once one exists at v3.
  */
-int pool_net_send_plain(struct socket *sock, uint8_t type,
+int pool_net_send_plain(struct socket *sock, uint8_t type, uint8_t version,
                         const uint8_t session_id[POOL_SESSION_ID_SIZE],
                         const void *payload, int payload_len,
                         uint64_t *ts_out)
@@ -789,7 +794,7 @@ int pool_net_send_plain(struct socket *sock, uint8_t type,
     if (!buf)
         return -ENOMEM;
     hdr = (struct pool_header *)buf;
-    hdr->ver_type = (POOL_VERSION << 4) | (type & 0x0F);
+    hdr->ver_type = (version << 4) | (type & 0x0F);
     if (session_id)
         memcpy(hdr->session_id, session_id, POOL_SESSION_ID_SIZE);
     ts = ktime_get_real_ns();

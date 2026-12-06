@@ -228,7 +228,7 @@ func poolVersionOf(src, name string) int {
 
 // noWarningIsEmittedAboutUnsupportedVersions asserts the accepted version is
 // spoken quietly: the PQC branch of the parser is the only one that logs, and
-// only because v3 is reserved rather than built.
+// only because v3 needs a KEM key the module may not have loaded.
 func (b *bridgeVersionCtx) noWarningIsEmittedAboutUnsupportedVersions() error {
 	for _, line := range strings.Split(b.bridgeErr+b.bridgeOut, "\n") {
 		l := strings.ToLower(line)
@@ -239,9 +239,9 @@ func (b *bridgeVersionCtx) noWarningIsEmittedAboutUnsupportedVersions() error {
 	return nil
 }
 
-// aLogMessageIsEmittedIndicatingPQCHybridMode asserts the v3 path says so out
+// aLogMessageIsEmittedIndicatingPQCMode asserts the v3 path says so out
 // loud, because a module without PQC refuses the connect.
-func (b *bridgeVersionCtx) aLogMessageIsEmittedIndicatingPQCHybridMode() error {
+func (b *bridgeVersionCtx) aLogMessageIsEmittedIndicatingPQCMode() error {
 	combined := b.bridgeErr + b.bridgeOut
 	if !strings.Contains(combined, "PQC") {
 		return fmt.Errorf("pool_bridge --pool-version 3 printed no PQC note:\n%s", combined)
@@ -341,8 +341,8 @@ func InitializeBridgeVersionScenario(ctx *godog.ScenarioContext) {
 		b.theConnectRequestUsesProtocolVersion)
 	ctx.Step(`^no warning is emitted about unsupported versions$`,
 		b.noWarningIsEmittedAboutUnsupportedVersions)
-	ctx.Step(`^a log message is emitted indicating PQC hybrid mode$`,
-		b.aLogMessageIsEmittedIndicatingPQCHybridMode)
+	ctx.Step(`^a log message is emitted indicating PQC mode$`,
+		b.aLogMessageIsEmittedIndicatingPQCMode)
 	ctx.Step(`^pool_bridge exits with a non-zero status$`, b.poolBridgeExitsWithANonZeroStatus)
 	ctx.Step(`^the error output contains "([^"]*)"$`, b.theErrorOutputContains)
 	ctx.Step(`^the usage text contains "([^"]*)"$`, b.theUsageTextContains)

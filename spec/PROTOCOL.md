@@ -108,13 +108,42 @@ All POOL packets share a common header. Multi-byte fields are big-endian (networ
 Unlike TCP's 3-way handshake which allocates server resources on SYN receipt,
 POOL uses a **stateless challenge-response** that allocates ZERO server resources
 until the client proves it can receive replies and solve a computational puzzle.
-Protocol version 4 (the only version spoken) also makes the server prove **who it
-is** before the client spends any work. Version 4 is version 2 (this handshake and
-these packet formats) with mandatory flow control (§14); version 3, hybrid
-post-quantum, is reserved. Each end refuses a packet of any other version with
-CLOSE `POOL_ERR_VERSION_MISMATCH` 0x0A, so a version 2 peer is turned away at its
-first INIT, before any puzzle work. Byte layouts: `common/pool_hs2.h`; test
-vectors: `tests/vectors/hs2-vectors.json`.
+Protocol version 4 (the only version a browser client speaks) also makes the
+server prove **who it is** before the client spends any work. Version 4 is
+version 2 (this handshake and these packet formats) with mandatory flow
+control (§14); version 3 is version 2 with an ML-KEM-768 key in the CHALLENGE
+and its ciphertext in the RESPONSE (§3.1). Each end refuses a packet of any
+other version with CLOSE `POOL_ERR_VERSION_MISMATCH` 0x0A, so a peer is turned
+away at its first INIT, before any puzzle work. Byte layouts:
+`common/pool_hs2.h`; test vectors: `tests/vectors/hs2-vectors.json`.
+
+### 3.1 The v3 Post-Quantum Handshake
+
+Version 3 changes nothing about the handshake above except where the ML-KEM-768
+material rides, so the two versions share one transcript, one key schedule and
+one set of vectors:
+
+| Field | v2 | v3 |
+|-------|----|----|
+| CHALLENGE `kem_pk` | absent | the responder's static ML-KEM-768 public key, at offset 220, before the KEL chunk |
+| RESPONSE `kem_ct` | absent | the 1088-byte ciphertext, after the proof, before the node identity block |
+| `th0` | 11 fields | the same 11 plus `kem_pk` |
+| `master` | `HKDF(th2, es‖ss‖ee‖se)` | `HKDF(th2, es‖ss‖ee‖se‖kem_ss)` |
+
+The responder holds a **static** keypair, generated when the module loads, and
+the client encapsulates against the key it reads from the CHALLENGE. A static
+key is the only shape the packet budget allows: `POOL_HS_INIT_LEN` is 1200 bytes
+and every handshake message is one segment, so 104 bytes of INIT plus a
+1184-byte client KEM key would not fit an INIT at all.
+
+`kem_pk` is bound into `th0`, so a substituted key fails the sealed seed's seal
+open. `kem_ss` is **not** in the transcript — the responder computes `th0`
+before it sees the ciphertext — but it is in the `master` derivation, so a wrong
+one changes every key and the ACK's `confirm` fails to verify.
+
+The initiator states its version in the INIT and the responder answers at that
+version; nothing is negotiated. A responder without a KEM key refuses v3 with
+CLOSE `VERSION_MISMATCH`, and still serves v2 clients.
 
 ```
 Client                                         Server (stateless)
@@ -575,14 +604,14 @@ computational cost.
 
 #### 13.9 Version Downgrade Prevention (P13)
 
-After a successful v2 (hybrid post-quantum) handshake with a peer,
+After a successful handshake with a peer,
 implementations MUST record the peer's maximum supported version.
 Subsequent connections from that peer at a lower version MUST be
 rejected with a CLOSE packet containing error code VERSION_DOWNGRADE.
 
-**Rationale:** An active attacker could strip the v2 negotiation,
-forcing peers into v1 (X25519-only) mode which lacks post-quantum
-protection.
+**Rationale:** An active attacker could strip the post-quantum
+negotiation, forcing peers into X25519-only mode which lacks
+post-quantum protection.
 
 **Implementation (partial):** the rule is normative, not negotiated —
 `POOL_POLICY_NO_NEGOTIATION` (`common/pool_crypto_policy.h:55`). No
@@ -604,9 +633,9 @@ nowhere else. The P13 test asserts the spec text, not the behaviour
 `VERSION_DOWNGRADE`). §3 names the code as the implementations spell it.
 
 The rationale above also names v2 as the post-quantum version. It is not:
-`POOL_VERSION` is 4 and `POOL_VERSION_PQC` is 3, and v3 is "hybrid
-X25519 + ML-KEM-768: reserved, not implemented"
-(`common/pool_proto.h:26-27`, `linux/pool.h:26-27`). See §3.
+`POOL_VERSION` is 4 and `POOL_VERSION_PQC` is 3, and v3 is the post-quantum
+one — version 2's handshake plus an ML-KEM-768 key in the CHALLENGE and its
+ciphertext in the RESPONSE (§3.1, `common/pool_hs2.h`). See §3.
 
 #### 13.10 Compression Oracle Mitigation (P08)
 

@@ -77,28 +77,39 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
     }
     case POOL_IOC_CONNECT: {
         struct pool_connect_req req;
+        uint8_t want;
         if (copy_from_user(&req, (void __user *)arg, sizeof(req))) {
             ret = -EFAULT; goto out_put;
         }
         /* D: Validate protocol version. One fixed suite per version, no
-         * negotiation: 0 means the default (4). Versions 1 and 2 are no
-         * longer spoken (2 has no flow control, spec 14); 3 (PQC hybrid)
-         * is reserved and not built. */
-        if (req.pool_version > POOL_VERSION) {
+         * negotiation: 0 means the default (4). Version 2 is no longer
+         * spoken (no flow control, spec 14); version 3 is v2's handshake
+         * plus ML-KEM-768 and is built.
+         *
+         * A requested version is either the module's default or the PQC
+         * one, and asking for PQC also requires the module to have a
+         * responder keypair -- KeyGen runs at load, and a module that
+         * failed it cannot answer v3 at all. */
+        if (req.pool_version == 0) {
+            want = POOL_VERSION;
+        } else if (req.pool_version == POOL_VERSION ||
+                   req.pool_version == POOL_VERSION_PQC) {
+            want = req.pool_version;
+        } else {
             pr_warn("POOL: connect: unsupported version %u\n",
                     req.pool_version);
             ret = -EINVAL; goto out_put;
         }
-        if (req.pool_version != 0 && req.pool_version != POOL_VERSION) {
-            pr_warn("POOL: connect: version %u is not available (this module speaks %d)\n",
-                    req.pool_version, POOL_VERSION);
+        if (want == POOL_VERSION_PQC && !pool_pqc_responder_ready()) {
+            pr_warn("POOL: connect: version %u needs ML-KEM-768, which this module has no responder key for\n",
+                    POOL_VERSION_PQC);
             ret = -EPROTONOSUPPORT; goto out_put;
         }
         if (!pool_ident_loaded()) {
             ret = -ENOKEY; goto out_put;
         }
         ret = pool_session_connect(req.peer_addr, req.addr_family,
-                                   req.peer_port, req.expect_addr);
+                                   req.peer_port, want, req.expect_addr);
         break;
     }
     case POOL_IOC_SEND: {
@@ -688,6 +699,22 @@ static int __init pool_init(void)
         goto err_keypair;
     }
 
+    /*
+     * The responder's ML-KEM-768 keypair, for the v3 handshake. A failure
+     * here is not fatal to the module: v4 sessions do not use it, and a
+     * v3 connect is refused with -EPROTONOSUPPORT rather than answered
+     * with half a KEM.  kem_present is the record of which happened.
+     */
+    ret = pool_pqc_keygen(pool.node_kem_pk, pool.node_kem_sk);
+    if (ret) {
+        pool.kem_present = 0;
+        pr_warn("POOL: ML-KEM-768 keygen failed (%d); v3 handshakes unavailable\n",
+                ret);
+    } else {
+        pool.kem_present = 1;
+        pr_info("POOL: ML-KEM-768 responder key generated; v3 available\n");
+    }
+
     pool.wq = alloc_workqueue("pool_wq", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
     if (!pool.wq) {
         ret = -ENOMEM;
@@ -785,6 +812,11 @@ static void __exit pool_exit(void)
 
     pool_ident_cleanup();
     memzero_explicit(pool.node_privkey, sizeof(pool.node_privkey));
+    /* RT-C03 for the KEM: the secret key is RAM only and dies with the
+     * module. The public key is left alone -- it is not secret, and a
+     * stale one in freed memory proves nothing. */
+    memzero_explicit(pool.node_kem_sk, sizeof(pool.node_kem_sk));
+    pool.kem_present = 0;
     pool_crypto_cleanup();
 
     device_destroy(pool.dev_class, MKDEV(pool.major, 0));
