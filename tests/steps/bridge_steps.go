@@ -55,7 +55,13 @@ func (s *syncBuffer) String() string {
 }
 
 func (b *bridgeCtx) aPoolBridgeIsRunningInTcp2poolMode(tcpPort int, poolIP string, poolPort int) error {
-	b.bridgeCmd = exec.Command(repoExe("bridge/pool_bridge"), "tcp2pool",
+	bin := repoExe("bridge/pool_bridge")
+	if _, err := os.Stat(bin); err != nil {
+		return fmt.Errorf("pool_bridge is not built: %s not found "+
+			"(run `make -C bridge`, or `make -C bridge OS=Windows_NT` on a "+
+			"mingw toolchain, which needs -lws2_32 to link): %w", bin, err)
+	}
+	b.bridgeCmd = exec.Command(bin, "tcp2pool",
 		fmt.Sprintf("%d", tcpPort), poolIP, fmt.Sprintf("%d", poolPort))
 	b.bridgeCmd.Dir = bridgeDir()
 	b.bridgeListenPort = tcpPort
@@ -71,7 +77,13 @@ func (b *bridgeCtx) aPoolBridgeIsRunningInTcp2poolMode(tcpPort int, poolIP strin
 }
 
 func (b *bridgeCtx) aPoolBridgeIsRunningInPool2tcpMode(poolPort int, tcpIP string, tcpPort int) error {
-	b.bridgeCmd = exec.Command(repoExe("bridge/pool_bridge"), "pool2tcp",
+	bin := repoExe("bridge/pool_bridge")
+	if _, err := os.Stat(bin); err != nil {
+		return fmt.Errorf("pool_bridge is not built: %s not found "+
+			"(run `make -C bridge`, or `make -C bridge OS=Windows_NT` on a "+
+			"mingw toolchain, which needs -lws2_32 to link): %w", bin, err)
+	}
+	b.bridgeCmd = exec.Command(bin, "pool2tcp",
 		fmt.Sprintf("%d", poolPort), tcpIP, fmt.Sprintf("%d", tcpPort))
 	b.bridgeCmd.Dir = bridgeDir()
 	b.bridgeListenPort = tcpPort

@@ -53,7 +53,9 @@ func newBridgeVersionCtx() *bridgeVersionCtx {
 func (b *bridgeVersionCtx) runBridge(args ...string) error {
 	bin := repoExe("bridge/pool_bridge")
 	if _, err := os.Stat(bin); err != nil {
-		return fmt.Errorf("pool_bridge not built at %s: %w", bin, err)
+		return fmt.Errorf("pool_bridge not built at %s: %w "+
+			"(run `make -C bridge`, or `make -C bridge OS=Windows_NT` on a "+
+			"mingw toolchain, which needs -lws2_32 to link)", bin, err)
 	}
 	cmd := exec.Command(bin, args...)
 	cmd.Dir = filepath.Dir(bin)
@@ -99,7 +101,9 @@ poolBridgeIsBuilt asserts the binary the other steps invoke actually exists,
 func (b *bridgeVersionCtx) poolBridgeIsBuilt() error {
 	bin := repoExe("bridge/pool_bridge")
 	if info, err := os.Stat(bin); err != nil || info.IsDir() {
-		return fmt.Errorf("pool_bridge is not built: %s not found (run `make -C bridge`)", bin)
+		return fmt.Errorf("pool_bridge is not built: %s not found "+
+			"(run `make -C bridge`, or `make -C bridge OS=Windows_NT` on a "+
+			"mingw toolchain, which needs -lws2_32 to link)", bin)
 	}
 	/* The usage text is what the "documents the flag" scenarios assert on, and
 	   it is printed for any invocation with too few arguments. */
