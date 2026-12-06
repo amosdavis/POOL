@@ -15,13 +15,31 @@
 /* ---- scalar typedefs the kernel headers would provide ---- */
 
 /* MinGW's <sys/types.h> already provides these and disagrees about the width
- * (it uses long long for pid_t, short for mode_t). The kernel's own typedefs
- * win, because linux/*.c is kernel code and the stub exists to stand in for
- * the real headers rather than to match a hosted libc. */
-#ifndef _POOL_KSTUB_TYPES_DEFINED
-#define _POOL_KSTUB_TYPES_DEFINED
-typedef int      mode_t;
-typedef int      pid_t;
+ * (it uses long long for pid_t, short for mode_t). glibc's disagrees too:
+ * <sys/types.h> gives mode_t an unsigned __mode_t, and test_pqc.c reaches that
+ * header through <stdlib.h>.
+ *
+ * The guard has to name the macro the *host* sets, not one this file invents.
+ * _POOL_KSTUB_TYPES_DEFINED was defined by whichever block ran first, so on
+ * the Linux runner glibc's sys/types.h lost the race and `typedef __mode_t
+ * mode_t` became a second, differently-signed definition of the same tag -- a
+ * hard error under -Werror even though both are 32-bit. __MODE_T_DEFINED and
+ * __pid_t_defined are what glibc sets.
+ *
+ * Both are now defined unconditionally rather than yielded to, because
+ * kstub/linux/types.h shadows the real <linux/types.h> for everything under
+ * -Ikstub and defines neither name, and MinGW's <sys/types.h> is not reached
+ * either -- so yielding can leave the tag absent altogether, which the
+ * proc_create() prototypes below depend on. Neither linux/*.c nor test_pqc.c
+ * names mode_t or pid_t, so those prototypes are the only consumer and the
+ * hosted width is what a wrong one would show up in. */
+#ifndef __MODE_T_DEFINED
+#define __MODE_T_DEFINED
+typedef int mode_t;
+#endif
+#ifndef __pid_t_defined
+#define __pid_t_defined
+typedef int pid_t;
 #endif
 
 typedef uint8_t  u8;
