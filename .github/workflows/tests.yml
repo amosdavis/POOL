@@ -100,9 +100,16 @@ jobs:
       # headers, and then the runner killed it. Because the kill landed
       # mid-scenario, that scenario's godog ctx.After hook never ran, so
       # kernelCtx.cleanup() never closed /dev/pool and the unload step's rmmod
-      # answered "Module pool is in use". One step for 240 scenarios meant one
-      # staller could take the whole budget with it and the log said nothing
-      # about which feature.
+      # answered "Module pool is in use". One step for the whole non-@kernel
+      # suite meant one staller could take the whole budget with it and the log
+      # said nothing about which feature.
+      #
+      # (The step count in the original note of that sentence was "240
+      # scenarios", which was already wrong when written: the suite had 259 at
+      # that commit and has 276 now. The number was never the point of the
+      # claim -- one step, one staller, whole budget -- but a measured figure
+      # that is wrong on arrival is worth correcting, because the next reader
+      # will check it.)
       #
       # Per-group steps bound the damage: a group that stalls fails its own
       # step and names itself, the groups after it still run, and the failure
@@ -203,10 +210,27 @@ jobs:
       # scenarios, and the coverage check below turns that into a failure
       # rather than a quiet gap.
       #
+      # 20 minutes, not 5. Run 47645959261 timed this step out at 5 minutes
+      # with kernel_module.feature's fourth scenario still running -- the same
+      # shape of failure the split exists to bound, arriving through the back
+      # door: this step re-runs the @kernel file, and the @kernel step gives
+      # that file 20 minutes for good reason. Several of its scenarios wait on
+      # real timers (a 15 s handshake timeout, a 5 s fragment sweep, a 35 s
+      # kernel-log watch), so 5 minutes was never enough for 24 of them.
+      #
+      # The eight BDD steps sum to 160 minutes against the job's 60-minute
+      # budget, which is deliberate and not an oversight: a per-step budget
+      # bounds how long ONE staller can take, it is not a partition of the
+      # job. Every step measured so far finishes in well under a minute except
+      # the two that re-run kernel_module.feature, so the 60 minutes is
+      # headroom for the case where several stall at once -- and the
+      # alternative, a job-level kill mid-scenario, is what costs the
+      # ctx.After hook and leaves rmmod reporting "Module pool is in use".
+      #
       - name: BDD - platform-gated features
         if: ${{ !cancelled() }}
         working-directory: tests/steps
-        timeout-minutes: 5
+        timeout-minutes: 20
         run: |
           sudo env "PATH=$TEST_PATH" \
             GODOG_PATHS='../features/kernel_module.feature ../features/macos_bsd.feature ../features/windows.feature' \
