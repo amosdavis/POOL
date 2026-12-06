@@ -39,7 +39,22 @@
 #endif
 #include <windows.h>
 #else
-/* readlink() for /proc/self/exe; ssize_t comes with it. */
+/* readlink() for /proc/self/exe; ssize_t comes with it.
+ *
+ * <unistd.h> declares readlink() only when a feature-test macro asks for POSIX,
+ * and tests/unit/Makefile compiles with -std=c99 (strict ISO C, which defines
+ * none), so without this the declaration vanishes and -Werror turns
+ * "implicit declaration of function 'readlink'" into a build failure. gnu99 or
+ * a caller that defines _POSIX_C_SOURCE would not need it; defining it here
+ * makes the header work under any -std. Defining a macro that is already set is
+ * harmless, and _DEFAULT_SOURCE is what pulls in the rest of the POSIX surface
+ * the header may come to rely on. */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <unistd.h>
 #endif
 
