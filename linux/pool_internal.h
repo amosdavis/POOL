@@ -497,7 +497,7 @@ void pool_takeover_wake(struct pool_session *sess);
 
 /* pool_data.c */
 int pool_data_send(struct pool_session *sess, uint8_t channel,
-                   const void *data, uint32_t len, uint8_t flags);
+                   const void *data, uint32_t len, uint16_t flags);
 int pool_data_recv(struct pool_session *sess, uint8_t channel,
                    void *buf, uint32_t *len, int timeout_ms);
 int pool_data_send_fragmented(struct pool_session *sess, uint8_t channel,

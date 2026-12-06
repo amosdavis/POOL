@@ -38,7 +38,7 @@ static int pool_credit_charge(struct pool_session *sess, uint8_t ch,
  * flags fails with -EAGAIN when there is none.
  */
 int pool_data_send(struct pool_session *sess, uint8_t channel,
-                   const void *data, uint32_t len, uint8_t flags)
+                   const void *data, uint32_t len, uint16_t flags)
 {
     int ret;
     uint32_t msg_id;
