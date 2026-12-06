@@ -781,29 +781,46 @@ func (k *kernelCtx) thePeerDiscoveryServiceIsRunning() error {
 	return nil
 }
 
-// theMulticastGroupIsJoined verifies group membership in /proc/net/igmp.
-// The file prints each group as a little-endian hex word followed by its
-// interface index, so 239.253.0.1 (0xEF,0xFD,0x00,0x01) appears as
-// "0100FDEF" on a little-endian host — the byte order is reversed relative
-// to the dotted quad, and so is each group's octet order.
+/* theMulticastGroupIsJoined verifies group membership in /proc/net/igmp.
+ *
+ * Polls rather than reading once: the step runs seconds after the LISTEN
+ * that joins, and the join has to survive an IGMPv3 query round trip and
+ * the querier's group record before it shows up in the file. Reading once
+ * raced that and reported the group missing while discovery was running.
+ */
 func (k *kernelCtx) theMulticastGroupIsJoined(group string) error {
-	data, err := ReadFile("/proc/net/igmp")
-	if err != nil {
-		return nil /* not available in test env */
-	}
-	if strings.Contains(data, group) {
+	// No /proc/net/igmp means no IGMP to check; the join itself is
+	// covered by dmesg.
+	if _, err := os.Stat("/proc/net/igmp"); err != nil {
 		return nil
 	}
-	if igmpHexFor(group) != "" && strings.Contains(data, igmpHexFor(group)) {
+
+	want := igmpHexFor(group)
+	if want == "" {
+		return fmt.Errorf("cannot render multicast group %q for /proc/net/igmp", group)
+	}
+
+	var data string
+	ok := WaitForCondition(10*time.Second, 250*time.Millisecond, func() bool {
+		b, err := ReadFile("/proc/net/igmp")
+		if err != nil {
+			return false
+		}
+		data = b
+		return strings.Contains(data, group) || strings.Contains(data, want)
+	})
+	if ok {
 		return nil
 	}
 	return fmt.Errorf("multicast group %s not found in /proc/net/igmp:\n%s",
 		group, strings.TrimSpace(data))
 }
 
-// igmpHexFor renders a dotted-quad IPv4 group the way /proc/net/igmp
-// prints it: the four octets in network order, packed into a 32-bit word
-// and printed by the host's own endianness.
+/* igmpHexFor renders a dotted-quad IPv4 group the way /proc/net/igmp prints
+ * it: the four octets of the address in network order, packed into a 32-bit
+ * word and printed by the host's own endianness. 239.253.0.1 is
+ * 0xEFFD0001, which a little-endian host prints as 0100FDEF.
+ */
 func igmpHexFor(group string) string {
 	var o [4]byte
 	if _, err := fmt.Sscanf(group, "%d.%d.%d.%d", &o[0], &o[1], &o[2], &o[3]); err != nil {

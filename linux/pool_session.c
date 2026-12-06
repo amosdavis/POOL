@@ -377,9 +377,6 @@ static int pool_rx_thread_fn(void *data)
                                 list_add_tail(&peer_entry->list, &peer->rx_queue);
                                 spin_unlock(&peer->rx_lock);
                                 wake_up_interruptible(&peer->rx_wait);
-                                pr_info("POOL: relay: sess %d -> sess %d (%u bytes)\n",
-                                        sess - pool.sessions,
-                                        sess->peer_sess_idx, assembled_len);
                             } else {
                                 kfree(peer_entry);
                             }
