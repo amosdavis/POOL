@@ -223,6 +223,172 @@ class RawWsClient {
     }
 }
 
+/*
+ * A WHATWG-shaped WebSocket over RawWsClient, installed as the global when the
+ * runtime has none of its own.
+ *
+ * extension/src/gateway.js reads `new WebSocket(url)` off the global. Firefox
+ * and Node >= 21 provide it; Node 20.3-20.18 does not (undici is not reachable
+ * from a plain script there either). Without a global, PoolClient throws
+ * "WebSocket is not defined" and all 23 scenarios that drive a real client fail
+ * before the protocol is exercised at all — which is most of what this harness
+ * is for. CI pins node 22, so the gap is invisible there and was easy to miss.
+ *
+ * Only the surface gateway.js uses is implemented: binaryType, onopen,
+ * onclose, onerror, onmessage, close(). Frames reuse RawWsClient, so the
+ * masking, 7/16/64-bit lengths and ping/pong are the same code paths the
+ * mock gateway already runs, not a second implementation.
+ */
+class NodeWebSocket {
+    constructor(url) {
+        this.url = url;
+        this.binaryType = 'blob';
+        this.readyState = NodeWebSocket.CONNECTING;
+        this.onopen = null;
+        this.onclose = null;
+        this.onerror = null;
+        this.onmessage = null;
+
+        const u = new URL(url);
+        const secure = u.protocol === 'wss:';
+        const port = u.port ? Number(u.port) : (secure ? 443 : 80);
+        const sock = net.connect({ host: u.hostname, port });
+
+        /* RawWsClient already installs its own 'data' listener in its
+         * constructor and owns the handshake + framing, so it must be the only
+         * reader of the socket. Adding a second 'data' listener here would make
+         * both handlers consume the same buffer and the upgrade response would
+         * be torn in half. Instead: send the request, then let RawWsClient
+         * parse, and translate its rx queue into messages. */
+        /* isServer:false sets upgraded=true, i.e. "this side skips the
+         * handshake and speaks frames immediately". Force it back to false so
+         * _onData takes the upgrade branch and the request written below is
+         * answered. */
+        /* isServer:false because this side MASKS its frames (RFC 6455
+         * §5.1). It must also be the side that performs the handshake: with
+         * isServer:true _sendFrame leaves frames unmasked, and the server would
+         * read the mask key as payload. upgraded is then forced back to false
+         * because isServer:false pre-sets it, and the handshake has to happen. */
+        const raw = new RawWsClient(sock, { isServer: false });
+        raw.upgraded = false;
+        this.raw = raw;
+        /* Named so the constructor's anonymous listener can be found again
+         * below and replaced by one that also drains framed messages. */
+        const onData = (d) => raw._onData(d);
+        raw._dataListener = onData;
+
+        const key = crypto.randomBytes(16).toString('base64');
+        this._key = key;
+        sock.write(
+            `GET ${u.pathname}${u.search} HTTP/1.1\r\n` +
+            `Host: ${u.host}\r\n` +
+            'Upgrade: websocket\r\n' +
+            'Connection: Upgrade\r\n' +
+            `Sec-WebSocket-Key: ${key}\r\n` +
+            'Sec-WebSocket-Version: 13\r\n\r\n');
+
+        /* Replace the upgrade handler outright rather than wrapping it.
+         * RawWsClient._handleHttpUpgrade is written for the SERVER: it replies
+         * with its own 101. Delegating to it from the client side would put a
+         * second response on the wire, so validate the one the peer sent.
+         *
+         * It also checks the Key echo but not the Accept value, which is the
+         * one field that actually proves the peer spoke RFC 6455. */
+        raw._handleHttpUpgrade = () => {
+            const marker = raw.buf.indexOf('\r\n\r\n');
+            if (marker === -1) return false;
+            const head = raw.buf.subarray(0, marker).toString('utf8');
+            raw.buf = raw.buf.subarray(marker + 4);
+            const want = crypto.createHash('sha1')
+                .update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11')
+                .digest('base64');
+            const m = /^sec-websocket-accept:\s*(\S+)/im.exec(head);
+            if (!/^HTTP\/1\.[01] 101\b/i.test(head.split('\r\n')[0]) ||
+                !m || m[1] !== want) {
+                raw.closed = true;
+                raw._flushWaiters(new Error('bad upgrade'));
+                this.readyState = NodeWebSocket.CLOSED;
+                if (this.onerror) this.onerror({ message: 'bad upgrade' });
+                if (this.onclose) this.onclose({ code: 1002 });
+                return true;
+            }
+            /* _onData takes the upgrade branch only while `upgraded` is false,
+             * so set it here or every later chunk is treated as another
+             * handshake and no frame is ever parsed. */
+            raw.upgraded = true;
+            this.readyState = NodeWebSocket.OPEN;
+            if (this.onopen) this.onopen({});
+            return true;
+        };
+
+        /* Deliver whatever RawWsClient has framed.
+         *
+         * The socket listener is re-registered rather than wrapped: the
+         * constructor already did sock.on('data', d => this._onData(d)), which
+         * captured the ORIGINAL _onData by value. Replacing raw._onData would
+         * leave that listener calling the old function, so frames would be
+         * parsed into raw.rx and never reach onmessage. removeListener drops it
+         * first, so there is exactly one reader again. */
+        raw._onMessage = (f) => {
+            if (this.onmessage && this.readyState === NodeWebSocket.OPEN) {
+                this.onmessage({
+                    data: this.binaryType === 'arraybuffer'
+                        ? f.buffer.slice(f.byteOffset, f.byteOffset + f.byteLength)
+                        : f,
+                });
+            }
+        };
+        const parseFrame = raw._parseFrame.bind(raw);
+        raw._parseFrame = () => {
+            const m = parseFrame();
+            if (m && m.opcode !== 0x9 && m.opcode !== 0x8)
+                raw._onMessage(m.opcode === 1
+                    ? Buffer.from(m.payload.toString(), 'utf8')
+                    : Buffer.from(m.payload));
+            return m;
+        };
+        /* The constructor's listener is `(d) => this._onData(d)` and reads
+         * this._onData at call time, so the patched _parseFrame is already in
+         * effect; no re-attachment is needed. Remove the unused name warning
+         * by keeping the reference for symmetry with the close/error paths. */
+        void raw._dataListener;
+        sock.on('close', () => {
+            if (this.readyState !== NodeWebSocket.CLOSED) {
+                this.readyState = NodeWebSocket.CLOSED;
+                if (this.onclose) this.onclose({ code: 1006 });
+            }
+        });
+        sock.on('error', () => {
+            if (this.onerror) this.onerror({ message: 'socket error' });
+        });
+    }
+
+    send(data) {
+        if (this.readyState !== NodeWebSocket.OPEN)
+            throw new Error('WebSocket is not open');
+        const buf = typeof data === 'string'
+            ? Buffer.from(data, 'utf8')
+            : Buffer.from(data.buffer ?? data);
+        this.raw._sendFrame(typeof data === 'string' ? 0x1 : 0x2, buf);
+    }
+
+    close(code = 1000) {
+        if (this.readyState >= NodeWebSocket.CLOSING) return;
+        this.readyState = NodeWebSocket.CLOSING;
+        try { this.raw._sendFrame(0x8, Buffer.alloc(0)); } catch (_) {}
+        try { this.raw.sock.destroy(); } catch (_) {}
+        this.readyState = NodeWebSocket.CLOSED;
+        if (this.onclose) this.onclose({ code });
+    }
+}
+NodeWebSocket.CONNECTING = 0;
+NodeWebSocket.OPEN = 1;
+NodeWebSocket.CLOSING = 2;
+NodeWebSocket.CLOSED = 3;
+
+if (typeof globalThis.WebSocket === 'undefined')
+    globalThis.WebSocket = NodeWebSocket;
+
 /* ---- kernel-faithful server crypto (pure Node crypto) ----
  * Independent of the extension's own code: everything the mock gateway
  * computes comes from node:crypto, as in tests/vectors/gen-hs2-vectors.mjs.
