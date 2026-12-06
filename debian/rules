@@ -115,6 +115,32 @@ override_dh_install:
 override_dh_dkms:
 	dh_dkms -p pool-dkms -V $(POOL_VERSION)
 
+# Re-pin after dh_strip. This is not tidying up: dh_strip runs *after*
+# dh_auto_install and rewrites every ELF in the package in place, removing
+# .symtab/.strtab and leaving .gnu_debuglink behind. The sidecars written
+# above therefore describe bytes the package no longer ships, and each tool's
+# own startup attestation — which hashes the file it is actually running —
+# would report a mismatch against its sidecar on every installed machine.
+#
+# Only the .deb hits this. The tarball path stamps /usr/sbin/... from the
+# Makefiles and is never stripped, so its pins were already correct; that
+# asymmetry is why nothing caught it until a job started comparing digests.
+#
+# --restamp rather than a bare re-stamp: it rewrites and then re-verifies in
+# one step, so a tool that cannot hash itself fails the build here instead of
+# shipping a package that quietly disagrees with its own pin.
+override_dh_strip:
+	dh_strip -a
+	scripts/stamp-pin.sh --restamp \
+		$(TOOLS_DST)/usr/sbin/poolctl \
+		$(TOOLS_DST)/usr/sbin/poold \
+		$(TOOLS_DST)/usr/sbin/pool_test \
+		$(TOOLS_DST)/usr/sbin/pool_bridge \
+		$(TOOLS_DST)/usr/sbin/pool_migrate \
+		$(TOOLS_DST)/usr/sbin/pool_vault \
+		$(TOOLS_DST)/usr/sbin/pool_relay \
+		$(TOOLS_DST)/usr/lib/libpool_shim.so
+
 override_dh_installsystemd:
 	dh_installsystemd --no-start --no-enable
 
