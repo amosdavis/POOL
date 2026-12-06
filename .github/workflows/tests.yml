@@ -210,15 +210,32 @@ jobs:
       # scenarios, and the coverage check below turns that into a failure
       # rather than a quiet gap.
       #
-      # 20 minutes, not 5. Run 47645959261 timed this step out at 5 minutes
-      # with kernel_module.feature's fourth scenario still running -- the same
+      # 25 minutes, not 5 and not 20. Two measurements, not one guess.
+      #
+      # Run 47645959261 timed this step out at 5 minutes with
+      # kernel_module.feature's fourth scenario still running -- the same
       # shape of failure the split exists to bound, arriving through the back
       # door: this step re-runs the @kernel file, and the @kernel step gives
       # that file 20 minutes for good reason. Several of its scenarios wait on
       # real timers (a 15 s handshake timeout, a 5 s fragment sweep, a 35 s
       # kernel-log watch), so 5 minutes was never enough for 24 of them.
       #
-      # The eight BDD steps sum to 160 minutes against the job's 60-minute
+      # 20 was measured to be short too. Run 47648752577 reached this step at
+      # 12:27:48 and was cancelled at 12:41:42 -- 13 m 54 s -- with
+      # kernel_module.feature's FOURTH scenario ("Sending data at exactly
+      # 65535 bytes succeeds") having printed its Given line at 12:27:49 and
+      # nothing since. The scenario is not slow on its own: its five steps are
+      # an ioctl and a buffer send. What is slow is that the @kernel step ran
+      # these same 24 scenarios first and left the module carrying the first
+      # three's sessions, so this re-run's fourth connect waits behind them.
+      #
+      # The step exists to prove every feature file is named by a GODOG_PATHS
+      # line, and it does that by re-running the most expensive file in the
+      # suite. It gets the @kernel step's budget plus the five minutes the
+      # cancellation cost it, and the reason is written here so the next
+      # reader does not read 25 as arbitrary.
+      #
+      # The eight BDD steps sum to 165 minutes against the job's 60-minute
       # budget, which is deliberate and not an oversight: a per-step budget
       # bounds how long ONE staller can take, it is not a partition of the
       # job. Every step measured so far finishes in well under a minute except
@@ -230,7 +247,7 @@ jobs:
       - name: BDD - platform-gated features
         if: ${{ !cancelled() }}
         working-directory: tests/steps
-        timeout-minutes: 20
+        timeout-minutes: 25
         run: |
           sudo env "PATH=$TEST_PATH" \
             GODOG_PATHS='../features/kernel_module.feature ../features/macos_bsd.feature ../features/windows.feature' \
