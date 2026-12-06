@@ -54,9 +54,30 @@ sha256_of()
 	fi
 }
 
+# The name pool_integrity.h will look the sidecar up under.
+#
+# On Windows a build produces pool_bridge.exe, and the tool resolves its own
+# path through GetModuleFileNameA — which returns the .exe. Stamping the
+# argument as given would write pool_bridge.sha256 beside a binary named
+# pool_bridge.exe, and the lookup would miss it every time: the digest was on
+# disk and the tool still reported pin=ABSENT. That is not hypothetical, it is
+# what a mingw build in this repo produces.
+#
+# So stamp beside the *file that exists*, using its real name. This matters
+# because the sidecar path must be identical to the one the header opens, and
+# the header opens "<the path the OS gave me>.sha256".
+sidecar_name_of()
+{
+	if [ -f "$1.exe" ]; then
+		printf '%s.exe.sha256\n' "$1"
+	else
+		printf '%s.sha256\n' "$1"
+	fi
+}
+
 read_sidecar()
 {
-	[ -f "$1.sha256" ] || return 1
+	[ -f "$(sidecar_name_of "$1")" ] || return 1
 	# Accept either the bare-hex form or the `sha256sum` two-column form. Take
 	# the *first* field and require it to be 64 hex characters, which is what
 	# both forms put in field 1 — so a sidecar naming some other file can never
@@ -82,7 +103,7 @@ read_sidecar()
 	# literal brace and matching nothing. Character classes have no such hazard,
 	# and a single line keeps the program readable in a trace.
 	POOL_PIN_AWK='NF { if ($1 ~ /^[0-9a-fA-F]*$/ && length($1) == 64) { print $1; exit } }'
-	awk "$POOL_PIN_AWK" "$1.sha256" 2>/dev/null | tr -d ' \r\n'
+	awk "$POOL_PIN_AWK" "$(sidecar_name_of "$1")" 2>/dev/null | tr -d ' \r\n'
 }
 
 mode=stamp
@@ -151,7 +172,7 @@ stamp_one()
 		actual=$(sha256_of "$dest")
 
 		if [ "$mode" = stamp ]; then
-			printf '%s  %s\n' "$actual" "$(basename "$dest")" > "$dest.sha256"
+			printf '%s  %s\n' "$actual" "$(basename "$dest")" > "$(sidecar_name_of "$dest")"
 			echo "stamp-pin: $(basename "$dest") -> $actual"
 			return 0
 		fi
@@ -172,7 +193,7 @@ stamp_one()
 			# --restamp does NOT paper over a real drift: run it after the
 			# rewrite and before the check, and the subsequent --verify still
 			# catches a sidecar that no step ever brought along.
-			printf '%s  %s\n' "$actual" "$(basename "$dest")" > "$dest.sha256"
+			printf '%s  %s\n' "$actual" "$(basename "$dest")" > "$(sidecar_name_of "$dest")"
 			echo "stamp-pin: $(basename "$dest") re-stamped after rewrite -> $actual"
 			return 0
 		fi

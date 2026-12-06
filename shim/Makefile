@@ -19,10 +19,17 @@ CFLAGS += -fPIC -shared
 CFLAGS += -Wno-unused-result
 LDFLAGS = -ldl -lpthread
 
-all: libpool_shim.so
+all: libpool_shim.so stamp
 
 libpool_shim.so: pool_shim.c ../linux/pool.h
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
+
+# See bridge/Makefile for why the build tree is stamped as well as the
+# installed tree. dladdr resolves the .so's real path, so the sidecar is found
+# beside whichever copy is loaded — including the one an LD_PRELOAD from the
+# repo would name.
+stamp: libpool_shim.so
+	-../scripts/stamp-pin.sh libpool_shim.so
 
 install: libpool_shim.so
 	install -m 755 libpool_shim.so /usr/lib/
@@ -37,4 +44,4 @@ install: libpool_shim.so
 clean:
 	rm -f libpool_shim.so
 
-.PHONY: all install clean
+.PHONY: all stamp install clean

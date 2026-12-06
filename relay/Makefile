@@ -10,10 +10,17 @@ CFLAGS += -Werror
 endif
 LDFLAGS = -lm
 
-all: pool_relay
+all: pool_relay stamp
 
 pool_relay: pool_relay.c ../linux/pool.h
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
+
+# See bridge/Makefile for why the build tree is stamped as well as the
+# installed tree: the BDD suite builds with `make -C relay` and drives
+# relay/pool_relay from the repo, so without this its attestation reports
+# pin=ABSENT and RT-U01 attests nothing.
+stamp: pool_relay
+	-../scripts/stamp-pin.sh pool_relay
 
 install: pool_relay
 	install -m 755 pool_relay /usr/sbin/
@@ -26,4 +33,4 @@ install: pool_relay
 clean:
 	rm -f pool_relay
 
-.PHONY: all install clean
+.PHONY: all stamp install clean
