@@ -12,10 +12,16 @@ name: Behavioural Tests
 #     -> 1310 steps (1310 undefined)
 #     -> EXIT=0        <- green, asserting nothing
 #
-#   WINDOWS (measured with Strict on, GOOS=windows, ~60s):
+#   BASELINE (measured, before Strict):
+#     go run github.com/cucumber/godog/cmd/godog@v0.14.1 --format progress ./features/
+#     -> 255 scenarios (255 undefined)
+#     -> 1310 steps (1310 undefined)
+#     -> EXIT=0        <- green, asserting nothing
+#
+#   WINDOWS (measured with Strict on, GOOS=windows, ~60s, 2026-12-06):
 #     go test -count=1 ./...
-#     -> 271 scenarios (231-237 passed, 34-40 failed, 0 undefined)
-#     -> 1378 steps (1239-1272 passed, 34-40 failed, 0 undefined, 72-99 skipped)
+#     -> 276 scenarios (245 passed, 31 failed, 0 undefined)
+#     -> 1408 steps (1318 passed, 31 failed, 0 undefined, 59 skipped)
 #     -> EXIT=1
 #
 #   The spread is not drift: `a 257th TCP client attempts to connect` turns on
@@ -23,12 +29,12 @@ name: Behavioural Tests
 #   own state file is readable, so one scenario moves between runs on a loaded
 #   host. What must not move is the undefined count: 0.
 #
-#   LINUX runner (ubuntu-latest, before the sudo fix landed):
-#     go test -count=1 ./...
-#     -> 270 scenarios (177 passed, 93 failed, 0 undefined)
-#     -> 1373 steps (815 passed, 93 failed, 465 skipped)
-#     -> EXIT=1, of which 92 were one message:
-#        "could not insert module .../pool.ko: Operation not permitted"
+#   LINUX runner (ubuntu-latest, after the sudo and pool.ko fixes landed):
+#     sudo env "PATH=$TEST_PATH" go test -count=1 ./...
+#     -> 275 scenarios across the seven per-feature groups in tests.yml,
+#        261 passed, 14 failed, 0 undefined
+#     -> the same 276-scenario suite, minus the @platform group's own count
+#     -> EXIT=1, and no two failures share a cause
 #
 # The real runner is `go test ./...` from tests/ (module-local, so CI does not
 # fetch a second copy of godog), with Strict set in steps/godog_test.go so an
@@ -36,15 +42,16 @@ name: Behavioural Tests
 #
 # Zero undefined steps is the number worth guarding: the audit's meta-finding was
 # a suite where every step was undefined and the run still exited 0. That holds
-# on both platforms — 271 scenarios and 1378 steps, none undefined, on Windows
+# on both platforms — 276 scenarios and 1408 steps, none undefined, on Windows
 # and on the Linux runner.
 #
 # On Windows every failure is environment-bound, classified by what the step
-# needs. The largest group is 22 that want a loaded pool.ko and a /dev/pool —
-# 16 Linux-only ioctl bodies ("pool.ko steps need a Linux host with the module
-# loaded"), 3 pool_vault push, 1 vault status, 1 vault permission check,
-# 1 relay status. The rest are, one each unless stated:
-#    3  a process that cannot reach /dev/pool (relay enroll, relay status)
+# needs. The largest group is the 15 Linux-only ioctl bodies ("pool.ko steps
+# need a Linux host with the module loaded; the real bodies are in
+# kernel_module_steps_linux.go"). The rest are, one each unless stated:
+#    4  a tool built without -lssp, so it exits 0xc0000135 at launch
+#       (pool_vault push x3, pool_vault status, pool_relay status -- the
+#        windows/Makefile LIBSSP fix covers these once the exes are rebuilt)
 #    2  SIGTERM, which Windows does not have
 #    2  a listening server on :8080 (shim scenarios)
 #    1  a listening bridge — the bridge connection-limit check
@@ -58,9 +65,25 @@ name: Behavioural Tests
 # split as a reference point rather than a golden number. What must not regress
 # is the undefined count returning.
 #
-# The failures are grouped by cause, not by feature: every one of them is a
-# step that needs a process, a device node or a port this runner does not have.
-# None of them is a step that asserts and loses.
+# On Linux the same suite fails 14, and every one of them is either a step that
+# needs something the runner does not have or a genuine assertion loss:
+#    3  @kernel scenarios whose module state the preceding group left behind
+#       ("expected 'fragment timeout' in dmesg after 5 seconds", "send 64
+#        failed at packet 69: broken pipe", "POOL_IOC_SESSIONS failed after the
+#        peer went away: bad address")
+#    3  shim: a 1 ms deadline on a host that takes 5.03 s, a v4-mapped dial
+#       (::ffff:127.0.0.1: no suitable address found), one exit status 1
+#    2  bridge: the connection-limit warning (225 dials dropped at the
+#       POOL_IOC_CONNECT gate, so MAX_BRIDGES is never reached) and
+#       "exactly 10 bridge threads are created" (found 1 -- the same gate)
+#    5  vault/relay: 3 pushes, 1 enrollment, 1 permission check
+#    1  rmmod: "Module pool is in use", refcount 12, after 60 s of retrying
+#
+# None of these is an undefined step, but "none of them is a step that asserts
+# and loses" is no longer true as a blanket claim: the @kernel three and the
+# bridge two are assertion losses against real behaviour, not missing
+# environment. The per-group split in tests.yml exists so that each one is
+# attributable to a feature rather than buried in a single 20-minute step.
 #
 # Local verification of the C unit tests, for reference:
 #   tests/unit/test_credit       -> 105195 checks, 0 failures

@@ -566,6 +566,14 @@ int pool_net_listen(uint16_t port)
     pool.listen_port = port;
     pool.listening = 1;
 
+    /*
+     * Take a reference on the new thread's task, as pool_discover.c:596
+     * does. kthread_run() does not: the task is freed as soon as its last
+     * reference goes, which can be before kthread_stop() reaches it, and
+     * kthread_stop() then dereferences freed memory. The reference is dropped
+     * only after kthread_stop() returns, in pool_net_stop_listen_locked(),
+     * so the pointer stays valid throughout.
+     */
     pool.listen_thread = kthread_run(pool_listen_thread_fn, NULL,
                                      "pool_listen");
     if (IS_ERR(pool.listen_thread)) {
@@ -576,6 +584,7 @@ int pool_net_listen(uint16_t port)
         pool.listen_sock = NULL;
         goto out_unlock;
     }
+    get_task_struct(pool.listen_thread);
 
     pr_info("POOL: listening on port %d\n", port);
     pool_journal_add(POOL_JOURNAL_CONNECT, 0, 0, "listen", 6);
@@ -605,6 +614,9 @@ static void pool_net_stop_listen_locked(void)
     pool_net_raw_stop_listen();
     if (pool.listen_thread) {
         kthread_stop(pool.listen_thread);
+        /* Drops the reference taken just after kthread_run() above. After
+         * kthread_stop() the thread has exited, so this is the last put. */
+        put_task_struct(pool.listen_thread);
         pool.listen_thread = NULL;
     }
     /* No new handshakes now; unblock the ones still on the workqueue */
