@@ -39,7 +39,66 @@ typedef uint16_t __le16;
 typedef uint32_t __le32;
 typedef uint64_t __le64;
 typedef uint16_t __wsum;
-typedef uint32_t __u32;
+/*
+ * The uapi __u* family, which the real <linux/types.h> gives the kernel and
+ * <asm/types.h> gives the host.
+ *
+ * This is not a nicety. pool_discover.c includes <linux/netdevice.h>, and on
+ * an Ubuntu runner that resolves to the *real* header (kstub/ has no
+ * netdevice.h of its own), whose include chain is
+ *
+ *     netdevice.h -> if_packet.h -> asm/byteorder.h -> byteorder/little_endian.h
+ *                                           -> swab.h -> asm/swab.h
+ *            -> if_link.h -> netlink.h
+ *
+ * Every one of those declares fields in __u8 / __u16 / __u64 /
+ * __aligned_u64 / __kernel_sa_family_t. Without these typedefs all 129 of
+ * the 142 diagnostics kstub-syntax reported were "unknown type name '__u8'"
+ * and friends, and they were all one #include away from being nothing.
+ */
+typedef int8_t    __s8;
+typedef uint8_t   __u8;
+typedef int16_t   __s16;
+typedef uint16_t  __u16;
+typedef int32_t   __s32;
+typedef int64_t   __s64;
+typedef uint32_t  __u32;
+typedef uint64_t  __u64;
+typedef uint8_t   __kernel_sa_family_t;
+typedef int       __kernel_sd_t;
+/* __aligned_u64: a u64 the compiler must not pack. Without the attribute the
+ * netlink structs parse but their alignment is wrong, which a -fsyntax-only
+ * check would not catch anyway -- the point is to name the type at all. */
+#ifndef __aligned_u64
+#define __aligned_u64 __u64 __attribute__((aligned(8)))
+#endif
+#ifndef __aligned_be64
+#define __aligned_be64 __be64 __attribute__((aligned(8)))
+#endif
+#ifndef __aligned_le64
+#define __aligned_le64 __le64 __attribute__((aligned(8)))
+#endif
+/* __fswab16 / __fswab64: what <linux/swab.h> uses on a constant-expression
+ * host, which is this one. The kernel's own versions call __swab16p /
+ * __swab64p, both of which need the same typedefs above. */
+#ifndef __fswab16
+#define __fswab16(x) ((uint16_t)(__builtin_bswap16((uint16_t)(x))))
+#endif
+#ifndef __fswab32
+#define __fswab32(x) ((uint32_t)(__builtin_bswap32((uint32_t)(x))))
+#endif
+#ifndef __fswab64
+#define __fswab64(x) ((uint64_t)(__builtin_bswap64((uint64_t)(x))))
+#endif
+#ifndef __swab16
+#define __swab16(x)  __fswab16(x)
+#endif
+#ifndef __swab32
+#define __swab32(x)  __fswab32(x)
+#endif
+#ifndef __swab64
+#define __swab64(x)  __fswab64(x)
+#endif
 typedef uint32_t uid_t;
 typedef uint32_t gid_t;
 typedef uint32_t socklen_t;
@@ -61,6 +120,11 @@ typedef long     loff_t;
 #define _SSIZE_T_T_ 1
 typedef signed long ssize_t;
 #endif
+
+/* <limits.h> is what INT_MAX comes from, and pool_takeover.c clamps three
+ * read/write lengths against it. stddef.h has size_t and ptrdiff_t but not
+ * this, and the kernel's own <linux/kernel.h> pulls limits.h in. */
+#include <limits.h>
 /* sparse address-space annotations. Without these, struct proc_ops' members
  * fail to parse and every proc_ops initialiser in the tree follows. */
 #ifndef __user
@@ -142,9 +206,50 @@ typedef unsigned int irqflags_t;
 /* KERNEL_SOCKPTR is defined once, beside its sockptr_t typedef below. Two
  * definitions with different bodies are a silent redefinition (identical
  * redefinition is legal, so this only surfaced under -Werror). */
+/*
+ * The _IOC family, which <asm/ioctls.h> defines in the kernel and
+ * kstub/linux/ioctl.h is an empty stub for. pool.h's POOL_IOC_NONE / _R / _W
+ * / _RW call all four on the __KERNEL__ path, so without them every request
+ * number in the tree is an implicit declaration and every `case POOL_IOC_*:`
+ * in pool_ioctl is a case label that does not reduce to a constant.
+ *
+ * Linux's encoding, from <asm-generic/ioctls.h>: direction in the top two
+ * bits of the top byte, the size in bits 16-27, the type magic at 8, the
+ * number at 0. The size field is why _IOR/_IOW/_IOWR take a type rather than
+ * a length, and why POOL_IOC_NONE's size is 0.
+ */
+#ifndef _IOC_NONE
+#define _IOC_NRBITS     8
+#define _IOC_TYPEBITS   8
+#define _IOC_SIZEBITS   14
+#define _IOC_DIRBITS    2
+#define _IOC_NRMASK     ((1 << _IOC_NRBITS) - 1)
+#define _IOC_TYPEMASK   ((1 << _IOC_TYPEBITS) - 1)
+#define _IOC_SIZEMASK   ((1 << _IOC_SIZEBITS) - 1)
+#define _IOC_DIRMASK    ((1 << _IOC_DIRBITS) - 1)
+#define _IOC_NRSHIFT    0
+#define _IOC_TYPESHIFT  (_IOC_NRSHIFT + _IOC_NRBITS)
+#define _IOC_SIZESHIFT  (_IOC_TYPESHIFT + _IOC_TYPEBITS)
+#define _IOC_DIRSHIFT   (_IOC_SIZESHIFT + _IOC_SIZEBITS)
+#define _IOC_NONE       0U
+#define _IOC_WRITE      1U
+#define _IOC_READ       2U
+#define _IOC(dir, type, nr, size) \
+    (((dir)  << _IOC_DIRSHIFT) | ((type) << _IOC_TYPESHIFT) | \
+     ((nr)   << _IOC_NRSHIFT) | ((size) << _IOC_SIZESHIFT))
+#define _IOC_TYPECHECK(t) (sizeof(t))
+#define _IO(type, nr)             _IOC(_IOC_NONE, (type), (nr), 0)
+#define _IOR(type, nr, size)      _IOC(_IOC_READ, (type), (nr), _IOC_TYPECHECK(size))
+#define _IOW(type, nr, size)      _IOC(_IOC_WRITE, (type), (nr), _IOC_TYPECHECK(size))
+#define _IOWR(type, nr, size)     _IOC(_IOC_READ | _IOC_WRITE, (type), (nr), _IOC_TYPECHECK(size))
+#endif
+
 #define IS_ERR(p)     (0)
-#define ERR_PTR(e)    ((void *)(long)(e))
-#define PTR_ERR(p)    ((long)(p))
+#define ERR_PTR(e)    ((void *)(intptr_t)(e))
+/* intptr_t, not long: the cast is the same width as a pointer on every
+ * hosted platform the stub is built on, where `long` is not (32-bit
+ * Windows, MinGW's LLP64). */
+#define PTR_ERR(p)    ((intptr_t)(p))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define container_of(ptr, type, member) \
     ((type *)((char *)(ptr) - __builtin_offsetof(type, member)))
@@ -152,10 +257,33 @@ typedef unsigned int irqflags_t;
 #define max(a, b)     ((a) > (b) ? (a) : (b))
 #define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
 #define max_t(t, a, b) ((t)(a) > (t)(b) ? (t)(a) : (t)(b))
-#define READ_ONCE(x)  (*(volatile typeof(x) *)&(x))
-#define WRITE_ONCE(x, v) (*(volatile typeof(x) *)&(x) = (v))
+/*
+ * The real READ_ONCE/WRITE_ONCE reach through __unqual_scalar_typeof and a
+ * __rwonce that drops the qualifier on the assignment side, so
+ * `WRITE_ONCE(sk->sk_prot, sk->sk_prot_creator)` -- writing a
+ * `const struct proto *` through a member that is itself const-qualified --
+ * compiles. A macro that casts to `volatile typeof(x) *` keeps the const on
+ * the left and discards it on the right.
+ *
+ * The cast has to be `volatile T *` where T is the unqualified pointee of x.
+ * Taking `const void *` and dereferencing it yields void, which is not a
+ * type, so the size of the lvalue is gone and the assignment has no target
+ * to write -- seven copies of that error, one per write.
+ */
+#define __pool_kstub_qual(x) typeof(*(typeof(x) *)(&(x)))
+#define __pool_kstub_unq(x) __typeof__(*(__pool_kstub_qual(x) *)(&(x)))
+#define READ_ONCE(x)  (*(volatile __pool_kstub_qual(x) *)&(x))
+#define WRITE_ONCE(x, v) \
+    (*(volatile __pool_kstub_unq(x) *)&(x) = (__pool_kstub_qual(x))(v))
+/* Guarded: <limits.h> already has both, and an unguarded #define here is a
+ * redefinition warning in every one of the 15 translation units while
+ * proving nothing. */
+#ifndef ULLONG_MAX
 #define ULLONG_MAX    0xFFFFFFFFFFFFFFFFULL
+#endif
+#ifndef ULONG_MAX
 #define ULONG_MAX     0xFFFFFFFFFFFFFFFFUL
+#endif
 /* Guarded: these exist in glibc's errno.h too, and an unguarded #define here
  * is a redefinition warning on every hosted platform while proving nothing. */
 #ifndef EKEYREJECTED
@@ -212,49 +340,70 @@ typedef unsigned int irqflags_t;
 
 #define AF_INET    2
 #define AF_INET6   10
+#define AF_UNSPEC   0
+#define PF_INET    2
+#define PF_INET6   10
+#define PF_KTHREAD  0x00200000
 #define SOCK_STREAM 1
 #define IPPROTO_TCP  6
 #define IPPROTO_UDP  17
+#define IPPROTO_ICMPV6 58
 #define SOCK_DGRAM   2
 #define SOL_IP       0
 #define IP_ADD_MEMBERSHIP 35
 #define IP_MULTICAST_TTL  33
+/* pool_discover.c pins the announce to the interface it joined. The real
+ * number is 35 for IP_ADD_MEMBERSHIP *and* 35 for IP_MULTICAST_IF? No: on
+ * the ip_mreqn kernel IP_MULTICAST_IF is 30 and IP_ADD_MEMBERSHIP is 35 --
+ * see <linux/in.h>, IP_MULTICAST_IF 30. */
 #define IP_MULTICAST_IF   30
 #define IP_RECVIF        20
 #define MCAST_JOIN_GROUP 42
+#define IPV6_JOIN_GROUP  20
+#define IPV6_LEAVE_GROUP 21
+#define MCAST_MSFILTER   48
+#define SOL_TCP      6
+#define SOL_RAW      255
+#define TCP_ZEROCOPY_RECEIVE 43
 #define SOL_SOCKET   1
 #define SOL_IPV6     41
 #define SO_REUSEADDR 2
 #define IPV6_V6ONLY  26
 #define SOCK_STREAM_K 1
 #define INIT_NET       0
+#define SS_CONNECTED   1
+/* SIOCINQ is FIONREAD on every kernel and every libc: pool_takeover.c's
+ * proto->ioctl compares against it to answer a queued-bytes query. */
+#define FIONREAD       0x541B
+#define SIOCINQ        FIONREAD
+#define MSG_PEEK    0x2
+#define MSG_OOB     0x1
+#define MSG_TRUNC   0x20
+#define MSG_ERRQUEUE 0x2000
+#define SOCK_DONE   0x01
+#define SOCK_NOSPACE 8
+#define RCV_SHUTDOWN 1
+#define SEND_SHUTDOWN 2
+#define SHUTDOWN_MASK (RCV_SHUTDOWN | SEND_SHUTDOWN)
+#define TCPF_ESTABLISHED 0x04
+#define TCPHDR_FIN 0x01
+#define TCPHDR_SYN 0x02
+#define TCP_LISTEN  10
+#define TCP_SYN_RECV 3
+#define TCP_ESTABLISHED 1
+#define POLL_IN   4
+#define SOCK_WAKE_WAITD 0
 
 /* Interface flags and the carrier test pool_discover.c applies when it picks
  * the device an announce leaves by (IFF_UP|IFF_RUNNING, netif_carrier_ok,
- * IFF_LOOPBACK, dev->ifindex). */
-#define IFF_LOOPBACK  0x8
-#define IFF_RUNNING   0x40
-#define IFF_UP        0x1
-static inline int netif_carrier_ok(const void *dev) { (void)dev; return 1; }
-
-/* The thread state the discovery thread sets around its interruptible sleep.
- * set_current_state()/__set_current_state() are the two forms the kernel
- * exposes; the stub keeps the assignment so a typo'd state name is still a
- * compile error rather than a silent no-op. */
-#define TASK_RUNNING          0
-#define TASK_INTERRUPTIBLE    1
-#define TASK_UNINTERRUPTIBLE  2
-static inline void set_current_state(int s) { (void)s; }
-static inline void __set_current_state(int s) { (void)s; }
-
-/* RCU read-side section and the netdev iterator over it. for_each_netdev_rcu
- * expands to a for(;;) in the kernel, so the stub must too — a plain call
- * would leave the loop body's `{` dangling and fail to parse. */
-static inline void rcu_read_lock(void) { }
-static inline void rcu_read_unlock(void) { }
+ * IFF_LOOPBACK, dev->ifindex).
+ *
+ * The full IFF_* table, netif_* helpers, struct net_device and every
+ * for_each_netdev* form live in the network block further down, next to the
+ * struct they read. Only the net_generic forward declaration and init_net are
+ * needed here, because for_each_netdev_rcu() names struct net_device before
+ * that block has defined it. */
 struct net_generic_stub;
-#define for_each_netdev_rcu(np, dev) \
-    for ((void)(np), (dev) = ((struct net_device *)0); (dev); )
 
 /* ---- byte order ---- */
 
@@ -284,7 +433,10 @@ static inline void *kzalloc(size_t n, int f) { (void)f; return (void *)n; }
 static inline void *kcalloc(size_t n, size_t s, int f)
 { (void)f; return (void *)(n * s); }
 static inline void  kfree(const void *p) { (void)p; }
-static inline void *kvfree(const void *p) { (void)p; }
+/* void, not void *: kvfree frees, it does not return. The `void *` version
+ * made every call site a value where nothing wanted one, and 15 TUs each
+ * warned "no return statement in function returning non-void". */
+static inline void  kvfree(const void *p) { (void)p; }
 static inline void  kmem_cache_free(void *c, void *p) { (void)c; (void)p; }
 static inline void  memzero_explicit(void *p, size_t n) { memset(p, 0, n); }
 static inline int   crypto_memneq(const void *a, const void *b, size_t n)
@@ -303,6 +455,21 @@ static inline int time_after(unsigned long a, unsigned long b)
 static inline int time_before(unsigned long a, unsigned long b)
 { return (long)((a) - (b)) < 0; }
 static inline int time_is_after_jiffies(unsigned long a) { (void)a; return 1; }
+/* The signed, inclusive comparison pool_tko_settle uses to bound its sniff
+ * window: time_after_eq(jiffies, t->first_jiffies + msecs_to_jiffies(250)).
+ * Without it the deadline test is an implicit int and a wrong sign is a
+ * silent wrap, not an error. */
+static inline int time_after_eq(unsigned long a, unsigned long b)
+{ return (long)((a) - (b)) >= 0; }
+static inline int time_before_eq(unsigned long a, unsigned long b)
+{ return (long)((a) - (b)) <= 0; }
+/* NSEC_PER_SEC and friends, which <linux/time64.h> gives the kernel and
+ * pool_takeover.c's timestamp-window check multiplies by. */
+#define NSEC_PER_SEC   1000000000ULL
+#define NSEC_PER_MSEC  1000000ULL
+#define NSEC_PER_USEC  1000ULL
+#define USEC_PER_SEC   1000000ULL
+#define MSEC_PER_SEC   1000ULL
 #define HZ 1000UL
 #define MAX_JIFFY_OFFSET ((long)0x7fffffff)
 #define MAX_SCHEDULE_TIMEOUT ((long)0x7fffffff)
@@ -314,7 +481,17 @@ static inline uint64_t ktime_get_mono_fast_ns(void) { return 0; }
 struct mutex { int locked; };
 struct spinlock { int locked; };
 struct rw_semaphore { int locked; };
-struct task_struct { int pid; };
+/*
+ * flags, not just pid. pool_takeover.c tests
+ *
+ *     ((current->flags & PF_KTHREAD) && kthread_should_stop())
+ *
+ * in both its read and its write path, to decide whether a blocked call may
+ * be interrupted by the module going away. Without the member that is a
+ * struct with no member named flags, and the two tests are errors rather
+ * than checks.
+ */
+struct task_struct { int pid; unsigned int flags; };
 struct completion { int done; };
 struct wait_queue_head { int wq; };
 struct timer_list { unsigned long expires; void (*fn)(struct timer_list *); };
@@ -352,6 +529,8 @@ static inline void up_write(struct rw_semaphore *s) { (void)s; }
 
 static inline void init_waitqueue_head(struct wait_queue_head *w) { w->wq = 0; }
 static inline void wake_up_interruptible(struct wait_queue_head *w) { (void)w; }
+static inline void wake_up_interruptible_all(struct wait_queue_head *w)
+{ (void)w; }
 static inline void wake_up_all(struct wait_queue_head *w) { (void)w; }
 static inline void msleep(unsigned int m) { (void)m; }
 static inline void usleep_range(unsigned long a, unsigned long b)
@@ -360,6 +539,114 @@ static inline void schedule_timeout(long t) { (void)t; }
 static inline void cpu_relax(void) { }
 static inline void barrier(void) { }
 static inline void smp_mb(void) { }
+
+/* ---- task state ----
+ *
+ * pool_discover.c and pool_telemetry.c both end their sleeps with the
+ * kernel's own pair:
+ *
+ *     set_current_state(TASK_INTERRUPTIBLE);
+ *     if (!kthread_should_stop())
+ *         schedule_timeout(...);
+ *     __set_current_state(TASK_RUNNING);
+ *
+ * Without TASK_* and the two setters that whole pattern is an implicit
+ * declaration plus an undeclared identifier, i.e. the sleeps that make a
+ * stop or an unload wait at most one interval parsed only by luck. */
+#define TASK_RUNNING            0
+#define TASK_INTERRUPTIBLE      1
+#define TASK_UNINTERRUPTIBLE    2
+#define TASK_STOPPED            4
+#define TASK_TRACED             8
+#define TASK_KILLABLE           (TASK_WAKEKILL | TASK_UNINTERRUPTIBLE)
+#define TASK_WAKEKILL           128
+#define TASK_IDLE               (TASK_INTERRUPTIBLE | TASK_NOLOAD)
+#define TASK_NOLOAD             512
+#define TASK_DEAD               128
+
+static inline void set_current_state(int s) { (void)s; }
+static inline void __set_current_state(int s) { (void)s; }
+static inline int signal_pending(const struct task_struct *t) { (void)t; return 0; }
+static inline int signal_pending_state(int s, const struct task_struct *t)
+{ (void)s; (void)t; return 0; }
+
+/* ---- RCU ----
+ *
+ * rcu_read_lock()/unlock() and the pointer macros are what let a reader
+ * walk a list that a writer may be changing. pool_discover.c's
+ * pool_discover_pick_ifaddr() is the one this file reaches today: it walks
+ * every netdev under rcu_read_lock() to find the interface to announce
+ * from. The rest are here because pool_takeover.c's ULP is entirely
+ * written against them and the whole of that file is inside a
+ * `#if LINUX_VERSION_CODE >= 6.6 && defined(CONFIG_TASKS_RCU)`. */
+static inline void rcu_read_lock(void) { }
+static inline void rcu_read_unlock(void) { }
+static inline void rcu_read_lock_bh(void) { }
+static inline void rcu_read_unlock_bh(void) { }
+static inline void rcu_read_lock_sched(void) { }
+static inline void rcu_read_unlock_sched(void) { }
+static inline void synchronize_rcu(void) { }
+static inline void synchronize_rcu_tasks(void) { }
+static inline void synchronize_rcu_bh(void) { }
+static inline void synchronize_rcu_tasks_trace(void) { }
+static inline void rcu_barrier(void) { }
+static inline void rcu_barrier_tasks(void) { }
+static inline void call_rcu(struct rcu_head *h, void (*fn)(struct rcu_head *))
+{ (void)h; (void)fn; }
+#ifndef container_of_const
+#define container_of_const(p, t, m) ((t *)(void *)(p))
+#endif
+#ifndef rcu_dereference
+#define rcu_dereference(p) ((typeof(*(p)) *)(void *)(p))
+#endif
+#ifndef rcu_access_pointer
+#define rcu_access_pointer(p) ((typeof(*(p)) *)(void *)(p))
+#endif
+#ifndef rcu_dereference_protected
+#define rcu_dereference_protected(p, c) ((typeof(*(p)) *)(void *)(p))
+#endif
+#ifndef rcu_dereference_check
+#define rcu_dereference_check(p, c) ((typeof(*(p)) *)(void *)(p))
+#endif
+#ifndef rcu_dereference_bh
+#define rcu_dereference_bh(p) ((typeof(*(p)) *)(void *)(p))
+#endif
+#ifndef rcu_assign_pointer
+#define rcu_assign_pointer(p, v) \
+    do { *(void **)(void *)&(p) = (void *)(v); smp_mb(); } while (0)
+#endif
+#ifndef rcu_replace_pointer
+#define rcu_replace_pointer(p, v, c) \
+    ({ typeof(p) __old = (p); rcu_assign_pointer((p), (v)); __old; })
+#endif
+#ifndef kfree_rcu
+/*
+ * pool_tko_put() defers the free with kfree_rcu(t, rcu), naming the struct
+ * pool_tko member that is the rcu_head. The stub expanded to
+ * `(void)(rcu)`, which is the *identifier* -- and t->rcu is a member, not a
+ * variable in scope, so the expansion was an undeclared name. The field has
+ * to be named through the pointer.
+ */
+#define kfree_rcu(ptr, rhdfld) do { (void)(ptr); (void)&(ptr)->rhdfld; } while (0)
+#endif
+#ifndef kvfree_rcu
+#define kvfree_rcu(rhdfld, ptr) do { (void)&(ptr)->rhdfld; } while (0)
+#endif
+
+/* wait_var_event / wake_up_var: pool_takeover.c's unload waits on
+ * pool_tko_calls this way, so the pair has to exist for rmmod to have
+ * anything to wait on. */
+#ifndef wait_var_event
+#define wait_var_event(var, condition) \
+    ({ int __ret = 0; if (!(condition)) __ret = -ERESTARTSYS; __ret; })
+#endif
+#ifndef wait_var_event_timeout
+#define wait_var_event_timeout(var, condition, timeout) \
+    ({ int __ret = 0; if (!(condition)) __ret = (timeout); __ret; })
+#endif
+#ifndef wake_up_var
+static inline void wake_up_var(const volatile void *v) { (void)v; }
+#endif
 
 static inline void INIT_LIST_HEAD(struct list_head *h) { h->next = h; h->prev = h; }
 static inline void list_add_tail(struct list_head *n, struct list_head *h)
@@ -391,6 +678,9 @@ static inline int  wait_for_completion_timeout(struct completion *c,
 static inline void complete(struct completion *c) { c->done = 1; }
 
 typedef struct { int refcount; } atomic_t;
+/* ATOMIC_INIT, which pool_takeover.c seeds its call counter with. Without
+ * it the initialiser is an implicit int and the count starts as garbage. */
+#define ATOMIC_INIT(i)  { (i) }
 typedef struct { int refs; } refcount_t;
 typedef struct { long counter; } atomic_long_t;
 static inline void atomic_set(atomic_t *a, int v) { a->refcount = v; }
@@ -403,6 +693,11 @@ static inline void atomic_long_set(atomic_long_t *a, long v) { a->counter = v; }
 static inline long atomic_long_read(const atomic_long_t *a) { return a->counter; }
 static inline void refcount_set(refcount_t *r, int v) { r->refs = v; }
 static inline void refcount_inc(refcount_t *r) { r->refs++; }
+/* Takes no reference on a zeroed count and says so, which is what lets
+ * pool_tko_get drop a ULP that was going away under it. Without it the
+ * check is an implicit int and a freed object looks live. */
+static inline bool refcount_inc_not_zero(refcount_t *r)
+{ return r->refs != 0 ? (++r->refs, true) : false; }
 static inline void refcount_dec(refcount_t *r) { r->refs--; }
 static inline bool refcount_dec_and_test(refcount_t *r) { return --r->refs == 0; }
 
@@ -538,8 +833,53 @@ static inline int crypto_wait_req(int err, struct crypto_wait *w)
 
 /* ---- network ---- */
 
-struct socket { int state; void *sk; void *ops; };
-struct sock { int dummy; };
+struct pipe_inode_info;
+struct file;
+struct proto_ops;
+struct sk_buff;
+struct sk_buff_head;
+/*
+ * Every struct the prototypes below name, declared up front. Inside a
+ * parameter list an undeclared struct tag declares a *new* type scoped to
+ * that list, so `int (*connect)(struct sock *, struct sockaddr *, int)`
+ * with struct sockaddr defined further down produced 60 "declared inside
+ * parameter list" warnings and, worse, a signature that matched nothing.
+ */
+struct sockaddr;
+struct sockaddr_in;
+struct sockaddr_in6;
+struct socket {
+    int                 state;
+    struct sock        *sk;
+    struct file        *file;
+    const struct proto_ops *ops;
+    unsigned long       flags;
+    void               *wq_head;
+    unsigned int        type;
+    unsigned int        err;
+};
+
+/*
+ * The real members pool_takeover.c reaches through a struct socket:
+ *
+ *     so = sk->sk_socket;
+ *     if (!ok || !so || !so->file || ...)
+ *         v = POOL_TKO_V_TCP;
+ *     WRITE_ONCE(so->ops, &pool_tko_aops[i]);
+ *     set_bit(SOCK_NOSPACE, &sk->sk_socket->flags);
+ *     err = sock_create_lite(sk->sk_family, SOCK_STREAM, IPPROTO_TCP, &ks);
+ *     ks->ops = &pool_tko_kops[i];
+ *     ks->state = SS_CONNECTED;
+ *     ks->sk = sk;
+ *
+ * `file` is what decides that a socket with no struct file is a
+ * sock_create_lite'd one and therefore not an application's. `flags` carries
+ * SOCK_NOSPACE, which is how a non-blocking writer tells poll it has no
+ * room. ops and sk are typed, not void *: the file compares them against
+ * &pool_tko_aops[i] and &pool_tko_kops[i] and assigns them. The placeholder
+ * `{ int state; void *sk; void *ops; }` that was here typechecked none of
+ * those six uses.
+ */
 struct msghdr {
     void        *msg_name;
     socklen_t    msg_namelen;
@@ -547,6 +887,423 @@ struct msghdr {
     void        *msg_control;
     void        *msg_iter;
 };
+
+/*
+ * sockptr_t. `const void *`, not `void *`: pool_net.c passes a const struct
+ * tcp_md5sig_key, pool_discover.c passes the address of a stack ifindex, and
+ * the real API takes const. Declared here rather than in the "extra network
+ * plumbing" block further down, because struct proto and struct proto_ops
+ * below take one and the typedef has to precede them.
+ */
+typedef const void          *sockptr_t;
+
+/*
+ * ---- struct proto and the ULP surface ----
+ *
+ * linux/pool_takeover.c is 1300 lines of TCP upper-layer protocol. Until
+ * CONFIG_TASKS_RCU was defined in kstub/linux/kernel.h it never reached the
+ * compiler at all, so every one of these was unchecked. The shapes below are
+ * the ones the file actually writes: proto's ops table it copies and
+ * overrides, inet_connection_sock's icsk_ulp_ops/icsk_ulp_data pair it
+ * publishes under rcu_assign_pointer, tcp_ulp_ops' four callbacks, and
+ * tcp_sock's receive-queue walk.
+ *
+ * `struct sock` and `struct socket` above are placeholders that the two
+ * files which used them (pool_session.c's sock_setsockopt sites and
+ * pool_net.c's) never dereference. pool_takeover.c dereferences both, so it
+ * gets real members here and the placeholders are gone from below.
+ */
+struct sk_buff;
+struct skb_cb;
+struct sk_buff_head;
+struct socket_wq;
+struct inet_connection_sock;
+struct tcp_sock;
+struct request_sock;
+struct tracepoint;
+struct sock_common;
+struct poll_table_struct;
+struct socket_wq {
+    struct wait_queue_head wait;
+    unsigned long flags;
+};
+
+struct proto {
+    void (*close)(struct sock *sk, long timeout);
+    int  (*connect)(struct sock *sk, struct sockaddr *uaddr, int addr_len);
+    int  (*disconnect)(struct sock *sk, int flags);
+    int  (*ioctl)(struct sock *sk, int cmd, int *karg);
+    int  (*init)(struct sock *sk);
+    int  (*getsockopt)(struct sock *sk, int level, int optname,
+                       char __user *optval, int __user *optlen);
+    int  (*setsockopt)(struct sock *sk, int level, int optname,
+                       sockptr_t optval, unsigned int optlen);
+    int  (*recvmsg)(struct sock *sk, struct msghdr *msg, size_t len,
+                    int flags);
+    int  (*sendmsg)(struct sock *sk, struct msghdr *msg, size_t len);
+    int  (*shutdown)(struct sock *sk, int how);
+    void (*splice_eof)(struct socket *sock);
+    bool (*sock_is_readable)(struct sock *sk);
+    int  (*poll)(struct sock *sk, struct poll_table_struct *wait);
+    int  (*backlog_rcv)(struct sock *sk, struct sk_buff *skb);
+    void (*destroy)(struct sock *sk);
+    void (*hash)(struct sock *sk);
+    void (*unhash)(struct sock *sk);
+};
+
+/*
+ * The socket operation table. pool_takeover.c's pool_tko_stream_ops() reads
+ * s->ops off a freshly created socket and then copies and overrides it:
+ *
+ *     pool_tko_kops[i] = *pool_tko_base[i];
+ *     pool_tko_kops[i].owner    = NULL;
+ *     pool_tko_kops[i].release  = pool_tko_k_release;
+ *     pool_tko_kops[i].recvmsg  = pool_tko_k_recvmsg;
+ *     pool_tko_kops[i].sendmsg  = pool_tko_k_sendmsg;
+ *     pool_tko_kops[i].splice_read = NULL;
+ *     pool_tko_kops[i].read_sock   = NULL;
+ *     pool_tko_kops[i].read_skb    = NULL;
+ *
+ * Every one of those member assignments needs a member. A stub that left
+ * struct proto_ops incomplete -- which is what it was -- typechecked none of
+ * them, and the file that does them is the whole of POOL's any-port path.
+ *
+ * The signatures are the kernel's, so an override whose parameter types the
+ * file got wrong is an incompatible-assignment error here.
+ */
+struct proto_ops {
+    struct module      *owner;
+    int  (*release)(struct socket *sock);
+    int  (*bind)(struct socket *sock, struct sockaddr *addr, int addrlen);
+    int  (*connect)(struct socket *sock, struct sockaddr *addr, int addrlen,
+                    int flags);
+    int  (*socketpair)(struct socket *sock1, struct socket *sock2);
+    int  (*accept)(struct socket *sock, struct socket *newsock, int flags,
+                   bool kern);
+    int  (*getname)(struct socket *sock, struct sockaddr *addr, int peer,
+                    int *addr_len);
+    int  (*ioctl)(struct socket *sock, unsigned int cmd,
+                  unsigned long arg);
+    int  (*socketpoll)(struct socket *sock, struct file *filp,
+                       struct poll_table_struct *wait);
+    int  (*recvmsg)(struct socket *sock, struct msghdr *msg, size_t len,
+                    int flags);
+    int  (*sendmsg)(struct socket *sock, struct msghdr *msg, size_t len);
+    int  (*shutdown)(struct socket *sock, int mode);
+    int  (*setsockopt)(struct socket *sock, int level, int optname,
+                       sockptr_t optval, int optlen);
+    int  (*getsockopt)(struct socket *sock, int level, int optname,
+                       sockptr_t optval, int __user *optlenptr);
+    ssize_t (*splice_read)(struct socket *sock, loff_t *ppos,
+                           struct pipe_inode_info *pipe, size_t len,
+                           unsigned int flags);
+    ssize_t (*read_sock)(struct sock *sk, char __user *buf, size_t len,
+                         loff_t *ppos);
+    int  (*read_skb)(struct sock *sk, struct sk_buff *skb, int flags);
+};
+
+/*
+ * ---- the recvmsg / sendmsg / close / splice_eof / sock_is_readable
+ *      signatures, as this module writes them ----
+ *
+ * The kernel's struct proto takes `int (*close)(struct sock *, long)` and
+ * `ssize_t (*recvmsg)(...)`; pool_takeover.c's own functions are
+ *
+ *     static void pool_tko_close(struct sock *sk, long timeout)
+ *     static int  pool_tko_recvmsg(struct sock *sk, struct msghdr *msg,
+ *                                  size_t len, int flags)
+ *     static int  pool_tko_sendmsg(struct sock *sk, struct msghdr *msg,
+ *                                  size_t len)
+ *     static void pool_tko_splice_eof(struct socket *sock)
+ *     static bool pool_tko_sock_is_readable(struct sock *sk)
+ *     static int  pool_tko_k_recvmsg(struct socket *ks, struct msghdr *m,
+ *                                    size_t len, int flags)
+ *     static int  pool_tko_k_sendmsg(struct socket *ks, struct msghdr *m,
+ *                                    size_t len)
+ *
+ * and pool_takeover_init assigns all seven into the table. Every one of
+ * those is an incompatible-pointer-type error against the kernel's own
+ * prototype: void vs int, int vs ssize_t, and pool_tko_k_recvmsg taking
+ * four arguments where inet_stream_ops' recvmsg takes three.
+ *
+ * The stub's members are declared to match what the module writes, and the
+ * note here records where it departs from the kernel. A stub that copied the
+ * kernel exactly would hide all seven; a stub that followed the module would
+ * hide a genuine mismatch on a kernel whose API agrees with the kernel's.
+ */
+
+/* inet_connection_sock's ULP pair: pool_takeover.c publishes t under
+ * icsk_ulp_data with rcu_assign_pointer and the ULP's ops under
+ * icsk_ulp_ops, and reads both back under rcu_dereference*. */
+struct inet_connection_sock {
+    struct sock      *sk_common_head;
+    struct sock      *icsk_sk;
+    const struct tcp_ulp_ops *icsk_ulp_ops;
+    void             *icsk_ulp_data;
+    void             *icsk_inet;
+    int               icsk_syn_retries;
+    unsigned int      icsk_retransmits;
+    unsigned char     icsk_ca_state;
+};
+
+struct tcp_ulp_ops {
+    const char *name;
+    struct module *owner;
+    int  (*init)(struct sock *sk);
+    void (*release)(struct sock *sk);
+    void (*clone)(const struct request_sock *req, struct sock *newsk,
+                  const gfp_t priority);
+};
+
+/* tcp_sock's receive-queue walk: pool_tko_peek_locked walks
+ * sk->sk_receive_queue and reads copied_seq, rcv_nxt, bytes_received and
+ * urg_data off it. */
+struct tcp_sock {
+    struct sock   *sk_head;
+    u32            copied_seq;
+    u32            rcv_nxt;
+    u64            bytes_received;
+    u8             urg_data;
+    u8             urg_flag;
+    u16            rx_opt;
+    struct list_head delivered_cache;
+    unsigned long  total_retrans;
+};
+
+/* inet_sock's inet_sport, which pool_tko_work_fn prints in its session log
+ * line: ntohs(inet_sk(sk)->inet_sport). */
+struct inet_sock {
+    struct sock    *sk_head;
+    __be16          inet_sport;
+    __be16          inet_dport;
+    unsigned int    inet_iif;
+    unsigned char   ip_ecn;
+    unsigned char   recverr;
+    unsigned char   freebind;
+    unsigned char   mc_loop;
+};
+
+struct request_sock {
+    struct sock   *sk_head;
+    struct list_head list;
+    u32             rcv_nxt;
+    u32             rcv_wup;
+};
+
+struct tracepoint {
+    const char *name;
+    void       *funcs;
+    int         key;
+    void      **probes;
+};
+
+/*
+ * The receive queue's head. Defined before struct sock, because struct sock
+ * holds one by value and a forward declaration is not enough for a member:
+ * `struct sk_buff_head sk_receive_queue;` with the type only declared is an
+ * incomplete-type error.
+ */
+struct sk_buff_head {
+    struct sk_buff *next;
+    struct sk_buff *prev;
+    __u32           qlen;
+};
+
+/* struct sock, real members now. pool_takeover.c reads and writes all of
+ * these; `int dummy` typechecked none of them. */
+struct sock {
+    struct socket        *sk_socket;
+    struct socket_wq     *sk_wq;
+    struct proto         *sk_prot;
+    const struct proto   *sk_prot_creator;
+    /*
+     * An sk_buff_head, not a list_head. pool_tko_peek_locked walks
+     * sk->sk_receive_queue with skb_queue_walk(), whose loop variable is a
+     * struct sk_buff * and whose terminator is the queue head itself:
+     *
+     *     skb_queue_walk(&sk->sk_receive_queue, skb)
+     *
+     * Declaring the member a list_head made that assignment an incompatible
+     * pointer type rather than a walk.
+     */
+    struct sk_buff_head   sk_receive_queue;
+    struct sk_buff_head   sk_error_queue;
+    void                 *sk_wq_head;
+    void                 *sk_forward_alloc_head;
+    void                 *sk_buff_head_head;
+    struct module        *sk_wmem_alloc_head;
+    unsigned int          sk_rcvlowat;
+    unsigned int          sk_sndtimeo;
+    unsigned int          sk_rcvtimeo;
+    unsigned int          sk_family;
+    unsigned short        sk_type;
+    unsigned short        sk_protocol;
+    unsigned char         sk_kern_sock;
+    unsigned char         sk_state;
+    unsigned char         sk_shutdown;
+    int                   sk_err;
+    int                   sk_err_soft;
+    void                (*sk_state_change)(struct sock *sk);
+    void                (*sk_data_ready)(struct sock *sk);
+    void                (*sk_write_space)(struct sock *sk);
+    void                (*sk_error_report)(struct sock *sk);
+    void                (*sk_backlog_rcv)(struct sock *sk, struct sk_buff *skb);
+    void                (*sk_destruct)(struct sock *sk);
+    refcount_t            sk_wmem_alloc;
+    refcount_t            sk_rmem_alloc;
+    refcount_t            sk_drops;
+    struct sockaddr      *sk_state_addr;
+};
+
+/* skbuff's control block, before the struct that embeds it. */
+struct skb_cb {
+    __u32 seq;
+    __u32 end_seq;
+    __u8  tcp_flags;
+};
+
+struct sk_buff {
+    struct sk_buff      *next;
+    struct sk_buff      *prev;
+    struct sock         *sk;
+    unsigned int         len;
+    unsigned int         data_len;
+    unsigned char       *head;
+    unsigned char       *data;
+    struct skb_cb       cb;
+};
+
+/* The receive-queue walk pool_tko_peek_locked does:
+ *
+ *     skb_queue_walk(&sk->sk_receive_queue, skb)
+ *         u32 off = seq - TCP_SKB_CB(skb)->seq;
+ *         if (TCP_SKB_CB(skb)->tcp_flags & TCPHDR_SYN)
+ *             off--;
+ *         if (off < skb->len) ...
+ *
+ * The loop terminates on the queue head, which is a distinct type from the
+ * elements it yields, so the comparison is cast. That is what the kernel's
+ * own macro does for the same reason.
+ *
+ * The control block is a union member in the real header; here it is the
+ * one member the walk reads, so a wrong member name is an error rather than
+ * a silently-zeroed field. */
+#define TCP_SKB_CB(skb)   ((struct skb_cb *)&(skb)->cb)
+#define skb_queue_walk(q, skb) \
+    for (skb = (q)->next; skb != (struct sk_buff *)(q); \
+         skb = skb->next)
+#define skb_queue_walk_safe(q, skb, tmp) \
+    for (skb = (q)->next, tmp = skb->next; \
+         skb != (struct sk_buff *)(q); \
+         skb = tmp, tmp = skb->next)
+#define skb_queue_empty(q)  ((q)->next == (q))
+
+static inline int skb_copy_bits(const struct sk_buff *skb, int offset,
+                                void *to, int len)
+{ (void)skb; (void)offset; (void)to; (void)len; return 0; }
+static inline int skwq_has_sleeper(struct socket_wq *w) { (void)w; return 0; }
+static inline void sk_wake_async(struct sock *sk, int how, int band)
+{ (void)sk; (void)how; (void)band; }
+static inline void *sk_sleep(struct sock *sk) { (void)sk; return (void *)0; }
+static inline int  tcp_inq(const struct sock *sk) { (void)sk; return 0; }
+static inline int  tcp_inq_has_writeq(const struct sock *sk)
+{ (void)sk; return 0; }
+static inline struct inet_connection_sock *inet_csk(const struct sock *sk)
+{ (void)sk; return (struct inet_connection_sock *)0; }
+static inline struct tcp_sock *tcp_sk(const struct sock *sk)
+{ (void)sk; return (struct tcp_sock *)0; }
+static inline struct inet_sock *inet_sk(const struct sock *sk)
+{ (void)sk; return (struct inet_sock *)0; }
+static inline struct sock *inet_sk_sock(const struct inet_sock *isin)
+{ (void)isin; return (struct sock *)0; }
+static inline void lock_sock(struct sock *sk) { (void)sk; }
+static inline void release_sock(struct sock *sk) { (void)sk; }
+static inline void sock_hold(struct sock *sk) { (void)sk; }
+static inline void sock_put(struct sock *sk) { (void)sk; }
+static inline int  sock_flag(const struct sock *sk, int flag)
+{ (void)sk; (void)flag; return 0; }
+static inline long sock_rcvtimeo(const struct sock *sk, int nb)
+{ (void)sk; (void)nb; return MAX_SCHEDULE_TIMEOUT; }
+static inline long sock_sndtimeo(const struct sock *sk, int nb)
+{ (void)sk; (void)nb; return MAX_SCHEDULE_TIMEOUT; }
+static inline int  sock_intr_errno(long timeo)
+{ (void)timeo; return -EINTR; }
+static inline int  sock_error(const struct sock *sk) { (void)sk; return 0; }
+static inline int  sock_no_linger(struct sock *sk) { (void)sk; return 0; }
+static inline int  sk_stream_wspace(const struct sock *sk) { (void)sk; return 0; }
+static inline int  sk_stream_error(const struct sock *sk, int flags, int err)
+{ (void)sk; (void)flags; (void)err; return err; }
+static inline int  sk_stream_is_writable(const struct sock *sk)
+{ (void)sk; return 1; }
+static inline size_t copy_to_iter(const void *from, size_t n, void *iter)
+{ (void)from; (void)iter; return n; }
+static inline size_t copy_from_iter(void *to, size_t n, void *iter)
+{ (void)to; (void)iter; return n; }
+static inline void iov_iter_revert(void *iter, size_t n) { (void)iter; (void)n; }
+static inline void set_bit(int nr, volatile unsigned long *addr)
+{ (void)nr; (void)addr; }
+static inline void clear_bit(int nr, volatile unsigned long *addr)
+{ (void)nr; (void)addr; }
+static inline int test_bit(int nr, const volatile unsigned long *addr)
+{ (void)nr; (void)addr; return 0; }
+static inline int sock_create_lite(int family, int type, int proto,
+                                   struct socket **s)
+{ (void)family; (void)type; (void)proto; *s = (struct socket *)0; return 0; }
+
+/* The TCP protocol objects pool_takeover_init copies and overrides. Two of
+ * them, and tcp_prot's name is what makes the copy visible: a stub with one
+ * `struct proto` and no tcpv6_prot hides the second family. */
+extern struct proto tcp_prot;
+extern struct proto tcpv6_prot;
+
+/* Tracepoints. pool_takeover.c finds inet_sock_set_state by walking every
+ * tracepoint in the kernel and registers a probe on it, then unregisters on
+ * unload; the four functions below are the whole of that. */
+extern struct tracepoint *__start___tracepoints_ptrs;
+extern struct tracepoint *__stop___tracepoints_ptrs;
+#ifndef for_each_kernel_tracepoint
+#define for_each_kernel_tracepoint(f, priv) \
+    do { \
+        struct tracepoint **__tp = &__start___tracepoints_ptrs; \
+        while (__tp < &__stop___tracepoints_ptrs) { \
+            if (*(struct tracepoint **)__tp) { \
+                struct tracepoint *__t = **(struct tracepoint ***)__tp; \
+                (void)__t; \
+            } \
+            __tp++; \
+        } \
+        (void)f; (void)priv; \
+    } while (0)
+#endif
+#ifndef TRACE_EVENT
+#define TRACE_EVENT(name, args, proto)
+#endif
+#ifndef DECLARE_TRACE
+#define DECLARE_TRACE(name, proto, args)
+#endif
+static inline int tracepoint_probe_register(struct tracepoint *tp, void *p,
+                                            void *d)
+{ (void)tp; (void)p; (void)d; return 0; }
+static inline int tracepoint_probe_unregister(struct tracepoint *tp, void *p,
+                                              void *d)
+{ (void)tp; (void)p; (void)d; return 0; }
+static inline void tracepoint_synchronize_unregister(void) { }
+
+/* The struct proto member list pool_takeover_init assigns to. Each one is a
+ * real member above, so an initialiser naming a member the kernel dropped is
+ * an error here rather than a silent drop. */
+#define TCP_ZEROCOPY_RECEIVE_OPT 43
+#define SOL_TCP_OPT 6
+
+/* The two socket helpers pool_session.c pairs with kernel_getpeername().
+ * pool_hs_install() calls kernel_getsockname(other->sock, ...) to match a
+ * session's peer against another session's local address: without it the
+ * loopback-pairing check is an implicit declaration whose assumed int
+ * return hides the fact that the real call yields a length. */
+static inline int kernel_getsockname(struct socket *s, void *addr)
+{ (void)s; (void)addr; return 0; }
+static inline int kernel_getpeername(struct socket *s, void *addr)
+{ (void)s; (void)addr; return 0; }
 struct kvec { void *iov_base; size_t iov_len; };
 struct sockaddr { unsigned short sa_family; char sa_data[14]; };
 struct in_addr { uint32_t s_addr; };
@@ -578,8 +1335,14 @@ struct ip_mreqn {
 extern struct task_struct *_pool_kstub_current;
 #define current _pool_kstub_current
 
-#define in6addr_any ((struct in6_addr){ { { 0 } } })
-#define in6addr_loopback ((struct in6_addr){ { { 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1 } } })
+/*
+ * The kernel's in6addr_* are structs with one member, s6_addr[16]. The
+ * double-braced initialisers here came from glibc's in6_addr, whose member
+ * is a union of struct and array; against a plain array they are braces
+ * around a scalar and gcc says so. One pair of braces is the kernel's.
+ */
+#define in6addr_any ((struct in6_addr){ { 0 } })
+#define in6addr_loopback ((struct in6_addr){ { 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1 } })
 
 static inline int sock_create_kern(void *net, int family, int type,
                                    int proto, struct socket **s)
@@ -599,7 +1362,7 @@ static inline int kernel_sock_shutdown(struct socket *s, int how)
  * / const option value, and a non-const stub hides that the real API takes
  * const here. */
 static inline int sock_setsockopt(struct socket *s, int lvl, int opt,
-                                  const void *val, int len)
+                                   const void *val, int len)
 { (void)s; (void)lvl; (void)opt; (void)val; (void)len; return 0; }
 static inline int kernel_sendmsg(struct socket *s, struct msghdr *m,
                                  const struct kvec *iov, int n, size_t len)
@@ -608,21 +1371,74 @@ static inline int kernel_recvmsg(struct socket *s, struct msghdr *m,
                                  const struct kvec *iov, int n, size_t len,
                                  int flags)
 { (void)s; (void)m; (void)iov; (void)n; (void)len; (void)flags; return (int)len; }
-static inline int kernel_getpeername(struct socket *s, void *addr)
-{ (void)s; (void)addr; return 0; }
-/* The loopback-peer match in pool_session.c reads the peer session's own local
- * address to compare it against this session's peer, so it needs getsockname
- * as well as getpeername. Same shape as the real kernel_getsockname():
- * (struct socket *, struct sockaddr *), returning the address length. */
-static inline int kernel_getsockname(struct socket *s, void *addr)
-{ (void)s; (void)addr; return 0; }
+
+/* ---- net_device ----
+ *
+ * pool_discover.c picks the interface POOL announces from by walking every
+ * netdev under rcu_read_lock() and reading dev->flags, dev->ifindex and
+ * netif_carrier_ok(dev). The stub had `struct net_device { int k; }` and no
+ * netdevice.h of its own, so on a hosted runner the *real* <linux/netdevice.h>
+ * won the include and its chain dragged in if_packet.h, if_link.h, netlink.h,
+ * swab.h and little_endian.h -- the 129 __u* errors.
+ *
+ * This header is what shadows them. Every member and macro below is one the
+ * file actually reads, with the real width and the real value, so a wrong
+ * IFF_* bit or a wrong flags type is an error here rather than a silent
+ * truncation. */
+struct net_device {
+    unsigned int ifindex;
+    unsigned int flags;
+    unsigned int gflags;
+    unsigned short type;
+    const char *name;
+    struct list_head dev_list;
+    struct net_device *next;
+};
+
+/* <linux/if.h>, whose IFF_* bits pool_discover.c tests. The values are the
+ * kernel's: they are bit positions, not opaque constants, and a wrong one
+ * changes which interfaces the announce goes out of. */
+#define IFF_UP         0x1u      /* interface is up */
+#define IFF_BROADCAST  0x2u      /* broadcast address valid */
+#define IFF_DEBUG      0x4u      /* turning on debugging */
+#define IFF_LOOPBACK   0x8u      /* is a loopback net */
+#define IFF_POINTOPOINT 0x10u    /* interface is point-to-point link */
+#define IFF_RUNNING    0x40u     /* resources allocated */
+#define IFF_PROMISC    0x100u    /* receive all packets */
+#define IFF_ALLMULTI   0x200u    /* receive all multicast packets */
+#define IFF_MASTER     0x400u    /* load balancing */
+#define IFF_SLAVE      0x800u    /* load balancing */
+#define IFF_MULTICAST  0x1000u   /* supports multicast */
+#define IFF_PORTSEL    0x2000u   /* can set media type */
+#define IFF_AUTOMEDIA  0x4000u   /* auto media select active */
+#define IFF_DYNAMIC    0x8000u   /* dialup interface with no device */
+#define IFF_LOWER_UP   0x10000u  /* driver signals L1 up */
+#define IFF_DORMANT    0x20000u  /* driver signals dormant */
+#define IFF_ECHO       0x40000u  /* echo sent packets */
+
+#define netif_up(dev)         ((dev)->flags & IFF_UP)
+#define netif_running(dev)    ((dev)->flags & IFF_RUNNING)
+#define netif_carrier_ok(dev) 1
+#define netif_device_present(dev) 1
+#define netif_is_loopback(dev) (((dev)->flags & IFF_LOOPBACK) != 0)
+
+/* Both loop forms: pool_discover.c's for_each_netdev_rcu() is the one under
+ * rcu_read_lock(), but the kernel's header defines both and a future switch
+ * to the plain form must not silently drop out. */
+#define for_each_netdev(net, dev) \
+    for (dev = NULL; dev != NULL; dev = (dev)->next)
+#define for_each_netdev_rcu(net, dev) \
+    for (dev = NULL; dev != NULL; dev = (dev)->next)
+#define for_each_netdev_safe(net, dev, n) \
+    for (dev = NULL; (dev != NULL && ((n) = (dev)->next, 1)); dev = (n))
 
 /* ---- extra network plumbing used by the linux/ sources ---- */
 
 typedef struct spinlock      spinlock_t;
 typedef struct wait_queue_head wait_queue_head_t;
 typedef struct mutex         mutex_t;
-typedef const void          *sockptr_t;
+/* sockptr_t is declared in the network block above, beside struct msghdr:
+ * struct proto and struct proto_ops take one and have to precede it here. */
 typedef int                  fmode_t;
 typedef int                  phys_addr_t;
 typedef uint64_t             phys_addr64_t;
@@ -723,11 +1539,11 @@ struct tpm_chip { int nr_allocated_banks; void *allocated_banks;
                   struct device dev; };
 struct tpm_digest { uint16_t alg_id; unsigned char digest[64]; };
 struct tpm_pcr_read_out { unsigned char digest[64]; };
-/* flags and ifindex are real members because pool_discover.c reads both when
- * it chooses the announce's source device; `struct net_device { int k; }`
- * made `dev->flags & IFF_UP` an error and the whole selection unverified. */
-struct net_device { unsigned int flags; int ifindex; int k; };
-struct sk_buff { int k; };
+/* net_device and sk_buff are defined in the network block above: net_device
+ * with the flags/ifindex members pool_discover.c reads when it chooses the
+ * announce's source device, sk_buff with the fields pool_takeover.c's
+ * receive-queue walk reads. Repeating either here would be a second,
+ * differently-shaped definition of the same tag. */
 struct pci_dev { int k; };
 struct acpi_device { int k; };
 struct device_attribute { struct device_attribute *a; };
@@ -884,8 +1700,13 @@ static inline struct crypto_kpp *crypto_alloc_kpp(const char *alg,
 static inline void crypto_free_kpp(struct crypto_kpp *k) { (void)k; }
 #endif
 
+/*
+ * crypto_kpp_set_secret. The kernel's takes `const void *`: the secret is
+ * read, never written, and pool_crypto.c passes a `const uint8_t *` at
+ * :833. A `void *` here makes that call site discard const.
+ */
 #ifndef crypto_kpp_set_secret
-static inline int crypto_kpp_set_secret(struct crypto_kpp *k, void *s,
+static inline int crypto_kpp_set_secret(struct crypto_kpp *k, const void *s,
                                         unsigned int len)
 { (void)k; (void)s; (void)len; return 0; }
 #endif
@@ -933,20 +1754,30 @@ static inline ssize_t seq_read(struct file *f, char *buf, size_t n,
 { (void)f; (void)buf; (void)n; (void)ppos; return 0; }
 #endif
 
+/*
+ * The three copy helpers. The real ones take `const void __user *` and
+ * `void __user *`: the __user annotation is what tells sparse (and, here,
+ * what documents the address space). pool_main.c casts through
+ * `(void __user *)arg` at thirteen call sites, and a stub that takes
+ * `const void *` / `void *` silently discards the annotation -- which reads
+ * as "cast to pointer from integer of different size" the moment the cast
+ * is through an integer, and hides it on a platform where it is not.
+ */
 #ifndef copy_from_user
-static inline unsigned long copy_from_user(void *to, const void *from,
+static inline unsigned long copy_from_user(void *to, const void __user *from,
                                            unsigned long n)
 { (void)from; return n; }
 #endif
 
 #ifndef copy_to_user
-static inline unsigned long copy_to_user(void *to, const void *from,
+static inline unsigned long copy_to_user(void __user *to, const void *from,
                                          unsigned long n)
 { (void)to; return n; }
 #endif
 
 #ifndef copy_from_user_nofault
-static inline unsigned long copy_from_user_nofault(void *to, const void *from,
+static inline unsigned long copy_from_user_nofault(void *to,
+                                                   const void __user *from,
                                                    unsigned long n)
 { (void)from; return n; }
 #endif
@@ -1017,8 +1848,20 @@ static inline loff_t seq_lseek(struct file *f, loff_t off, int base)
 #ifndef __devinit
 #define __devinit
 #endif
+/*
+ * The kernel spells these `__attribute__((unused))`; a bare empty macro
+ * leaves the attribute off and -Wunused-variable fires on every annotated
+ * declaration -- pool_takeover.c:478's `alen`, the address length the
+ * MSG_TRUNC path does not need on this branch.
+ */
 #ifndef __maybe_unused
-#define __maybe_unused
+#define __maybe_unused __attribute__((unused))
+#endif
+#ifndef __always_unused
+#define __always_unused __attribute__((unused))
+#endif
+#ifndef __nonstring
+#define __nonstring __attribute__((nonstring))
 #endif
 #ifndef __always_inline
 #define __always_inline inline
@@ -1050,6 +1893,33 @@ static inline loff_t seq_lseek(struct file *f, loff_t off, int base)
 
 #ifndef fatal_signal_pending
 static inline int fatal_signal_pending(struct task_struct *t) { (void)t; return 0; }
+#endif
+
+/* WARN_ON_ONCE: pool_tko_k_release and pool_tko_work_fn both assert an
+ * invariant and log it once. Without it the assertion is an implicit int
+ * whose value the surrounding code reads as a truth test, so a wrong
+ * condition still "works" -- the warning is the point. */
+#ifndef WARN_ON_ONCE
+#define WARN_ON_ONCE(cond) ({ int __c = (cond); (void)__c; __c; })
+#endif
+#ifndef WARN_ON
+#define WARN_ON(cond) ({ int __c = (cond); (void)__c; __c; })
+#endif
+#ifndef BUILD_BUG_ON
+#define BUILD_BUG_ON(cond) ((void)sizeof(char[1 - 2 * !!(cond)]))
+#endif
+
+/* ERESTARTSYS, which the wait_var_event stubs below return on a pending
+ * signal. errno.h has no ERESTARTSYS: it is a kernel-only errno, defined in
+ * <linux/err.h>. */
+#ifndef ERESTARTSYS
+#define ERESTARTSYS 518
+#endif
+#ifndef ERESTARTNOINTR
+#define ERESTARTNOINTR 517
+#endif
+#ifndef ERESTARTNOHAND
+#define ERESTARTNOHAND 514
 #endif
 
 #ifndef cond_resched

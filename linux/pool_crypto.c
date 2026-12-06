@@ -465,8 +465,13 @@ int pool_crypto_bn_digest_check(void)
         0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3,
         0xc4, 0xc5, 0xc6, 0xc7
     };
-    /* 114-byte RFC 7539 §2.8.2 plaintext */
-    static const uint8_t aead_plain[114] =
+    /* 114-byte RFC 7539 §2.8.2 plaintext.
+     *
+     * The string literal is 114 characters plus its NUL, and the array is
+     * 114 bytes, so the NUL is what gets dropped. PLAIN_LEN is 114 and
+     * every use copies exactly 114, so the NUL is never read -- but gcc has
+     * no way to be told that except by saying so. */
+    static const uint8_t aead_plain[114] __nonstring =
         "Ladies and Gentlemen of the class of '99: "
         "If I could offer you only one tip for the future, "
         "sunscreen would be it.";
