@@ -160,6 +160,14 @@ func repoFileUp(rel string) string {
 // resolvable one turns "the tool is built and says Cannot open /dev/pool" into
 // "fork/exec: The system cannot find the file specified". The latter says
 // nothing about the code under test.
+//
+// $PATH is consulted in a SECOND pass, after every in-tree candidate. It used
+// to be consulted inside the loop, so the first bare name that existed on $PATH
+// won -- and an installed copy in `C:\Program Files\POOL` therefore shadowed
+// every freshly built binary in the tree. Rebuilding pool_relay changed nothing
+// and `pool_relay status` kept printing the old gate; the suite was asserting
+// against yesterday's install. In-tree first, $PATH as the fallback, is the
+// only order that makes `make && go test` mean what it says.
 func repoExe(rel string) string {
 	prefixed := []string{rel}
 	bare := []string{filepath.Base(rel)}
@@ -170,12 +178,20 @@ func repoExe(rel string) string {
 		bare = append(bare, file+".exe",
 			filepath.Join("windows", file+".exe"))
 	}
+
+	/* Pass 1: anything built in this tree. */
 	for _, group := range [][]string{prefixed, bare} {
 		for _, c := range group {
 			p := repoFile(c)
 			if info, err := os.Stat(p); err == nil && !info.IsDir() {
 				return p
 			}
+		}
+	}
+
+	/* Pass 2: an installed copy, only when the tree has none. */
+	for _, group := range [][]string{prefixed, bare} {
+		for _, c := range group {
 			if len(c) > 0 && c[0] != '/' && !filepath.IsAbs(c) {
 				if path, err := exec.LookPath(c); err == nil {
 					return path
@@ -183,6 +199,7 @@ func repoExe(rel string) string {
 			}
 		}
 	}
+
 	// Nothing resolved: hand back the canonical in-tree path so the caller's
 	// error names where the binary was expected to be.
 	last := prefixed[len(prefixed)-1]
@@ -220,6 +237,34 @@ func RunCommandWithTimeout(timeout time.Duration, name string, args ...string) (
 		}
 		return "", fmt.Errorf("command timed out after %v", timeout)
 	}
+}
+
+/* pythonInterpreter returns a CPython 3 that actually runs, or "".
+ *
+ * The shim scenarios drive their echo server through `python3 -c`. On a
+ * Microsoft Store host, `python3` resolves to the WindowsApps stub: exec'ing it
+ * succeeds (Start returns nil), the stub prints "Python was not found" to
+ * stderr and exits 9009, so the server never binds 8080 and the *next* step
+ * fails with "connection refused" -- blaming the shim for a missing
+ * interpreter. Probing with a trivial script and testing the exit status is
+ * what tells the two apart.
+ *
+ * Both spellings are tried because they are the ones that exist on the two
+ * hosts this suite runs on: `python3` on Linux and on a Store-equipped
+ * Windows, `python` on a conventional Windows install. */
+func pythonInterpreter() string {
+	for _, name := range []string{"python3", "python"} {
+		exe, err := exec.LookPath(name)
+		if err != nil {
+			continue
+		}
+		out, err := exec.Command(exe, "-c", "import sys; sys.stdout.write(sys.version)").
+			CombinedOutput()
+		if err == nil && len(out) > 0 {
+			return exe
+		}
+	}
+	return ""
 }
 
 // IsModuleLoaded checks if pool.ko is loaded.
@@ -293,6 +338,23 @@ func lastModuleLines(dmesg string, n int) string {
 func UnloadModule() error {
 	_, err := RunCommand("rmmod", "pool")
 	return err
+}
+
+/*
+ * moduleToolMissing reports whether a module command is absent from the host.
+ *
+ * exec.LookPath failing is a different fact from the command failing: "rmmod:
+ * executable file not found in %PATH%" says nothing about pool.ko, on any OS.
+ * This host has no rmmod, no WSL and no kernel to load a module into, so every
+ * insmod/rmmod/dmesg/lsmod step reaches this branch. Naming it keeps the
+ * failure a property of the runner rather than an unexplained red.
+ */
+func moduleToolMissing(name string) (string, bool) {
+	if _, err := exec.LookPath(name); err == nil {
+		return "", false
+	}
+	return fmt.Sprintf("%s is not on PATH, so this host cannot load or unload "+
+		"pool.ko and the module's own behaviour is not observable here", name), true
 }
 
 // CheckDmesg searches dmesg for a pattern.

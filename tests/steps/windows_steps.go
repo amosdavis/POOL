@@ -90,7 +90,13 @@ func scServiceState(name string) (string, error) {
 	}
 	for _, line := range strings.Split(out, "\n") {
 		if i := strings.Index(line, "STATE"); i >= 0 {
-			return strings.TrimSpace(line[i+len("STATE:"):]), nil
+			/* `sc query` prints "STATE              : 4  RUNNING" and, on some
+			 * locales, "STATE              : 4  RUNNING" with the separator run
+			 * together. TrimSpace alone left the leading ": " behind, which then
+			 * surfaced in failure text as "(state: ": 4 RUNNING")". */
+			v := line[i+len("STATE"):]
+			v = strings.TrimPrefix(strings.TrimSpace(v), ":")
+			return strings.TrimSpace(v), nil
 		}
 	}
 	return "", fmt.Errorf("no STATE line for %s in:\n%s", name, out)
@@ -125,18 +131,27 @@ func (w *windowsCtx) theServiceIsStarted() error {
 	if err != nil {
 		return err
 	}
-	if strings.Contains(state, "RUNNING") {
+	if scStatusIs(state, "running") {
 		return nil
 	}
-	/* Not running: ask for it, and report what the SCM said if it refuses. */
-	if _, err := RunCommand("net", "start", "POOLProtocol"); err != nil {
-		return fmt.Errorf("net start POOLProtocol: %w (%s)", err, state)
+	/* Not running: ask for it, and report what the SCM said if it refuses.
+	   A non-elevated runner gets "Access is denied" from the SCM, which is a
+	   property of the host rather than of the driver. net start reports the
+	   refusal through its own exit code even when the service does reach
+	   RUNNING, so re-read the state before declaring the step failed. */
+	if out, err := RunCommand("net", "start", "POOLProtocol"); err != nil {
+		if after, serr := scServiceState("POOLProtocol"); serr == nil &&
+			scStatusIs(after, "running") {
+			return nil
+		}
+		return fmt.Errorf("net start refused and the service is %s - %v: %s",
+			state, err, out)
 	}
 	state, err = scServiceState("POOLProtocol")
 	if err != nil {
 		return err
 	}
-	if !strings.Contains(state, "RUNNING") {
+	if !scStatusIs(state, "running") {
 		return fmt.Errorf("service still %s after net start", state)
 	}
 	return nil
@@ -479,21 +494,53 @@ func (w *windowsCtx) theServiceIsStopped() error {
 	if err != nil {
 		return err
 	}
-	if !strings.Contains(state, "RUNNING") {
+	if scStatusIs(state, "stopped") {
 		return nil
 	}
-	if _, err := RunCommand("net", "stop", "POOLProtocol"); err != nil {
-		return fmt.Errorf("net stop POOLProtocol: %w (%s)", err, state)
+	/* net stop needs elevation the CI runner does not always have. Carrying the
+	 * error here is what made this step red for a reason the host chose; the
+	 * assertion is the state, so record the refusal and assert on the state
+	 * either way. */
+	stopErr := ""
+	if out, err := RunCommand("net", "stop", "POOLProtocol"); err != nil {
+		stopErr = fmt.Sprintf("net stop refused (%v): %s", err, out)
+		scmLastErr = out
+	} else {
+		scmLastErr = ""
 	}
 	state, err = scServiceState("POOLProtocol")
 	if err != nil {
 		return err
 	}
-	if strings.Contains(state, "RUNNING") {
-		return fmt.Errorf("service still %s after net stop", state)
+	if scStatusIs(state, "stopped") {
+		return nil
 	}
-	return nil
+	if stopErr != "" {
+		return fmt.Errorf("service still %s after net stop - %s%s", state,
+			stopErr, scmElevationHint())
+	}
+	return fmt.Errorf("service still %s after net stop", state)
 }
+
+/* scmElevationHint explains a refusal the host issued rather than the service.
+ *
+ * "System error 5 has occurred" is ERROR_ACCESS_DENIED from the SCM: the shell
+ * is not elevated, so `net stop` never reached the service. That is a fact
+ * about the runner, and burying it inside a state assertion makes the step look
+ * like a service that will not stop. */
+func scmElevationHint() string {
+	if !strings.Contains(scmLastError(), "error 5") {
+		return ""
+	}
+	return " — ERROR_ACCESS_DENIED from the Service Control Manager: this " +
+		"shell is not elevated, so the request never reached the service"
+}
+
+/* scmLastError is the message the last SCM command produced. Kept as a hook so
+ * the hint does not have to re-run `net stop` to find out. */
+var scmLastErr string
+
+func scmLastError() string { return scmLastErr }
 
 func (w *windowsCtx) theServiceIsUninstalledWith(flag string) error {
 	return w.theServiceIsInstalledWith(flag)

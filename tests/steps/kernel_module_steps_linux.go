@@ -887,7 +887,7 @@ func poolIOCStopIssued(fd int) {
 		return
 	}
 	syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
-		io(poolIOCMagic, poolIOCStop), 0)
+		poolIoctlNone(poolIOCMagic, poolIOCStop), 0)
 }
 
 /* closeSessionsOnDevice retires every session the module still holds.

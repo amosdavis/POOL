@@ -122,7 +122,10 @@ struct pool_win_data_hdr {
     uint32_t session_idx;
     uint8_t  channel;
     uint8_t  flags;
-    uint16_t reserved;
+    /* Idle deadline in milliseconds for RECV; 0 = the driver's default.
+     * Mirrors pool_recv_req.timeout_ms on Linux, which is the same field
+     * under the name `reserved`. */
+    uint16_t timeout_ms;
     uint32_t length;
 };
 

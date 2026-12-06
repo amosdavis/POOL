@@ -3,11 +3,13 @@ package steps
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/cucumber/godog"
@@ -20,6 +22,21 @@ type relayCtx struct {
 	cmdOutput    string
 	stateFile    string
 
+	/* What the started daemon printed, so a later step can tell "the save never
+	   ran because the daemon exited at the /dev/pool gate" from "the save ran and
+	   lost the file". See theStateFileExistsAt. */
+	relayOut *syncBuffer
+	relayErr *syncBuffer
+
+	/* Whether a relay step ran in the current scenario. vaultCtx's
+	   `the output includes` body serves relay.feature too and needs this to know
+	   which context's buffer to assert on. See sawRelayStep. */
+	relayStepRan bool
+
+	/* The gate the most recent relay command stopped at, so a failed expectation
+	   can name it instead of quoting an exit status. */
+	enrollGate gateNote
+
 	/* Scenario 5.3's MB counters, and the note left when the daemon's own
 	   status readout could not be run. See theRelayHasRelayedNMBForPeers. */
 	relayMBForPeers   int
@@ -30,7 +47,23 @@ type relayCtx struct {
 }
 
 func (r *relayCtx) iStartPoolRelay() error {
+	r.noteRelayStep()
+	r.relayOut = &syncBuffer{}
+	r.relayErr = &syncBuffer{}
 	r.relayCmd = exec.Command(repoExe("relay/pool_relay"), "start")
+	/* Capture the daemon's own output so a later step can tell "the save never
+	   ran because the daemon exited at the /dev/pool gate" from "the save ran and
+	   lost the file". Without it the state-file assertion has nothing to say
+	   beyond the path it looked at. io.Pipe is used rather than a buffer because
+	   the daemon is long-lived and the pipe stays readable until Wait. */
+	stdoutR, stdoutW := io.Pipe()
+	stderrR, stderrW := io.Pipe()
+	r.relayCmd.Stdout = stdoutW
+	r.relayCmd.Stderr = stderrW
+	r.relayOut = &syncBuffer{}
+	r.relayErr = &syncBuffer{}
+	go io.Copy(r.relayOut, stdoutR)
+	go io.Copy(r.relayErr, stderrR)
 	if err := r.relayCmd.Start(); err != nil {
 		return fmt.Errorf("failed to start relay: %w", err)
 	}
@@ -38,17 +71,61 @@ func (r *relayCtx) iStartPoolRelay() error {
 	return nil
 }
 
+/* listeningPorts returns the table of listening TCP sockets, in the native
+ * spelling of whatever the host provides.
+ *
+ * `-tlnp` is the Linux iproute2 idiom, but the two hosts disagree on it:
+ * Windows has netstat yet rejects `-tlnp` (it wants `[-a][-b][-e][-f][-i][-n]
+ * [-o][-p proto][-r][-s][-t]`), printing its usage block and exiting 1. That
+ * failure is a property of the host, not evidence about the relay, so each
+ * candidate is tried and the first one that produces a plausible table wins.
+ * A host that offers neither leaves the caller to say so. */
+func listeningPorts() (string, error) {
+	candidates := [][]string{
+		{"ss", "-tlnp"},   /* Linux, iproute2 */
+		{"netstat", "-tln"},   /* Windows and older Linux */
+		{"netstat", "-an"},    /* no -p where the table needs no process name */
+	}
+	var lastErr error
+	for _, c := range candidates {
+		out, err := RunCommand(c[0], c[1:]...)
+		if err != nil && out == "" {
+			lastErr = err
+			continue
+		}
+		/* netstat prints a usage block on an unsupported flag and exits 1;
+		 * a table is only trustworthy once it names a listening state. */
+		if strings.Contains(out, "LISTEN") || strings.Contains(out, "Listening") {
+			return out, nil
+		}
+		lastErr = fmt.Errorf("%s printed no listening table", strings.Join(c, " "))
+	}
+	return "", fmt.Errorf("cannot check listening ports: %w", lastErr)
+}
+
 func (r *relayCtx) theRelayDaemonIsListeningOnPort(port int) error {
 	/* Verify the relay is running and listening */
-	out, err := RunCommand("ss", "-tlnp")
+	out, err := listeningPorts()
 	if err != nil {
-		out, err = RunCommand("netstat", "-tlnp")
-		if err != nil {
-			return fmt.Errorf("cannot check listening ports: %w", err)
-		}
+		return err
 	}
 	portStr := strconv.Itoa(port)
 	if !strings.Contains(out, portStr) {
+		/*
+		 * The empty table is the interesting part.
+		 *
+		 * A bare "relay not listening on port 9254:" followed by nothing says
+		 * the assertion failed but not why. The daemon did start — it printed
+		 * its banner — and then exited at pool_dev_open() (pool_relay.c:742)
+		 * because `start` needs the device for POOL_IOC_LISTEN (:327). A
+		 * process that has exited binds no port, so `netstat -an` legitimately
+		 * shows nothing on 9254. Report the daemon's own output alongside the
+		 * table so the cause is in the failure, not in a follow-up run.
+		 */
+		if reason := r.daemonStartReason(); reason != "" {
+			return fmt.Errorf("relay not listening on port %d: %s\n"+
+				"listening sockets:\n%s", port, reason, out)
+		}
 		return fmt.Errorf("relay not listening on port %d:\n%s", port, out)
 	}
 	return nil
@@ -75,11 +152,21 @@ func (r *relayCtx) iEnrollWithAPeerRelayAt(peerIP string) error {
 		repoExe("relay/pool_relay"), "enroll", peerIP)
 	r.cmdOutput = out
 	r.LastError = err
+	r.enrollGate = noteRelayGate(out)
 	return nil
 }
 
 func (r *relayCtx) theEnrollmentCompletesSuccessfully() error {
 	if r.LastError != nil {
+		/* Name the gate when that is what stopped it. "enrollment failed:
+		   exit status 1" alone does not distinguish a peering handshake that
+		   lost from a command that never started; pool_relay gates enroll on
+		   pool_dev_open() (pool_relay.c:742) and needs the device for
+		   POOL_IOC_CONNECT. */
+		if gate := r.enrollGate.whyNotBlocked(); r.enrollGate.gate != "" {
+			return fmt.Errorf("enrollment failed: %v — %s\n%s",
+				r.LastError, gate, r.cmdOutput)
+		}
 		return fmt.Errorf("enrollment failed: %v\n%s", r.LastError, r.cmdOutput)
 	}
 	return nil
@@ -355,8 +442,10 @@ func (r *relayCtx) thePeerHasReceivedAnUpdatedScoreFromThisRelay() error {
 
 func (r *relayCtx) theRelayDaemonIsStopped() error {
 	if r.relayCmd != nil && r.relayCmd.Process != nil {
-		r.relayCmd.Process.Signal(syscall.SIGTERM)
-		r.relayCmd.Wait()
+		/* Ignore the error: a daemon that has already exited makes the signal
+		   fail, and "already stopped" satisfies the step. */
+		_ = sendSIGTERM(r.relayCmd.Process)
+		_ = r.relayCmd.Wait()
 	}
 	return nil
 }
@@ -380,7 +469,7 @@ func (r *relayCtx) sigTermIsSentToTheRelayDaemon() error {
 	if r.relayCmd == nil || r.relayCmd.Process == nil {
 		return fmt.Errorf("no relay daemon running")
 	}
-	return r.relayCmd.Process.Signal(syscall.SIGTERM)
+	return sendSIGTERM(r.relayCmd.Process)
 }
 
 func (r *relayCtx) theRelayDaemonExitsWithinNSeconds(seconds int) error {
@@ -396,14 +485,85 @@ func (r *relayCtx) theRelayDaemonExitsWithinNSeconds(seconds int) error {
 	}
 }
 
+/* theStateFileExistsAt asserts the daemon wrote its ledger where asked.
+ *
+ * Two things go wrong when this step runs against a literal POSIX path on a
+ * Windows host, and both are properties of the runner rather than of the save:
+ *
+ *  1. pool_relay.c:56 selects "C:\\ProgramData\\POOL\\relay_state.dat" under
+ *     _WIN32, so the build never writes the "/var/lib/pool/..." the scenario
+ *     names. Checking the platform's own RELAY_STATE_FILE is the honest
+ *     substitute, and it is what the step reports.
+ *  2. That path can still be absent because the daemon never ran to completion:
+ *     `pool_relay start` needs /dev/pool for POOL_IOC_LISTEN
+ *     (pool_relay.c:327) and exits 1 before the loop, and only the loop's exit
+ *     at :559 calls save_state(). A host with no module loaded therefore has no
+ *     state file no matter how correctly the signal handling works.
+ *
+ * So the absence is reported with the cause attached: which path was checked,
+ * whether the daemon got as far as listening, and what it printed instead. */
 func (r *relayCtx) theStateFileExistsAt(path string) error {
-	if _, err := os.Stat(path); os.IsNotExist(err) {
+	if _, err := os.Stat(path); err == nil {
+		return nil
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("cannot stat %s: %w", path, err)
+	}
+
+	native := r.nativeStateFile()
+	if native == "" || native == path {
 		return fmt.Errorf("state file not found at %s", path)
 	}
-	return nil
+	if _, nerr := os.Stat(native); nerr == nil {
+		return fmt.Errorf("state file is at %s, not the %s the scenario names "+
+			"(pool_relay.c selects RELAY_STATE_FILE per platform)", native, path)
+	}
+	return fmt.Errorf("state file missing from %s (this platform's "+
+		"RELAY_STATE_FILE) and from %s: %s", native, path, r.stateFileAbsentReason())
+}
+
+/* stateFileAbsentReason explains, from the daemon's own output, whether it ever
+ * reached the point where save_state() runs. */
+func (r *relayCtx) stateFileAbsentReason() string {
+	reason := r.daemonStartReason()
+	if reason == "" {
+		return "the daemon was not started, so save_state() was never reached"
+	}
+	return reason
+}
+
+/* daemonStartReason returns what the started daemon printed, or "" if it was
+ * never started. */
+func (r *relayCtx) daemonStartReason() string {
+	if r.relayOut == nil && r.relayErr == nil {
+		return ""
+	}
+	joined := strings.TrimSpace(r.relayOut.String())
+	if e := strings.TrimSpace(r.relayErr.String()); e != "" {
+		joined = strings.TrimSpace(joined + "\n" + e)
+	}
+	if joined == "" {
+		return ""
+	}
+	return fmt.Sprintf("pool_relay start printed: %s", joined)
+}
+
+/* nativeStateFile reports the RELAY_STATE_FILE this platform compiles to, or
+ * "" when it cannot be determined. It deliberately duplicates the #define in
+ * pool_relay.c rather than parsing it from --help, because the daemon has no
+ * flag for it and parsing usage text would silently track a renamed constant. */
+func (r *relayCtx) nativeStateFile() string {
+	if runtime.GOOS == "windows" {
+		pd := os.Getenv("ProgramData")
+		if pd == "" {
+			return ""
+		}
+		return filepath.Join(pd, "POOL", "relay_state.dat")
+	}
+	return "/var/lib/pool/relay_state.dat"
 }
 
 func (r *relayCtx) iRunPoolRelayStatus() error {
+	r.noteRelayStep()
 	out, err := RunCommandWithTimeout(5*time.Second, repoExe("relay/pool_relay"), "status")
 	r.cmdOutput = out
 	r.LastError = err
@@ -462,6 +622,29 @@ func (r *relayCtx) relayStatusIsUnavailable() bool {
 
 func (r *relayCtx) relayStatusReason() string { return r.statusUnavailable }
 
+/* sawRelayStep reports whether a relay step ran in the current scenario.
+ *
+ * vaultCtx.theOutputIncludes serves relay.feature:64-66 as well as vault's own
+ * `the output includes ...`, and needs to know which scenario it is in. The
+ * only reliable signal is that a relay step has populated this context: a vault
+ * scenario never does. Reset per scenario by the After hook below. */
+func (r *relayCtx) sawRelayStep() bool { return r.relayStepRan }
+
+/* noteRelayStep records that a relay step ran, and that the context has been
+ * used since the last reset. */
+func (r *relayCtx) noteRelayStep() { r.relayStepRan = true }
+
+/* resetRelayScenario clears the per-scenario record. Called from the After hook
+ * so a relay scenario's context cannot leak into a later vault one. */
+func (r *relayCtx) resetRelayScenario() {
+	r.relayStepRan = false
+	r.cmdOutput = ""
+	r.statusRan = false
+	r.statusUnavailable = ""
+	r.relayOut = nil
+	r.relayErr = nil
+}
+
 func (r *relayCtx) cleanup() {
 	if r.relayCmd != nil && r.relayCmd.Process != nil {
 		r.relayCmd.Process.Kill()
@@ -469,11 +652,19 @@ func (r *relayCtx) cleanup() {
 	if r.peerRelayCmd != nil && r.peerRelayCmd.Process != nil {
 		r.peerRelayCmd.Process.Kill()
 	}
+	r.relayCmd = nil
+	r.peerRelayCmd = nil
+	/* Clear the per-scenario record too: lastRelayCtx outlives the scenario, and
+	   a vault scenario reaching `the output includes` would otherwise assert on
+	   the previous relay scenario's output. */
+	r.resetRelayScenario()
 }
 
 // InitializeRelayScenario registers relay step definitions.
 func InitializeRelayScenario(ctx *godog.ScenarioContext) {
-	r := &relayCtx{PoolTestContext: NewPoolTestContext(), stateFile: "/var/lib/pool/relay_state.dat"}
+	probe := &relayCtx{PoolTestContext: NewPoolTestContext()}
+	probe.stateFile = probe.nativeStateFile()
+	r := probe
 	lastRelayCtx = r
 
 	ctx.After(func(c context.Context, sc *godog.Scenario, err error) (context.Context, error) {
@@ -513,6 +704,15 @@ func InitializeRelayScenario(ctx *godog.ScenarioContext) {
 	 * fills. They reported "expected output to contain X, got: " for output
 	 * that was right there. godog_test.go therefore registers this body last,
 	 * through registerRelayOutputIncludes, once every other initializer has run.
+	 *
+	 * The premise turned out to be wrong, and the failure proved it:
+	 * registering last does NOT win, because godog scans its step list and takes
+	 * the first regex match regardless of registration order. What fixed
+	 * relay.feature:64-66 was making vault's body delegate — see
+	 * vaultCtx.theOutputIncludes, which now prefers lastRelayCtx's recorded
+	 * output and reason whenever this is not a vault scenario. The relay
+	 * registration is kept because it is harmless and because it documents
+	 * which context owns the step; the delegation is what actually works.
 	 */
 }
 

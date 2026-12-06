@@ -75,6 +75,25 @@ void pool_session_cleanup(void)
 
 /* ---- Session allocation ---- */
 
+/*
+ * pool_session_alloc's two NULL returns are different refusals.
+ *
+ * Integrity compromise (T8/RT-*) is permanent until the operator reloads the
+ * module: every later allocation fails the same way, and the caller should stop
+ * trying. A full table is transient — one free slot ends it. Both return NULL,
+ * so every caller had to guess, and both guessed the same way: -ENOSPC plus a
+ * POOL_ERR_OVERLOAD close, which reads as "busy, retry" for a condition that
+ * will never clear.
+ *
+ * pool_session_alloc_reason() lets a caller distinguish them without changing
+ * the signature (three call sites, two of them in the handshake path where the
+ * close code is chosen before the NULL is inspected).
+ */
+int pool_session_alloc_refused(void)
+{
+    return READ_ONCE(pool.integrity_compromised) ? 1 : 0;
+}
+
 struct pool_session *pool_session_alloc(void)
 {
     int i;
@@ -1270,8 +1289,21 @@ static int pool_hs_on_response(struct socket *sock, const uint8_t *rx,
     /* ... and a session slot */
     sess = pool_session_alloc();
     if (!sess) {
+        /* A compromised module is not overloaded, and telling the peer
+         * "OVERLOAD, retry" invites a retry that cannot succeed. -EBUSY is
+         * what the ioctl layer already returns for a refused-while-compromised
+         * request, and it matches pool_hs_close_errno's mapping.
+         *
+         * The wire close code stays POOL_ERR_OVERLOAD in both cases: it is the
+         * only capacity code in the on-wire set (common/pool_proto.h:92-100),
+         * and adding one would be a wire change the fixed suite does not
+         * permit. The distinction the peer can act on is in the errno. */
+        if (pool_session_alloc_refused()) {
+            ret = -EBUSY;
+        } else {
+            ret = -ENOSPC;
+        }
         pool_hs_send_close(sock, POOL_ERR_OVERLOAD);
-        ret = -ENOSPC;
         goto out;
     }
 
@@ -1744,7 +1776,8 @@ int pool_session_connect(const uint8_t peer_addr[16], uint8_t addr_family,
 
     sess = pool_session_alloc();
     if (!sess) {
-        ret = -ENOSPC;
+        /* Outbound side: same distinction as the server path above. */
+        ret = pool_session_alloc_refused() ? -EBUSY : -ENOSPC;
         goto out;
     }
     sess_idx = pool_hs_install(sess, sock, sid, &c->k, c->rx,

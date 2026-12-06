@@ -110,14 +110,19 @@ func iow(magic, nr, size uintptr) uintptr {
 	return (1 << 30) | (magic << 8) | nr | (size << 16)
 }
 
-/* io matches POOL_IOC_NONE(n): an ioctl with no argument at all. _IOC encodes
- * neither direction nor size for those, so the request number is just the magic
- * and the nr. Wrapping one as _IOW('P', n, uint32_t) yields a different number
- * and the module's switch falls through to -ENOTTY.
+/* poolIoctlNone matches POOL_IOC_NONE(n): an ioctl with no argument at all.
+ * _IOC encodes neither direction nor size for those, so the request number is
+ * just the magic and the nr. Wrapping one as _IOW('P', n, uint32_t) yields a
+ * different number and the module's switch falls through to -ENOTTY.
  *
  * Its only caller is poolIOCStopIssued, in kernel_module_steps_linux.go, which
- * is where the ioctl it needs lives for the same reason. */
-func io(magic, nr uintptr) uintptr {
+ * is where the ioctl it needs lives for the same reason.
+ *
+ * The name is poolIoctlNone rather than io because the package also imports
+ * the standard io for MultiWriter, and a package-level function shadows a
+ * package name only inside its own file -- which is exactly the ambiguity Go
+ * rejects when both are in scope. */
+func poolIoctlNone(magic, nr uintptr) uintptr {
 	return (magic << 8) | nr
 }
 

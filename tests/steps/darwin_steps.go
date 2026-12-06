@@ -8,7 +8,6 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/cucumber/godog"
@@ -158,7 +157,7 @@ func (d *darwinCtx) sIGTERMIsSentToTheDaemon() error {
 	if d.DaemonProcess == nil {
 		return nil
 	}
-	return d.DaemonProcess.Signal(syscall.SIGTERM)
+	return sendSIGTERM(d.DaemonProcess)
 }
 
 func (d *darwinCtx) theDaemonExitsWithCode(code int) error {
@@ -210,7 +209,7 @@ func (d *darwinCtx) theCtrlSocketIsAccessible() error {
 
 func (d *darwinCtx) cleanup() {
 	if d.DaemonProcess != nil {
-		d.DaemonProcess.Signal(syscall.SIGTERM)
+		_ = sendSIGTERM(d.DaemonProcess)
 		d.DaemonProcess.Wait()
 	}
 }

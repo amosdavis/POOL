@@ -489,6 +489,11 @@ int pool_net_raw_recv(struct pool_session *sess, void *buf, int len);
 int pool_session_init(void);
 void pool_session_cleanup(void);
 struct pool_session *pool_session_alloc(void);
+/* Which of pool_session_alloc()'s two NULL returns this was: 1 when the module
+ * is integrity-compromised (T8, permanent until reload), 0 when the session
+ * table is simply full (transient). Lets a caller return -EBUSY for the former
+ * and -ENOSPC for the latter instead of one code for both. */
+int pool_session_alloc_refused(void);
 void pool_session_free(struct pool_session *sess);
 /* SESS-04: install fresh traffic keys. Takes crypto_lock, re-randomises
  * the sequence start, resets the anti-replay window (L1-02) and resyncs

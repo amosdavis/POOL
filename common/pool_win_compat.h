@@ -668,6 +668,7 @@ static int pool_win_km_ioctl(HANDLE h, unsigned long req, va_list ap)
         hdr.session_idx = rreq->session_idx;
         hdr.channel = rreq->channel;
         hdr.flags = rreq->flags;
+        hdr.timeout_ms = rreq->timeout_ms;
         hdr.length = want;
         ok = DeviceIoControl(h, IOCTL_POOL_RECV, &hdr, sizeof(hdr),
                              out_buf, (DWORD)out_sz, &ret_bytes, NULL);
@@ -926,6 +927,7 @@ static inline int pool_dev_ioctl(int fd, unsigned long req, ...)
         hdr.session_idx = rreq->session_idx;
         hdr.channel = rreq->channel;
         hdr.flags = rreq->flags;
+        hdr.timeout_ms = rreq->timeout_ms;
         hdr.length = want;
         cmd->cmd = POOL_CMD_RECV;
         cmd->len = sizeof(hdr);

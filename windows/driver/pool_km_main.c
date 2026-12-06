@@ -163,7 +163,8 @@ static NTSTATUS PoolDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         if (hdr.length < max_out)
             max_out = hdr.length;
         res = pool_km_recv(hdr.session_idx, hdr.channel,
-                           (uint8_t *)buf + sizeof(out), max_out, &got);
+                           (uint8_t *)buf + sizeof(out), max_out, &got,
+                           hdr.timeout_ms);
         out.result = res;
         if (res >= 0) {
             out.len = got;

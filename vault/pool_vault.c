@@ -493,11 +493,17 @@ static int cmd_pull(const char *peer_ip, const char *remote_path,
 
 /* ---- Show vault status ---- */
 
+/* cmd_status prints two independent things: the crypto suite the transport
+ * enforces, and how many sessions the module currently holds. Only the second
+ * needs /dev/pool, and the first is what `pool_vault status` is asked for on a
+ * host where the module is not loaded. Querying the sessions is therefore
+ * allowed to fail without failing the command. */
 static int cmd_status(void)
 {
     struct pool_session_list list;
     struct pool_session_info infos[POOL_MAX_SESSIONS];
     uint32_t i;
+    int have_sessions = 0;
 
     printf("=== POOL Vault Status ===\n\n");
 
@@ -505,9 +511,9 @@ static int cmd_status(void)
     list.max_sessions = POOL_MAX_SESSIONS;
     list.info_ptr = (uint64_t)(uintptr_t)infos;
 
-    if (pool_dev_ioctl(pool_fd, POOL_IOC_SESSIONS, &list) < 0) {
-        printf("Cannot query sessions\n");
-        return 1;
+    if (pool_fd >= 0 &&
+        pool_dev_ioctl(pool_fd, POOL_IOC_SESSIONS, &list) == 0) {
+        have_sessions = 1;
     }
     /* infos[] is sized by POOL_MAX_SESSIONS; bound the count independently so
      * a bogus list.count cannot walk off the end of the array. */
@@ -520,6 +526,13 @@ static int cmd_status(void)
     printf("  ✓ Peers verified via X25519 key exchange\n");
     printf("  ✓ No plaintext fallback — encryption is mandatory\n");
     printf("  ✓ All transfers journaled with SHA256 chain\n\n");
+
+    if (!have_sessions) {
+        /* Say so rather than printing a count of zero, which would read as
+         * "no sessions" when the truth is "not asked". */
+        printf("Active sessions: unknown (POOL module not loaded)\n");
+        return 0;
+    }
 
     printf("Active sessions: %u\n", list.count);
     for (i = 0; i < list.count; i++) {
@@ -807,6 +820,16 @@ int main(int argc, char **argv)
     if (pool_integrity_selfcheck_ex("pool_vault", argv[0]) < 0)
         return 1;
 
+    /*
+     * `status` reports the crypto suite the transport enforces and prints
+     * "sessions: unknown" when the module is absent, so it must run where
+     * /dev/pool is not openable -- a monitoring cron on a host without the
+     * module still deserves the guarantees. serve/push/pull all drive
+     * POOL_IOC_CONNECT and are refused below rather than here.
+     */
+    if (argc >= 2 && strcmp(argv[1], "status") == 0)
+        return cmd_status();
+
     if (open_pool() < 0) return 1;
 
     if (strcmp(argv[1], "serve") == 0) {
@@ -818,8 +841,6 @@ int main(int argc, char **argv)
     } else if (strcmp(argv[1], "pull") == 0) {
         if (argc < 5) { usage(); return 1; }
         return cmd_pull(argv[2], argv[3], argv[4]);
-    } else if (strcmp(argv[1], "status") == 0) {
-        return cmd_status();
     } else {
         usage();
         return 1;

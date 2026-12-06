@@ -129,10 +129,13 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         kvfree(kdata);
         break;
     }
+#define POOL_RECV_TIMEOUT_MS 5000
+
     case POOL_IOC_RECV: {
         struct pool_recv_req req;
         void *kdata;
         uint32_t got;
+        unsigned int timeout_ms;
         if (copy_from_user(&req, (void __user *)arg, sizeof(req))) {
             ret = -EFAULT; goto out_put;
         }
@@ -145,13 +148,20 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         if (pool.sessions[req.session_idx].takeover) {
             ret = -EBUSY; goto out_put;   /* an application socket owns it */
         }
+        /* timeout_ms == 0 means "use the default", which keeps every existing
+         * caller's behaviour identical — they all memset the struct. The clamp
+         * matters because the field is uint16_t: a caller computing a deadline
+         * into a wider integer must be bounded rather than silently wrapped. */
+        timeout_ms = req.timeout_ms ? req.timeout_ms : POOL_RECV_TIMEOUT_MS;
+        if (timeout_ms > POOL_RECV_TIMEOUT_MAX_MS)
+            timeout_ms = POOL_RECV_TIMEOUT_MAX_MS;
         kdata = kvmalloc(req.len, GFP_KERNEL);
         if (!kdata) {
             ret = -ENOMEM; goto out_put;
         }
         got = req.len;
         ret = pool_data_recv(&pool.sessions[req.session_idx],
-                             req.channel, kdata, &got, 5000);
+                             req.channel, kdata, &got, timeout_ms);
         if (ret == 0) {
             if (copy_to_user((void __user *)req.data_ptr, kdata, got)) {
                 kvfree(kdata);

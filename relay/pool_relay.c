@@ -729,16 +729,26 @@ int main(int argc, char **argv)
     if (pool_integrity_selfcheck_ex("pool_relay", argv[0]) < 0)
         return 1;
 
+    /*
+     * `status` reads only the state file and the local score, so it must run
+     * where /dev/pool is absent — a monitoring cron job on a host whose module
+     * is not loaded still deserves the operator's score. Every other command
+     * drives POOL_IOC_CONNECT / LISTEN and therefore needs the device, and is
+     * refused there rather than here.
+     */
+    if (argc >= 2 && strcmp(argv[1], "status") == 0)
+        return cmd_status();
+
     pool_fd = pool_dev_open();
     if (pool_fd < 0) {
         fprintf(stderr, "Cannot open /dev/pool. Load the POOL module first.\n");
         return 1;
     }
 
+    /* The device is open and the dispatch is below; only start/enroll are
+     * reachable now that status has already returned. */
     if (strcmp(argv[1], "start") == 0)
         return cmd_start();
-    else if (strcmp(argv[1], "status") == 0)
-        return cmd_status();
     else if (strcmp(argv[1], "enroll") == 0) {
         if (argc < 3) { usage(); return 1; }
         return cmd_enroll(argv[2]);

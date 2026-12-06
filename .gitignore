@@ -42,6 +42,13 @@ ri*.diff
 /scratch-*
 *.bak
 
+# Per-run artifacts of the BDD suite: GODOG_OUTFILE writes .run.txt (tracked, so
+# a diff of it shows what changed), and .fail/.out/.vet are scratch captures the
+# failure-grid extraction reads. Only .run.txt is worth keeping.
+/tests/.fail.txt
+/tests/.out.txt
+/tests/.vet.txt
+
 # Package staging and release payload (macos/Makefile pkgstage, debian build)
 /macos/pkgstage/
 *.pkg

@@ -739,8 +739,13 @@ int32_t  pool_km_connect_ex(const struct pool_win_connect_req *req,
                             POOL_KM_SOCKET *external_sock, uint32_t flags);
 int32_t  pool_km_send(uint32_t idx, uint8_t channel, uint8_t flags,
                       const uint8_t *data, uint32_t len);
+/* Idle deadline pool_km_recv waits with when the caller passes 0. Was a
+ * 500 ms literal at pool_km_session.c:3262. */
+#define POOL_KM_RECV_TIMEOUT_MS 500
+
 int32_t  pool_km_recv(uint32_t idx, uint8_t channel, uint8_t *out,
-                      uint32_t max_len, uint32_t *out_len);
+                      uint32_t max_len, uint32_t *out_len,
+                      uint32_t timeout_ms);
 int32_t  pool_km_channel(uint32_t idx, uint8_t channel, uint8_t op,
                          uint8_t subs[32]);
 uint32_t pool_km_list_sessions(struct pool_win_session_info *out,

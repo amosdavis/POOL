@@ -50,8 +50,24 @@ func (s *shimCtx) libpoolShimSoIsLoaded() error {
 	return nil
 }
 
+/* dialIPv6Literal connects to an address written as an IPv6 literal.
+ *
+ * The scenarios pass "::ffff:127.0.0.1" -- an address that already carries its
+ * own colons -- so wrapping it in brackets yields "[::ffff:127.0.0.1]:9253",
+ * which Go's tcp6 dialer parses as an address of "::ffff:127.0.0.1" only
+ * after splitting on the last colon; the bracketed form it rejects outright.
+ * Bracket exactly when the address is not already bracketed, and let tcp6
+ * accept a bare literal otherwise. */
+func dialIPv6Literal(addr string, port int, timeout time.Duration) (net.Conn, error) {
+	host := addr
+	if !strings.HasPrefix(host, "[") {
+		host = "[" + host + "]"
+	}
+	return net.DialTimeout("tcp6", fmt.Sprintf("%s:%d", host, port), timeout)
+}
+
 func (s *shimCtx) iConnectToTheIPv4MappedIPv6AddressPort(addr string, port int) error {
-	conn, err := net.DialTimeout("tcp6", fmt.Sprintf("[%s]:%d", addr, port), 5*time.Second)
+	conn, err := dialIPv6Literal(addr, port, 5*time.Second)
 	if err != nil {
 		s.LastError = err
 		return nil
@@ -72,8 +88,19 @@ func (s *shimCtx) aServerApplicationIsRunningWithShim() error {
 
 	/* Launch a simple echo server via LD_PRELOAD.
 	   We use a small Python TCP echo server as the test harness since
-	   it exercises socket(), bind(), listen(), accept(), recv(), send(). */
-	s.serverCmd = exec.Command("python3", "-c", `
+	   it exercises socket(), bind(), listen(), accept(), recv(), send().
+
+	   The interpreter is resolved rather than named "python3" because on a
+	   Microsoft Store host that name is a stub which starts, prints "Python
+	   was not found" and exits 9009 -- Start() succeeds, nothing binds 8080,
+	   and the following step blames the shim for a refused connection. */
+	py := pythonInterpreter()
+	if py == "" {
+		return fmt.Errorf(
+			"no working python3 interpreter: the shim echo server needs one and " +
+				"neither python3 nor python ran `import sys` on this host")
+	}
+	s.serverCmd = exec.Command(py, "-c", `
 import socket, sys
 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -87,7 +114,11 @@ while True:
     c.sendall(data)
     c.close()
 `, "8080")
-	s.serverCmd.Env = append(os.Environ(), "LD_PRELOAD="+shimPath)
+	/* LD_PRELOAD is the Linux mechanism; Windows has none, so the shim has to
+	   be pointed at by name. POOL_SHIM_PATH is what shimLibPath() reads, so
+	   setting it is what makes the preload happen here rather than being
+	   decorative. */
+	s.serverCmd.Env = append(os.Environ(), "LD_PRELOAD="+shimPath, "POOL_SHIM_PATH="+shimPath)
 
 	if err := s.serverCmd.Start(); err != nil {
 		return fmt.Errorf("failed to start shim server: %w", err)
@@ -152,10 +183,19 @@ func (s *shimCtx) theConnectionIsEstablishedViaPOOL() error {
 
 func (s *shimCtx) thePoolKernelModuleIsReloaded() error {
 	if err := UnloadModule(); err != nil {
+		if msg, missing := moduleToolMissing("rmmod"); missing {
+			return fmt.Errorf("cannot reload the module: %s", msg)
+		}
 		return err
 	}
 	time.Sleep(500 * time.Millisecond)
-	return LoadModule()
+	if err := LoadModule(); err != nil {
+		if msg, missing := moduleToolMissing("insmod"); missing {
+			return fmt.Errorf("cannot reload the module: %s", msg)
+		}
+		return err
+	}
+	return nil
 }
 
 func (s *shimCtx) aPoolClientConnectsToTheServer() error {

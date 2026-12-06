@@ -3244,7 +3244,7 @@ int32_t pool_km_send(uint32_t idx, uint8_t channel, uint8_t flags,
  * Returns the message length, or POOL_WIN_ERR_TIMEDOUT after ~500 ms.
  */
 int32_t pool_km_recv(uint32_t idx, uint8_t channel, uint8_t *out,
-                     uint32_t max_len, uint32_t *out_len)
+                     uint32_t max_len, uint32_t *out_len, uint32_t timeout_ms)
 {
     POOL_KM_SESSION *s;
     POOL_KM_RX_ITEM *found = NULL;
@@ -3259,7 +3259,12 @@ int32_t pool_km_recv(uint32_t idx, uint8_t channel, uint8_t *out,
     if (idx >= POOL_MAX_SESSIONS)
         return POOL_WIN_ERR_INVAL;
     s = &g_pool.sessions[idx];
-    deadline = pool_km_mono_ns() + 500ULL * 1000000ULL;
+    /* 0 means "use the default". The bound is stated here rather than trusted
+     * from the caller: the request field is uint16_t on both platforms, and a
+     * zero would otherwise make the deadline be now. */
+    if (timeout_ms == 0)
+        timeout_ms = POOL_KM_RECV_TIMEOUT_MS;
+    deadline = pool_km_mono_ns() + (uint64_t)timeout_ms * 1000000ULL;
 
     for (;;) {
         KeAcquireSpinLock(&s->rx_lock, &irql);

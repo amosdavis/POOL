@@ -46,6 +46,10 @@ func (k *kernelCtx) poolIoctl(nr, cmd uintptr, arg unsafe.Pointer) (int, uintptr
 func (k *kernelCtx) noKernelPanicOrDeadlockOccurs() error {
 	found, err := CheckDmesg("kernel panic")
 	if err != nil {
+		/* dmesg absent is a host fact, not a panic. */
+		if msg, missing := moduleToolMissing("dmesg"); missing {
+			return fmt.Errorf("cannot check for a kernel panic: %s", msg)
+		}
 		return err
 	}
 	if found {
