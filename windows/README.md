@@ -42,7 +42,18 @@ With the kernel driver loaded, outbound TCP connections to a POOL port (9253 by 
 - Fail closed: if the handshake fails (for example the server is not a POOL node), the connection is reset and nothing the program sent goes out. Each such failure is counted and adds an error entry (`intercept: <reason>`) to the driver's journal.
 - A clean close on either side ends the POOL session with CLOSE and the connection with FIN. POOL has no half-close, so a program's FIN ends the session once its data has gone.
 - Limits: the stack cannot hold back a program's sends, so up to 8 MiB not yet sent as POOL are queued per connection (64 MiB across all) and a connection that goes past that is reset. At most 64 intercepted connections at once, sharing the engine's 64 sessions. Connections already open when the driver loads are not touched.
-- `IOCTL_POOL_INTERCEPT` (`pool_win_ipc.h`) reads the state and counters, turns interception off, or sets up to 16 ports until the next load. Changing it resets the connections that carry POOL at that moment. There is no `poolctl` command for it yet.
+- The list of intercepted ports is `HKLM\System\CurrentControlSet\Services\POOLDriver\Parameters\Ports`, a `REG_MULTI_SZ` read when the driver loads. It holds one port by default (9253); the MSI and `install.ps1` / `install-driver.ps1 -Ports` write it. A value that is the wrong type, empty, or holds nothing between 1 and 65535 leaves the default in place. Changing it needs a reboot, or a driver reload:
+
+  ```powershell
+  # Intercept port 80 as well as 9253, so a plain HTTP site is carried too
+  Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\POOLDriver\Parameters' `
+                   -Name Ports -Type MultiString -Value @('80','9253')
+  ```
+
+  The value *replaces* the list rather than adding to it, as `IOCTL_POOL_INTERCEPT`'s SET does — a host that wants 80 and 9253 lists both. What the driver actually read is journalled as `intercept: registry ports = …`, with the tail appended (`(2 dropped)`) when more ports were listed than the 16-slot array holds. A value that holds no port between 1 and 65535 says so in the journal too, and an install that never wrote the value stays quiet — the same journal the `intercept: <reason>` failures go to.
+  Listing a port says nothing about what crosses it: POOL is a preference, not a filter. A connection on a listed port that does not begin with a POOL INIT still runs in the clear, so adding 80 costs the plain-TCP sites nothing and a POOL peer on 80 is carried.
+- The parse is `pool_wfp_ports_parse` in `driver/pool_wfp_ports.h`, shared with `tests/unit/test_wfp_ports.c`, which runs it over 22 cases — a comma inside one element, a value that wraps 2^32, duplicates, and a list longer than the array. `make -C tests/unit check` is the gate.
+- `IOCTL_POOL_INTERCEPT` (`pool_win_ipc.h`) reads the state and counters, turns interception off, or sets up to 16 ports until the next load. Changing it resets the connections that carry POOL at that moment. There is no `poolctl` command for it yet. It exists for a caller inside the driver tree; the registry is how an installation sets the list.
 - The user-mode service cannot do this: it needs the kernel driver.
 
 ## Installation
