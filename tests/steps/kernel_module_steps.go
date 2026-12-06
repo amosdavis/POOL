@@ -609,9 +609,14 @@ func (k *kernelCtx) thePeerProcessIsKilledWithoutSendingClose() error {
 		return k.BridgeProcess.Signal(syscall.SIGKILL)
 	}
 	/* No separate peer process: the session was made to this module's own
-	   listener, so the peer end is the listener itself. Stopping the
-	   listener is the closest thing to the peer going away, and it leaves
-	   the session's socket to die of keepalive rather than of a CLOSE. */
+	   listener, so the peer end is the listener itself. Closing the
+	   client's session slot sends CLOSE and releases the client's socket,
+	   so the server's socket gets EOF and its rx thread exits — the
+	   closest thing to the peer going away without a CLOSE of its own. */
+	if k.SessionIdx >= 0 {
+		closeSessionSlot(k.SessionIdx)
+		k.SessionIdx = -1
+	}
 	if k.PoolFD >= 0 {
 		syscall.Close(k.PoolFD)
 		k.PoolFD = -1
