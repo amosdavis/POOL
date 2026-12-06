@@ -44,6 +44,23 @@ typedef uint32_t uid_t;
 typedef uint32_t gid_t;
 typedef uint32_t socklen_t;
 typedef long     loff_t;
+/* ssize_t, which <linux/types.h> gives the kernel and struct file's proc_read
+ * and proc_write members are declared with (kstub.h's own struct file_ops
+ * below, and seq_read()). stddef.h has size_t and ptrdiff_t but not this, so
+ * under -std=gnu11 with no kernel headers the two members failed to parse.
+ *
+ * The host libc usually provides one already — MinGW's corecrt.h typedefs it
+ * __int64 under _WIN64, glibc's bits/types.h provides it from <stddef.h>/<bits/
+ * typesizes.h> — and a second typedef of the same name is a hard error even
+ * when the widths agree. So this is guarded on the macro each host actually
+ * sets, not on the identifier: `#ifndef ssize_t` never fires, because neither
+ * host declares it as a macro. The kernel's own is `long`, which is what the
+ * two struct members and seq_read() are declared with; on x86-64 the host's is
+ * also 64-bit, so whichever one wins the TU parses the same. */
+#if !defined(_SSIZE_T_T_) && !defined(_SSIZE_T_DEFINED) && !defined(__ssize_t_defined)
+#define _SSIZE_T_T_ 1
+typedef signed long ssize_t;
+#endif
 /* sparse address-space annotations. Without these, struct proc_ops' members
  * fail to parse and every proc_ops initialiser in the tree follows. */
 #ifndef __user
@@ -84,6 +101,44 @@ typedef unsigned int irqflags_t;
 #define MSG_MORE      0x8000
 #define MSG_EOR       0x80
 #define SHUT_RDWR     2
+/*
+ * The _IOC family, which <asm/ioctls.h> defines in the kernel and
+ * kstub/linux/ioctl.h is an empty stub for. pool.h's POOL_IOC_NONE / _R / _W
+ * / _RW call all four on the __KERNEL__ path, so without them every request
+ * number in the tree is an implicit declaration and every `case POOL_IOC_*:`
+ * in pool_ioctl is a case label that does not reduce to a constant.
+ *
+ * Linux's encoding, from <asm-generic/ioctls.h>: direction in the top two
+ * bits of the top byte, the size in bits 16-27, the type magic at 8, the
+ * number at 0. The size field is why _IOR/_IOW/_IOWR take a type rather than
+ * a length, and why POOL_IOC_NONE's size is 0.
+ */
+#ifndef _IOC_NONE
+#define _IOC_NRBITS     8
+#define _IOC_TYPEBITS   8
+#define _IOC_SIZEBITS   14
+#define _IOC_DIRBITS    2
+#define _IOC_NRMASK     ((1 << _IOC_NRBITS) - 1)
+#define _IOC_TYPEMASK   ((1 << _IOC_TYPEBITS) - 1)
+#define _IOC_SIZEMASK   ((1 << _IOC_SIZEBITS) - 1)
+#define _IOC_DIRMASK    ((1 << _IOC_DIRBITS) - 1)
+#define _IOC_NRSHIFT    0
+#define _IOC_TYPESHIFT  (_IOC_NRSHIFT + _IOC_NRBITS)
+#define _IOC_SIZESHIFT  (_IOC_TYPESHIFT + _IOC_TYPEBITS)
+#define _IOC_DIRSHIFT   (_IOC_SIZESHIFT + _IOC_SIZEBITS)
+#define _IOC_NONE       0U
+#define _IOC_WRITE      1U
+#define _IOC_READ       2U
+#define _IOC(dir, type, nr, size) \
+    (((dir)  << _IOC_DIRSHIFT) | ((type) << _IOC_TYPESHIFT) | \
+     ((nr)   << _IOC_NRSHIFT) | ((size) << _IOC_SIZESHIFT))
+#define _IOC_TYPECHECK(t) (sizeof(t))
+#define _IO(type, nr)             _IOC(_IOC_NONE, (type), (nr), 0)
+#define _IOR(type, nr, size)      _IOC(_IOC_READ, (type), (nr), _IOC_TYPECHECK(size))
+#define _IOW(type, nr, size)      _IOC(_IOC_WRITE, (type), (nr), _IOC_TYPECHECK(size))
+#define _IOWR(type, nr, size)     _IOC(_IOC_READ | _IOC_WRITE, (type), (nr), _IOC_TYPECHECK(size))
+#endif
+
 /* KERNEL_SOCKPTR is defined once, beside its sockptr_t typedef below. Two
  * definitions with different bodies are a silent redefinition (identical
  * redefinition is legal, so this only surfaced under -Werror). */
@@ -164,6 +219,7 @@ typedef unsigned int irqflags_t;
 #define SOL_IP       0
 #define IP_ADD_MEMBERSHIP 35
 #define IP_MULTICAST_TTL  33
+#define IP_MULTICAST_IF   30
 #define IP_RECVIF        20
 #define MCAST_JOIN_GROUP 42
 #define SOL_SOCKET   1
@@ -172,6 +228,33 @@ typedef unsigned int irqflags_t;
 #define IPV6_V6ONLY  26
 #define SOCK_STREAM_K 1
 #define INIT_NET       0
+
+/* Interface flags and the carrier test pool_discover.c applies when it picks
+ * the device an announce leaves by (IFF_UP|IFF_RUNNING, netif_carrier_ok,
+ * IFF_LOOPBACK, dev->ifindex). */
+#define IFF_LOOPBACK  0x8
+#define IFF_RUNNING   0x40
+#define IFF_UP        0x1
+static inline int netif_carrier_ok(const void *dev) { (void)dev; return 1; }
+
+/* The thread state the discovery thread sets around its interruptible sleep.
+ * set_current_state()/__set_current_state() are the two forms the kernel
+ * exposes; the stub keeps the assignment so a typo'd state name is still a
+ * compile error rather than a silent no-op. */
+#define TASK_RUNNING          0
+#define TASK_INTERRUPTIBLE    1
+#define TASK_UNINTERRUPTIBLE  2
+static inline void set_current_state(int s) { (void)s; }
+static inline void __set_current_state(int s) { (void)s; }
+
+/* RCU read-side section and the netdev iterator over it. for_each_netdev_rcu
+ * expands to a for(;;) in the kernel, so the stub must too — a plain call
+ * would leave the loop body's `{` dangling and fail to parse. */
+static inline void rcu_read_lock(void) { }
+static inline void rcu_read_unlock(void) { }
+struct net_generic_stub;
+#define for_each_netdev_rcu(np, dev) \
+    for ((void)(np), (dev) = ((struct net_device *)0); (dev); )
 
 /* ---- byte order ---- */
 
@@ -527,6 +610,12 @@ static inline int kernel_recvmsg(struct socket *s, struct msghdr *m,
 { (void)s; (void)m; (void)iov; (void)n; (void)len; (void)flags; return (int)len; }
 static inline int kernel_getpeername(struct socket *s, void *addr)
 { (void)s; (void)addr; return 0; }
+/* The loopback-peer match in pool_session.c reads the peer session's own local
+ * address to compare it against this session's peer, so it needs getsockname
+ * as well as getpeername. Same shape as the real kernel_getsockname():
+ * (struct socket *, struct sockaddr *), returning the address length. */
+static inline int kernel_getsockname(struct socket *s, void *addr)
+{ (void)s; (void)addr; return 0; }
 
 /* ---- extra network plumbing used by the linux/ sources ---- */
 
@@ -634,7 +723,10 @@ struct tpm_chip { int nr_allocated_banks; void *allocated_banks;
                   struct device dev; };
 struct tpm_digest { uint16_t alg_id; unsigned char digest[64]; };
 struct tpm_pcr_read_out { unsigned char digest[64]; };
-struct net_device { int k; };
+/* flags and ifindex are real members because pool_discover.c reads both when
+ * it chooses the announce's source device; `struct net_device { int k; }`
+ * made `dev->flags & IFF_UP` an error and the whole selection unverified. */
+struct net_device { unsigned int flags; int ifindex; int k; };
 struct sk_buff { int k; };
 struct pci_dev { int k; };
 struct acpi_device { int k; };
