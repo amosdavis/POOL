@@ -44,6 +44,14 @@ typedef uint32_t uid_t;
 typedef uint32_t gid_t;
 typedef uint32_t socklen_t;
 typedef long     loff_t;
+/* ssize_t, which <linux/types.h> gives the kernel and struct file's proc_read
+ * and proc_write members are declared with (kstub.h's own struct file_ops
+ * below, and seq_read()). stddef.h has size_t and ptrdiff_t but not this, so
+ * under -std=gnu11 with no kernel headers the two members failed to parse. */
+#ifndef _SSIZE_T_T_
+#define _SSIZE_T_T_ 1
+typedef signed long ssize_t;
+#endif
 /* sparse address-space annotations. Without these, struct proc_ops' members
  * fail to parse and every proc_ops initialiser in the tree follows. */
 #ifndef __user
@@ -87,6 +95,44 @@ typedef unsigned int irqflags_t;
 /* KERNEL_SOCKPTR is defined once, beside its sockptr_t typedef below. Two
  * definitions with different bodies are a silent redefinition (identical
  * redefinition is legal, so this only surfaced under -Werror). */
+/*
+ * The _IOC family, which <asm/ioctls.h> defines in the kernel and
+ * kstub/linux/ioctl.h is an empty stub for. pool.h's POOL_IOC_NONE / _R / _W
+ * / _RW call all four on the __KERNEL__ path, so without them every request
+ * number in the tree is an implicit declaration and every `case POOL_IOC_*:`
+ * in pool_ioctl is a case label that does not reduce to a constant.
+ *
+ * Linux's encoding, from <asm-generic/ioctls.h>: direction in the top two
+ * bits of the top byte, the size in bits 16-27, the type magic at 8, the
+ * number at 0. The size field is why _IOR/_IOW/_IOWR take a type rather than
+ * a length, and why POOL_IOC_NONE's size is 0.
+ */
+#ifndef _IOC_NONE
+#define _IOC_NRBITS     8
+#define _IOC_TYPEBITS   8
+#define _IOC_SIZEBITS   14
+#define _IOC_DIRBITS    2
+#define _IOC_NRMASK     ((1 << _IOC_NRBITS) - 1)
+#define _IOC_TYPEMASK   ((1 << _IOC_TYPEBITS) - 1)
+#define _IOC_SIZEMASK   ((1 << _IOC_SIZEBITS) - 1)
+#define _IOC_DIRMASK    ((1 << _IOC_DIRBITS) - 1)
+#define _IOC_NRSHIFT    0
+#define _IOC_TYPESHIFT  (_IOC_NRSHIFT + _IOC_NRBITS)
+#define _IOC_SIZESHIFT  (_IOC_TYPESHIFT + _IOC_TYPEBITS)
+#define _IOC_DIRSHIFT   (_IOC_SIZESHIFT + _IOC_SIZEBITS)
+#define _IOC_NONE       0U
+#define _IOC_WRITE      1U
+#define _IOC_READ       2U
+#define _IOC(dir, type, nr, size) \
+    (((dir)  << _IOC_DIRSHIFT) | ((type) << _IOC_TYPESHIFT) | \
+     ((nr)   << _IOC_NRSHIFT) | ((size) << _IOC_SIZESHIFT))
+#define _IOC_TYPECHECK(t) (sizeof(t))
+#define _IO(type, nr)             _IOC(_IOC_NONE, (type), (nr), 0)
+#define _IOR(type, nr, size)      _IOC(_IOC_READ, (type), (nr), _IOC_TYPECHECK(size))
+#define _IOW(type, nr, size)      _IOC(_IOC_WRITE, (type), (nr), _IOC_TYPECHECK(size))
+#define _IOWR(type, nr, size)     _IOC(_IOC_READ | _IOC_WRITE, (type), (nr), _IOC_TYPECHECK(size))
+#endif
+
 #define IS_ERR(p)     (0)
 #define ERR_PTR(e)    ((void *)(long)(e))
 #define PTR_ERR(p)    ((long)(p))
