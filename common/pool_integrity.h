@@ -39,7 +39,19 @@
 #endif
 #include <windows.h>
 #else
-/* readlink() for /proc/self/exe; ssize_t comes with it. */
+/*
+ * readlink() for /proc/self/exe; ssize_t comes with it.
+ *
+ * _POSIX_C_SOURCE, because the unit tests compile with
+ * -std=c99, which asks glibc for strict C99 and drops the POSIX
+ * declarations <unistd.h> would otherwise give. Without it
+ * pool_integrity_self_path compiled with an implicit declaration of
+ * readlink and -Werror turned that into an error, so `make -C tests/unit
+ * check` never got past test_v2_identity.
+ */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <unistd.h>
 #endif
 
