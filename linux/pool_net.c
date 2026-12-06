@@ -27,12 +27,23 @@
 #define POOL_HANDSHAKE_TIMEOUT_SEC   10
 #define POOL_RESPONSE_TIMEOUT_SEC    30
 
+/* How long a send may block when the peer stops reading. Same bound as the
+ * outgoing connect's SO_SNDTIMEO in pool_net_tcp_connect, and the same
+ * reasoning: pool_net_send_packet() writes the socket, so a peer that stops
+ * reading parks the caller inside kernel_sendmsg (see the SESS-05 note at
+ * pool_session.c:2130). Without it the BDD suite's largest message -- the
+ * 65535-byte send in kernel_module.feature, 51 fragments under
+ * sess->frag_send_lock -- could hang the ioctl forever, and no timeout value
+ * would ever have been enough to contain that. */
+#define POOL_SEND_TIMEOUT_SEC        10
+
 /* The ceiling one packet's payload can be: hdr.payload_len is be16, so a
  * longer payload would wrap and go out short. */
 #define POOL_NET_MAX_PAYLOAD         0xFFFF
 
 /* Forward declarations */
 static void pool_net_set_keepalive(struct socket *sock);
+static void pool_net_set_sndtimeo(struct socket *sock, int seconds);
 
 /* ---- Raw socket helpers ---- */
 
@@ -465,6 +476,19 @@ static int pool_listen_thread_fn(void *data)
         pr_debug("POOL: accepted incoming connection\n");
         pool_net_set_nodelay(new_sock);
         /*
+         * Bound the accepted socket's send the same way pool_net_tcp_connect
+         * bounds the outgoing one. This is the socket the module writes to
+         * when it is the peer -- on the BDD loopback topology both halves of
+         * a connection are in this module, so the sender and the accepted
+         * socket are the two ends of one session. A peer that stops reading
+         * then parks the sender inside kernel_sendmsg forever, and the
+         * 65535-byte fragmented send holds sess->frag_send_lock across all
+         * 51 of its fragments while it does. Three CI runs raised that
+         * scenario's budget (5, then 20, then 25 minutes) and each one still
+         * died in it: the wait was unbounded, so no budget could contain it.
+         */
+        pool_net_set_sndtimeo(new_sock, POOL_SEND_TIMEOUT_SEC);
+        /*
          * Keepalive on the accepted socket too, not only on the listener
          * and on outgoing ones. SO_KEEPALIVE is inherited from the listen
          * socket at accept(), but tcp_sock_set_keepidle/intvl/cnt are not,
@@ -828,6 +852,19 @@ void pool_net_set_sock_rcvtimeo(struct socket *sock, int seconds)
     if (pool_takeover_set_rcvtimeo(sock, seconds))
         return;
     pool_net_set_rcvtimeo(sock, seconds);
+}
+
+/* Set send timeout on a socket */
+static void pool_net_set_sndtimeo(struct socket *sock, int seconds)
+{
+    struct __kernel_sock_timeval tv;
+    sockptr_t optval;
+
+    tv.tv_sec = seconds;
+    tv.tv_usec = 0;
+    optval = KERNEL_SOCKPTR(&tv);
+    sock_setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO_NEW,
+                    optval, sizeof(tv));
 }
 
 /*

@@ -112,6 +112,11 @@ struct pool_tko {
     struct pool_rx_entry *part;
     u32 part_off;
     struct work_struct work;
+    /* Whether pool_tko_enter() at the queue site handed this work a module
+     * reference to drop. A queued work and the work item's execution are two
+     * pool_tko_calls increments with one decrement between them unless the
+     * second one reuses the first's result -- which is what this records. */
+    bool work_held;
     struct rcu_head rcu;
 };
 
@@ -413,9 +418,18 @@ static int pool_tko_settle(struct sock *sk, struct pool_tko *t, bool write,
         if (v == POOL_TKO_V_POOL) {
             /* The work's own reference and the module's own (TKO-02): the
              * queued work is this file's work, and pool_takeover_exit waits
-             * on pool_tko_calls rather than on any work item. */
+             * on pool_tko_calls rather than on any work item.
+             *
+             * The module reference taken here is the one pool_tko_work_fn
+             * drops at its end -- that is what work_held records. The two
+             * used to be independent enters and one leave, so every queued
+             * handshake stranded pool_tko_calls at +1 for the life of the
+             * module and pool_takeover_exit's wait_var_event never returned:
+             * "rmmod: ERROR: Module pool is in use" with a refcount that
+             * would not fall, on a module whose only outstanding work had
+             * finished. */
             refcount_inc(&t->ref);           /* the work's */
-            (void)pool_tko_enter();
+            t->work_held = pool_tko_enter();
             queue_work(pool.wq, &t->work);
             mutex_unlock(&t->lock);
             return POOL_TKO_HS;
@@ -596,8 +610,13 @@ static void pool_tko_work_fn(struct work_struct *w)
      * work was queued (TKO-02), and dropped at the end. pool.wq is
      * WQ_UNBOUND with no max_active, so nothing else bounds how long this
      * runs after pool_takeover_exit returned: the count in
-     * pool_tko_calls is what makes rmmod wait for it. */
-    held = pool_tko_enter();
+     * pool_tko_calls is what makes rmmod wait for it.
+     *
+     * Reuse the reference the queue site took rather than taking a second
+     * one. Two enters and one leave left pool_tko_calls one high forever,
+     * so pool_takeover_exit's wait_var_event waited on a count nothing
+     * would ever bring to zero. */
+    held = t->work_held ? true : pool_tko_enter();
 
     idx = pool_tko_ksock(t, &ks);
     if (!idx) {
