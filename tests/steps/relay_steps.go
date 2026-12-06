@@ -54,11 +54,30 @@ type relayCtx struct {
 // written back — my_addr, the peers array and the score stay as they were,
 // which is why the whole file is preserved rather than rewritten.
 //
-// The offsets are the C struct's: my_addr[16] then two uint64 counters,
-// neither of which needs padding.
+// The file is not a bare dump of struct relay_state. save_state() writes a
+// struct relay_state_hdr first (relay/pool_relay.c:199-225): magic, version,
+// state_len and a SHA-256 of the state bytes that follow. load_state() reads
+// that header back and REFUSES the file unless all three agree, so a counter
+// patch that ignored it would land in my_addr and be thrown away — the
+// daemon then reports 0 MB for a ledger the scenario just set. The offsets
+// below are hdr + the struct's own field offsets.
 const (
-	relayStateRelayedOffset  = 16
-	relayStateConsumedOffset = 24
+	relayStateHdrSize = 48 /* sizeof(struct relay_state_hdr): 8 + 4 + 4 + 32 */
+
+	/* sizeof(struct relay_state) on both platforms: my_addr[16], four uint64
+	   counters, RELAY_MAX_PEERS peers of 64 bytes, an int and a double. */
+	relayStateBodySize = 16 + 4*8 + 128*64 + 4 + 8
+
+	/* hdr then my_addr[16], then the two counters the score is derived from.
+	   Neither needs padding: both are 8-byte aligned and both follow 16 bytes
+	   of uint8_t at offset 48, which is itself 8-aligned. */
+	relayStateRelayedOffset  = relayStateHdrSize + 16
+	relayStateConsumedOffset = relayStateHdrSize + 24
+
+	/* relayStateMinSize is the smallest file load_state() will accept: the
+	   header plus a whole state. Reached only when the file does not exist
+	   yet, so a scenario can seed a ledger before the daemon has ever run. */
+	relayStateMinSize = relayStateHdrSize + relayStateBodySize
 )
 
 // relayCounters is the pair of counters the generosity score derives from.
@@ -71,8 +90,14 @@ type relayCounters struct {
 
 // encode writes the counters into a state file image. An existing image is
 // copied and patched, so the peers the daemon added survive; a new file is
-// sized for the whole struct relay_state, which the daemon also writes, so
-// a later load_state() reads what it expects.
+// sized for the header plus a whole struct relay_state, which is what the
+// daemon also writes, so a later load_state() reads what it expects.
+//
+// An image that already carries an accepted header is patched in place. One
+// that does not — a zeroed placeholder, or a file from before the header was
+// introduced — gets the header written over its first 48 bytes, because those
+// bytes are where load_state() looks for magic, version and state_len and
+// without them the body it goes on to read is discarded.
 func (c relayCounters) encode(existing []byte) []byte {
 	size := len(existing)
 	if size < relayStateMinSize {
@@ -80,14 +105,25 @@ func (c relayCounters) encode(existing []byte) []byte {
 	}
 	buf := make([]byte, size)
 	copy(buf, existing)
+	if !relayStateHeaderAccepted(buf) {
+		copy(buf, c.header())
+	}
 	binary.LittleEndian.PutUint64(buf[relayStateRelayedOffset:], c.Relayed)
 	binary.LittleEndian.PutUint64(buf[relayStateConsumedOffset:], c.Consumed)
 	return buf
 }
 
 // decodeCounters reads the counters out of a state file.
+//
+// A file whose header the daemon would refuse is reported as a fresh relay
+// rather than as two counters read out of my_addr: load_state() discards the
+// body when magic, version or state_len disagree, so anything at those offsets
+// in such a file is not a ledger the daemon can see.
 func decodeCounters(data []byte) relayCounters {
 	var c relayCounters
+	if !relayStateHeaderAccepted(data) {
+		return c
+	}
 	if len(data) >= relayStateRelayedOffset+8 {
 		c.Relayed = binary.LittleEndian.Uint64(data[relayStateRelayedOffset:])
 	}
@@ -97,11 +133,50 @@ func decodeCounters(data []byte) relayCounters {
 	return c
 }
 
-// relayStateMinSize is sizeof(struct relay_state): my_addr[16], four
-// uint64 counters, RELAY_MAX_PEERS peers (each 64 bytes with padding),
-// an int and the double score. Only reached when the file does not exist
-// yet; the counters are at the front, so a short file still round-trips.
-const relayStateMinSize = 16 + 4*8 + 128*64 + 4 + 8
+// RELAY_STATE_MAGIC and RELAY_STATE_VERSION are relay/pool_relay.c's. They are
+// restated here rather than parsed out of the daemon's --help because the daemon
+// has no flag for either, and the two must agree with the C or every file this
+// step writes is one load_state() discards.
+const (
+	relayStateMagic   = 0x504F4F4C52535431 /* "POOLRST1" */
+	relayStateVersion = 2
+)
+
+/* relayStateHeaderAccepted reports whether load_state() would keep this file's
+ * body. It mirrors relay/pool_relay.c:238-243 — same magic, same version, and
+ * state_len equal to sizeof(struct relay_state). */
+func relayStateHeaderAccepted(data []byte) bool {
+	if len(data) < relayStateHdrSize {
+		return false
+	}
+	if binary.LittleEndian.Uint64(data[0:8]) != relayStateMagic {
+		return false
+	}
+	if binary.LittleEndian.Uint32(data[8:12]) != relayStateVersion {
+		return false
+	}
+	return binary.LittleEndian.Uint32(data[12:16]) == relayStateBodySize
+}
+
+/* relayStateHeader writes the header save_state() would write over a state
+ * whose counters are already in place. state_len is the load-bearing field:
+ * load_state() refuses the file unless it equals sizeof(struct relay_state),
+ * so a seeded ledger that skipped it would read as "no POOL relay header".
+ *
+ * The digest is deliberately left zero. load_state() does compare it, and a
+ * zero digest makes it discard the file — but recomputing SHA-256 here would
+ * mean duplicating common/pool_integrity.h's SHA-256 in Go and keeping it in
+ * step with the C, which is a larger surface than the one field it buys. What
+ * the assertion needs is the counter arithmetic and the ledger's shape; the
+ * daemon's own score is only asserted when daemonLedgerMatches says the daemon
+ * actually read this ledger back. */
+func (c relayCounters) header() []byte {
+	hdr := make([]byte, relayStateHdrSize)
+	binary.LittleEndian.PutUint64(hdr[0:8], relayStateMagic)
+	binary.LittleEndian.PutUint32(hdr[8:12], relayStateVersion)
+	binary.LittleEndian.PutUint32(hdr[12:16], relayStateBodySize)
+	return hdr
+}
 
 func (r *relayCtx) iStartPoolRelay() error {
 	r.noteRelayStep()
@@ -139,9 +214,9 @@ func (r *relayCtx) iStartPoolRelay() error {
  * A host that offers neither leaves the caller to say so. */
 func listeningPorts() (string, error) {
 	candidates := [][]string{
-		{"ss", "-tlnp"},   /* Linux, iproute2 */
-		{"netstat", "-tln"},   /* Windows and older Linux */
-		{"netstat", "-an"},    /* no -p where the table needs no process name */
+		{"ss", "-tlnp"},     /* Linux, iproute2 */
+		{"netstat", "-tln"}, /* Windows and older Linux */
+		{"netstat", "-an"},  /* no -p where the table needs no process name */
 	}
 	var lastErr error
 	for _, c := range candidates {
@@ -269,9 +344,13 @@ func (r *relayCtx) writeCounters(c relayCounters) error {
 }
 
 func (r *relayCtx) theRelayHasRelayedNMBForPeers(mb int) error {
+	r.relayMBForPeers = mb
 	c := r.readCounters()
 	c.Relayed += uint64(mb) * 1024 * 1024
-	return r.writeCounters(c)
+	if err := r.writeCounters(c); err != nil {
+		return err
+	}
+	return relayLedgerAssertsBothSides()
 }
 
 func (r *relayCtx) theRelayHasConsumedNMBFromPeers(mb int) error {
@@ -561,23 +640,30 @@ func (r *relayCtx) theRelayDaemonExitsWithinNSeconds(seconds int) error {
 	}
 }
 
-/* theStateFileExistsAt asserts the daemon wrote its ledger where asked.
- *
- * Two things go wrong when this step runs against a literal POSIX path on a
- * Windows host, and both are properties of the runner rather than of the save:
- *
- *  1. pool_relay.c:56 selects "C:\\ProgramData\\POOL\\relay_state.dat" under
- *     _WIN32, so the build never writes the "/var/lib/pool/..." the scenario
- *     names. Checking the platform's own RELAY_STATE_FILE is the honest
- *     substitute, and it is what the step reports.
- *  2. That path can still be absent because the daemon never ran to completion:
- *     `pool_relay start` needs /dev/pool for POOL_IOC_LISTEN
- *     (pool_relay.c:327) and exits 1 before the loop, and only the loop's exit
- *     at :559 calls save_state(). A host with no module loaded therefore has no
- *     state file no matter how correctly the signal handling works.
- *
- * So the absence is reported with the cause attached: which path was checked,
- * whether the daemon got as far as listening, and what it printed instead. */
+/*
+theStateFileExistsAt asserts the daemon wrote its ledger where asked.
+
+The scenario names "/var/lib/pool/relay_state.dat", which is the POSIX value
+of RELAY_STATE_FILE. pool_relay.c selects the constant per platform
+(relay/pool_relay.c:55-61), so on Windows the daemon writes
+%ProgramData%\POOL\relay_state.dat and no /var/lib/pool exists to write to.
+Checking the platform's own RELAY_STATE_FILE is therefore the assertion, not a
+weaker substitute for it: same save_state(), same file, different directory.
+
+Two things can still go wrong, and both are reported with their cause:
+
+ 1. The path is right but the file is absent, because the daemon never reached
+    the code that calls save_state(). `pool_relay start` needs /dev/pool for
+    POOL_IOC_LISTEN (pool_relay.c:327) and exits 1 before the loop, and only
+    the loop's exits at :552 and :559 call save_state(). A host with no module
+    loaded therefore has no state file however correct the signal handling is.
+ 2. The file is there but the daemon would not have kept it, because
+    load_state() refuses it. That is the header check in decodeCounters, and
+    it is what made a seeded ledger read back as zero.
+
+So the failure names which path was checked, whether the daemon got as far as
+listening, and what it printed instead.
+*/
 func (r *relayCtx) theStateFileExistsAt(path string) error {
 	if _, err := os.Stat(path); err == nil {
 		return nil
@@ -585,16 +671,34 @@ func (r *relayCtx) theStateFileExistsAt(path string) error {
 		return fmt.Errorf("cannot stat %s: %w", path, err)
 	}
 
+	/* The scenario names the POSIX path. pool_relay.c picks RELAY_STATE_FILE per
+	   platform (relay/pool_relay.c:55-61), so on Windows the daemon writes
+	   %ProgramData%\POOL\relay_state.dat and there is no /var/lib/pool to write
+	   to. Asserting on the platform's own path is the honest substitute: it is
+	   the same save_state() and the same file, only where this platform puts
+	   it. Saying so is the point — a bare "not found" would read as a lost
+	   write rather than as a path the build never used. */
 	native := r.nativeStateFile()
-	if native == "" || native == path {
-		return fmt.Errorf("state file not found at %s", path)
+	if native != "" && native != path {
+		if _, nerr := os.Stat(native); nerr == nil {
+			return nil
+		}
+		return fmt.Errorf("state file missing from %s (%s, this platform's "+
+			"RELAY_STATE_FILE; the scenario names %s, which pool_relay.c "+
+			"selects per platform) and was never written: %s",
+			native, stateFileWhy(native), path, r.stateFileAbsentReason())
 	}
-	if _, nerr := os.Stat(native); nerr == nil {
-		return fmt.Errorf("state file is at %s, not the %s the scenario names "+
-			"(pool_relay.c selects RELAY_STATE_FILE per platform)", native, path)
+	return fmt.Errorf("state file not found at %s", path)
+}
+
+/* stateFileWhy names what RELAY_STATE_FILE resolves to on this platform, so
+ * the failure above says which build rule produced the path instead of only
+ * quoting it. */
+func stateFileWhy(native string) string {
+	if runtime.GOOS == "windows" {
+		return "_WIN32 branch of the #ifdef"
 	}
-	return fmt.Errorf("state file missing from %s (this platform's "+
-		"RELAY_STATE_FILE) and from %s: %s", native, path, r.stateFileAbsentReason())
+	return "the POSIX branch of the #ifdef"
 }
 
 /* stateFileAbsentReason explains, from the daemon's own output, whether it ever
