@@ -10,6 +10,10 @@
  * testable from userspace (tests/unit/test_pqc.c), so the arithmetic is
  * finally checked by behaviour instead of by grepping the source.
  *
+ * "Free of kernel services" includes free of include-path luck: everything
+ * the core calls is declared by this header, because linux/pool_mlkem.c
+ * includes it first and alone and a kernel build has no -I outside linux/.
+ *
  * The kernel-facing wrapper that draws the RNG, checks its health and does
  * the allocation lives in linux/pool_pqc.c.
  *
@@ -36,6 +40,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include <stdbool.h>
 
 /*
  * Off-kernel spellings of what this transcription is written against.
