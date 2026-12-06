@@ -441,6 +441,11 @@ int pool_net_recv_raw(struct socket *sock, void *buf, int len);
 int pool_net_send_packet(struct pool_session *sess, uint8_t type,
                          uint16_t flags, uint8_t channel,
                          const void *payload, int payload_len);
+/* Same, with send_lock already held by the caller: for a sender that has
+ * to fix the sequence number before the packet is sealed. */
+int pool_net_send_packet_locked(struct pool_session *sess, uint8_t type,
+                                uint16_t flags, uint8_t channel,
+                                const void *payload, int payload_len);
 int pool_net_recv_packet(struct pool_session *sess,
                          struct pool_header *hdr,
                          uint8_t *payload, int *payload_len);

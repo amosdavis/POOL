@@ -16,6 +16,16 @@ Feature: POOL Kernel Module Robustness
     And no kernel panic or deadlock occurs
     And all session resources are freed
 
+  @critical
+  Scenario: Module unloads cleanly after the listener is started again
+    When a POOL listener is started on port 9253
+    Then 1 peer discovery thread is running
+    When the /dev/pool descriptor is closed
+    And the POOL kernel module is unloaded
+    Then the module unload completes within 5 seconds
+    And all session resources are freed
+    And no kernel fault is logged within 35 seconds
+
   # 1.2 CRITICAL — Fragment offset truncation
   @critical
   Scenario: Sending data larger than 65535 bytes returns an error
@@ -120,6 +130,31 @@ Feature: POOL Kernel Module Robustness
     When a POOL listener is started on port 9253
     Then the peer discovery service is running
     And the multicast group 239.253.0.1 is joined
+
+  @medium
+  Scenario: Starting the listener again restarts peer discovery
+    When a POOL listener is started on port 9253
+    And a POOL listener is started on port 9253
+    Then 1 peer discovery thread is running
+
+  @medium
+  Scenario: Listener starts at the same moment leave one discovery thread
+    When 8 POOL listeners are started on port 9253 at once
+    Then 1 peer discovery thread is running
+
+  @medium
+  Scenario: Stopping the listener stops peer discovery
+    When the POOL listener is stopped
+    Then the listener stop completes within 10 seconds
+    And 0 peer discovery threads are running
+
+  @medium
+  Scenario: A listener stopped and started again runs one discovery thread
+    When the POOL listener is stopped
+    And a POOL listener is started on port 9253
+    And the POOL listener is stopped
+    And a POOL listener is started on port 9253
+    Then 1 peer discovery thread is running
 
   @medium
   Scenario: Discovered peers are added to peer table

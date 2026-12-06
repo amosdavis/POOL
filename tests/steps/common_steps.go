@@ -44,6 +44,21 @@ func repoReadFile(parts ...string) ([]byte, error) {
 	return os.ReadFile(filepath.Join(append([]string{"..", ".."}, parts...)...))
 }
 
+// repoDir returns the first of the given repo-root-relative directories that
+// exists, resolved the same way repoReadFile resolves from either tests/ or
+// tests/steps/. It is for directories a program runs in or a test writes to,
+// where repoReadFile's file read does not apply.
+func repoDir(parts ...string) string {
+	one := filepath.Join(append([]string{".."}, parts...)...)
+	if info, err := os.Stat(one); err == nil && info.IsDir() {
+		return one
+	}
+	return filepath.Join(append([]string{"..", ".."}, parts...)...)
+}
+
+// bridgeDir is the directory holding the built pool_bridge.
+func bridgeDir() string { return repoDir("bridge") }
+
 // RunCommand executes a shell command and returns combined output.
 func RunCommand(name string, args ...string) (string, error) {
 	cmd := exec.Command(name, args...)
@@ -74,13 +89,21 @@ func RunCommandWithTimeout(timeout time.Duration, name string, args ...string) (
 	}
 }
 
-// IsModuleLoaded checks if pool.ko is loaded.
+// IsModuleLoaded checks if pool.ko is loaded. It matches the module's own
+// column in lsmod, not any line mentioning "pool": the header, pool_bridge
+// and libpool_shim all contain that word too.
 func IsModuleLoaded() bool {
 	out, err := RunCommand("lsmod")
 	if err != nil {
 		return false
 	}
-	return strings.Contains(out, "pool")
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 3 && fields[0] == "pool" {
+			return true
+		}
+	}
+	return false
 }
 
 // LoadModule loads pool.ko.

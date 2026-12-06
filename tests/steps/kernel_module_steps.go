@@ -2,12 +2,14 @@ package steps
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -104,6 +106,10 @@ func io(magic, nr uintptr) uintptr {
 
 type kernelCtx struct {
 	*PoolTestContext
+	// SessionFD is the /dev/pool descriptor the established session was
+	// made on. PoolTestContext.SessionIdx is the slot, which the module
+	// reports independently of any descriptor.
+	SessionFD int
 }
 
 func (k *kernelCtx) thePoolKernelModuleIsLoaded() error {
@@ -121,6 +127,11 @@ func (k *kernelCtx) aPoolListenerIsStartedOnPort(port int) error {
 	fd, err := syscall.Open(poolDevPath, syscall.O_RDWR, 0)
 	if err != nil {
 		return fmt.Errorf("cannot open %s: %w", poolDevPath, err)
+	}
+	// A scenario may start the listener again: close the descriptor this one
+	// replaces, or that open file would keep the module from unloading
+	if k.PoolFD >= 0 {
+		syscall.Close(k.PoolFD)
 	}
 	k.PoolFD = fd
 	p := uint16(port)
@@ -142,6 +153,7 @@ func (k *kernelCtx) aPoolListenerIsStartedOnPort(port int) error {
 }
 
 func (k *kernelCtx) aPoolSessionIsEstablishedToPort(ip string, port int) error {
+	k.SessionFD = -1
 	req, err := newPoolConnectReq(ip, uint16(port))
 	if err != nil {
 		return err
@@ -169,14 +181,39 @@ func (k *kernelCtx) aPoolSessionIsEstablishedToPort(ip string, port int) error {
 		return nil // error is expected in some scenarios
 	}
 	k.SessionIdx = int(ret)
+	// Remember the descriptor: .owner pins the module while any fd is open,
+	// so an untracked one would keep pool.ko loaded past its unload.
+	k.SessionFD = fd
 	return nil
 }
 
 func (k *kernelCtx) thePoolKernelModuleIsUnloaded() error {
 	k.StartTime = time.Now()
+	// Close our descriptors first: pool_fops.owner is THIS_MODULE, so an
+	// open /dev/pool fd pins the module and rmmod returns EBUSY. Closing
+	// the slot too leaves the module nothing to free.
+	k.releaseDescriptors()
 	err := UnloadModule()
 	k.LastError = err
 	return nil
+}
+
+// releaseDescriptors closes every /dev/pool descriptor this scenario opened
+// and frees the session slot it holds. The module pins itself while any
+// descriptor is open, so unload must come after this.
+func (k *kernelCtx) releaseDescriptors() {
+	if k.PoolFD >= 0 {
+		syscall.Close(k.PoolFD)
+		k.PoolFD = -1
+	}
+	if k.SessionFD >= 0 {
+		syscall.Close(k.SessionFD)
+		k.SessionFD = -1
+	}
+	if k.SessionIdx >= 0 {
+		closeSessionSlot(k.SessionIdx)
+		k.SessionIdx = -1
+	}
 }
 
 func (k *kernelCtx) theModuleUnloadCompletesWithinSeconds(seconds int) error {
@@ -335,7 +372,7 @@ func (k *kernelCtx) clientsConnectSimultaneouslyToPort(count, port int) error {
 		go func() {
 			ctx := NewPoolTestContext()
 			ctx.ListenerPort = uint16(port)
-			kc := &kernelCtx{ctx}
+			kc := &kernelCtx{PoolTestContext: ctx, SessionFD: -1}
 			errCh <- kc.aPoolSessionIsEstablishedToPort("127.0.0.1", port)
 		}()
 	}
@@ -382,7 +419,7 @@ func (k *kernelCtx) allNBytesAreReceivedIntact(numBytes int) error {
 	}
 
 	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(k.PoolFD),
-		iow(poolIOCMagic, poolIOCRecv, unsafe.Sizeof(req)),
+		iowr(poolIOCMagic, poolIOCRecv, unsafe.Sizeof(req)),
 		uintptr(unsafe.Pointer(&req)))
 	if errno != 0 {
 		return fmt.Errorf("recv failed with errno %d", errno)
@@ -401,8 +438,13 @@ func (k *kernelCtx) allNBytesAreReceivedIntact(numBytes int) error {
 }
 
 func (k *kernelCtx) thePeerSendsTheFirstFragmentButNoSubsequentFragments() error {
-	/* Send a single fragment with POOL_FLAG_FRAG set but not POOL_FLAG_LAST_FRAG,
-	   then stop. The kernel's RX thread should detect the stale fragment. */
+	/* pool_data_send fragments on *size*, never on a flag: it splits when
+	   len exceeds the session's data MTU and sets POOL_FLAG_FRAGMENT
+	   itself. So an incomplete message is one whose first fragments went
+	   out and whose rest never did — here a message larger than the MTU
+	   whose send is cut short. The RX thread's 5-second sweep then frees
+	   the partial buffer. Sending 100 bytes would have fitted in one
+	   packet and left no fragment to expire. */
 	if k.PoolFD < 0 {
 		return fmt.Errorf("no pool FD open")
 	}
@@ -416,7 +458,9 @@ func (k *kernelCtx) thePeerSendsTheFirstFragmentButNoSubsequentFragments() error
 		DataPtr    uint64
 	}
 
-	data := make([]byte, 100)
+	/* Well past any path MTU (POOL_DEFAULT_MTU is 1500, and the runner's
+	   probe falls back to 512), so this always fragments. */
+	data := make([]byte, 4096)
 	for i := range data {
 		data[i] = byte(i % 256)
 	}
@@ -424,7 +468,7 @@ func (k *kernelCtx) thePeerSendsTheFirstFragmentButNoSubsequentFragments() error
 	req := sendReq{
 		SessionIdx: uint32(k.SessionIdx),
 		Channel:    0,
-		Flags:      0x02, // POOL_FLAG_FRAG only, not LAST_FRAG
+		Flags:      0,
 		Len:        uint32(len(data)),
 		DataPtr:    uint64(uintptr(unsafe.Pointer(&data[0]))),
 	}
@@ -501,7 +545,7 @@ func (k *kernelCtx) iAttemptToReceiveIntoANByteBuffer(bufSize int) error {
 	}
 
 	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(k.PoolFD),
-		iow(poolIOCMagic, poolIOCRecv, unsafe.Sizeof(req)),
+		iowr(poolIOCMagic, poolIOCRecv, unsafe.Sizeof(req)),
 		uintptr(unsafe.Pointer(&req)))
 	if errno != 0 {
 		k.LastErrno = errno
@@ -558,17 +602,33 @@ func (k *kernelCtx) allNBytesMatchTheOriginalMessage(numBytes int) error {
 }
 
 func (k *kernelCtx) thePeerProcessIsKilledWithoutSendingClose() error {
-	/* Simulate abrupt peer death by killing the bridge process (which holds
-	   the TCP connection to the kernel module's session). The kernel should
-	   detect the dead peer via keepalive timeout. */
+	/* Simulate abrupt peer death by killing the process that holds the far
+	   end of the connection. The kernel should detect the dead peer via
+	   keepalive timeout. */
 	if k.BridgeProcess != nil {
 		return k.BridgeProcess.Signal(syscall.SIGKILL)
 	}
-	/* If no bridge, close the FD abruptly without sending CLOSE packet */
+	/* No separate peer process: the session was made to this module's own
+	   listener, so the peer end is the listener itself. Stopping the
+	   listener is the closest thing to the peer going away, and it leaves
+	   the session's socket to die of keepalive rather than of a CLOSE. */
 	if k.PoolFD >= 0 {
 		syscall.Close(k.PoolFD)
 		k.PoolFD = -1
 	}
+	return k.stopListenerQuietly()
+}
+
+// stopListenerQuietly sends POOL_IOC_STOP and ignores the result: a caller
+// that is already unwinding has nowhere to report it to.
+func (k *kernelCtx) stopListenerQuietly() error {
+	fd, err := syscall.Open(poolDevPath, syscall.O_RDWR, 0)
+	if err != nil {
+		return nil
+	}
+	defer syscall.Close(fd)
+	_, _, _ = syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
+		io(poolIOCMagic, poolIOCStop), 0)
 	return nil
 }
 
@@ -602,6 +662,15 @@ func (k *kernelCtx) theSessionIsDetectedAsDeadWithinSeconds(seconds int) error {
 func (k *kernelCtx) nPacketsAreSentOnTheSession(count int) error {
 	if k.PoolFD < 0 {
 		return fmt.Errorf("no pool FD open")
+	}
+	/* SessionIdx is -1 until a connect succeeds, and a failed connect is
+	   not an error here — some scenarios ask for one on purpose. Casting
+	   -1 to uint32 gives POOL_IOC_SEND's session bound check a huge
+	   index, which answers EINVAL and says nothing about why. Report the
+	   slot instead. */
+	if k.SessionIdx < 0 {
+		return fmt.Errorf("no session established (connect returned errno %d)",
+			k.LastErrno)
 	}
 
 	type sendReq struct {
@@ -703,18 +772,48 @@ func (k *kernelCtx) thePeerDiscoveryServiceIsRunning() error {
 	return nil
 }
 
+// theMulticastGroupIsJoined verifies group membership in /proc/net/igmp.
+// The file prints each group as a little-endian hex word followed by its
+// interface index, so 239.253.0.1 (0xEF,0xFD,0x00,0x01) appears as
+// "0100FDEF" on a little-endian host — the byte order is reversed relative
+// to the dotted quad, and so is each group's octet order.
 func (k *kernelCtx) theMulticastGroupIsJoined(group string) error {
-	/* Verify multicast group membership via /proc/net/igmp */
 	data, err := ReadFile("/proc/net/igmp")
 	if err != nil {
 		return nil /* not available in test env */
 	}
-	/* Convert dotted quad to hex for /proc/net/igmp matching
-	   239.253.0.1 => 0100FDEF */
-	if !strings.Contains(data, "FDEF") && !strings.Contains(data, group) {
-		return fmt.Errorf("multicast group %s not found in /proc/net/igmp", group)
+	if strings.Contains(data, group) {
+		return nil
 	}
-	return nil
+	if igmpHexFor(group) != "" && strings.Contains(data, igmpHexFor(group)) {
+		return nil
+	}
+	return fmt.Errorf("multicast group %s not found in /proc/net/igmp:\n%s",
+		group, strings.TrimSpace(data))
+}
+
+// igmpHexFor renders a dotted-quad IPv4 group the way /proc/net/igmp
+// prints it: the four octets in network order, packed into a 32-bit word
+// and printed by the host's own endianness.
+func igmpHexFor(group string) string {
+	var o [4]byte
+	if _, err := fmt.Sscanf(group, "%d.%d.%d.%d", &o[0], &o[1], &o[2], &o[3]); err != nil {
+		return ""
+	}
+	// Big-endian rendering of the address (the dotted quad itself)
+	big := fmt.Sprintf("%02X%02X%02X%02X", o[0], o[1], o[2], o[3])
+	// Little-endian rendering, which is what a LE host prints
+	little := fmt.Sprintf("%02X%02X%02X%02X", o[3], o[2], o[1], o[0])
+	if littleEndian() {
+		return little
+	}
+	return big
+}
+
+func littleEndian() bool {
+	var probe [2]byte
+	binary.LittleEndian.PutUint16(probe[:], 1)
+	return probe[0] == 1
 }
 
 func (k *kernelCtx) aPeerAnnounceIsReceivedFrom(ip string) error {
@@ -855,10 +954,140 @@ func (k *kernelCtx) bothSidesDeriveTheSameSharedSecret() error {
 	return nil
 }
 
-func (k *kernelCtx) cleanup() {
-	if k.PoolFD >= 0 {
-		syscall.Close(k.PoolFD)
+// countKernelThreads counts the kernel threads with the given name (a
+// kernel thread's name is its /proc/<pid>/comm).
+func countKernelThreads(name string) (int, error) {
+	comms, err := filepath.Glob("/proc/[0-9]*/comm")
+	if err != nil {
+		return 0, err
 	}
+	n := 0
+	for _, p := range comms {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			continue // the task ended while we looked
+		}
+		if strings.TrimSpace(string(b)) == name {
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (k *kernelCtx) nPeerDiscoveryThreadsAreRunning(want int) error {
+	got, err := countKernelThreads("pool_discover")
+	if err != nil {
+		return err
+	}
+	if got != want {
+		return fmt.Errorf("%d pool_discover threads are running, want %d", got, want)
+	}
+	return nil
+}
+
+// listenOnce sends one POOL_IOC_LISTEN on a /dev/pool descriptor of its own.
+func listenOnce(port uint16) error {
+	fd, err := syscall.Open(poolDevPath, syscall.O_RDWR, 0)
+	if err != nil {
+		return fmt.Errorf("cannot open %s: %w", poolDevPath, err)
+	}
+	defer syscall.Close(fd)
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
+		iow(poolIOCMagic, poolIOCListen, unsafe.Sizeof(port)),
+		uintptr(unsafe.Pointer(&port)))
+	if errno != 0 {
+		return fmt.Errorf("POOL_IOC_LISTEN failed: %v", errno)
+	}
+	return nil
+}
+
+// nPoolListenersAreStartedAtOnce sends count LISTENs together, the way a
+// bridge and poold starting at the same moment do.
+func (k *kernelCtx) nPoolListenersAreStartedAtOnce(count, port int) error {
+	errs := make(chan error, count)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < count; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			errs <- listenOnce(uint16(port))
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (k *kernelCtx) thePoolListenerIsStopped() error {
+	fd, err := syscall.Open(poolDevPath, syscall.O_RDWR, 0)
+	if err != nil {
+		return fmt.Errorf("cannot open %s: %w", poolDevPath, err)
+	}
+	defer syscall.Close(fd)
+	k.StartTime = time.Now()
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
+		io(poolIOCMagic, poolIOCStop), 0)
+	if errno != 0 {
+		return fmt.Errorf("POOL_IOC_STOP failed: %v", errno)
+	}
+	return nil
+}
+
+func (k *kernelCtx) theListenerStopCompletesWithinSeconds(seconds int) error {
+	if took := time.Since(k.StartTime); took > time.Duration(seconds)*time.Second {
+		return fmt.Errorf("POOL_IOC_STOP took %v (limit: %ds)", took, seconds)
+	}
+	return nil
+}
+
+func (k *kernelCtx) theDevPoolDescriptorIsClosed() error {
+	if k.PoolFD >= 0 {
+		if err := syscall.Close(k.PoolFD); err != nil {
+			return fmt.Errorf("close %s: %w", poolDevPath, err)
+		}
+		k.PoolFD = -1
+	}
+	return nil
+}
+
+// kernelFaultMarkers start the lines the kernel logs when it faults.
+var kernelFaultMarkers = []string{
+	"Oops", "BUG:", "general protection fault", "invalid opcode", "Kernel panic",
+}
+
+// noKernelFaultIsLoggedWithinSeconds waits, then reads the kernel log: a
+// thread the module left behind faults only when it next wakes, which for
+// the discovery thread can be its whole 30-second interval later.
+func (k *kernelCtx) noKernelFaultIsLoggedWithinSeconds(seconds int) error {
+	time.Sleep(time.Duration(seconds) * time.Second)
+	out, err := RunCommand("dmesg")
+	if err != nil {
+		return fmt.Errorf("dmesg: %w", err)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		for _, m := range kernelFaultMarkers {
+			if strings.Contains(line, m) {
+				return fmt.Errorf("the kernel logged a fault: %s", strings.TrimSpace(line))
+			}
+		}
+	}
+	return nil
+}
+
+// closeSession releases the session slot this scenario holds. POOL_IOC_SEND
+// and RECV refuse a slot an application socket owns, and the module has 64
+// slots, so a scenario that opens one and leaves it would starve every
+// scenario after it.
+func (k *kernelCtx) cleanup() {
+	k.releaseDescriptors()
 	if k.BridgeProcess != nil {
 		k.BridgeProcess.Kill()
 	}
@@ -867,9 +1096,23 @@ func (k *kernelCtx) cleanup() {
 	}
 }
 
+// closeSessionSlot asks the module to close one session by index. It reports
+// nothing: a slot already gone is the state cleanup wants.
+func closeSessionSlot(idx int) {
+	fd, err := syscall.Open(poolDevPath, syscall.O_RDWR, 0)
+	if err != nil {
+		return
+	}
+	defer syscall.Close(fd)
+	idx32 := uint32(idx)
+	syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
+		iow(poolIOCMagic, poolIOCCloseSess, unsafe.Sizeof(idx32)),
+		uintptr(unsafe.Pointer(&idx32)))
+}
+
 // InitializeKernelScenario registers kernel module step definitions.
 func InitializeKernelScenario(ctx *godog.ScenarioContext) {
-	k := &kernelCtx{NewPoolTestContext()}
+	k := &kernelCtx{PoolTestContext: NewPoolTestContext(), SessionFD: -1}
 
 	ctx.After(func(c context.Context, sc *godog.Scenario, err error) (context.Context, error) {
 		k.cleanup()
@@ -940,4 +1183,10 @@ func InitializeKernelScenario(ctx *godog.ScenarioContext) {
 	ctx.Step(`^encapsulation is performed with the public key$`, k.encapsulationIsPerformedWithThePublicKey)
 	ctx.Step(`^decapsulation is performed with the secret key$`, k.decapsulationIsPerformedWithTheSecretKey)
 	ctx.Step(`^both sides derive the same shared secret$`, k.bothSidesDeriveTheSameSharedSecret)
+	ctx.Step(`^(\d+) peer discovery threads? (?:is|are) running$`, k.nPeerDiscoveryThreadsAreRunning)
+	ctx.Step(`^(\d+) POOL listeners are started on port (\d+) at once$`, k.nPoolListenersAreStartedAtOnce)
+	ctx.Step(`^the POOL listener is stopped$`, k.thePoolListenerIsStopped)
+	ctx.Step(`^the listener stop completes within (\d+) seconds$`, k.theListenerStopCompletesWithinSeconds)
+	ctx.Step(`^the /dev/pool descriptor is closed$`, k.theDevPoolDescriptorIsClosed)
+	ctx.Step(`^no kernel fault is logged within (\d+) seconds$`, k.noKernelFaultIsLoggedWithinSeconds)
 }

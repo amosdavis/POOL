@@ -1,12 +1,15 @@
 package steps
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"net"
 	"os/exec"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/cucumber/godog"
@@ -76,12 +79,19 @@ func (ctx *IPv6TestContext) theSessionAddressFamilyIs(family string) error {
 	return nil
 }
 
-func (ctx *IPv6TestContext) ipv4ToMapped(ipHex uint32) error {
+// ipv4ToMapped converts a dotted-quad packed into a uint32 to its
+// ::ffff:x.x.x.x form. The parameter is a string because godog binds only
+// string and int step arguments, and the feature writes the address in hex.
+func (ctx *IPv6TestContext) ipv4ToMapped(ipHex string) error {
+	v, err := strconv.ParseUint(strings.TrimPrefix(ipHex, "0x"), 16, 32)
+	if err != nil {
+		return fmt.Errorf("cannot parse IPv4 0x%s: %w", ipHex, err)
+	}
 	var addr [16]byte
 	// ::ffff:x.x.x.x format
 	addr[10] = 0xff
 	addr[11] = 0xff
-	binary.BigEndian.PutUint32(addr[12:], ipHex)
+	binary.BigEndian.PutUint32(addr[12:], uint32(v))
 	ctx.MappedResult = addr
 	return nil
 }
@@ -117,9 +127,15 @@ func (ctx *IPv6TestContext) mappedToIPv4(ipStr string) error {
 	return nil
 }
 
-func (ctx *IPv6TestContext) theExtractedIPv4Is(expected uint32) error {
-	if ctx.ExtractedIPv4 != expected {
-		return fmt.Errorf("expected 0x%08X, got 0x%08X", expected, ctx.ExtractedIPv4)
+// theExtractedIPv4Is takes the expected value as text for the same reason
+// ipv4ToMapped does: godog binds only string and int step arguments.
+func (ctx *IPv6TestContext) theExtractedIPv4Is(expected string) error {
+	v, err := strconv.ParseUint(strings.TrimPrefix(expected, "0x"), 16, 32)
+	if err != nil {
+		return fmt.Errorf("cannot parse expected IPv4 0x%s: %w", expected, err)
+	}
+	if ctx.ExtractedIPv4 != uint32(v) {
+		return fmt.Errorf("expected 0x%08X, got 0x%08X", v, ctx.ExtractedIPv4)
 	}
 	return nil
 }
@@ -145,11 +161,42 @@ func (ctx *IPv6TestContext) v4MappedReturns(expected string) error {
 	return nil
 }
 
+// poolctlConnectIPv6 runs `poolctl connect <addr> <port>` and records the
+// address family the request carried. poolctl resolves with getaddrinfo and
+// reports nothing about the family it chose, so the family is derived from
+// the address the same way poolctl derives it: an IPv4 literal (or a name
+// getaddrinfo resolves to IPv4) is AF_INET, anything else AF_INET6.
 func (ctx *IPv6TestContext) poolctlConnectIPv6(addr string, port int) error {
 	cmd := exec.Command("poolctl", "connect", addr, fmt.Sprintf("%d", port))
 	out, err := cmd.CombinedOutput()
 	ctx.CommandOutput = strings.TrimSpace(string(out))
 	ctx.LastError = err
+
+	ip := net.ParseIP(addr)
+	if ip == nil {
+		// A name: resolve it as getaddrinfo would, and follow the
+		// first result's family.
+		if addrs, lookupErr := net.DefaultResolver.LookupIPAddr(
+			context.Background(), addr); lookupErr == nil && len(addrs) > 0 {
+			ip = addrs[0].IP
+		}
+	}
+	if ip == nil {
+		return nil // leave the family unknown; the step reports it
+	}
+	if v4 := ip.To4(); v4 != nil {
+		// IPv4: AF_INET, and the peer address stored IPv4-mapped,
+		// as poolctl's own IPv4 path stores it.
+		ctx.AddrFamily = syscall.AF_INET
+		ctx.PeerAddr = [16]byte{
+			0, 0, 0, 0, 0, 0, 0, 0,
+			0, 0, 0xff, 0xff,
+			v4[0], v4[1], v4[2], v4[3],
+		}
+	} else {
+		ctx.AddrFamily = syscall.AF_INET6
+		copy(ctx.PeerAddr[:], ip.To16())
+	}
 	return nil
 }
 

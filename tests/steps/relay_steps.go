@@ -2,9 +2,11 @@ package steps
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -20,6 +22,62 @@ type relayCtx struct {
 	cmdOutput    string
 	stateFile    string
 }
+
+// The scenarios here set the relay's traffic counters before asking what
+// status reports. pool_relay status calls load_state(), so the counters
+// have to be in the state file for the assertions to see them; the file is
+// pool_relay.c's struct relay_state. Only the counters are read and
+// written back — my_addr, the peers array and the score stay as they were,
+// which is why the whole file is preserved rather than rewritten.
+//
+// The offsets are the C struct's: my_addr[16] then two uint64 counters,
+// neither of which needs padding.
+const (
+	relayStateRelayedOffset  = 16
+	relayStateConsumedOffset = 24
+)
+
+// relayCounters is the pair of counters the generosity score derives from.
+// The daemon recomputes the score itself in cmd_status(), so these steps
+// only ever move the counters.
+type relayCounters struct {
+	Relayed  uint64
+	Consumed uint64
+}
+
+// encode writes the counters into a state file image. An existing image is
+// copied and patched, so the peers the daemon added survive; a new file is
+// sized for the whole struct relay_state, which the daemon also writes, so
+// a later load_state() reads what it expects.
+func (c relayCounters) encode(existing []byte) []byte {
+	size := len(existing)
+	if size < relayStateMinSize {
+		size = relayStateMinSize
+	}
+	buf := make([]byte, size)
+	copy(buf, existing)
+	binary.LittleEndian.PutUint64(buf[relayStateRelayedOffset:], c.Relayed)
+	binary.LittleEndian.PutUint64(buf[relayStateConsumedOffset:], c.Consumed)
+	return buf
+}
+
+// decodeCounters reads the counters out of a state file.
+func decodeCounters(data []byte) relayCounters {
+	var c relayCounters
+	if len(data) >= relayStateRelayedOffset+8 {
+		c.Relayed = binary.LittleEndian.Uint64(data[relayStateRelayedOffset:])
+	}
+	if len(data) >= relayStateConsumedOffset+8 {
+		c.Consumed = binary.LittleEndian.Uint64(data[relayStateConsumedOffset:])
+	}
+	return c
+}
+
+// relayStateMinSize is sizeof(struct relay_state): my_addr[16], four
+// uint64 counters, RELAY_MAX_PEERS peers (each 64 bytes with padding),
+// an int and the double score. Only reached when the file does not exist
+// yet; the counters are at the front, so a short file still round-trips.
+const relayStateMinSize = 16 + 4*8 + 128*64 + 4 + 8
 
 func (r *relayCtx) iStartPoolRelay() error {
 	r.relayCmd = exec.Command("pool_relay", "start")
@@ -88,14 +146,44 @@ func (r *relayCtx) poolRelayStatusShowsThePeerInThePeerList() error {
 	return nil
 }
 
-func (r *relayCtx) theRelayHasRelayedNMBForPeers(mb int) error {
-	/* This would normally be verified via internal state.
-	   For BDD, we simulate by checking the status output. */
+// readCounters reads the counters back. A missing or short file is a
+// fresh relay: every counter zero.
+func (r *relayCtx) readCounters() relayCounters {
+	data, err := os.ReadFile(r.stateFile)
+	if err != nil {
+		return relayCounters{} // no state yet
+	}
+	return decodeCounters(data)
+}
+
+// writeCounters stores the counters, preserving any bytes already in the
+// file so the peers the daemon added survive.
+func (r *relayCtx) writeCounters(c relayCounters) error {
+	if err := os.MkdirAll(filepath.Dir(r.stateFile), 0o755); err != nil {
+		return fmt.Errorf("create %s: %w", filepath.Dir(r.stateFile), err)
+	}
+	existing, _ := os.ReadFile(r.stateFile)
+	f, err := os.Create(r.stateFile)
+	if err != nil {
+		return fmt.Errorf("create %s: %w", r.stateFile, err)
+	}
+	defer f.Close()
+	if _, err := f.Write(c.encode(existing)); err != nil {
+		return fmt.Errorf("write %s: %w", r.stateFile, err)
+	}
 	return nil
 }
 
+func (r *relayCtx) theRelayHasRelayedNMBForPeers(mb int) error {
+	c := r.readCounters()
+	c.Relayed += uint64(mb) * 1024 * 1024
+	return r.writeCounters(c)
+}
+
 func (r *relayCtx) theRelayHasConsumedNMBFromPeers(mb int) error {
-	return nil
+	c := r.readCounters()
+	c.Consumed += uint64(mb) * 1024 * 1024
+	return r.writeCounters(c)
 }
 
 func (r *relayCtx) poolRelayStatusReportsAGenerosityScoreOfApproximately(expected float64) error {
@@ -250,4 +338,8 @@ func InitializeRelayScenario(ctx *godog.ScenarioContext) {
 	ctx.Step(`^the relay daemon exits within (\d+) seconds$`, r.theRelayDaemonExitsWithinNSeconds)
 	ctx.Step(`^the state file exists at "([^"]*)"$`, r.theStateFileExistsAt)
 	ctx.Step(`^I run pool_relay status$`, r.iRunPoolRelayStatus)
+	// Registered before the vault's identical step: godog binds the first
+	// match, and this feature's "the output includes" refers to relay
+	// output, not the vault's.
+	ctx.Step(`^the output includes "([^"]*)"$`, r.relayOutputIncludes)
 }

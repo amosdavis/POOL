@@ -86,19 +86,16 @@ func (e *extensionCtx) parseResult(scenario string) (*harnessResult, error) {
 
 func (e *extensionCtx) theExtensionSourceTreeIsPresent() error {
 	for _, p := range []string{
-		filepath.Join("..", "extension", "manifest.json"),
-		filepath.Join("..", "extension", "src", "pool-proto.js"),
-		filepath.Join("..", "extension", "src", "pool-crypto.js"),
-		filepath.Join("..", "extension", "src", "pool-client.js"),
-		filepath.Join("..", "extension", "src", "gateway.js"),
-		filepath.Join("..", "extension", "src", "proxy.js"),
-		filepath.Join("..", "extension", "src", "pool-identity.js"),
-		filepath.Join("..", "extension", "src", "pool-hs2.js"),
+		filepath.Join("extension", "manifest.json"),
+		filepath.Join("extension", "src", "pool-proto.js"),
+		filepath.Join("extension", "src", "pool-crypto.js"),
+		filepath.Join("extension", "src", "pool-client.js"),
+		filepath.Join("extension", "src", "gateway.js"),
+		filepath.Join("extension", "src", "proxy.js"),
+		filepath.Join("extension", "src", "pool-identity.js"),
+		filepath.Join("extension", "src", "pool-hs2.js"),
 	} {
-		if _, err := os.Stat(p); err != nil {
-			if _, err2 := os.Stat(filepath.Join("..", "..", p)); err2 == nil {
-				continue
-			}
+		if _, err := repoReadFile(p); err != nil {
 			return fmt.Errorf("missing extension file: %s", p)
 		}
 	}
