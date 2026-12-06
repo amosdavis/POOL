@@ -523,8 +523,14 @@ Implementations MUST enforce:
 - LRU eviction when all fragment slots are occupied
 - Total fragment buffer memory capped at 16 × MTU per peer
 
+The timeout MUST fire while the peer is silent. An implementation that only
+checks for expired sequences once a packet arrives lets an idle peer hold a
+slot, its credit and its memory indefinitely, so the limit is measured
+against the incomplete sequence's own clock and not against traffic.
+
 **Rationale:** Without limits, an attacker can exhaust reassembly memory
-with many small fragment sequences that are never completed.
+with many small fragment sequences that are never completed — and a limit
+that needs traffic to be enforced is not a limit at all.
 
 #### 13.5 MTU Probe Rate Limiting (P05)
 

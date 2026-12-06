@@ -110,6 +110,17 @@ func iow(magic, nr, size uintptr) uintptr {
 	return (1 << 30) | (magic << 8) | nr | (size << 16)
 }
 
+/* io matches POOL_IOC_NONE(n): an ioctl with no argument at all. _IOC encodes
+ * neither direction nor size for those, so the request number is just the magic
+ * and the nr. Wrapping one as _IOW('P', n, uint32_t) yields a different number
+ * and the module's switch falls through to -ENOTTY.
+ *
+ * Its only caller is poolIOCStopIssued, in kernel_module_steps_linux.go, which
+ * is where the ioctl it needs lives for the same reason. */
+func io(magic, nr uintptr) uintptr {
+	return (magic << 8) | nr
+}
+
 /* iorw matches POOL_IOC_RW, i.e. _IOWR on Linux and POOL_IOC_ENC(3U,...) in
    common/pool_win_compat.h's own encoding -- dir 3, not iow's 1.
 
@@ -122,10 +133,6 @@ func iow(magic, nr, size uintptr) uintptr {
    identity requests, none of which the steps reach by number. */
 func iorw(magic, nr, size uintptr) uintptr {
 	return (3 << 30) | (magic << 8) | nr | (size << 16)
-}
-
-func io(magic, nr uintptr) uintptr {
-	return (magic << 8) | nr
 }
 
 // poolSendReq matches struct pool_send_req in linux/pool.h (24 bytes).

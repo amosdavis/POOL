@@ -147,7 +147,7 @@ void pool_session_free(struct pool_session *sess)
     spin_lock(&sess->rx_lock);
     {
         int i;
-        for (i = 0; i < ARRAY_SIZE(sess->frags); i++) {
+        for (i = 0; i < (int)ARRAY_SIZE(sess->frags); i++) {
             kfree(sess->frags[i].data);
             sess->frags[i].data = NULL;
         }
@@ -202,6 +202,10 @@ static int pool_rx_thread_fn(void *data)
     uint8_t pkt_type;
     uint8_t integrity_resp[16 + POOL_TAG_SIZE];
     int int_resp_len = 0;
+    /* Set when the read below timed out rather than returned a packet, so the
+     * expiry pass knows the two are different and only one of them needs the
+     * idle tick. */
+    bool rx_timed_out;
 
     payload = kmalloc(POOL_MAX_PAYLOAD + POOL_TAG_SIZE, GFP_KERNEL);
     if (!payload)
@@ -210,9 +214,16 @@ static int pool_rx_thread_fn(void *data)
     while (!kthread_should_stop() && sess->active) {
         plen = POOL_MAX_PAYLOAD + POOL_TAG_SIZE;
         ret = pool_net_recv_packet(sess, &hdr, payload, &plen);
+        rx_timed_out = (ret == -EAGAIN || ret == -EINTR);
         if (ret < 0) {
-            if (ret == -EAGAIN || ret == -EINTR)
-                continue;
+            if (rx_timed_out) {
+                /* A read timeout is not an error, and it is not a reason to
+                 * give up on the session either. It is the tick that lets
+                 * the expiry pass below run while the peer is silent, which
+                 * is the whole point of the SO_RCVTIMEO set when this
+                 * session was established. */
+                goto expire;
+            }
             /* L1-05 / P13: a packet of another version is refused with
              * CLOSE VERSION_MISMATCH rather than a closed session. */
             if (ret == -EPROTOTYPE) {
@@ -468,14 +479,27 @@ static int pool_rx_thread_fn(void *data)
         if (sess->state == POOL_STATE_CLOSING)
             break;
 
-        /* Expire stale fragment reassembly buffers (5 second timeout) */
+        /* Expire stale fragment reassembly buffers. POOL_FRAG_TIMEOUT_MS is
+         * the bound this pass and the RX socket's SO_RCVTIMEO are both set
+         * from, so the two cannot drift apart and leave a slot outliving the
+         * timeout the feature file asserts.
+         *
+         * Reached both after a packet and after a read timeout. */
+expire:
         {
             int fi;
-            for (fi = 0; fi < ARRAY_SIZE(sess->frags); fi++) {
+            /* Without the tick the EAGAIN path spins: SO_RCVTIMEO only bounds
+             * how long one recv waits, and a peer that stays silent would be
+             * polled at full speed for the whole timeout. Sleeping only on the
+             * timeout path keeps a busy session at its natural rate. */
+            if (rx_timed_out)
+                msleep(POOL_RX_IDLE_POLL_MS);
+            for (fi = 0; fi < (int)ARRAY_SIZE(sess->frags); fi++) {
                 struct pool_frag_buf *fb = &sess->frags[fi];
                 if (fb->data && !fb->complete &&
                     time_after(jiffies,
-                               fb->start_jiffies + msecs_to_jiffies(5000))) {
+                               fb->start_jiffies +
+                               msecs_to_jiffies(POOL_FRAG_TIMEOUT_MS))) {
                     uint8_t fch = fb->channel;
                     uint32_t ftot = fb->total_len;
 
@@ -1005,7 +1029,24 @@ static int pool_hs_install(struct pool_session *sess, struct socket *sock,
     /* T3: Extend PCR with session establishment */
     pool_tpm_extend(sess->session_id, POOL_SESSION_ID_SIZE);
 
-    pool_net_set_sock_rcvtimeo(sock, 0);
+    /*
+     * Bound the RX read so an idle peer cannot freeze reassembly.
+     *
+     * The fragment expiry pass below runs only after a packet arrives, and
+     * with no traffic the thread blocks forever in kernel_recvmsg. A peer
+     * that sent a first fragment and then went quiet therefore held its
+     * reassembly slot, its credit and its journal entry indefinitely —
+     * "fragment timeout" only ever reached dmesg while the peer kept talking.
+     *
+     * POOL_FRAG_TIMEOUT_MS (5 s, linux/pool.h) is the bound the feature file
+     * already asserts, so the socket now answers EAGAIN at that point and the
+     * loop runs its expiry pass instead of parking. An application socket's
+     * own SO_RCVTIMEO is left alone: pool_net_set_sock_rcvtimeo hands a
+     * takeover socket to pool_takeover and returns, which is correct because
+     * an application sets that timeout and expects its own reads to honour it.
+     */
+    pool_net_set_sock_rcvtimeo(sock,
+                               (POOL_FRAG_TIMEOUT_MS + 999) / 1000);
     {
         struct task_struct *rx_task;
 

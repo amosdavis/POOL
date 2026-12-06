@@ -268,7 +268,7 @@ func InitializeBridgeScenario(ctx *godog.ScenarioContext) {
 	ctx.Step(`^the (\w+) client receives a connection refused or reset$`, b.theClientReceivesAConnectionRefusedOrReset)
 	ctx.Step(`^a warning is logged with the current and maximum bridge count$`, b.aWarningIsLoggedWithBridgeCount)
 	ctx.Step(`^(\d+) POOL sessions are established simultaneously$`, b.poolSessionsAreEstablishedSimultaneously)
-	ctx.Step(`^exactly (\d+) bridge threads are created$`, b.exactlyBridgeThreadsAreCreated)
+	ctx.Step(`^exactly ([0-9]+) bridge threads are created$`, b.exactlyBridgeThreadsAreCreated)
 	ctx.Step(`^no duplicate bridges exist for the same session index$`, b.noDuplicateBridgesExist)
 	ctx.Step(`^(\d+) TCP clients are actively transferring data through the bridge$`, b.tcpClientsAreActivelyTransferringData)
 	ctx.Step(`^a SIGTERM signal is sent to the bridge process$`, b.aSIGTERMSignalIsSentToTheBridgeProcess)

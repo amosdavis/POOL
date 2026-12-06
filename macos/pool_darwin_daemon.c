@@ -40,6 +40,12 @@
 
 #define POOL_CTRL_SOCKET    "/var/run/pool.sock"
 #define POOL_PID_FILE       "/var/run/poold.pid"
+/* Parent directory of both paths above. Neither fopen() nor bind(2) creates a
+ * missing parent, so a host whose /var/run has been cleared — or a daemon
+ * running unprivileged, where the system-created one is not writable — left the
+ * PID write failing silently (its `if (fp)` had no else) and the control socket
+ * bound nowhere at all. */
+#define POOL_RUN_DIR        "/var/run"
 #define POOL_MAX_BSD_SESSIONS 64
 
 /* Control command codes */
@@ -341,6 +347,19 @@ static void daemonize(void)
     close(STDIN_FILENO);
     close(STDOUT_FILENO);
     close(STDERR_FILENO);
+
+    /*
+     * Ensure the run directory exists before either artifact is written.
+     *
+     * /var/run is a symlink to /private/var/run on macOS and the system
+     * populates it, but neither fopen() nor bind() creates a missing parent,
+     * and a daemon started out of a package or an unprivileged launchd job can
+     * reach this point without it. mkdir() on the directory that does exist
+     * answers EEXIST, which is the outcome wanted here, so the return value is
+     * deliberately not checked: a genuine failure surfaces one step later, as
+     * the missing PID file or the failed bind.
+     */
+    mkdir(POOL_RUN_DIR, 0755);
 
     /* Write PID file */
     FILE *fp = fopen(POOL_PID_FILE, "w");

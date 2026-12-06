@@ -789,6 +789,12 @@ func (k *kernelCtx) cleanup() {
 	/* Retire the sessions before closing the device: the module's table is
 	   64 slots and nothing else in the suite ever freed one. */
 	closeSessionsOnDevice(k.PoolFD)
+	/* Stop the listener too. pool_net_listen re-binds on a different port
+	   now, but the listener thread, the raw socket and the in-flight
+	   handshake work all belong to this scenario, and leaving them running
+	   let the next scenario's "a POOL listener is started on port N" report
+	   success on a module still bound to N-1. */
+	poolIOCStopIssued(k.PoolFD)
 	if k.PoolFD >= 0 {
 		syscall.Close(k.PoolFD)
 		k.PoolFD = -1
@@ -799,6 +805,29 @@ func (k *kernelCtx) cleanup() {
 	if k.ShimProcess != nil {
 		k.ShimProcess.Kill()
 	}
+}
+
+/* poolIOCStopIssued stops the module's listener so the next scenario's LISTEN
+ * is a real bind rather than a no-op. pool_net_listen used to answer 0 for any
+ * request once pool.listening was set, so the first feature to start a
+ * listener on 9253 pinned that port for the whole run and every later feature
+ * inheriting it silently talked to the wrong socket. pool_net_listen now
+ * re-binds on a different port, so this is belt-and-braces: it also releases
+ * the listener thread, the raw socket and the in-flight handshakes between
+ * suites. It is the first use of poolIOCStop, which had been declared and
+ * never called.
+ *
+ * fd < 0 means no device is open; a module that is not loaded answers ENOTTY
+ * or ENODEV, and neither is a failure worth reporting here.
+ *
+ * Lives in this file, not pool_steps_common.go, for the same reason as
+ * closeSessionsOnDevice: syscall.SYS_IOCTL has no Windows equivalent. */
+func poolIOCStopIssued(fd int) {
+	if fd < 0 {
+		return
+	}
+	syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
+		io(poolIOCMagic, poolIOCStop), 0)
 }
 
 /* closeSessionsOnDevice retires every session the module still holds.

@@ -451,9 +451,21 @@ int pool_net_listen(uint16_t port)
     sockptr_t optval = KERNEL_SOCKPTR(&opt);
     sockptr_t v6optval = KERNEL_SOCKPTR(&v6only);
 
+    /* LISTEN is idempotent on the port it already owns, and re-binds
+     * anywhere else. It used to answer 0 for every request once a listener
+     * existed, so a node that had once listened on 9253 would silently
+     * refuse to move: the second LISTEN reported success while connections
+     * kept arriving at the old port. poolctl stop is the only other way
+     * pool.listening clears, and a caller that wanted a different port had
+     * to know to ask for it. */
     if (pool.listening) {
-        pr_info("POOL: already listening\n");
-        return 0;
+        if (pool.listen_port == port) {
+            pr_info("POOL: already listening on port %d\n", port);
+            return 0;
+        }
+        pr_info("POOL: re-listening on port %d (was %d)\n",
+                port, pool.listen_port);
+        pool_net_stop_listen();
     }
 
     /* Create AF_INET6 dual-stack listener (accepts both IPv4 and IPv6) */

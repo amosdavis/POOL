@@ -54,8 +54,10 @@
 #define RELAY_MAX_PEERS      128
 #ifdef _WIN32
 #define RELAY_STATE_FILE     "C:\\ProgramData\\POOL\\relay_state.dat"
+#define RELAY_STATE_FILE_DIR "C:\\ProgramData\\POOL"
 #else
 #define RELAY_STATE_FILE     "/var/lib/pool/relay_state.dat"
+#define RELAY_STATE_FILE_DIR "/var/lib/pool"
 #endif
 #define RELAY_CHANNEL        2      /* POOL channel for relay control */
 #define RELAY_BUF_SIZE       4096   /* forward buffer for ordinary relay data */
@@ -169,6 +171,31 @@ static void state_digest(uint8_t digest[32])
     pool_sha256_final(&ctx, digest);
 }
 
+/*
+ * Create the directory RELAY_STATE_FILE lives in, if it does not exist.
+ *
+ * fopen() does not create parents, and /var/lib/pool is not there on a host
+ * that has never run `make install`: save_state's fopen then failed and the
+ * state file never existed, so every restart started from a zeroed ledger and
+ * RT-U05's "state survives a restart" had nothing to prove. 0700 because the
+ * file holds this node's counters and peer list, not because it is secret.
+ */
+static void state_dir_mkdir(void)
+{
+    static const char dir[] = RELAY_STATE_FILE_DIR;
+
+    if (dir[0] == '\0')
+        return;
+    /* pool_mkdir() is the repo's cross-platform one (common/pool_win_compat.h):
+     * mkdir(2) under POSIX, _mkdir/CreateDirectoryA on Windows. 0700 because
+     * the file holds this node's counters and peer list. An existing directory
+     * answers EEXIST, which is the outcome we want, so only a genuinely new
+     * failure is worth reporting. */
+    if (pool_mkdir(dir, 0700) && errno != EEXIST)
+        fprintf(stderr, "Relay: cannot create %s: %s — state not persisted\n",
+                dir, strerror(errno));
+}
+
 static void save_state(void)
 {
     struct relay_state_hdr hdr;
@@ -183,6 +210,7 @@ static void save_state(void)
     hdr.state_len = (uint32_t)sizeof(state);
     memcpy(hdr.digest, digest, sizeof(digest));
 
+    state_dir_mkdir();
     f = fopen(RELAY_STATE_FILE, "wb");
     if (!f)
         return;

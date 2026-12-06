@@ -69,6 +69,13 @@ static inline int pool_addr_is_v4mapped(const uint8_t addr[16])
 #define POOL_PUZZLE_DIFFICULTY  16  /* minimum leading zero bits (spec 13.8, P11) */
 #define POOL_MAX_FRAGS          256
 #define POOL_FRAG_TIMEOUT_MS    5000
+/* How often the RX thread re-checks a session's timers while the peer is
+ * silent. POOL_FRAG_TIMEOUT_MS bounds the socket's read and so gives the
+ * expiry pass a tick; this is how long it sleeps before taking the next one,
+ * so an idle session costs 10 wakeups per second rather than a spinning core.
+ * A tenth of the fragment timeout, because that is the shortest deadline it
+ * can be missing a wake-up on. */
+#define POOL_RX_IDLE_POLL_MS    (POOL_FRAG_TIMEOUT_MS / 50)
 #define POOL_IP_PROTO           253  /* IANA experimental protocol number */
 
 /* Transport modes */
