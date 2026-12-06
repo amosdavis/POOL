@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -375,6 +376,31 @@ func (ctx *IPv6TestContext) outputShowsIPv6Notation() error {
 	return nil
 }
 
+/*
+ipv6SessionPeerFromScenario pulls the peer address out of a scenario's own text.
+
+`a POOL session is established to "::1" port 9253` is spelled the same way in
+kernel_module.feature and ipv6.feature, and the kernel module's step --
+registered first -- handles it, recording the session on the kernel context.
+This file cannot see that context, so the address the Then steps compare
+poolctl's output against was whatever an earlier scenario left in
+ctx.SetupAddr: empty, the first time ipv6.feature:158 runs. Hence
+`output does not contain IPv6 notation: ` with nothing after the colon.
+
+The scenario text is the one place both files can agree on, so read it from
+there. Returns "" when the scenario says nothing about an address, which is
+the case for every scenario that is not this one.
+*/
+func ipv6SessionPeerFromScenario(sc *godog.Scenario) string {
+	re := regexp.MustCompile(`a POOL session is established to "([^"]*)" port`)
+	for _, step := range sc.Steps {
+		if m := re.FindStringSubmatch(step.Text); m != nil {
+			return m[1]
+		}
+	}
+	return ""
+}
+
 func (ctx *IPv6TestContext) theConnectRequestUsesFamily(family string) error {
 	/* The connect-request family is the family the address argument implies.
 	   Deriving it here rather than reading a struct field means the assertion
@@ -513,6 +539,22 @@ func InitializeIPv6Scenario(ctx *godog.ScenarioContext) {
 		tc.theConnectRequestUsesFamily)
 	ctx.Step(`^the peer_addr is set to "([^"]*)"$`, tc.peerAddrIsSetTo)
 	ctx.Step(`^the peer_port is (\d+)$`, tc.peerPortIs)
+
+	/*
+	 * `a POOL session is established to "::1" port 9253` is also the kernel
+	 * module's step, registered by InitializeKernelScenario first, and godog
+	 * takes the first regex match -- so registering this one cannot win. The
+	 * kernel body records the session on the kernel context and leaves
+	 * ctx.SetupAddr to whatever an earlier scenario put there, which is empty
+	 * the first time this scenario runs. Record it in a Before hook instead,
+	 * which runs for every scenario whichever step body ends up handling it.
+	 */
+	ctx.Before(func(c context.Context, sc *godog.Scenario) (context.Context, error) {
+		if tc.SetupAddr == "" {
+			tc.SetupAddr = ipv6SessionPeerFromScenario(sc)
+		}
+		return c, nil
+	})
 
 	// Shim
 	ctx.Step(`^the shim populates peer_addr with the full 128-bit address$`,
