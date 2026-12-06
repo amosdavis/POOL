@@ -177,6 +177,7 @@ struct pool_journal_entry {
 #define POOL_ERR_JOURNAL_FULL    0x08
 #define POOL_ERR_OVERLOAD        0x09
 #define POOL_ERR_VERSION_MISMATCH 0x0A
+#define POOL_ERR_SESSION_FULL    0x0B
 
 /* ---- Ioctl interface ---- */
 

@@ -984,6 +984,8 @@ static int pool_hs_close_errno(const uint8_t *p, int plen)
     switch (p[0]) {
     case POOL_ERR_OVERLOAD:
         return -EBUSY;
+    case POOL_ERR_SESSION_FULL:
+        return -ENOSPC;
     case POOL_ERR_VERSION_MISMATCH:
         return -EPROTONOSUPPORT;
     case POOL_ERR_AUTH_FAIL:
@@ -1383,7 +1385,7 @@ static int pool_hs_on_response(struct socket *sock, const uint8_t *rx,
     /* ... and a session slot */
     sess = pool_session_alloc();
     if (!sess) {
-        pool_hs_send_close(sock, POOL_ERR_OVERLOAD);
+        pool_hs_send_close(sock, POOL_ERR_SESSION_FULL);
         ret = -ENOSPC;
         goto out;
     }
