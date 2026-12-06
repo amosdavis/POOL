@@ -10,6 +10,10 @@
  * testable from userspace (tests/unit/test_pqc.c), so the arithmetic is
  * finally checked by behaviour instead of by grepping the source.
  *
+ * "Free of kernel services" includes free of include-path luck: everything
+ * the core calls is declared by this header, because linux/pool_mlkem.c
+ * includes it first and alone and a kernel build has no -I outside linux/.
+ *
  * The kernel-facing wrapper that draws the RNG, checks its health and does
  * the allocation lives in linux/pool_pqc.c.
  *
@@ -19,14 +23,85 @@
 #ifndef POOL_MLKEM_H
 #define POOL_MLKEM_H
 
+#ifdef __KERNEL__
 #include <linux/types.h>
+/*
+ * memcpy, memset and memzero_explicit, which the core below uses and which
+ * linux/pool_internal.h's include order used to supply by accident. This
+ * header is also included on its own by linux/pool_mlkem.c, and a build with
+ * no -I outside linux/ cannot borrow them from anywhere else.
+ *
+ * overflow.h is where memzero_explicit is declared on recent kernels and
+ * string.h on older ones; both are header-guarded.
+ */
+#include <linux/string.h>
+#include <linux/overflow.h>
+#else
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include <stdbool.h>
 
-/* ---- FIPS 203 byte counts ---------------------------------------------- */
+/*
+ * Off-kernel spellings of what this transcription is written against.
+ * Everything here is integer arithmetic over fixed-width words, so the only
+ * thing <linux/types.h> and <stdint.h> differ on is the name. The Windows
+ * engine compiles this same core (windows/Makefile: ENGINE_SRCS), which is
+ * the point of it being dependency-free.
+ */
+typedef uint8_t  u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int8_t   s8;
+typedef int16_t  s16;
+typedef int32_t  s32;
+typedef int64_t  s64;
 
-#define POOL_MLKEM768_PKBYTES   1184   /* 3 * 384 + 32  */
-#define POOL_MLKEM768_SKBYTES   2400   /* s ‖ pk ‖ H(pk) ‖ z */
-#define POOL_MLKEM768_CTBYTES   1088   /* 3 * 320 + 128 */
-#define POOL_MLKEM768_SSBYTES     32
+/*
+ * The kernel's, whose point is that the compiler may not decide a store of
+ * zeroes is dead and drop it. A volatile pointer says the same thing here.
+ *
+ * tests/unit/kstub.h supplies its own and is force-included ahead of this
+ * header, so POOL_MLKEM_HOST_MEMZERO tells it apart from a real host.
+ */
+#ifndef POOL_MLKEM_HOST_MEMZERO
+static inline void memzero_explicit(void *dst, size_t len)
+{
+    volatile uint8_t *p = (volatile uint8_t *)dst;
+
+    while (len--)
+        *p++ = 0;
+}
+#endif
+#endif
+
+/*
+ * The four FIPS 203 byte counts live in common/pool_proto.h, not here:
+ * common/pool_hs2.h needs them to lay out the v3 CHALLENGE and RESPONSE,
+ * and common/ sits above linux/ in the architecture model, so an include
+ * in the other direction would be drift.  linux/pool.h repeats them for
+ * consumers that include that header instead, exactly as it already
+ * repeats POOL_VERSION and the other wire constants.
+ *
+ * Under the kernel that header is the reachable one -- the build has no
+ * -I pointing at common/ -- and linux/pool_mlkem.c includes this header
+ * on its own, so it has to be pulled in here rather than left to the
+ * caller.  Off-kernel, common/pool_proto.h is on the include path.
+ *
+ * Either way the guard is the idiom common/pool_state.h and
+ * common/pool_credit.h use: both headers define struct pool_header, and a
+ * translation unit that has one has the other already.
+ */
+#ifdef __KERNEL__
+#ifndef _POOL_H
+#include "pool.h"
+#endif
+#else
+#ifndef _POOL_H
+#include "pool_proto.h"
+#endif
+#endif
 
 /* Randomness each operation consumes. */
 #define POOL_MLKEM768_COINS_KG    64   /* KeyGen  d = 2 * 32 */

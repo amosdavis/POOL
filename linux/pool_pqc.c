@@ -1,24 +1,23 @@
 /*
- * pool_pqc.c - POOL Post-Quantum Cryptography (Hybrid Key Exchange)
+ * pool_pqc.c - POOL Post-Quantum Cryptography (ML-KEM-768 hybrid)
  *
- * Implements a hybrid key exchange combining X25519 (classical) with
- * ML-KEM-768 (NIST post-quantum KEM, formerly Kyber). The combined
- * shared secret is derived as:
+ * POOL v3 is POOL v2's handshake plus an ML-KEM-768 key encapsulation that
+ * runs alongside the four X25519 Diffie-Hellmanns already in it.  The
+ * responder holds the static KEM keypair and publishes it in the CHALLENGE
+ * next to its X25519 static; the initiator encapsulates and returns the
+ * ciphertext in the RESPONSE.  The KEM's shared secret then joins the four
+ * DH results in pool_hs2_master(), so it is bound to the transcript by the
+ * same th2 as they are.
  *
- *   shared = HKDF-SHA256(x25519_shared || mlkem_shared,
- *                        "pool-hybrid-v2", 32)
+ * That placement is the whole design, and it is worth stating why:
  *
- * This follows the NIST SP 800-227 hybrid approach: even if ML-KEM
- * is broken, X25519 still provides classical security; and if X25519
- * is broken by a quantum computer, ML-KEM provides post-quantum security.
- *
- * Version negotiation:
- *   - POOL v1 (version field = 0x1): X25519-only (current)
- *   - POOL v3 (version field = 0x3): Hybrid X25519 + ML-KEM-768
- *
- * The INIT packet carries the version field in the header. If the
- * responder supports v3, it responds with v3 CHALLENGE including
- * the ML-KEM public key. Otherwise it falls back to v1.
+ *   - The initiator does not author the KEM key, so it never has to fit a
+ *     1184-byte public key into a 1200-byte INIT.
+ *   - The responder is the side that already introduces a public key mid
+ *     handshake (X25519 `s`), so the KEM key travels beside it and gets
+ *     authenticated by pool_hs2_th0() exactly as `s` is.
+ *   - Nothing negotiates.  v3 either carries the KEM material or the
+ *     handshake is refused; there is no v2-shaped v3 response.
  *
  * This file is the *wrapper*, not the arithmetic.  Everything computational
  * lives in linux/pool_mlkem.c, which takes its randomness as an argument and
@@ -174,26 +173,14 @@ int pool_pqc_decaps(const uint8_t *sk, const uint8_t *ct, uint8_t *ss)
 }
 
 /*
- * Hybrid key exchange: combine X25519 and ML-KEM-768 shared secrets.
- *
- * combined_ss = HKDF-SHA256(x25519_ss || mlkem_ss, "pool-hybrid-v2", 32)
+ * A KeyGen that failed at module load leaves pool.kem_present clear, and a
+ * v3 handshake against a module without one then fails rather than quietly
+ * answering as v2: POOL does not negotiate, and a suite that falls back is
+ * not one suite.
  */
-int pool_pqc_hybrid_combine(const uint8_t *x25519_ss,
-			    const uint8_t *mlkem_ss,
-			    uint8_t *combined_ss)
+int pool_pqc_responder_ready(void)
 {
-	uint8_t combined_input[2 * POOL_KEY_SIZE];  /* 32 + 32 */
-	int ret;
-
-	memcpy(combined_input, x25519_ss, POOL_KEY_SIZE);
-	memcpy(combined_input + POOL_KEY_SIZE, mlkem_ss, POOL_KEY_SIZE);
-
-	ret = pool_crypto_hkdf(combined_input, sizeof(combined_input),
-			       (const uint8_t *)"pool-hybrid-v2", 14,
-			       combined_ss, POOL_KEY_SIZE);
-
-	memzero_explicit(combined_input, sizeof(combined_input));
-	return ret;
+	return pool.kem_present;
 }
 
 /* Check if post-quantum crypto is enabled */

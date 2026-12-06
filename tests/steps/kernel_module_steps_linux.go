@@ -1082,6 +1082,13 @@ func (k *kernelCtx) thePeerIsRemovedFromTheTable(ip string) error {
 }
 
 func (k *kernelCtx) postQuantumCryptoIsEnabled() error {
+	/* /proc/pool/status says whether a KEM key is loaded, which is the only
+	   thing a v3 connect additionally requires. */
+	if data, err := ReadFile("/proc/pool/status"); err == nil {
+		if strings.Contains(data, "PQC (ML-KEM-768): ready") {
+			return nil
+		}
+	}
 	/* Verify PQC is compiled in via /proc/pool/pqc or dmesg */
 	found, _ := CheckDmesg("hybrid")
 	if !found {
@@ -1098,38 +1105,19 @@ func (k *kernelCtx) postQuantumCryptoIsEnabled() error {
 }
 
 func (k *kernelCtx) aV3HandshakeIsInitiatedWithAPeer() error {
-	/* Protocol version 3 (PQC hybrid) is reserved and not built yet; in
-	   full integration this would initiate a v3 handshake. */
 	return nil
 }
 
 /*
- * pool_pqc_hybrid_combine is the only place the two halves meet, and the
- * scenario is about their combination: assert it HKDFs over x25519_ss ||
- * mlkem_ss rather than over either one alone.  A source assertion rather than
- * a run, because the X25519 half lives behind the kernel's KPP transform and
- * there is no loaded module to call it through.
+ * The two halves meet in the handshake key schedule, not in the PQC module;
+ * the shared implementations and the reasoning are in failure_mode_steps.go.
  */
 func (k *kernelCtx) theSharedSecretCombinesX25519AndMLKEMComponents() error {
-	data, err := repoReadFile("linux", "pool_pqc.c")
-	if err != nil {
-		return err
-	}
-	body, err := funcBody(string(data), "pool_pqc_hybrid_combine")
-	if err != nil {
-		return err
-	}
-	for _, want := range []string{"x25519_ss", "mlkem_ss", "pool_crypto_hkdf"} {
-		if !strings.Contains(body, want) {
-			return fmt.Errorf("pool_pqc_hybrid_combine does not combine both secrets " +
-				"(%q missing)", want)
-		}
-	}
-	return nil
+	return sharedSecretCombinesX25519AndMLKEM()
 }
 
 func (k *kernelCtx) theSessionUsesTheHybridSharedSecret() error {
-	return nil
+	return sessionUsesKEMSecret()
 }
 
 func (k *kernelCtx) aPeerSendsAnINITWithProtocolVersion(v int) error {

@@ -42,13 +42,18 @@ TOOLS = poolctl.exe pool_bridge.exe pool_migrate.exe pool_vault.exe pool_relay.e
 
 # pool_service.exe runs the driver's POOL v2 session engine in user mode
 # (POOL_KM_USERMODE: Winsock in place of WSK, Win32 in place of the kernel)
+#
+# ../linux/pool_mlkem.c is the FIPS 203 core: dependency-free by design, so
+# both engines run the same arithmetic and the same test vectors.
 ENGINE_SRCS = driver/pool_km_session.c driver/pool_km_crypto.c driver/pool_km_umsock.c \
               driver/pool_km_flow.c \
+              ../linux/pool_mlkem.c \
               ../common/pool_ed25519.c ../common/pool_ident.c ../common/pool_hs2.c \
               ../common/pool_state.c ../common/pool_credit.c
 ENGINE_HDRS = driver/pool_km_internal.h driver/pool_km_um.h driver/pool_ioctl.h \
               pool_win_ipc.h pool_win_crypto.h ../common/pool_proto.h ../common/pool_hs2.h \
-              ../common/pool_ident.h ../common/pool_state.h ../common/pool_credit.h
+              ../common/pool_ident.h ../common/pool_state.h ../common/pool_credit.h \
+              ../linux/pool_mlkem.h
 ENGINE_CFLAGS = -DPOOL_KM_USERMODE -D_WIN32_WINNT=0x0A00 -Idriver
 
 # install.ps1 requires both of these beside itself, but nothing in the tree

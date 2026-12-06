@@ -70,6 +70,85 @@ int pool_km_x25519_shared(const uint8_t priv[32], const uint8_t pub[32],
     return pool_crypto_x25519_shared(out, priv, pub);
 }
 
+/* ---- ML-KEM-768 (v3 hybrid) ----
+ *
+ * The arithmetic is linux/pool_mlkem.c, compiled into this engine (see
+ * ENGINE_SRCS in windows/Makefile).  It is deliberately dependency-free:
+ * it takes its randomness as an argument, allocates nothing and asks for no
+ * CNG algorithm, so all three of these wrappers do is draw the randomness,
+ * own the workspace and erase it.  That is the same division linux/pool_pqc.c
+ * makes, and it is why the FIPS 203 vectors are checked once against both.
+ *
+ * Unlike the CNG primitives above there is no health test to fail: the core
+ * is deterministic in its coins, so a bad draw is a wrong keypair rather
+ * than an error.
+ */
+
+int pool_km_mlkem_keygen(uint8_t pk[POOL_MLKEM768_PKBYTES],
+                         uint8_t sk[POOL_MLKEM768_SKBYTES])
+{
+    struct pool_mlkem768_ws *ws;
+    uint8_t coins[POOL_MLKEM768_COINS_KG];
+    int rc = 0;
+
+    ws = (struct pool_mlkem768_ws *)pool_km_zalloc(sizeof(*ws));
+    if (!ws)
+        return -1;
+    if (pool_km_random(coins, sizeof(coins)) != 0)
+        rc = -1;
+    else
+        pool_mlkem768_keygen(pk, sk, coins, ws);
+
+    RtlSecureZeroMemory(coins, sizeof(coins));
+    RtlSecureZeroMemory(ws, sizeof(*ws));
+    pool_km_free(ws);
+    return rc;
+}
+
+int pool_km_mlkem_encaps(const uint8_t pk[POOL_MLKEM768_PKBYTES],
+                         uint8_t ct[POOL_MLKEM768_CTBYTES],
+                         uint8_t ss[POOL_MLKEM768_SSBYTES])
+{
+    struct pool_mlkem768_ws *ws;
+    uint8_t coins[POOL_MLKEM768_COINS_ENC];
+    int rc = 0;
+
+    ws = (struct pool_mlkem768_ws *)pool_km_zalloc(sizeof(*ws));
+    if (!ws)
+        return -1;
+    if (pool_km_random(coins, sizeof(coins)) != 0)
+        rc = -1;
+    else
+        pool_mlkem768_encaps(ct, ss, pk, coins, ws);
+
+    RtlSecureZeroMemory(coins, sizeof(coins));
+    RtlSecureZeroMemory(ws, sizeof(*ws));
+    pool_km_free(ws);
+    return rc;
+}
+
+/*
+ * FIPS 203 §7.3 makes Decaps total: a ciphertext that does not re-encrypt
+ * cleanly still yields the fallback secret derived from z and ct.  There is
+ * nothing here to fail, and the binding is checked one step later, when a
+ * wrong secret changes the master secret and the ACK's confirm stops
+ * matching.
+ */
+int pool_km_mlkem_decaps(const uint8_t sk[POOL_MLKEM768_SKBYTES],
+                         const uint8_t ct[POOL_MLKEM768_CTBYTES],
+                         uint8_t ss[POOL_MLKEM768_SSBYTES])
+{
+    struct pool_mlkem768_ws *ws;
+
+    ws = (struct pool_mlkem768_ws *)pool_km_zalloc(sizeof(*ws));
+    if (!ws)
+        return -1;
+    pool_mlkem768_decaps(ss, ct, sk, ws);
+    RtlSecureZeroMemory(ws, sizeof(*ws));
+    pool_km_free(ws);
+    return 0;
+}
+
 /* ---- Hooks required by common/pool_ident.c & common/pool_hs2.c ---- */
 
 int pool_ident_sha256(const struct pool_iov *v, int n, uint8_t out[32])

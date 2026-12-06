@@ -154,14 +154,19 @@ These are features the spec promises but the code doesn't implement yet.
 
 ### Area 5: Protocol Maturity
 
-#### 5.1 Cipher Negotiation / Post-quantum — ⚠️ PARTIAL (written, compiled, never called)
+#### 5.1 Cipher Negotiation / Post-quantum — ✅ DONE (hybrid; X25519 still in the suite)
 - Created `pool_pqc.c`: ML-KEM-768 (FIPS 203) software implementation
 - Full keygen/encaps/decaps with NTT, Barrett/Montgomery reduction
-- Hybrid key exchange: combined_ss = HKDF(x25519_ss || mlkem_ss, "pool-hybrid-v2")
+- The two halves meet in the handshake key schedule, not in a combine step:
+  `kem_pk` is hashed into `th0` and `kem_ss` joins `es‖ss‖ee‖se` in the
+  `master` HKDF (`common/pool_hs2.c`). The earlier
+  `HKDF(x25519_ss || mlkem_ss, "pool-hybrid-v2")` was deleted — it had no
+  `th2` salt, so the KEM secret would have entered key material bound to
+  nothing, and it derived the master secret a second time
 - ~~Version negotiation: v1 = X25519-only, v2 = hybrid X25519 + ML-KEM-768~~
   — superseded by §7.3: there is no negotiation. `POOL_VERSION` is 4 and
-  `POOL_VERSION_PQC` is **3**, not 2 ("hybrid X25519 + ML-KEM-768: reserved,
-  not implemented"; `common/pool_proto.h:26-27`, `linux/pool.h:26-27`)
+  `POOL_VERSION_PQC` is **3**, not 2 ("v2 handshake plus an ML-KEM-768 hybrid
+  key exchange"; `common/pool_proto.h:26-27`, `linux/pool.h:26-27`)
 - `POOL_VERSION_PQC=2` constant added to pool.h and pool_proto.h — the
   constant's value has since changed to 3
 - **Correction (audit L3-03/L3-04):** none of the seven `pool_pqc_*`
@@ -174,6 +179,11 @@ These are features the spec promises but the code doesn't implement yet.
   `mlkem_gen_poly_uniform()` was fail-soft (`& 0x0FFF`, ~19% biased against
   q=3329) in a fail-hard module; it now returns `int`
   (`linux/pool_pqc.c:242`).
+  - **Since resolved:** the three entry points now all have call sites —
+    keygen at module load, encaps on the initiator, decaps on the
+    responder — and `postQuantumCryptoIsEnabled()` reads
+    `PQC (ML-KEM-768): ready|absent` from `/proc/pool/status` instead of
+    grepping dmesg for a word the module never printed.
 - **Correction (security report, 15 findings):** the arithmetic was not
   correct, and nothing could have shown it. A port of the C to Python
   recovered a matching shared secret in **0 of 25** round trips; the defects
@@ -198,6 +208,17 @@ These are features the spec promises but the code doesn't implement yet.
     workspace reuse. Wired into `make -C tests/unit check`.
   - The round-trip scenario in `tests/features/kernel_module.feature:192`
     now runs that test instead of four step bodies that returned nil.
+- **Wiring (`POOL_VERSION_PQC` 3):** `pool_pqc_keygen` runs at module load and
+  the keypair is held as the node's static KEM key; `pool_pqc_encaps` runs in
+  the initiator's handshake and `pool_pqc_decaps` in the responder's. The
+  CHALLENGE carries `kem_pk` at offset 220 and the RESPONSE carries `kem_ct`
+  at offset 152, which widens every v3 handshake message by 1184/1088 bytes;
+  a v3 client therefore opens its INITs at `POOL_HS_INIT_LEN + 1184` so the
+  amplification bound (a CHALLENGE never exceeds its INIT) keeps v2's KEL
+  budget. `POOL_IOC_CONNECT` and `pool_bridge --pool-version 3` select the
+  version, and `/proc/pool/status` reports whether a KEM key is loaded. The
+  Windows engine mirrors all of it over the same `common/pool_hs2.c` codec and
+  the same `linux/pool_mlkem.c` core.
 #### 5.2 Multi-Channel Multiplexing API — ✅ DONE
 - Added POOL_IOC_CHANNEL ioctl (command 8)
 - Subscribe/Unsubscribe/List operations
@@ -341,12 +362,14 @@ runtime-integrity modes across 6 families.)
 - Old function silently downgraded v2→v1 when peer was v1, violating fixed-cipher-suite tenet
 - New function refuses handshake with `-EPROTONOSUPPORT` if versions differ
 - Cross-version traffic handled by `pool_bridge` per §6.2 of SECURITY.md
-- **Note (audit L3-03):** the function is correct but unreachable — no call
-  site exists (§5.1). Its own header comment used to claim it "falls back
+- **Note (audit L3-03):** the function is correct but was unreachable — no call
+  site existed (§5.1). Its own header comment used to claim it "falls back
   to v1" while the body refuses; that comment is fixed, and the version it
   reports now comes from `POOL_VERSION_PQC` rather than a private literal
   equal to 2 (`linux/pool_pqc.c`). Cross-version traffic handled by
   `pool_bridge` per §6.2 of SECURITY.md.
+- **Since resolved:** `pool_pqc_responder_ready()` is what `POOL_IOC_CONNECT`
+  calls to decide whether a v3 connect is servable, so the check is reached.
 - **Note (security report):** the three failure-mode scenarios that cover it
   (C05/C06/C07 in `tests/features/failure_modes.feature:36-58`) were
   source-text greps over `pool_pqc.c` over a file whose arithmetic was wrong.
@@ -452,9 +475,9 @@ have since been widened — `windows-build.yml` now also watches `bridge/`,
   in CI by `.github/workflows/behavioural-tests.yml` (`go test ./...` from
   `tests/`, Strict), so "passes" means "the text is there". Three of the
   `failure_modes.feature` scenarios (C05/C06/C07, over `pool_pqc.c` and
-  `pool_mlkem.c`) pass against code that nothing calls (§5.1) — though the
-  ML-KEM arithmetic they describe is the one part of that path with a
-  behavioural test behind it (`tests/unit/test_pqc.c`).
+  `pool_mlkem.c`) used to pass against code that nothing called (§5.1); the
+  arithmetic they describe is the one part of that path with a behavioural
+  test behind it (`tests/unit/test_pqc.c`).
 
 ### 9.3 Project Rules — ✅ DONE
 - Created `.github/copilot-instructions.md` with runtime integrity tenets
