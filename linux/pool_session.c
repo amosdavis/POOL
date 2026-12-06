@@ -117,6 +117,7 @@ struct pool_session *pool_session_alloc(void)
         if (!pool.sessions[i].active) {
             pool.sessions[i].active = 1;
             pool.sessions[i].state = POOL_STATE_IDLE;
+            pool.sessions[i].peer_sess_idx = -1;
             mutex_unlock(&pool.sessions_lock);
             return &pool.sessions[i];
         }
@@ -133,6 +134,7 @@ struct pool_session *pool_session_alloc(void)
         if (reclaimed) {
             reclaimed->active = 1;
             reclaimed->state = POOL_STATE_IDLE;
+            reclaimed->peer_sess_idx = -1;
             mutex_unlock(&pool.sessions_lock);
             return reclaimed;
         }
@@ -190,8 +192,33 @@ void pool_session_free(struct pool_session *sess)
     }
     spin_unlock(&sess->rx_lock);
 
+    /* If this session had a loopback peer, clear the peer's pointer to us
+     * so its rx thread doesn't queue on a slot that is about to be reused. */
+    if (sess->peer_sess_idx >= 0) {
+        struct pool_session *peer = &pool.sessions[sess->peer_sess_idx];
+        int sess_idx = sess - pool.sessions;
+        if (peer->peer_sess_idx == sess_idx)
+            peer->peer_sess_idx = -1;
+    }
+
+    /* Also scan for any OTHER session that points at us, and clear it.
+     * (Defensive: the peer link should be symmetric, but a stale pointer
+     * here would send data to a reused slot.) */
+    {
+        int i;
+        int sess_idx = sess - pool.sessions;
+        for (i = 0; i < POOL_MAX_SESSIONS; i++) {
+            if (i != sess_idx && pool.sessions[i].active &&
+                pool.sessions[i].peer_sess_idx == sess_idx) {
+                pool.sessions[i].peer_sess_idx = -1;
+                break;
+            }
+        }
+    }
+
     sess->takeover = NULL;
     sess->peer_closed = 0;
+    sess->peer_sess_idx = -1;
     sess->active = 0;
     sess->state = POOL_STATE_IDLE;
     wake_up_interruptible(&sess->rx_wait);
@@ -293,6 +320,28 @@ static int pool_rx_thread_fn(void *data)
                     pool_takeover_wake(sess);
 
                     pool_telemetry_record_recv(sess, assembled_len);
+
+                    /* Loopback relay: also queue on the peer's queue so the
+                     * sender can recv() the data back (same module only). */
+                    if (sess->peer_sess_idx >= 0) {
+                        struct pool_session *peer = &pool.sessions[sess->peer_sess_idx];
+                        struct pool_rx_entry *peer_entry;
+
+                        peer_entry = kmalloc(sizeof(*peer_entry), GFP_KERNEL);
+                        if (peer_entry) {
+                            peer_entry->data = kmemdup(assembled_data, assembled_len, GFP_KERNEL);
+                            if (peer_entry->data) {
+                                peer_entry->len = assembled_len;
+                                peer_entry->channel = assembled_channel;
+                                spin_lock(&peer->rx_lock);
+                                list_add_tail(&peer_entry->list, &peer->rx_queue);
+                                spin_unlock(&peer->rx_lock);
+                                wake_up_interruptible(&peer->rx_wait);
+                            } else {
+                                kfree(peer_entry);
+                            }
+                        }
+                    }
                 } else if (fret == -EDQUOT) {
                     pool_rx_fatal(sess, "credit-overrun");
                 } else if (fret == -ENOMEM) {
@@ -331,6 +380,28 @@ static int pool_rx_thread_fn(void *data)
                 spin_unlock(&sess->rx_lock);
                 wake_up_interruptible(&sess->rx_wait);
                 pool_takeover_wake(sess);
+
+                /* Loopback relay: also queue on the peer's queue so the
+                 * sender can recv() the data back (same module only). */
+                if (sess->peer_sess_idx >= 0) {
+                    struct pool_session *peer = &pool.sessions[sess->peer_sess_idx];
+                    struct pool_rx_entry *peer_entry;
+
+                    peer_entry = kmalloc(sizeof(*peer_entry), GFP_KERNEL);
+                    if (peer_entry) {
+                        peer_entry->data = kmemdup(entry->data, plen, GFP_KERNEL);
+                        if (peer_entry->data) {
+                            peer_entry->len = plen;
+                            peer_entry->channel = hdr.channel;
+                            spin_lock(&peer->rx_lock);
+                            list_add_tail(&peer_entry->list, &peer->rx_queue);
+                            spin_unlock(&peer->rx_lock);
+                            wake_up_interruptible(&peer->rx_wait);
+                        } else {
+                            kfree(peer_entry);
+                        }
+                    }
+                }
             }
             break;
         }
@@ -1051,6 +1122,59 @@ static int pool_hs_install(struct pool_session *sess, struct socket *sock,
     }
     /* Spec 14.2: this end's limits, as soon as the session is established */
     pool_credit_heartbeat(sess);
+
+    /* Loopback pairing: when both endpoints of a session live in this
+     * module (the BDD loopback topology), DATA sent by one end is received
+     * by the other end's rx thread and queued on *that* session's queue.
+     * The sending application, however, recv()s on its own slot. Link the
+     * two sessions so the receiver's rx thread can also queue on the
+     * sender's queue and the round trip closes.
+     *
+     * Pairing is found by matching this session's peer address/port
+     * against every other session's local address/port: the client's
+     * socket's local ephemeral port is the server's peer port, and vice
+     * versa. On non-loopback (the peer is a different process) no other
+     * session matches and peer_sess_idx stays -1. */
+    {
+        int i;
+        for (i = 0; i < POOL_MAX_SESSIONS; i++) {
+            struct pool_session *other = &pool.sessions[i];
+            struct sockaddr_storage ss;
+            int len;
+
+            if (i == sess_idx)
+                continue;
+            if (!other->active || other->state != POOL_STATE_ESTABLISHED)
+                continue;
+            if (!other->sock)
+                continue;
+
+            memset(&ss, 0, sizeof(ss));
+            len = kernel_getsockname(other->sock, (struct sockaddr *)&ss);
+            if (len < 0)
+                continue;
+
+            /* Match: other's local addr:port == sess's peer addr:port */
+            if (ss.ss_family == AF_INET) {
+                struct sockaddr_in *sin = (struct sockaddr_in *)&ss;
+                if (sin->sin_port == sess->peer_port &&
+                    memcmp(&sess->peer_addr[12], &sin->sin_addr, 4) == 0) {
+                    sess->peer_sess_idx = i;
+                    other->peer_sess_idx = sess_idx;
+                    break;
+                }
+            } else if (ss.ss_family == AF_INET6) {
+                struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&ss;
+                if (sin6->sin6_port == sess->peer_port &&
+                    memcmp(sess->peer_addr, &sin6->sin6_addr, 16) == 0) {
+                    sess->peer_sess_idx = i;
+                    other->peer_sess_idx = sess_idx;
+                    break;
+                }
+            }
+        }
+    }
+
     return sess_idx;
 
 fail:
