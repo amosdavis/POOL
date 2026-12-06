@@ -3,6 +3,7 @@ package steps
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/cucumber/godog"
@@ -46,6 +47,33 @@ func init() {
 	   did; it is a cucumber tag expression, not a Go build tag. */
 	if t := os.Getenv("GODOG_TAGS"); t != "" {
 		opts.Tags = t
+	}
+	/* GODOG_PATHS is one or more feature files or feature directories, given
+	   relative to this package's directory (tests/steps/, which is go test's
+	   CWD for it), space or comma separated. It replaces Paths above.
+
+	   The paths are used as given, not re-anchored at the repo root: godog
+	   opens them through storage.FS, which falls back to os.Open and so
+	   resolves against the process CWD. Anchoring at the repo root produced
+	   "<root>/features/bridge.feature" and godog reported that as
+	   `feature path ... is not available` even though the file was there --
+	   the same shape of bug the repoFileUp comment above describes.
+
+	   CI runs the non-kernel suite as several steps, one per feature group,
+	   so a scenario that never returns starves only its own group and the
+	   log names it. Run together the groups cover every feature file, which
+	   the "Every feature file is covered by a BDD step" step in the workflow
+	   enforces. */
+	if p := os.Getenv("GODOG_PATHS"); p != "" {
+		var paths []string
+		for _, part := range strings.FieldsFunc(p, func(r rune) bool {
+			return r == ' ' || r == ','
+		}) {
+			paths = append(paths, part)
+		}
+		if len(paths) > 0 {
+			opts.Paths = paths
+		}
 	}
 }
 

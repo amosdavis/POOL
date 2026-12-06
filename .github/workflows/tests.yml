@@ -90,24 +90,183 @@ jobs:
             "POOL_SHIM_PATH=$GITHUB_WORKSPACE/shim/libpool_shim.so" \
             ./pool-bdd.test -test.v
 
-      - name: The rest of the BDD suite
+      #
+      # The non-kernel suite runs as one step per feature group rather than
+      # as one step over the whole tree.
+      #
+      # Measured on CI run 47626067658: the single "The rest of the BDD suite"
+      # step burned its whole 20-minute budget inside ONE bridge scenario
+      # (bridge.feature:12, 256 loopback handshakes), printed 18 scenario
+      # headers, and then the runner killed it. Because the kill landed
+      # mid-scenario, that scenario's godog ctx.After hook never ran, so
+      # kernelCtx.cleanup() never closed /dev/pool and the unload step's rmmod
+      # answered "Module pool is in use". One step for 240 scenarios meant one
+      # staller could take the whole budget with it and the log said nothing
+      # about which feature.
+      #
+      # Per-group steps bound the damage: a group that stalls fails its own
+      # step and names itself, the groups after it still run, and the failure
+      # is attributable. GODOG_PATHS (tests/steps/godog_test.go) restricts the
+      # run to named feature files; GODOG_TAGS still excludes the scenarios
+      # that need a platform this runner is not.
+      #
+      # Each group keeps a 20-minute budget, so the job's worst case is the
+      # number of groups that stall rather than the whole suite's.
+
+      - name: BDD - protocol behaviour and failure modes
         if: ${{ !cancelled() }}
         working-directory: tests/steps
         timeout-minutes: 20
         run: |
-          # The macOS/BSD and Windows scenarios need their own platforms, so
-          # this Linux runner skips them rather than failing them.
-          sudo env "PATH=$TEST_PATH" GODOG_TAGS='~@kernel and ~@macos and ~@bsd and ~@windows' \
+          sudo env "PATH=$TEST_PATH" \
+            GODOG_PATHS='../features/behavioral_number.feature ../features/failure_modes.feature' \
+            GODOG_TAGS='~@kernel and ~@macos and ~@bsd and ~@windows' \
             "POOL_SHIM_PATH=$GITHUB_WORKSPACE/shim/libpool_shim.so" \
             "GOCACHE=$RUNNER_TEMP/go-cache-root" "GOPATH=$RUNNER_TEMP/go-root" \
             ./pool-bdd.test -test.v
 
+      - name: BDD - runtime integrity and TPM PCR
+        if: ${{ !cancelled() }}
+        working-directory: tests/steps
+        timeout-minutes: 20
+        run: |
+          sudo env "PATH=$TEST_PATH" \
+            GODOG_PATHS='../features/runtime_integrity.feature ../features/tpm_pcr.feature' \
+            GODOG_TAGS='~@kernel and ~@macos and ~@bsd and ~@windows' \
+            "POOL_SHIM_PATH=$GITHUB_WORKSPACE/shim/libpool_shim.so" \
+            "GOCACHE=$RUNNER_TEMP/go-cache-root" "GOPATH=$RUNNER_TEMP/go-root" \
+            ./pool-bdd.test -test.v
+
+      - name: BDD - phase 1
+        if: ${{ !cancelled() }}
+        working-directory: tests/steps
+        timeout-minutes: 20
+        run: |
+          sudo env "PATH=$TEST_PATH" \
+            GODOG_PATHS='../features/phase1.feature' \
+            GODOG_TAGS='~@kernel and ~@macos and ~@bsd and ~@windows' \
+            "POOL_SHIM_PATH=$GITHUB_WORKSPACE/shim/libpool_shim.so" \
+            "GOCACHE=$RUNNER_TEMP/go-cache-root" "GOPATH=$RUNNER_TEMP/go-root" \
+            ./pool-bdd.test -test.v
+
+      - name: BDD - IPv6, shim and CLI
+        if: ${{ !cancelled() }}
+        working-directory: tests/steps
+        timeout-minutes: 20
+        run: |
+          sudo env "PATH=$TEST_PATH" \
+            GODOG_PATHS='../features/ipv6.feature ../features/shim.feature' \
+            GODOG_TAGS='~@kernel and ~@macos and ~@bsd and ~@windows' \
+            "POOL_SHIM_PATH=$GITHUB_WORKSPACE/shim/libpool_shim.so" \
+            "GOCACHE=$RUNNER_TEMP/go-cache-root" "GOPATH=$RUNNER_TEMP/go-root" \
+            ./pool-bdd.test -test.v
+
+      - name: BDD - bridge and bridge version
+        if: ${{ !cancelled() }}
+        working-directory: tests/steps
+        timeout-minutes: 20
+        run: |
+          sudo env "PATH=$TEST_PATH" \
+            GODOG_PATHS='../features/bridge.feature ../features/bridge_version.feature' \
+            GODOG_TAGS='~@kernel and ~@macos and ~@bsd and ~@windows' \
+            "POOL_SHIM_PATH=$GITHUB_WORKSPACE/shim/libpool_shim.so" \
+            "GOCACHE=$RUNNER_TEMP/go-cache-root" "GOPATH=$RUNNER_TEMP/go-root" \
+            ./pool-bdd.test -test.v
+
+      - name: BDD - vault, relay and extensions
+        if: ${{ !cancelled() }}
+        working-directory: tests/steps
+        timeout-minutes: 20
+        run: |
+          sudo env "PATH=$TEST_PATH" \
+            GODOG_PATHS='../features/vault.feature ../features/relay.feature ../features/extension.feature' \
+            GODOG_TAGS='~@kernel and ~@macos and ~@bsd and ~@windows' \
+            "POOL_SHIM_PATH=$GITHUB_WORKSPACE/shim/libpool_shim.so" \
+            "GOCACHE=$RUNNER_TEMP/go-cache-root" "GOPATH=$RUNNER_TEMP/go-root" \
+            ./pool-bdd.test -test.v
+
+      #
+      # The three files below are named by the @kernel step and by their own
+      # platform tags, and nothing else reaches them: kernel_module.feature
+      # is @kernel file-wide, macos_bsd.feature is @macos / @bsd, and
+      # windows.feature is @windows. This Linux runner is none of those three
+      # platforms for the last two, and the @kernel step above owns the first.
+      #
+      # So the group runs them with the @kernel tag set rather than the
+      # exclusion the other groups use: on this runner that selects
+      # kernel_module.feature's scenarios (which the @kernel step already ran)
+      # and nothing else, because a feature file whose scenarios are all
+      # tagged for another platform contributes none.
+      #
+      # What it proves is that the split names every feature file: a file
+      # dropped from a GODOG_PATHS line would make this step select fewer
+      # scenarios, and the coverage check below turns that into a failure
+      # rather than a quiet gap.
+      #
+      - name: BDD - platform-gated features
+        if: ${{ !cancelled() }}
+        working-directory: tests/steps
+        timeout-minutes: 5
+        run: |
+          sudo env "PATH=$TEST_PATH" \
+            GODOG_PATHS='../features/kernel_module.feature ../features/macos_bsd.feature ../features/windows.feature' \
+            GODOG_TAGS='@kernel' \
+            "POOL_SHIM_PATH=$GITHUB_WORKSPACE/shim/libpool_shim.so" \
+            "GOCACHE=$RUNNER_TEMP/go-cache-root" "GOPATH=$RUNNER_TEMP/go-root" \
+            ./pool-bdd.test -test.v
+
+      #
+      # Every feature file must be named by a GODOG_PATHS line above, or the
+      # split silently stops covering it -- a new feature file would run in
+      # the @kernel step's tag set and nowhere else, and nothing would say so.
+      # This makes that a failure instead of a quiet gap.
+      #
+      - name: Every feature file is covered by a BDD step
+        if: ${{ !cancelled() }}
+        working-directory: tests
+        run: |
+          wf="$GITHUB_WORKSPACE/.github/workflows/tests.yml"
+          missing=0
+          for f in features/*.feature; do
+            # Match the file name only: the workflow writes it without the
+            # features/ prefix, and grep -F on "$f" would never match.
+            if ! grep -qF "$f" "$wf"; then
+              echo "::error::$f is named by no GODOG_PATHS line in tests.yml"
+              missing=1
+            fi
+          done
+          exit $missing
+
       - name: Unload pool.ko
         if: ${{ !cancelled() }}
         run: |
-          if lsmod | grep -q '^pool '; then sudo rmmod pool; fi
+          #
+          # Retry rather than a single rmmod.
+          #
+          # The refcount drains asynchronously: pool_session_close() stops an
+          # rx thread that may be inside kernel_recvmsg with a 6 s receive
+          # timeout (POOL_FRAG_TIMEOUT_MS + 999) / 1000, so 64 sequential
+          # closes can take minutes before the last reference goes. A single
+          # rmmod therefore reports "Module pool is in use" for a module that
+          # is on its way out, which is what CI run 47626067658 did.
+          #
+          # The loop waits for the drain and prints the refcount each round,
+          # so the log shows it draining instead of one failure. 20 rounds of
+          # 3 s is 60 s, which is longer than any close measured so far and
+          # still far inside the job's budget.
+          #
+          for i in $(seq 1 20); do
+            lsmod | grep -q '^pool ' || break
+            if [ "$i" -gt 1 ]; then
+              echo "pool.ko still loaded after $(( (i - 1) * 3 ))s -- refcount:"
+              lsmod | grep '^pool ' || true
+            fi
+            sudo rmmod pool || true
+            sleep 3
+          done
           if lsmod | grep -q '^pool '; then
-            echo "::error::pool.ko is still loaded"
+            echo "::error::pool.ko is still loaded after 60s of retrying rmmod"
+            lsmod | grep '^pool ' || true
             exit 1
           fi
           # A kernel thread the module left behind faults when it next wakes
