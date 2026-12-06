@@ -90,12 +90,36 @@ PQC_FLAGS := -std=gnu11 -Wall -Wextra -Werror \
 test_pqc: test_pqc.c ../../linux/pool_mlkem.c mlkem768_golden.h
 	$(CC) $(CFLAGS) $(PQC_FLAGS) -o $@ test_pqc.c ../../linux/pool_mlkem.c
 
-check: test_v2_identity test_credit test_replay test_pqc test_wfp_ports
+# The takeover path's per-connection verdict (RT-T01/RT-T02, spec
+# RUNTIME_INTEGRITY.md section 2.7). pool_tko_verdict() is `static` in a kernel
+# translation unit, so this INCLUDES linux/pool_takeover.c rather than copying
+# the predicate -- the same distinction that makes test_wfp_ports.c worth
+# having over the print-only harness it replaced. It therefore needs the stub's
+# kernel API to LINK, not merely to parse: kstub-syntax only proves the unit
+# parses, and this needs four symbols no stub defines (tcp_prot, tcpv6_prot,
+# pool, pool_ident_loaded), which the test supplies.
+#
+# -Wno-array-bounds is the one suppression beyond PQC's, and it is a stub
+# artefact rather than a question about the code: kstub.h's READ_ONCE/WRITE_ONCE
+# take the address of a field through a cast that GCC reads as indexing a
+# zero-length array (kstub.h:315,317). -Werror is kept, so everything else the
+# stub and the module disagree about still fails the gate.
+TKO_FLAGS := -std=gnu11 -Wall -Wextra -Werror \
+	     -Wno-unused-function -Wno-unused-parameter -Wno-comment \
+	     -Wno-array-bounds \
+	     -include kstub.h -I../../linux -Ikstub -I../../common
+
+test_tko_verdict: test_tko_verdict.c ../../linux/pool_takeover.c kstub.h
+	$(CC) $(CFLAGS) $(TKO_FLAGS) -o $@ test_tko_verdict.c
+
+check: test_v2_identity test_credit test_replay test_pqc test_wfp_ports \
+       test_tko_verdict
 	./test_v2_identity
 	./test_credit
 	./test_replay
 	./test_pqc
 	./test_wfp_ports
+	./test_tko_verdict
 
 # Syntax-check the module's translation units against kstub.h, the approximated
 # kernel API in this directory, plus kstub/ as the include root its <linux/*.h>
@@ -142,4 +166,5 @@ kstub-syntax:
 clean:
 	rm -f test_v2_identity test_v2_identity.exe test_credit test_credit.exe \
 	      test_replay test_replay.exe test_pqc test_pqc.exe \
-	      test_wfp_ports test_wfp_ports.exe platform_hooks.o
+	      test_wfp_ports test_wfp_ports.exe \
+	      test_tko_verdict test_tko_verdict.exe platform_hooks.o

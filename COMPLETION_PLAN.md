@@ -261,8 +261,8 @@ These are features the spec promises but the code doesn't implement yet.
 
 All 52 identified failure modes have been addressed across 8 implementation phases.
 (The count has since moved: `tests/features/failure_modes.feature` now
-carries 57 `Scenario:` blocks, and `spec/RUNTIME_INTEGRITY.md` carries 29
-runtime-integrity modes across 6 families.)
+carries 74 `Scenario:` blocks, and `spec/RUNTIME_INTEGRITY.md` carries 36
+runtime-integrity modes across 7 families.)
 
 ### 6.1 Memory Safety (8 fixes) — ✅ DONE
 - M01: Fragment reassembly buffer overflow bounds checking
@@ -332,7 +332,7 @@ runtime-integrity modes across 6 families.)
 
 ### 6.8 BDD Test Coverage (7 additions) — ✅ DONE
 - 52 BDD scenarios in `tests/features/failure_modes.feature`
-  (57 `Scenario:` blocks today)
+  (74 `Scenario:` blocks today)
 - Step definitions in `tests/steps/failure_mode_steps.go`
 - Coverage across all 8 failure categories
 - **Note:** `.github/workflows/behavioural-tests.yml` now runs the suite —
@@ -505,17 +505,41 @@ have since been widened — `windows-build.yml` now also watches `bridge/`,
 - P3-2: Added BDD implementation-verification scenarios + step definitions
   (the `P0-1`…`P3-7` block, `tests/features/runtime_integrity.feature:328-441`;
   the figure was 9 when this was written)
-- **Partly done:** of the nine `RT-K*` modes, §2.6 records two as fixed —
-  RT-K09 (the Windows RNG health count is now per interval, not per
-  lifetime) and RT-K01 (the driver's unload quiesce). The rest are gaps.
+- **Partly done:** of the nine `RT-K*` modes, §2.6 records **three** as
+  having had their principal gap closed, and each still carries a residual
+  gap it names:
+  - **RT-K01** — the driver's unload quiesce: `unloading` first, then
+    `open_count`/`irp_users` drained, then the device deleted, then WFP,
+    sessions, WSK and crypto (`windows/driver/pool_km_main.c:308-336`).
+    Residual: both waits are unbounded.
+  - **RT-K02** (its *second* gap only) — the interception port list is
+    configurable rather than a hardcoded `{9253}`, and the parse it runs is
+    shared with `tests/unit/test_wfp_ports.c`, which builds and runs it.
+    Closed by PR #20 (`4ebeccb`). Residual: the callout table is fixed at
+    four entries and `wfp_unregister()`'s retry budget gives up silently.
+  - **RT-K09** — the Windows RNG health count is per interval
+    (`InterlockedExchange`) rather than per lifetime
+    (`windows/pool_win_platform.c:296-305`). Residual: the latch is still
+    permanent once a tick sees a failure, as on Linux.
+
+  The other six (`RT-K03`–`RT-K08`) are gaps throughout.
   RT-X01's linter *is* wired in —
   `kernel-build.yml` runs `scripts/check-architecture.sh` — so that row is
   no longer outstanding.
-- **Note (any-port):** POOL can now front any TCP port a userspace listener
-  owns (`linux/pool_takeover.c`, built into `pool.ko` by `linux/Kbuild:8`,
-  documented in `docs/linux-any-port.md`). RT-K* does not cover the
-  takeover path — it names `pool.sys` and the user-mode engine only — so a
-  takeover-specific failure mode is still to be written.
+- **Note (any-port):** POOL fronts any TCP port a userspace listener owns
+  (`linux/pool_takeover.c`, built into `pool.ko` by `linux/Kbuild:8`,
+  documented in `docs/linux-any-port.md`). RT-K* did not cover the takeover
+  path — it names `pool.sys` and the user-mode engine only — so the
+  takeover-specific failure modes are now written as their own family,
+  **§2.7 "Takeover Path" (`RT-T01`–`RT-T06`)**, which cross-references the
+  `TKO-*` ids `linux/pool_takeover.c` already carries in its comments rather
+  than renaming them. BDD coverage is Category 9 of
+  `tests/features/failure_modes.feature` (`@rtt`), including one scenario
+  that **builds and runs** `tests/unit/test_tko_verdict.c` rather than
+  grepping the file. Two of the six are recorded as outstanding rather than
+  fixed and appear in §6's priority table: RT-T01 (nothing counts a
+  downgrade) and RT-T04 (`pool_tko_calls`/`pool_tko_live` are exported
+  nowhere, so a hung `rmmod` is undiagnosable from the module).
 - **Note (L3-09):** every engine now derives **two** session keys.
   `"pool-seq-key"` was removed from the kernel and from the Windows driver
   (`windows/driver/pool_km_crypto.c:104-129`), because nothing read the

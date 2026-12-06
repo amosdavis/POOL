@@ -87,7 +87,11 @@ RT-X01 (§2.5) is about the source tree itself. RT-K* (§2.6) is the Windows
 kernel path — `pool.sys` and the user-mode build of the same engine — which
 the other families reach only obliquely, because `pool_km_session.c` shares
 `common/pool_state.c`, `common/pool_credit.c` and `common/pool_integrity.h`
-with Linux but owns the rest.
+with Linux but owns the rest. RT-T* (§2.7) is the Linux *takeover* path —
+`linux/pool_takeover.c`, POOL on any TCP port a userspace listener owns —
+which is the one component in the repository whose per-connection decision is
+made at runtime from the application's first read or write rather than from a
+fixed port, a driver load, or a configuration value.
 
 ### 2.1 Crypto Path Tampering
 
@@ -558,11 +562,17 @@ with Linux but owns the rest.
 
 ### 2.6 Windows Kernel Path (`pool.sys`)
 
-> **IDs `RT-K01`–`RT-K09` are provisional.** They were assigned by this
-> document; no `windows/`, `common/`, `tests/` or `.github/` file cites them
-> yet — `tests/features/runtime_integrity.feature` covers `RT-X01` and the
-> other 21 modes but none of these — so a concurrent edit that numbers the
-> same scenarios differently must be reconciled here.
+> **IDs `RT-K01`–`RT-K09` are still provisional, but they are no longer
+> unowned.** They were assigned by this document, and when they were, nothing
+> outside it cited them. That has since changed: `tests/features/
+> failure_modes.feature` carries eleven scenarios titled `RT-K01`–`RT-K09`
+> (RT-K02 has three), `tests/features/phase1.feature:61` and
+> `tests/steps/phase1_steps.go:906` cite RT-K05, and
+> `windows/driver/pool_km_wfp.c:74,758,817` cites RT-K02 in the driver's own
+> comments. The one clause of the old note that is still true is its narrow
+> one: `tests/features/runtime_integrity.feature` covers `RT-X01` and none of
+> these nine. A concurrent edit that numbers the same scenarios differently
+> must still be reconciled here.
 
 Every other family names a `linux/` or userspace file. The Windows kernel
 driver is the largest single component in the repository —
@@ -813,6 +823,278 @@ with Linux. What follows are the failure modes that are specific to
   threshold to be usable, and the tick has none.
 - **Gap:** The latch is still permanent once a tick does see a failure.
   Linux behaves the same way, and neither engine recovers.
+
+### 2.7 Takeover Path (`linux/pool_takeover.c`)
+
+> **IDs `RT-T01`–`RT-T06` are provisional**, in the same sense §2.6's were
+> when it was written, and for a different reason. This family *cross
+> references* the ids `linux/pool_takeover.c` already carries in its own
+> comments — `TKO-01`, `-02`, `-03`, `-05`, `-09`, `-10`, `-11`, `-12` —
+> rather than renaming them, so the code comments stay valid and the reader
+> can follow either. (`TKO-04`, `-06`, `-07` and `-08` are not in the file;
+> the numbering has gaps.) The mapping is: **RT-T01** owns no `TKO-` id —
+> the verdict is new ground; **RT-T02** is `TKO-12`; **RT-T03** owns none —
+> the ULP-displacement limit is documented in `docs/linux-any-port.md`
+> rather than numbered; **RT-T04** is `TKO-02`, `TKO-03`, `TKO-05` and
+> `TKO-09`; **RT-T05** owns none; **RT-T06** is `TKO-10` and `TKO-11`, which
+> pair with `SESS-01`.
+
+Every other Linux family names a component whose behaviour is fixed before
+the first packet: a crypto path, a state machine, a session table, a procfs
+file. `pool_takeover.c` is different in kind. It is 1,475 lines that decide,
+*per connection, at the application's first read or write*, whether the
+stream is POOL or plain TCP — a decision made from bytes the peer chose and
+from the state of the host (an identity loaded? integrity in doubt? the
+`takeover` parameter set?). The protocol underneath is the module's own, so
+RT-C\*–RT-U\* apply to a taken-over session unchanged; what is new here is
+the **decision**, and a decision that is wrong is wrong silently.
+
+**RT-T01: The per-connection verdict is taken from the stream, and a
+downgrade is silent**
+
+- **Component:** `pool_tko_verdict()` (`linux/pool_takeover.c:282-307`),
+  `pool_tko_settle()` (`:348-444`, the `ok` predicate at `:373-374`),
+  `pool_tko_peek_locked()` (`:249-275`)
+- **Attack:** Overlay `pool_tko_verdict()` to return `POOL_TKO_V_TCP`, or
+  send first bytes that differ by one bit. No privileged position is needed:
+  the peer picks the verdict by picking its first segment.
+- **Impact:** Bytes leave in the clear on a host that still reports itself
+  fronting port 80. This is RT-K02's impact reached from the Linux side —
+  *"application bytes leave in the clear while the driver still reports
+  itself intercepting"* — but per connection, and with no counter to show
+  for it.
+- **Existing mitigation (partial):** The predicate is the module's own
+  listener's, written once: `ver_type == (POOL_VERSION << 4 | POOL_PKT_INIT)`,
+  `payload_len` within `[POOL_HS2_INIT_MIN, POOL_HS_BUF_SIZE]`, and the
+  timestamp within `POOL_HS2_TS_WINDOW_SEC` (P10)
+  (`pool_takeover.c:282-307`). So there is one implementation of "does this
+  look like an INIT", not a second weaker one on the any-port path. The peek
+  consumes nothing — it walks `sk_receive_queue` with `skb_copy_bits()`
+  without dequeuing — so a plain-TCP verdict costs the application nothing:
+  the bytes it declined are still queued for `tcp_recvmsg`. And the same
+  predicate that admits POOL also gates it on `pool_ident_loaded()` and
+  `!pool.integrity_compromised` (`:373-374`), so an endpoint with no identity,
+  or one whose own integrity is in doubt, serves plain TCP rather than a
+  session it cannot attest — T8's fail direction is *degrade*, not *claim*.
+  The plaintext here never crosses a process boundary either: unlike RT-U02's
+  bridge, the application's socket *is* the plaintext endpoint.
+- **Gap:** Nothing counts the verdicts. `pool_tko_work_fn()` logs one
+  `pr_info` per session it takes over (`:643-645`) and nothing at all on the
+  plain-TCP path, and `pool_takeover.c` calls `pool_journal_add()` nowhere —
+  so a host where every connection is downgraded, a host where every
+  connection is taken over, and a host with no POOL clients at all differ
+  only in the contents of `/proc/pool/sessions`. T2 would want the downgrade
+  counted and compared against the sessions that were accepted; T8 would want
+  it visible at all. Recorded rather than papered over: the count would be a
+  new field in a struct the heartbeat already digests, so this is a gap of
+  effort, not of architecture.
+
+**RT-T02: The sniff bound is a 250 ms wall-clock race held under the
+decision mutex**
+
+- **Component:** `POOL_TKO_SNIFF_MS` (`linux/pool_takeover.c:83`), the
+  `first_jiffies` latch and its deadline test in `pool_tko_settle()`
+  (`:392-398`), `pool_tko_wait_bytes()` (`:320-341`), `TKO-12` (`:358-364`)
+- **Attack:** Split the 80-byte INIT across two segments, or delay the second
+  by more than 250 ms — a lossy path, a congested middlebox, a client whose
+  scheduler stalled between the two writes.
+- **Impact:** A POOL client is decided plain TCP by timing alone, and its
+  INIT bytes then reach the application as garbage. The same bound is also a
+  latency claim on the host: `t->lock` is held across `lock_sock()` for as
+  long as the sniff runs, so a third thread's `read()` or `close()` on that
+  socket blocks for up to 250 ms.
+- **Existing mitigation:** The bound is finite, latched and re-tested rather
+  than trusted. `first_jiffies` is armed at the *first partial observation*,
+  not at socket creation, and latched with `jiffies | 1` so a zero-valued
+  `jiffies` still counts as armed (`:393-394`). Every exit re-evaluates it
+  with `time_after_eq()` rather than depending on one wake-up
+  (`:395-397`), and the non-blocking path enforces the same deadline without
+  waiting at all. The wait's condition also carries `t->state !=
+  POOL_TKO_WATCH` and `!READ_ONCE(pool_tko_on)` (`:331-335`), so a decision
+  reached by another thread, or a cleared parameter, wakes the waiter instead
+  of leaving it to the timer. `TKO-12` records the mutex hold as the point
+  rather than a defect: the decision has to be atomic against a concurrent
+  `close()`, and the sniff bound is what makes the hold finite — dropping the
+  mutex around `lock_sock()` would let a second thread decide twice.
+- **Gap:** 250 ms is a hardcoded constant justified by a comment about what
+  POOL clients do — *"POOL clients write the 80-byte header in one write (one
+  segment), so this only bounds what a stream starting with '@' waits"*
+  (`:80-82`). That is an assumption about the peer's userspace, not a
+  protocol property, and it is not a module parameter. A client that writes
+  the header under `MSG_MORE`, or a path that re-segments it, is downgraded
+  with nothing recorded — so "the header arrived late" and "this was never
+  POOL" are the same outcome and the same absence of evidence, which is
+  RT-T01's gap seen from the other side.
+
+**RT-T03: A ULP already on the socket displaces POOL, silently**
+
+- **Component:** `pool_tko_probe()`'s early-out (`linux/pool_takeover.c:1285`
+  — `icsk->icsk_ulp_ops || sk->sk_prot != sk->sk_prot_creator`),
+  `pool_tko_ulp`'s `.name = "pool"` and `.owner` (`:1250-1256`),
+  `pool_tko_ulp_init()` returning `-EOPNOTSUPP` (`:1154-1157`)
+- **Attack:** kTLS, a BPF `sockmap` update, or any other TCP ULP attaches to
+  the child at connection setup — that is, before the application's first
+  read or write, which is when POOL would otherwise get its turn.
+- **Impact:** The listener's children are never watched, and POOL is absent
+  on them by configuration. This is RT-K02's second gap in shape:
+  interception absent while the module still reports itself as POOL.
+- **Existing mitigation (partial):** POOL claims the ULP slot at
+  `LISTEN -> SYN_RECV`, i.e. at the tracepoint, *before* userspace can attach
+  anything — so on a host where nothing else wants the socket the conflict
+  resolves in POOL's favour. And `pool_tko_ulp_init()` refuses
+  `setsockopt(TCP_ULP, "pool")`, so the ULP is installed by the module and by
+  nothing else; the kernel's `tcp_ulp` bookkeeping then releases it when the
+  socket is destroyed (`pool_tko_ulp_release()`, `:1160-1222`), which is what
+  makes RT-T04's reference discipline checkable at all. A plain TCP
+  socket that POOL has already declined carries `icsk_ulp_ops == NULL`, so
+  `tcp_cleanup_ulp()` early-returns and the two are never in conflict.
+- **Gap:** The refusal is silent — `pool_tko_probe()` returns without a
+  trace, so a host whose every listener sits behind a sockmap looks exactly
+  like a host with no POOL clients. The mitigation is documentation:
+  `docs/linux-any-port.md` §Limits names sockmap and kTLS, explains that
+  kTLS is set up after the TLS handshake has been read (by which time the
+  socket is plain TCP again), and tells the operator to set `takeover=0` on a
+  host whose BPF programs add sockets at connection setup. A documented limit
+  is not a detected one.
+
+  The same shape occurs one level up, at build time rather than per socket.
+  The whole file is wrapped in a kernel-version test: on anything older than
+  6.6, or without RCU Tasks, the `#else` arm compiles the takeover path to
+  five stubs — `pool_takeover_init()` logs *"POOL: POOL on any port needs
+  kernel 6.6 or later with RCU Tasks"* and returns 0, and every other entry
+  point is empty or returns `NULL`/`false` (`:1451-1473`). A module loaded on
+  such a kernel reports itself as loaded, `/proc/pool` looks idle, and the one
+  `pr_info` is the only evidence that the feature the operator asked for is
+  not there. `docs/linux-any-port.md:37` states the requirement; nothing
+  counts the absence.
+
+**RT-T04: Three reference disciplines make `rmmod` wait, and stranding one
+hangs the unload for good**
+
+- **Component:** `pool_tko_enter()`/`pool_tko_leave()` and
+  `pool_tko_calls` (`linux/pool_takeover.c:167-179`); the queued handshake's
+  reference and `t->work_held` (`TKO-02`, `:115-119`, `:418-435`,
+  `:601-651`); the ksock's module reference (`TKO-03`, `pool_tko_ksock()`
+  `:568-597`, `pool_tko_k_release()` `:543-566`); the ULP's reference and
+  its two puts (`TKO-09`, `pool_tko_ulp_release()` `:1160-1222`,
+  `pool_tko_ulp_clone()` `:1227-1248`); `pool_tko_put()` as the sole owner
+  of the detached message (`TKO-05`, `:145-156`);
+  `pool_takeover_exit()`'s `wait_var_event()` (`:1430-1447`)
+- **Attack:** Overlay any one of the four paths so that a `get` has no
+  matching `put`.
+- **Impact:** Availability, not integrity. `wait_var_event(&pool_tko_calls,
+  ...)` is unbounded, so `rmmod pool` blocks forever — and with it T1's
+  reload path, which is how the module re-runs its self-tests and re-attests
+  itself. The module keeps serving while it is stuck, which is why this reads
+  as a hang rather than as an outage.
+- **Existing mitigation:** Three distinct references with three named drop
+  sites, each recorded in a comment, and three bugs of exactly this shape
+  already found and fixed *in this file*. (a) Two `pool_tko_enter()`s against
+  one `pool_tko_leave()` per queued handshake stranded `pool_tko_calls` at
+  +1 for the life of the module, so `wait_var_event` never returned —
+  *"rmmod: ERROR: Module pool is in use" with a refcount that would not
+  fall, on a module whose only outstanding work had finished* (`:419-430`);
+  `work_held` exists so the work reuses the reference its queue site took.
+  (b) `pool_tko_ulp_release()` put the ULP's module reference that
+  `tcp_cleanup_ulp()` had already put, producing 16 `module_put` warnings
+  from kernel/module/main.c and an lsmod use count clamped at -1 —
+  *"-1 is a floor here and not a slope"* (`:1202-1211`). (c) Writing
+  `t->state` *above* the `if (t)` test made that test read back the value it
+  had just stored, so the condition was false on every call and every
+  probed-never-accepted socket stranded its `t->ref` — *"the steady 7 on
+  lsmod was seven t leaks, not seven module references"* (`:1212-1218`).
+  `pool_tko_kops[i].owner = NULL` with an explicit `try_module_get()` in
+  `pool_tko_ksock()` exists because a `sock_create_lite()`d socket has no
+  `struct file`, so `f_op->owner` pins nothing (`TKO-03`, `:582-586`).
+  `pool_tko_put()` is the only place `t->part` is freed, because that is the
+  only place that can see no reader is left (`TKO-05`, `:145-156`), and
+  `pool_tko_ulp_clone()` drops the listener's own references rather than
+  following the clone, with the self-clone case returning first (`TKO-09`,
+  `:1237-1247`).
+- **Gap:** The wait has no bound and no diagnostic. Nothing under
+  `/proc/pool` reports `pool_tko_calls` or `pool_tko_live`, so a hung `rmmod`
+  is diagnosed from lsmod's use count and a dmesg trace rather than from the
+  module's own interface — the same shape as RT-K01's unbounded
+  `open_count`/`irp_users` quiesce, and for the same reason. The discipline is
+  also easy to get wrong: three times in 1,475 lines, each found on a live
+  kernel rather than by a test, because nothing hosted can load a module or
+  run a workqueue.
+
+**RT-T05: The whole path is one writable 0644 knob, and turning it off is not
+an event**
+
+- **Component:** `module_param_named(takeover, pool_tko_on, bool, 0644)`
+  (`linux/pool_takeover.c:62-65`); the `READ_ONCE(pool_tko_on)` gates at
+  `:1270-1271` (the probe), `:373` (the verdict's `ok`), `:334` (the sniff
+  wait's wake condition); the init log at `:1425-1426`
+- **Attack:** `echo 0 > /sys/module/pool/parameters/takeover`, or overlay the
+  parameter read itself.
+- **Impact:** Every new connection is plain TCP while the module still loads,
+  still serves 9253 and still reports itself as POOL — RT-K02's "interception
+  can be simply absent" in its most deliberate form. The operator's own write
+  is indistinguishable from a compromise, which is RT-A01's problem (a
+  reported state that can be changed by someone other than the code) with the
+  attacker holding the keyboard.
+- **Existing mitigation (partial):** `0644` makes the value *readable*, so
+  `cat` reports the state rather than the intent. Every consumer re-reads it
+  with `READ_ONCE()` at the point of decision rather than caching it,
+  including inside `pool_tko_wait_bytes()`' wake condition (`:334`), so
+  clearing the parameter mid-sniff downgrades the waiter at once instead of
+  at the 250 ms deadline; the probe's own gate is re-read too (`:1270-1271`),
+  so clearing it stops new watches immediately. Connections already carrying
+  POOL are deliberately left alone — `docs/linux-any-port.md` states that as
+  the intended semantics ("new connections stay plain TCP; connections
+  already carrying POOL go on until they close") — so the knob cannot tear a
+  session out from under a running application.
+- **Gap:** The write is journalled nowhere and logged once. `pr_info` at
+  `:1425-1426` prints `takeover=%d` at init, so the log line goes stale the
+  first time the knob moves, and `/proc/pool/status`, `/proc/pool/integrity`
+  and `/proc/pool/attestation` do not report it — a peer comparing
+  attestations cannot see that one endpoint stopped taking ports over. T7
+  wants the change in an append-only log; today the only record is a sysfs
+  read on the host itself.
+
+**RT-T06: A takeover session's slot outlives the session that filled it**
+
+- **Component:** `pool_session_close()`'s `sess->takeover` branch
+  (`linux/pool_session.c:2306-2324`), `pool_session_close_takeover()`
+  (`:2345-2367`), `pool_session_close_takeover_all()` (`:56-64`) and its
+  `pool_exit()` call site (`linux/pool_main.c:791-795`),
+  `pool_tko_teardown()` (`linux/pool_takeover.c:1097-1137`); the `-EBUSY`
+  guards at `linux/pool_main.c:133`, `:165`, `:229`, `:270`, `:330`
+  (`TKO-10`, `TKO-11`, pairing with `SESS-01`)
+- **Attack:** `poolctl close N`, `POOL_IOC_STOP`, or the module's own
+  teardown ends an any-port session while the application's socket still
+  points at its slot.
+- **Impact:** The application's next `read()` returns *another* session's
+  bytes, or the slot is reused and one stream carries two sessions — RT-S01's
+  impact (session state overwritten underneath its user) reached through the
+  userspace adoption path rather than through kernel memory.
+- **Existing mitigation:** `pool_session_close()` ends a takeover session in
+  place — `POOL_STATE_CLOSING`, `kernel_sock_shutdown()`, a CLOSE packet and
+  a `POOL_JOURNAL_DISCONNECT` journal entry — and returns *without freeing*,
+  so `sess->takeover` and the slot stay the application's until it closes
+  (`pool_session.c:2306-2324`, "so it never sees another session's data").
+  `pool_tko_teardown()` is the only place that clears `t->sess` and drops the
+  ULP, under `t->wlock` — the lock `pool_tko_write()` holds for as long as it
+  dereferences the session, which is `TKO-01` and the reason a writer never
+  sees the pointer go NULL. `/dev/pool` refuses to drive a takeover session
+  at all: `POOL_IOC_SEND`, `POOL_IOC_RECV`, `POOL_IOC_CHANNEL` and
+  `POOL_IOC_CLOSE_SESS` answer `-EBUSY` rather than reporting success and
+  doing nothing (`TKO-10`, pool_main.c:133/165/270/330), and
+  `POOL_IOC_SESSIONS` leaves the session out (`:229`), so `pool_bridge
+  pool2tcp`, the relay, the shim and the vault skip takeover sessions by
+  construction rather than by discipline. And `pool_exit()` calls
+  `pool_session_close_takeover_all()` before the workqueue flush — the only
+  route that frees a slot whose application never closes, since nothing else
+  will (`TKO-11`, `SESS-01`).
+- **Gap:** The `-EBUSY` discipline is per call site, five of them in
+  `pool_main.c`, so a new ioctl that touches a session must remember it and
+  nothing records the invariant in one place; the audit that produced
+  `TKO-10` found one ioctl that had not. `poolctl close N` on a takeover
+  session also frees the *session* while leaving the *slot*, which is what
+  the documentation describes and what an operator is most likely to read as
+  a bug — the distinction is real, and it lives in a comment.
 
 ---
 
@@ -1112,12 +1394,26 @@ This matrix maps each failure mode to the tenets that mitigate it.
 | RT-K07 Driver integrity attestation | ✓ | | ✓ | | | ✓ | | ✓ |
 | RT-K08 Windows journal degradation | | | | | ✓ | | ✓ | ✓ |
 | RT-K09 Lifetime RNG count read as a health test | | ✓ | | | | | | ✓ |
+| RT-T01 Per-connection verdict, silent downgrade | | ✓ | | | | | | ✓ |
+| RT-T02 Sniff bound held under the decision mutex | | ✓ | | | | | | ✓ |
+| RT-T03 A ULP already on the socket displaces POOL | | ✓ | | | | | | ✓ |
+| RT-T04 Takeover reference discipline and the unload wait | ✓ | | | | | | | ✓ |
+| RT-T05 The `takeover` parameter, off without a trace | | | | | | | ✓ | ✓ |
+| RT-T06 A closed takeover session keeps its slot | | | | ✓ | | | | ✓ |
 
 Every failure mode is covered by T8 (Assume Compromise). No failure mode
 should have fewer than two tenet mitigations; the exceptions are structural
 and are recorded rather than papered over — RT-U01, RT-U03, RT-K01, RT-K03
 and RT-K09 have exactly one tenet mark, matching the single mitigation their
 §2 entries describe.
+
+The `RT-T*` rows deserve a word, because two of their marks are marks about
+the *detection* rather than the prevention. RT-T01's T2 is the tenet that
+would count the downgrades and compare them against the sessions accepted;
+today neither is counted, so the mark records what the tenet asks for and
+the §2 entry records that it is not yet met. RT-T05's T7 is the same shape:
+an append-only log would carry the `takeover` write, and the write is not in
+one. A row is not a claim that the mitigation ships.
 
 ---
 
@@ -1162,6 +1458,8 @@ Mitigations are prioritized by implementability and impact:
 | **P2** | RT-K05 (replay-window epoch cross-check) | Medium | Medium | Three windows live per session during a rekey; nothing verifies the epoch a packet was checked against |
 | **P3** | RT-K03 (IRQL assertions at the call sites) | Medium | Medium | Non-paged-pool discipline is documented, not checked |
 | **P2** | RT-K09 (RNG health count per interval) | Low | Medium | **Done.** `pool_win_crypto_rng_failures()` takes the count with `InterlockedExchange`, so the Windows integrity tick measures failures since the last tick instead of refusing every session after one transient `BCryptGenRandom` failure (`windows/pool_win_platform.c:260-271`). Linux still reports a lifetime total and latches on it; neither engine recovers once latched |
+| **P2** | RT-T01 (count the takeover verdicts) | Low | Medium | **Outstanding.** `pool_takeover.c` logs one `pr_info` per session it takes over (`:643-645`), calls `pool_journal_add()` nowhere, and counts nothing on the plain-TCP path — so a whole-host downgrade is invisible. The counter would be a field in `struct pool_state`, which the heartbeat already digests (`pool_telemetry.c`), and T2 cannot compare what is not counted |
+| **P3** | RT-T04 (report the takeover drain count) | Low | Medium | **Outstanding.** `pool_takeover_exit()`'s `wait_var_event(&pool_tko_calls, ...)` is unbounded and `pool_tko_calls`/`pool_tko_live` appear under no `/proc/pool` entry, so a hung `rmmod` is diagnosed from lsmod and dmesg rather than from the module — the same shape as RT-K01's unbounded quiesce |
 
 ---
 
@@ -1202,7 +1500,7 @@ this document extend that principle to all aspects of POOL's operation.
   logic in `common/pool_state.c`
 - `windows/driver/pool_km_session.c` — Windows kernel engine (RT-K*)
 - `tests/features/failure_modes.feature` — Existing 52 failure mode BDD tests
-  (57 `Scenario:` blocks today, run in CI by `behavioural-tests.yml`)
+  (74 `Scenario:` blocks today, run in CI by `behavioural-tests.yml`)
 
 ---
 
