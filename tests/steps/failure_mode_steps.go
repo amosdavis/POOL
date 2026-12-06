@@ -2,8 +2,10 @@ package steps
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/cucumber/godog"
@@ -25,6 +27,10 @@ type failureModeCtx struct {
 	// re-deriving it (and so a byte-wise load elsewhere in the file cannot
 	// stand in).
 	cbdBody string
+	// portParseOut is the harness's output, kept so that the three claims a
+	// scenario makes about the parse are three separate assertions against
+	// what ran rather than three restatements of one exit status.
+	portParseOut string
 }
 
 func (f *failureModeCtx) loadSource(filename string) error {
@@ -1687,6 +1693,18 @@ func InitializeFailureModeScenario(ctx *godog.ScenarioContext) {
 	ctx.Step(`^a stream callout runs without a flow context$`, f.streamCalloutWithoutFlowContext)
 	ctx.Step(`^the connection is dropped rather than passed through$`, f.connectionDroppedNotPassedThrough)
 	ctx.Step(`^the ALE callout rejects rather than silently accepts$`, f.aleCalloutRejects)
+	ctx.Step(`^the list comes from the POOLDriver Parameters registry value$`, f.interceptPortsFromRegistry)
+	ctx.Step(`^a missing or malformed value falls back to the default port$`, f.interceptPortsFallBackToDefault)
+	ctx.Step(`^the driver reads its interception ports$`, f.driverReadsItsInterceptionPorts)
+	ctx.Step(`^each entry is preferred for POOL with plain TCP left as the fallback$`,
+		f.interceptPortsPreferPoolOverTcp)
+	ctx.Step(`^the MSI writes that value at install$`, f.msiWritesInterceptPorts)
+	ctx.Step(`^the parse that reads the list is run on its own cases$`, f.portParseIsRun)
+	ctx.Step(`^a comma inside one element yields two ports$`,
+		f.commaInOneElementYieldsTwoPorts)
+	ctx.Step(`^a value that wraps 2\^32 is not taken for a port$`, f.wrapIsNotTakenForAPort)
+	ctx.Step(`^a list longer than the array says how much was lost$`,
+		f.longerThanTheArraySaysHowMuchWasLost)
 	ctx.Step(`^a received payload is charged against the session limits$`, f.receivedPayloadCharged)
 	ctx.Step(`^the allocation is NonPagedPoolNx$`, f.allocationIsNonPagedPoolNx)
 	ctx.Step(`^the queue is bounded by bytes, not by packet count$`, f.queueBoundedByBytes)
@@ -1807,7 +1825,7 @@ func rtKFindBody(fn string) (string, string, error) {
 //
 // The brace is searched for *after the parameter list closes* rather than within
 // a fixed distance of the name: a WFP callout's parameters run to seven lines
-// (pool_km_wfp.c:341-349), so a distance bound reports a defined callout as
+// (pool_km_wfp.c:365-371), so a distance bound reports a defined callout as
 // missing. The end is "\n}" rather than "\n}\n" so a definition at the end of a
 // file still terminates, and the body is normalised to LF because these sources
 // are CRLF and a trailing "\r" breaks whole-line contains checks.
@@ -2233,7 +2251,7 @@ func (f *failureModeCtx) connectionDroppedNotPassedThrough() error {
 	if err != nil {
 		return err
 	}
-	/* The callout is registered as `wfp_stream_classify` (pool_km_wfp.c:703);
+	/* The callout is registered as `wfp_stream_classify` (pool_km_wfp.c:727);
 	   there is no `pool_km_wfp_` prefix on it, so looking for one found nothing
 	   and the step fell back to the whole file — which passed for the wrong
 	   reason, because the file contains the tokens the step wants in places
@@ -2272,6 +2290,267 @@ func (f *failureModeCtx) aleCalloutRejects() error {
 	}
 	return f.assertContains(src, "POOL_WFP_REJECT",
 		"RT-K02: the ALE callout should reject rather than accept")
+}
+
+func (f *failureModeCtx) driverReadsItsInterceptionPorts() error {
+	_, err := f.rtK("driver/pool_km_wfp.c")
+	return err
+}
+
+// RT-K02 second gap: the interception port list.
+//
+// The filter only matches flows whose local port is in g_wfp.ports, so a port
+// list that cannot be changed decides what POOL ever sees. It was a single
+// hardcoded {9253} with no way to widen it: every caller of the one ioctl that
+// could set it lived inside driver/, and a host whose site answers 80 was
+// invisible while the driver still reported itself intercepting.
+func (f *failureModeCtx) interceptPortsFromRegistry() error {
+	src, err := f.rtK("driver/pool_km_wfp.c")
+	if err != nil {
+		return err
+	}
+	body, err := rtKBody(src, "wfp_read_ports")
+	if err != nil {
+		return fmt.Errorf("RT-K02: wfp_read_ports is not defined: %w", err)
+	}
+	if err := f.assertContains(body, "ZwQueryValueKey",
+		"RT-K02: the port list should come from the registry"); err != nil {
+		return err
+	}
+	// The value must live under the driver's own service key, or it is not
+	// installed by the same installer that installs the driver. The path is a
+	// wide literal split across two #defines, so match the service name the
+	// key is built from rather than a single contiguous string.
+	if err := f.assertContains(body, "POOL_WFP_PORTS_KEY",
+		"RT-K02: the port list should be read from POOLDriver\\Parameters"); err != nil {
+		return err
+	}
+	// The parse belongs to pool_wfp_ports.h, which the unit test includes as
+	// well. A private copy inside wfp_read_ports would let the driver and the
+	// test drift apart while both still read correctly, which is exactly how
+	// the spin bug survived: the copy in the harness was byte-identical and
+	// had never once been run.
+	return f.assertContains(body, "pool_wfp_ports_parse",
+		"RT-K02: wfp_read_ports should call the shared pool_wfp_ports_parse")
+}
+
+func (f *failureModeCtx) interceptPortsFallBackToDefault() error {
+	src, err := f.rtK("driver/pool_km_wfp.c")
+	if err != nil {
+		return err
+	}
+	body, err := rtKBody(src, "wfp_read_ports")
+	if err != nil {
+		return err
+	}
+	// A wrong type, an empty list, or every entry out of range must leave the
+	// default in place rather than installing a list the filter cannot match.
+	for _, needle := range []string{"POOL_WFP_DEFAULT_PORT", "REG_MULTI_SZ"} {
+		if !strings.Contains(body, needle) {
+			return fmt.Errorf("RT-K02: a bad value should fall back to %q", needle)
+		}
+	}
+	// Order is the claim. The default has to be installed before the value is
+	// parsed, and the parsed list has to replace it only when the parse found
+	// something; seeding after the read, or copying the result unconditionally,
+	// both lose the default on an unusable value while every string above
+	// still matches.
+	def := strings.Index(body, "POOL_WFP_DEFAULT_PORT")
+	parse := strings.Index(body, "pool_wfp_ports_parse")
+	guard := strings.Index(body, "parsed.count > 0")
+	if parse >= 0 && (def < 0 || def > parse) {
+		return fmt.Errorf("RT-K02: the default port should be installed before " +
+			"the value is parsed, so that an unusable value has something to fall back to")
+	}
+	if parse >= 0 && guard < 0 {
+		return fmt.Errorf("RT-K02: an empty parse should not replace the default list")
+	}
+	return nil
+}
+
+// findCC locates a C compiler the way findGo locates go: a harness nobody runs
+// is not a harness, and "cc: executable file not found in %PATH%" says nothing
+// about the code under test.
+func findCC() (string, error) {
+	if env := os.Getenv("CC"); env != "" {
+		if p, err := exec.LookPath(env); err == nil {
+			return p, nil
+		}
+	}
+	for _, candidate := range []string{"cc", "gcc", "clang"} {
+		if p, err := exec.LookPath(candidate); err == nil {
+			return p, nil
+		}
+	}
+	return "", fmt.Errorf("no C compiler in PATH (tried $CC, cc, gcc, clang), " +
+		"so the port-list parse cannot be run")
+}
+
+// RT-K02: the parse is run, not described.
+//
+// Every other step in this family reads source text, which is the right tool
+// for "does the driver read the registry" and the wrong one for a loop over
+// bytes. That loop was wrong -- it spun forever on any element holding a comma
+// -- while every word in it read correctly, and a byte-identical copy of it sat
+// in a harness that printed instead of asserting. So this builds
+// tests/unit/test_wfp_ports.c and runs it. That file includes the same
+// pool_wfp_ports_parse pool_km_wfp.c includes, so the cases it asserts are
+// cases about the code pool.sys runs at load.
+func (f *failureModeCtx) portParseIsRun() error {
+	hdr, err := repoReadRepoFile("windows/driver/pool_wfp_ports.h")
+	if err != nil {
+		return fmt.Errorf("RT-K02: cannot read the shared parse header: %w", err)
+	}
+	if !strings.Contains(string(hdr), "pool_wfp_ports_parse") {
+		return fmt.Errorf("RT-K02: pool_wfp_ports.h no longer defines pool_wfp_ports_parse")
+	}
+	test, err := repoReadRepoFile("tests/unit/test_wfp_ports.c")
+	if err != nil {
+		return fmt.Errorf("RT-K02: cannot read tests/unit/test_wfp_ports.c: %w", err)
+	}
+	if !strings.Contains(string(test), "pool_wfp_ports.h") {
+		return fmt.Errorf("RT-K02: test_wfp_ports.c should include the shared header, "+
+			"or it is testing a copy of the parse rather than the parse")
+	}
+
+	cc, err := findCC()
+	if err != nil {
+		return err
+	}
+	dir, err := os.MkdirTemp("", "pool-wfp-ports")
+	if err != nil {
+		return fmt.Errorf("RT-K02: cannot make a build directory: %w", err)
+	}
+	defer os.RemoveAll(dir)
+
+	exe := filepath.Join(dir, "test_wfp_ports")
+	if runtime.GOOS == "windows" {
+		exe += ".exe"
+	}
+	// The Makefile's flags, so this and `make -C tests/unit check` cannot
+	// disagree about what compiles.
+	build := exec.Command(cc, "-std=c99", "-Wall", "-Wextra", "-Werror",
+		"-o", exe, repoPath("tests", "unit", "test_wfp_ports.c"))
+	if out, err := build.CombinedOutput(); err != nil {
+		return fmt.Errorf("RT-K02: %s could not build the port-list parse test: %w\n%s",
+			cc, err, out)
+	}
+
+	out, err := exec.Command(exe).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("RT-K02: the port-list parse failed: %w\n%s", err, out)
+	}
+	// The harness ends with a summary line. Requiring it is what turns a zero
+	// exit status into "N cases ran", so a harness whose cases had all been
+	// skipped could not pass quietly -- and the count lands in the failure
+	// message above, where a reader can see how much was checked.
+	if !strings.Contains(strings.TrimSpace(string(out)), "failure(s)") {
+		return fmt.Errorf("RT-K02: the port-list parse printed no summary:\n%s", out)
+	}
+	f.portParseOut = string(out)
+	return nil
+}
+
+// portParseLine returns the harness's output line for one named case, so a
+// scenario's claim is about that case rather than about the run as a whole.
+func (f *failureModeCtx) portParseLine(name string) (string, error) {
+	if f.portParseOut == "" {
+		return "", fmt.Errorf("RT-K02: the port-list parse was never run")
+	}
+	for _, line := range strings.Split(f.portParseOut, "\n") {
+		if strings.Contains(line, name) {
+			return line, nil
+		}
+	}
+	return "", fmt.Errorf("RT-K02: the port-list parse reported no case %q\n%s",
+		name, f.portParseOut)
+}
+
+// portParseChecked asserts that the named case passed and printed `want`.
+func (f *failureModeCtx) portParseChecked(name, want string) error {
+	line, err := f.portParseLine(name)
+	if err != nil {
+		return err
+	}
+	if !strings.HasPrefix(strings.TrimSpace(line), "ok") {
+		return fmt.Errorf("RT-K02: the case %q did not pass: %s", name, line)
+	}
+	if !strings.Contains(line, want) {
+		return fmt.Errorf("RT-K02: %q should print %q: %s", name, want, line)
+	}
+	return nil
+}
+
+func (f *failureModeCtx) commaInOneElementYieldsTwoPorts() error {
+	// `reg add /t REG_MULTI_SZ /d "80,9253"` writes ONE element holding a
+	// comma. The old parse hung on it, at PASSIVE_LEVEL, in DriverEntry.
+	return f.portParseChecked("comma in one element", "-> 80,9253")
+}
+
+func (f *failureModeCtx) wrapIsNotTakenForAPort() error {
+	// Both of these are 2^32 plus a little. Accumulated in uint32 they came
+	// back as 65535 and as 1: two ports installed that nobody had written.
+	if err := f.portParseChecked("2^32 wraps to 65535", "-> (none)"); err != nil {
+		return err
+	}
+	return f.portParseChecked("2^32+1 wraps to 1", "-> (none)")
+}
+
+func (f *failureModeCtx) longerThanTheArraySaysHowMuchWasLost() error {
+	// POOL_INTERCEPT_MAX_PORTS is 16 and the value holds 18. The tail is
+	// still lost, but now the journal can say so instead of the list simply
+	// being shorter than the value that was written.
+	return f.portParseChecked("18 ports against a 16-slot array", "+2 dropped")
+}
+
+func (f *failureModeCtx) interceptPortsPreferPoolOverTcp() error {
+	src, err := f.rtK("driver/pool_km_flow.c")
+	if err != nil {
+		return err
+	}
+	body, err := rtKBody(src, "pool_km_flow_looks_like_pool")
+	if err != nil {
+		return err
+	}
+	// POOL is a preference, not a filter: the first byte's type nibble says
+	// which, and anything that is not POOL still runs. A callout that required
+	// POOL would break the plain-TCP sites.
+	if !strings.Contains(body, "POOL_PKT_INIT") {
+		return fmt.Errorf("RT-K02: the preference should key off the POOL packet type")
+	}
+	return f.assertNotContains(body, "FLOW_PASS",
+		"RT-K02: a non-POOL flow must still be accepted, not dropped")
+}
+
+// The driver reading the value is only half of it. POOLDriver is created by
+// sc.exe from the MSI's custom actions, not by ServiceInstall, so a registry
+// value that no installer writes is the same as no value at all: the default
+// silently wins and the whole mechanism is decorative. This is the step that
+// fails if the two halves are ever decoupled.
+func (f *failureModeCtx) msiWritesInterceptPorts() error {
+	data, err := repoReadRepoFile("windows/pool.wxs")
+	if err != nil {
+		return fmt.Errorf("RT-K02: cannot read windows/pool.wxs: %w", err)
+	}
+	src := string(data)
+	if !strings.Contains(src, "PoolDriverPortsComponent") {
+		return fmt.Errorf("RT-K02: pool.wxs should define PoolDriverPortsComponent")
+	}
+	// A Component with no ComponentRef is dead weight in WiX: the feature is
+	// what decides installation, so assert the component is actually referenced.
+	if !strings.Contains(src, `<ComponentRef Id="PoolDriverPortsComponent"`) {
+		return fmt.Errorf("RT-K02: PoolDriverPortsComponent is defined but never referenced " +
+			"by a feature, so it would never install")
+	}
+	// Name and type must agree with what wfp_read_ports asks for, or the read
+	// returns the wrong type and falls back without anyone noticing.
+	if !strings.Contains(src, `Name="Ports"`) {
+		return fmt.Errorf("RT-K02: pool.wxs should write a value named Ports")
+	}
+	if !strings.Contains(src, `Type="multiString"`) {
+		return fmt.Errorf("RT-K02: Ports should be REG_MULTI_SZ, matching wfp_read_ports")
+	}
+	return nil
 }
 
 // RT-K03: non-paged pool discipline.

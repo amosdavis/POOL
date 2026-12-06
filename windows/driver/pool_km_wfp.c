@@ -28,6 +28,10 @@
 
 #include "pool_km_internal.h"
 
+/* The port-list parse, shared with tests/unit/test_wfp_ports.c so that the
+ * test runs the code the driver runs. See the header for why it is a header. */
+#include "pool_wfp_ports.h"
+
 #pragma warning(push)
 #pragma warning(disable: 4201 4324)
 #define NDIS630 1
@@ -56,6 +60,26 @@ static const GUID POOL_WFP_STREAM_V6 =
 #define POOL_WFP_DEFAULT_PORT 9253
 #define POOL_WFP_REJECT       ((UINT64)1)  /* flow context: reset on first byte */
 #define POOL_WFP_NCALLOUTS    4             /* est v4, est v6, stream v4, stream v6 */
+
+/*
+ * Interception ports are a configuration item, not a constant.
+ *
+ * HKLM\SYSTEM\CurrentControlSet\Services\POOLDriver\Parameters\Ports is a
+ * REG_MULTI_SZ of remote ports. A site that serves 80 rather than 9253 would
+ * otherwise be unreachable by any means shipped: the default list holds one
+ * port, IOCTL_POOL_INTERCEPT can replace it but no artifact in the tree ever
+ * called it, and the driver read no registry value at all. So a browser on
+ * such a host never opened a POOL port, the filters never matched, and every
+ * connection left in the clear -- while the driver reported itself
+ * intercepting (RT-K02's impact, reached by configuration rather than by an
+ * overlay).
+ *
+ * Absent or unreadable the list falls back to the single default port, so an
+ * install that never wrote the value behaves exactly as before.
+ */
+#define POOL_WFP_PORTS_KEY    L"\\Registry\\Machine\\System\\CurrentControlSet" \
+                              L"\\Services\\POOLDriver\\Parameters"
+#define POOL_WFP_PORTS_VALUE  L"Ports"
 
 /* a flow's WFP state; lives inside the flow (pool_km_flow_create io_ctx) */
 struct pool_wfp_flow {
@@ -728,6 +752,154 @@ static void wfp_unregister(void)
     }
 }
 
+/* Journal the list that was read, not merely that one was.
+ *
+ * T5/T7: the journal is the only external record of what the driver believes
+ * it is doing, and RT-K02's whole impact is a driver reporting itself
+ * intercepting while its filter matches a port nobody chose. The ioctl's
+ * "intercept: ports set" has the same blind spot one level down -- it says a
+ * list arrived without saying which. This is the registry path's answer to it,
+ * and it is the only place a configured list is written anywhere.
+ *
+ * `dropped` is appended rather than journalled on its own: a list that does
+ * not fit is still the list in force, and a second entry for the tail would
+ * read as a second configuration.
+ */
+static void wfp_journal_ports(const uint16_t *ports, uint32_t n,
+                              uint32_t dropped)
+{
+    /* 16 ports of at most 5 digits and 15 commas cannot exceed this, so the
+     * list itself is never truncated; the room after it is the dropped note. */
+    char list[112];
+    char detail[192];
+    size_t at = 0;
+    uint32_t i;
+
+    for (i = 0; i < n; i++) {
+        char num[8];
+        int w;
+        size_t j;
+
+        if (i > 0) {
+            if (at + 1 >= sizeof(list))
+                break;
+            list[at++] = ',';
+        }
+        w = snprintf(num, sizeof(num), "%u", (unsigned)ports[i]);
+        if (w <= 0 || (size_t)w > sizeof(list) - at - 1)
+            break;
+        for (j = 0; j < (size_t)w; j++)
+            list[at++] = num[j];
+    }
+    list[at] = '\0';
+
+    if (dropped > 0)
+        snprintf(detail, sizeof(detail),
+                 "intercept: registry ports = %s (%u dropped)", list,
+                 (unsigned)dropped);
+    else
+        snprintf(detail, sizeof(detail), "intercept: registry ports = %s",
+                 list);
+
+    pool_km_journal_add(POOL_JOURNAL_CONFIG, detail);
+}
+
+/* PASSIVE_LEVEL: read the interception ports from the service's Parameters key.
+ *
+ * Runs before wfp_add_objects(), which is the only thing that consumes the
+ * list, and before the BFE notification can fire -- so a configured port is
+ * never missed by a filter added later.
+ *
+ * Silence and a reason are different answers. No key and no value are the
+ * stock install, which behaves exactly as it always has and must not journal
+ * on every load; an empty value is likewise not a misconfiguration. Everything
+ * else that costs a configured list says why, because a list that vanished
+ * without a word is the RT-K02 impact again by another route.
+ *
+ * The value replaces the default list rather than adding to it, as
+ * IOCTL_POOL_INTERCEPT's SET does: a site that wants 80 and 9253 lists both.
+ */
+static void wfp_read_ports(void)
+{
+    UNICODE_STRING key_name, value_name;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE key = NULL;
+    KEY_VALUE_PARTIAL_INFORMATION *pv = NULL;
+    struct pool_wfp_ports_result parsed;
+    uint32_t len = 0;
+    NTSTATUS st;
+
+    g_wfp.port_count = 1;
+    g_wfp.ports[0] = POOL_WFP_DEFAULT_PORT;
+
+    RtlInitUnicodeString(&key_name, POOL_WFP_PORTS_KEY);
+    RtlInitUnicodeString(&value_name, POOL_WFP_PORTS_VALUE);
+    InitializeObjectAttributes(&oa, &key_name, OBJ_KERNEL_HANDLE, NULL, NULL);
+
+    st = ZwOpenKey(&key, KEY_READ, &oa);
+    if (!NT_SUCCESS(st))
+        goto done;                   /* no Parameters key: nothing configured */
+
+    /* One call for the length, one for the value: the size is not known up
+     * front and a REG_MULTI_SZ can be arbitrarily long. */
+    st = ZwQueryValueKey(key, &value_name, KeyValuePartialInformation,
+                         NULL, 0, &len);
+    if (!NT_SUCCESS(st))
+        goto done;                   /* no Ports value: the default stands */
+    if (len == 0)
+        goto done;                   /* an empty value: the default stands */
+    if (len > (16u * 1024u)) {
+        pool_km_journal_add(POOL_JOURNAL_CONFIG,
+                            "intercept: Ports value too large");
+        goto done;
+    }
+
+    pv = (KEY_VALUE_PARTIAL_INFORMATION *)pool_km_zalloc(len);
+    if (!pv) {
+        pool_km_journal_add(POOL_JOURNAL_CONFIG,
+                            "intercept: Ports out of memory");
+        goto done;
+    }
+
+    /* The second call can still fail -- the value grew between the two -- and
+     * that is a different reason from the value never having been readable. */
+    st = ZwQueryValueKey(key, &value_name, KeyValuePartialInformation,
+                         pv, len, &len);
+    if (!NT_SUCCESS(st)) {
+        pool_km_journal_add(POOL_JOURNAL_CONFIG,
+                            "intercept: Ports could not be read");
+    } else if (pv->Type != REG_MULTI_SZ) {
+        pool_km_journal_add(POOL_JOURNAL_CONFIG,
+                            "intercept: Ports is not REG_MULTI_SZ");
+    } else if (pv->DataLength >= sizeof(WCHAR)) {
+        const PWSTR buf = (const PWSTR)pv->Data;
+        const uint32_t chars =
+            (uint32_t)(pv->DataLength / sizeof(WCHAR));
+
+        /* Each entry is a decimal port, and so is a comma-separated run
+         * inside one entry: the value is read for the ports in it rather than
+         * validated as text, so one typo cannot disable interception on every
+         * port. pool_wfp_ports_parse is the same function the unit test runs. */
+        parsed = pool_wfp_ports_parse((const uint16_t *)buf, chars,
+                                      g_wfp.ports, POOL_INTERCEPT_MAX_PORTS);
+        if (parsed.count > 0) {
+            g_wfp.port_count = parsed.count;
+            wfp_journal_ports(g_wfp.ports, parsed.count, parsed.dropped);
+        } else {
+            pool_km_journal_add(POOL_JOURNAL_CONFIG,
+                                "intercept: Ports holds no usable port");
+        }
+    }
+    /* else: a REG_MULTI_SZ that holds nothing. The default stands, and an
+     * empty value is not worth a journal entry. This is the case the old
+     * combined condition reported as "not REG_MULTI_SZ". */
+
+    pool_km_free(pv);
+
+done:
+    ZwClose(key);
+}
+
 NTSTATUS pool_km_wfp_init(PDRIVER_OBJECT drv, PDEVICE_OBJECT dev)
 {
     NET_BUFFER_LIST_POOL_PARAMETERS np;
@@ -739,8 +911,7 @@ NTSTATUS pool_km_wfp_init(PDRIVER_OBJECT drv, PDEVICE_OBJECT dev)
     KeInitializeSpinLock(&g_wfp.list_lock);
     InitializeListHead(&g_wfp.flows);
     g_wfp.enabled = 1;
-    g_wfp.port_count = 1;
-    g_wfp.ports[0] = POOL_WFP_DEFAULT_PORT;
+    wfp_read_ports();
     g_wfp.inited = TRUE;
 
     g_wfp.ndis = NdisAllocateGenericObject(drv, POOL_KM_TAG, 0);

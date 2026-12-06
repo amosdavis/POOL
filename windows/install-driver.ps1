@@ -7,7 +7,11 @@
 param(
     [switch]$InstallTestCert,
     [switch]$Start,
-    [switch]$Uninstall
+    [switch]$Uninstall,
+    # Remote ports pool.sys intercepts (HKLM\...\Services\POOLDriver\Parameters\Ports).
+    # A site served on 80 rather than 9253 is otherwise invisible to the driver:
+    # the default list holds one port and nothing in the tree ever replaced it.
+    [int[]]$Ports = @(9253)
 )
 
 Set-StrictMode -Version Latest
@@ -68,6 +72,19 @@ if ($LASTEXITCODE -ne 0) {
     throw "sc.exe create $DriverServiceName failed: $scOut"
 }
 Write-Host "Registered kernel driver service $DriverServiceName (auto-start: loads at every boot) at $SysDst."
+
+# The port list is read by pool.sys at load, from this key. sc.exe create does
+# not write it and pool.inf's AddReg does not apply -- both register the service
+# with sc.exe rather than through the INF -- so it has to be written here.
+$paramKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$DriverServiceName\Parameters"
+$clean = @($Ports | Where-Object { $_ -ge 1 -and $_ -le 65535 } | Select-Object -Unique)
+if ($clean.Count -gt 0) {
+    New-Item -Path $paramKey -Force | Out-Null
+    Set-ItemProperty -Path $paramKey -Name 'Ports' -Type MultiString -Value $clean
+    Write-Host "Interception ports set to: $($clean -join ', ') (reboot or restart $DriverServiceName to apply)."
+} else {
+    Write-Warning "No usable port in -Ports ($($Ports -join ', ')); the driver keeps its default of 9253."
+}
 
 if ($Start) {
     $startOut = & sc.exe start $DriverServiceName 2>&1

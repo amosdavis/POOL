@@ -440,6 +440,23 @@ Feature: POOL Failure Mode Mitigations
     And the ALE callout rejects rather than silently accepts
 
   @platform @windows @kernel @rtk
+  Scenario: RT-K02 - The interception port list is configurable, not fixed
+    Given the POOL Windows kernel driver pool.sys
+    When the driver reads its interception ports
+    Then the list comes from the POOLDriver Parameters registry value
+    And a missing or malformed value falls back to the default port
+    And each entry is preferred for POOL with plain TCP left as the fallback
+    And the MSI writes that value at install
+
+  @platform @windows @kernel @rtk
+  Scenario: RT-K02 - The port-list parse is run, not merely described
+    Given the POOL Windows kernel driver pool.sys
+    When the parse that reads the list is run on its own cases
+    Then a comma inside one element yields two ports
+    And a value that wraps 2^32 is not taken for a port
+    And a list longer than the array says how much was lost
+
+  @platform @windows @kernel @rtk
   Scenario: RT-K03 - Every allocation is non-paged and memory-bounded
     Given the POOL Windows kernel driver pool.sys
     When a received payload is charged against the session limits
