@@ -2,8 +2,8 @@
  * pool_hs2.h - POOL protocol version 2 handshake
  *
  * Payload layouts, transcript hashes and key schedule shared by the kernel
- * module and the userspace tests. The browser extension implements the same
- * bytes in extension/src (checked against tests/vectors/hs2-vectors.json).
+ * module and the userspace tests. The shared vectors in
+ * tests/vectors/hs2-vectors.json are the byte-for-byte contract.
  *
  *   client                                         server (stateless)
  *   INIT  E_c, C, addr_C, kel_offset, padding  -->

@@ -1,5 +1,5 @@
 .PHONY: test deps clean coverage kstub-syntax
-.PHONY: test-kernel test-bridge test-shim test-vault test-relay test-extension
+.PHONY: test-kernel test-bridge test-shim test-vault test-relay
 
 # The runner is `go test`, not the godog CLI.
 #
@@ -61,9 +61,6 @@ test-vault:
 
 test-relay:
 	GODOG_TAGS="@relay" $(GODOG)
-
-test-extension:
-	GODOG_TAGS="@extension" $(GODOG)
 
 # Per-feature step coverage: how many of each feature's step lines have a
 # registered step definition. This is the report behind the "0 undefined"

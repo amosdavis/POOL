@@ -3,7 +3,7 @@
 /.claude/scheduled_tasks.lock
 /dist/
 
-# Signing keys never belong in the repo (docs/extension-distribution-failure-modes.md, D3)
+# Signing keys never belong in the repo.
 *.pem
 
 # Windows kernel driver build artifacts

@@ -73,7 +73,6 @@ dependency points inward toward the frame primitives, which is the rule
 │  C1  poolctl             C2  poold             C3  pool_test                      │
 │  C4  libpool_shim.so     C5  pool_bridge       C6  pool_migrate                   │
 │  C7  pool_vault          C8  pool_relay        C9  pool_exporter.py               │
-│  C10 browser extension (MV3, WebSocket gateway)                                    │
 │                                                                                   │
 └──────────────────────────────────────┬────────────────────────────────────────────┘
                                        │  C11 /dev/pool ioctls · C13 named pipe
@@ -146,7 +145,6 @@ without rewriting it.
 | C7 | `pool_vault` | framework | `vault/pool_vault.c` | Credential/file store over POOL. Dispatch implements `serve`, `push`, `pull`, `status`; the usage banner also advertises `sync` and `peers`, which have no command function. The "killer application" that makes POOL worth turning on. |
 | C8 | `pool_relay` | framework | `relay/pool_relay.c` | Multi-hop relay with a generosity score = bytes contributed / bytes consumed. Score ≥ 1.0 earns priority routing; < 0.5 is deprioritised but never blocked. |
 | C9 | `pool_exporter.py` | framework | `tools/pool_exporter.py` | Prometheus exporter: reads C12 and serves metrics on `:9254/metrics`. |
-| C10 | browser extension | framework | `extension/` | MV3 extension (content-script, page-bridge, service-worker, `extension/src/*.js`). No raw TCP in a browser, so it carries the identical POOL byte stream over a binary WebSocket (`gateway.js`), and does the crypto itself in WebCrypto. |
 
 **Band B — control plane.** The only ways into the module.
 
@@ -210,12 +208,12 @@ knowledge. Everything here is unit-testable without a kernel.
 
 | # | Component | Layer | Source | Responsibility |
 |---|-----------|-------|--------|----------------|
-| C42 | BDD suite | — | `tests/features/*.feature`, `tests/steps/` | 15 feature files run by godog. The suite's invariant is **zero undefined steps** — a scenario that stops matching its step definition fails the build rather than passing silently. |
+| C42 | BDD suite | — | `tests/features/*.feature`, `tests/steps/` | 14 feature files run by godog. The suite's invariant is **zero undefined steps** — a scenario that stops matching its step definition fails the build rather than passing silently. |
 | C43 | unit tests | — | `tests/unit/test_{credit,replay,v2_identity}.c`, `kstub.h` | Kernel-stubbed tests for the frame primitives: credit arithmetic, replay window, identity/KEL. |
-| C44 | HS2 vectors | — | `tests/vectors/hs2-vectors.json`, `hs2_vectors.h`, `gen-hs2-vectors.mjs` | Shared handshake vectors so the kernel, the C tests and the extension's JavaScript prove the same bytes. |
+| C44 | HS2 vectors | — | `tests/vectors/hs2-vectors.json`, `hs2_vectors.h`, `gen-hs2-vectors.mjs` | Shared handshake vectors so the kernel and the C tests prove the same bytes. |
 | C45 | architecture linter | — | `scripts/check-architecture.sh` | Enforces §4; exit 0 clean, 1 drift, 2 misconfiguration (so an unresolvable include fails the job). |
-| C46 | CI workflows | — | `.github/workflows/` | `kernel-build`, `windows-build`, `macos-build`, `extension-build`, `behavioural-tests`, `attestation`, `debian-package`. |
-| C47 | packaging & SBOM | — | `debian/`, `dist/`, `scripts/generate-sbom.py`, `scripts/stamp-pin.sh`, `scripts/build-extension.mjs` | DKMS and tool packages, release artifacts (crx/xpi/zip, WiX), CycloneDX SBOM, and the `<binary>.sha256` pin sidecars C38 verifies. |
+| C46 | CI workflows | — | `.github/workflows/` | `kernel-build`, `windows-build`, `macos-build`, `behavioural-tests`, `attestation`, `debian-package`, `tests`. |
+| C47 | packaging & SBOM | — | `debian/`, `dist/`, `scripts/generate-sbom.py`, `scripts/stamp-pin.sh` | DKMS and tool packages, release artifacts (WiX), CycloneDX SBOM, and the `<binary>.sha256` pin sidecars C38 verifies. |
 | C48 | behavioural number | — | `tools/pool_behavioral_number/`, `spec/BEHAVIORAL_NUMBERS.md` | `BN(f,V) = hex(SHA-256(f(v₁)‖…‖f(vₙ)))` over fixed RFC vectors — a 64-character fingerprint of what a primitive *does*, not what it is (T2). |
 
 ---
@@ -254,7 +252,7 @@ layers supply them, so there is exactly one hash and one MAC implementation:
 | `common/pool_platform.h` | framework | frame | Platform services the primitives need. |
 | `common/pool_crypto_policy.h` | framework | frame | Prevents a parallel crypto path in an adapter. |
 | `common/pool_state.h` | framework | frame | One state machine, not one per platform. |
-| `common/pool_proto.h` | framework | interface | Wire format shared by kernel, tools and extension. |
+| `common/pool_proto.h` | framework | interface | Wire format shared by kernel and tools. |
 | `common/pool_ident.h` | framework | frame | `pool_ident_sha256` is supplied by each platform's crypto. |
 | `common/pool_hs2.h` | framework | frame | `pool_hs2_hmac` / `pool_hs2_hkdf` hooks, same reason. |
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Zero-dependency CycloneDX 1.5 SBOM generator and library integrity verifier
-for POOL release builds (linux, windows, macos, extension).
+for POOL release builds (linux, windows, macos).
 """
 
 from __future__ import annotations
@@ -738,54 +738,9 @@ def collect_macos(version: str, require_bundled_libs: bool = False) -> dict:
     return build_bom("macos", version, components)
 
 
-def collect_extension(version: str) -> dict:
-    components: list[dict] = []
-    ext_dir = Path("extension")
-    if ext_dir.is_dir():
-        for file_path in sorted(p for p in ext_dir.rglob("*") if p.is_file()):
-            rel = file_path.as_posix()
-            components.append(
-                make_component(
-                    "file",
-                    file_path.name,
-                    version=version,
-                    sha256=sha256_file(file_path),
-                    properties=[("pool:path", rel)],
-                    bom_ref=f"ext-src:{rel}@{version}",
-                )
-            )
-
-    dist_files = [
-        Path(f"dist/pool-extension-{version}-edge.crx"),
-        Path(f"dist/pool-extension-{version}-firefox.xpi"),
-        Path(f"dist/pool-extension-{version}.zip"),
-        Path("dist/pool-extension-updates.xml"),
-    ]
-    for p in dist_files:
-        if p.is_file():
-            components.append(
-                make_component(
-                    "application" if p.suffix in (".crx", ".xpi", ".zip") else "file",
-                    p.name,
-                    version=version,
-                    purl=f"pkg:generic/{p.name}@{version}",
-                    sha256=sha256_file(p),
-                    properties=[("pool:path", p.as_posix())],
-                    bom_ref=f"pool:{p.as_posix()}@{version}",
-                )
-            )
-
-    return build_bom(
-        "extension",
-        version,
-        components,
-        extra_meta_props=[("pool:runtime-dependencies", "none (pure MV3 WebCrypto)")],
-    )
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Generate POOL CycloneDX 1.5 SBOM.")
-    parser.add_argument("platform", choices=["linux", "windows", "macos", "extension", "mingw-libs"])
+    parser.add_argument("platform", choices=["linux", "windows", "macos", "mingw-libs"])
     parser.add_argument("--version", required=False, help="POOL release version (e.g. 2.0.4)")
     parser.add_argument("--out", required=True, help="Output JSON path")
     parser.add_argument(
@@ -810,8 +765,6 @@ def main(argv: list[str] | None = None) -> int:
         bom = collect_windows(args.version, require_bundled_libs=args.require_bundled_libs)
     elif args.platform == "macos":
         bom = collect_macos(args.version, require_bundled_libs=args.require_bundled_libs)
-    elif args.platform == "extension":
-        bom = collect_extension(args.version)
     else:
         raise ValueError(f"Unsupported platform: {args.platform}")
 
