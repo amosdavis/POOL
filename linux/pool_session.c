@@ -1131,7 +1131,15 @@ static int pool_hs_install(struct pool_session *sess, struct socket *sock,
     /* T3: Extend PCR with session establishment */
     pool_tpm_extend(sess->session_id, POOL_SESSION_ID_SIZE);
 
-    pool_net_set_sock_rcvtimeo(sock, 0);
+    /*
+     * Bounded, not infinite. A message that stalls half-way through leaves
+     * the session with nothing to do but wait, and the fragment reaper only
+     * runs from the receive loop; blocking forever in kernel_recvmsg makes
+     * it unreachable exactly when it is needed. One second sweeps an idle
+     * session and costs a busy one nothing — the loop treats -EAGAIN as a
+     * tick and keeps going.
+     */
+    pool_net_set_sock_rcvtimeo(sock, 1);
     {
         struct task_struct *rx_task;
 

@@ -188,11 +188,15 @@ func (k *kernelCtx) aPoolSessionIsEstablishedToPort(ip string, port int) error {
 }
 
 func (k *kernelCtx) thePoolKernelModuleIsUnloaded() error {
-	k.StartTime = time.Now()
 	// Close our descriptors first: pool_fops.owner is THIS_MODULE, so an
 	// open /dev/pool fd pins the module and rmmod returns EBUSY. Closing
 	// the slot too leaves the module nothing to free.
 	k.releaseDescriptors()
+	// The budget measures rmmod itself — what the feature's "unloads
+	// cleanly ... within 5 seconds" is about. Stamping before
+	// releaseDescriptors also charged two descriptor closes and a
+	// CLOSE_SESS ioctl (which opens a descriptor of its own) against it.
+	k.StartTime = time.Now()
 	err := UnloadModule()
 	k.LastError = err
 	return nil
