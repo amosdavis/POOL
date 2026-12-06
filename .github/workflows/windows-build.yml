@@ -255,19 +255,8 @@ jobs:
             'winmm.dll','iphlpapi.dll','ole32.dll','shlwapi.dll','ntoskrnl.exe','netio.sys'
           ) -join ','
           foreach ($exe in $importExpects) {
-            $exePath = (Resolve-Path (Join-Path 'dist' $exe)).Path
-            $env:POOL_EXE = $exePath
-            python -c @"
-import importlib.util, os, pathlib, sys
-spec = importlib.util.spec_from_file_location('gs', 'scripts/generate-sbom.py')
-m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
-allow = {n.upper() for n in os.environ['POOL_WIN_DLL_ALLOWLIST'].split(',')}
-imps = m.parse_pe_imports(pathlib.Path(os.environ['POOL_EXE']))
-extra = sorted(i for i in imps if i.upper() not in allow)
-if extra:
-    print('NON-WINDOWS IMPORTS:', extra); sys.exit(1)
-print('imports OK:', sorted(imps))
-"@
+            $env:POOL_EXE = (Resolve-Path (Join-Path 'dist' $exe)).Path
+            python -c "import importlib.util, os, pathlib, sys; spec = importlib.util.spec_from_file_location('gs', 'scripts/generate-sbom.py'); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); allow = {n.upper() for n in os.environ['POOL_WIN_DLL_ALLOWLIST'].split(',')}; imps = m.parse_pe_imports(pathlib.Path(os.environ['POOL_EXE'])); extra = sorted(i for i in imps if i.upper() not in allow); print('NON-WINDOWS IMPORTS:', extra) if extra else print('imports OK:', sorted(imps)); sys.exit(1 if extra else 0)"
             if ($LASTEXITCODE -ne 0) { throw "$exe imports a DLL Windows does not ship" }
           }
           Remove-Item Env:POOL_WIN_DLL_ALLOWLIST, Env:POOL_EXE -ErrorAction SilentlyContinue
