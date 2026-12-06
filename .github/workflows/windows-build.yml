@@ -233,7 +233,45 @@ jobs:
             }
           }
 
-          # Verify every compiled binary starts natively on Windows with no missing DLLs
+          # Verify every compiled binary starts natively on Windows with no missing DLLs.
+          # The import-table check runs FIRST and is the real gate: the tool run below
+          # passes even when a tool is unloadable, because `cmd /c` reports a missing
+          # DLL as exit -1073741515 (0xC0000135) with no output, and the match on the
+          # expected usage text is what fails — with a message that says "unexpected
+          # output" rather than "missing DLL". Stating the rule directly also keeps
+          # windows/Makefile honest: it documents "no runtime DLLs beyond Windows' own"
+          # for SVC_LDFLAGS, and TOOL/THREAD_LDFLAGS must honour the same claim.
+          # libssp-0.dll is the regression this catches: -fstack-protector-strong makes
+          # gcc emit __stack_chk_fail, and a MinGW that ships only libssp.a (no
+          # libssp-0.dll in any package) links it dynamically unless -lssp is forced
+          # static, so every tool died at launch on a clean Windows host.
+          $importExpects = @(
+            'pool_service.exe', 'poolctl.exe', 'pool_bridge.exe', 'pool_migrate.exe',
+            'pool_vault.exe', 'pool_relay.exe', 'pool_test.exe'
+          )
+          $env:POOL_WIN_DLL_ALLOWLIST = @(
+            'kernel32.dll','msvcrt.dll','user32.dll','advapi32.dll','ws2_32.dll','bcrypt.dll',
+            'gdi32.dll','shell32.dll','ntdll.dll','mswsock.dll','crypt32.dll','sechost.dll',
+            'winmm.dll','iphlpapi.dll','ole32.dll','shlwapi.dll','ntoskrnl.exe','netio.sys'
+          ) -join ','
+          foreach ($exe in $importExpects) {
+            $exePath = (Resolve-Path (Join-Path 'dist' $exe)).Path
+            $env:POOL_EXE = $exePath
+            python -c @"
+import importlib.util, os, pathlib, sys
+spec = importlib.util.spec_from_file_location('gs', 'scripts/generate-sbom.py')
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+allow = {n.upper() for n in os.environ['POOL_WIN_DLL_ALLOWLIST'].split(',')}
+imps = m.parse_pe_imports(pathlib.Path(os.environ['POOL_EXE']))
+extra = sorted(i for i in imps if i.upper() not in allow)
+if extra:
+    print('NON-WINDOWS IMPORTS:', extra); sys.exit(1)
+print('imports OK:', sorted(imps))
+"@
+            if ($LASTEXITCODE -ne 0) { throw "$exe imports a DLL Windows does not ship" }
+          }
+          Remove-Item Env:POOL_WIN_DLL_ALLOWLIST, Env:POOL_EXE -ErrorAction SilentlyContinue
+
           $toolExpects = @{
             'pool_service.exe --help' = 'Usage:'
             'poolctl.exe'             = 'Usage: poolctl'
