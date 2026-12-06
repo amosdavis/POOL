@@ -147,6 +147,24 @@ func (k *kernelCtx) aPoolSessionIsEstablishedToPort(ip string, port int) error {
 			unsafe.Pointer(&req))
 	}
 	if errno != 0 {
+		/*
+		 * Record the errno and report nothing.
+		 *
+		 * Three of this step's four callers read k.LastErrno to decide what
+		 * happened, so returning the error here would break them:
+		 * "the connection attempt fails within 15 seconds" and "an
+		 * appropriate error is returned" are steps that EXPECT a failure and
+		 * would fail on a step error, and "the connection returns error code
+		 * EBUSY" compares LastErrno against the name it was given.
+		 *
+		 * The fourth caller, "a POOL session is established to ...", expects
+		 * success and so needs the error. It gets it from a wrapper rather
+		 * than from here, so the three failure-expecting callers keep
+		 * working. Without that wrapper the scenario's When passes on a
+		 * total failure and the Then reports the symptom two steps later,
+		 * which is what made bridge.feature:21 take three CI runs to
+		 * diagnose.
+		 */
 		k.LastErrno = errno
 		return nil
 	}
@@ -155,6 +173,27 @@ func (k *kernelCtx) aPoolSessionIsEstablishedToPort(ip string, port int) error {
 	// Remember the descriptor: .owner pins the module while any fd is open,
 	// so an untracked one would keep pool.ko loaded past its unload.
 	k.SessionFD = fd
+	return nil
+}
+
+/* aPoolSessionIsEstablished records the outcome without judging it.
+ *
+ * The registered step for "a POOL session is established to X port N" has to
+ * serve both a scenario that expects the connect to work and one that expects
+ * it to fail, and the two disagree about what an error means. This is the
+ * success-expecting half: it turns the recorded errno into a step error, while
+ * leaving the errno in place for the failure-expecting steps to read.
+ *
+ * It is also what bridge_steps.go's simultaneous-session step calls, and that
+ * file is built for every GOOS -- so this wrapper has to exist on Windows too,
+ * where the real body is unsupportedStep(). */
+func (k *kernelCtx) aPoolSessionIsEstablished(ip string, port int) error {
+	if err := k.aPoolSessionIsEstablishedToPort(ip, port); err != nil {
+		return err
+	}
+	if k.LastErrno != 0 {
+		return fmt.Errorf("connect to %s port %d failed: %v", ip, port, k.LastErrno)
+	}
 	return nil
 }
 
@@ -1383,7 +1422,7 @@ func InitializeKernelScenario(ctx *godog.ScenarioContext) {
 
 	ctx.Step(`^the POOL kernel module is loaded$`, k.thePoolKernelModuleIsLoaded)
 	ctx.Step(`^a POOL listener is started on port (\d+)$`, k.aPoolListenerIsStartedOnPort)
-	ctx.Step(`^a POOL session is established to "([^"]*)" port (\d+)$`, k.aPoolSessionIsEstablishedToPort)
+	ctx.Step(`^a POOL session is established to "([^"]*)" port (\d+)$`, k.aPoolSessionIsEstablished)
 	ctx.Step(`^the POOL kernel module is unloaded$`, k.thePoolKernelModuleIsUnloaded)
 	ctx.Step(`^the module unload completes within (\d+) seconds$`, k.theModuleUnloadCompletesWithinSeconds)
 	ctx.Step(`^no kernel panic or deadlock occurs$`, k.noKernelPanicOrDeadlockOccurs)

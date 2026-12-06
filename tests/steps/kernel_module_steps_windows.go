@@ -113,6 +113,20 @@ func (k *kernelCtx) aPoolListenerIsStartedOnPort(port int) error {
 func (k *kernelCtx) aPoolSessionIsEstablishedToPort(ip string, port int) error {
 	return k.unsupportedStep()
 }
+
+/* aPoolSessionIsEstablished is the success-expecting half of the connect, and
+ * bridge_steps.go calls it for every GOOS because that file is not build-tagged.
+ * On Windows the body above is unsupportedStep(), so the wrapper simply passes
+ * the failure through and the LastErrno check never runs. */
+func (k *kernelCtx) aPoolSessionIsEstablished(ip string, port int) error {
+	if err := k.aPoolSessionIsEstablishedToPort(ip, port); err != nil {
+		return err
+	}
+	if k.LastErrno != 0 {
+		return fmt.Errorf("connect to %s port %d failed: %v", ip, port, k.LastErrno)
+	}
+	return nil
+}
 func (k *kernelCtx) thePoolKernelModuleIsUnloaded() error { return k.unsupportedStep() }
 func (k *kernelCtx) theModuleUnloadCompletesWithinSeconds(seconds int) error {
 	return k.unsupportedStep()
@@ -385,6 +399,14 @@ func (k *kernelCtx) cleanup() {
 	if k.ShimProcess != nil {
 		k.ShimProcess.Kill()
 	}
+}
+
+/* releaseDescriptors exists on this build so that bridge_steps.go -- which is
+ * not build-tagged and so compiles for every GOOS -- can close the fds its
+ * per-goroutine contexts opened. There are none here: the non-Linux kernel
+ * steps are unsupportedStep() and open no descriptor, so this is a no-op that
+ * keeps the shared caller compiling. The Linux body is the real one. */
+func (k *kernelCtx) releaseDescriptors() {
 }
 
 // InitializeKernelScenario registers kernel module step definitions.
