@@ -168,6 +168,21 @@
       </Directory>
     </StandardDirectory>
 
+    <!-- The interception port list, read by pool.sys at load
+         (wfp_read_ports, pool_km_wfp.c). The service is created by sc.exe, not
+         by ServiceInstall, so the key cannot ride along with it: it is written
+         here instead. A host whose site answers 80 rather than 9253 is
+         otherwise invisible to the driver: the default list holds one port and
+         nothing replaced it, so every connection left in the clear. -->
+    <Component Id="PoolDriverPortsComponent" Guid="E4C9E4F2-7A8D-4C2B-9E12-4F5A8D1C2014">
+      <RegistryValue Root="HKLM"
+                     Key="SYSTEM\CurrentControlSet\Services\POOLDriver\Parameters"
+                     Name="Ports"
+                     Type="multiString"
+                     Value="9253"
+                     KeyPath="yes" />
+    </Component>
+
     <!-- Windows Installer cannot create kernel-driver services (ServiceInstall
          has no kernel type, WIX0073), so sc.exe registers POOLDriver as an
          auto-start driver: Windows loads it at every boot. The MSI itself
@@ -239,6 +254,7 @@
         <ComponentRef Id="PoolDriverInfComponent" />
         <ComponentRef Id="PoolDriverCertComponent" />
         <ComponentRef Id="PoolDriverInstallPs1Component" />
+        <ComponentRef Id="PoolDriverPortsComponent" />
       </Feature>
 
       <Feature Id="PoolToolsFeature"

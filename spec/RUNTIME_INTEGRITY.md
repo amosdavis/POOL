@@ -604,14 +604,34 @@ with Linux. What follows are the failure modes that are specific to
   side and is not.
 - **Existing mitigation (partial):** Fail closed. A connection with no flow
   context is dropped (`FWPS_STREAM_ACTION_DROP_CONNECTION`,
-  pool_km_wfp.c:406) or rejected at the ALE callout
-  (`POOL_WFP_REJECT`, pool_km_wfp.c:338) rather than passed through.
+  pool_km_wfp.c:430) or rejected at the ALE callout
+  (`POOL_WFP_REJECT`, pool_km_wfp.c:362) rather than passed through.
 - **Gap:** The callout table is fixed at four entries
-  (`POOL_WFP_NCALLOUTS`, pool_km_wfp.c:58) and `wfp_unregister()` retries at
-  most 500 × 20 ms against `STATUS_DEVICE_BUSY` (pool_km_wfp.c:714-729); if
+  (`POOL_WFP_NCALLOUTS`, pool_km_wfp.c:62) and `wfp_unregister()` retries at
+  most 500 × 20 ms against `STATUS_DEVICE_BUSY` (pool_km_wfp.c:738-753); if
   the budget runs out the give-up is silent. `DriverEntry` also tolerates a
   failed WFP init and still returns `STATUS_SUCCESS`
   (pool_km_main.c:409-417), so interception can be simply absent.
+- **Gap (closed):** Reachable by *configuration* rather than by an overlay.
+  The filter matched only ports in `g_wfp.ports`, which was a single
+  hardcoded `{9253}` settable only by `IOCTL_POOL_INTERCEPT` — and that ioctl
+  had no caller outside `driver/`. A host whose site answers 80 was therefore
+  invisible to the driver while the driver still reported itself intercepting,
+  which is this failure mode's impact reached by the wrong route. The list is
+  now read from `HKLM\System\CurrentControlSet\Services\POOLDriver\Parameters
+  \Ports` at load (`wfp_read_ports`, pool_km_wfp.c:822-901), falling back to
+  the default on a wrong type, an empty value, or every entry out of range.
+  The parse itself is `pool_wfp_ports_parse` in `pool_wfp_ports.h`, one
+  implementation shared with `tests/unit/test_wfp_ports.c`, which runs it:
+  the loop it replaced spun forever on any element holding a comma, and a
+  byte-identical copy of it in a print-only harness had proved nothing (T1:
+  a self-test that is never re-executed is a comment). A configured list is
+  journalled as `intercept: registry ports = …`, with the tail appended when
+  the 16-port array could not hold it, so the journal carries the value that
+  was read rather than the fact that one was (T5, T7). Preference, not
+  filtering, is unchanged: a flow on an intercepted port that does not look
+  like POOL still runs (`pool_km_flow.c:552`), so adding port 80 costs
+  plain-TCP sites nothing.
 
 **RT-K03: IRQL and non-paged-pool discipline violation**
 
@@ -632,7 +652,7 @@ with Linux. What follows are the failure modes that are specific to
   `POOL_KM_FLOW_MEM_MAX` 64 MiB at :759-760). Blocking
   work is confined to `PASSIVE_LEVEL` by the KMUTEX helpers
   (pool_km_internal.h:223-244); the ALE callout defers everything
-  heavy to a `DelayedWorkQueue` item (pool_km_wfp.c:333).
+  heavy to a `DelayedWorkQueue` item (pool_km_wfp.c:357).
 - **Gap:** Nothing checks the IRQL at the call sites. A future call that is
   legal only at `PASSIVE_LEVEL` will fault rather than fail.
 

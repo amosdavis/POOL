@@ -335,6 +335,16 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $qcOut -notmatch 'KERNEL_DRIVER' -or $qcOut -notmatch 'AUTO_START' -or $qcOut -notmatch 'drivers\\pool\.sys') {
             throw "POOLDriver service not properly registered after default MSI install: $qcOut"
           }
+          # The interception port list. POOLDriver is registered by a sc.exe
+          # custom action, not ServiceInstall, so this value can only arrive
+          # from its own component -- and the driver reads nothing else, so a
+          # missing value silently means "intercept one port" forever.
+          $ports = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\POOLDriver\Parameters' `
+                                     -Name Ports -ErrorAction SilentlyContinue).Ports
+          if (-not $ports) {
+            throw "POOLDriver Parameters\Ports absent after default MSI install"
+          }
+          Write-Host "POOLDriver Ports = $($ports -join ', ')"
           Assert-MsiExec @('/x', $msiPath, '/qn', '/norestart') 'msi-default-uninstall.log'
           if (Get-Service -Name 'POOLProtocol' -ErrorAction SilentlyContinue) {
             throw 'POOLProtocol still present after default uninstall'
@@ -392,6 +402,14 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $qcZipOut -notmatch 'KERNEL_DRIVER' -or $qcZipOut -notmatch 'AUTO_START') {
             throw "POOLDriver not properly registered after install.ps1: $qcZipOut"
           }
+          # install.ps1 writes the port list through its own path, so it needs
+          # its own assertion: the MSI component above proves nothing about it.
+          $ports = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\POOLDriver\Parameters' `
+                                     -Name Ports -ErrorAction SilentlyContinue).Ports
+          if (-not $ports) {
+            throw "POOLDriver Parameters\Ports absent after install.ps1"
+          }
+          Write-Host "POOLDriver Ports after install.ps1 = $($ports -join ', ')"
           $svc = Get-Service -Name 'POOLProtocol' -ErrorAction Stop
           $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
           & '.\zip-check\uninstall.ps1'
