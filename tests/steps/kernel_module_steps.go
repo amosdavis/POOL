@@ -404,7 +404,7 @@ func (k *kernelCtx) allNBytesAreReceivedIntact(numBytes int) error {
 	type recvReq struct {
 		SessionIdx uint32
 		Channel    uint8
-		Flags      uint16
+		Flags      uint8
 		Reserved   uint16
 		Len        uint32
 		DataPtr    uint64
@@ -529,7 +529,7 @@ func (k *kernelCtx) iAttemptToReceiveIntoANByteBuffer(bufSize int) error {
 	type recvReq struct {
 		SessionIdx uint32
 		Channel    uint8
-		Flags      uint16
+		Flags      uint8
 		Reserved   uint16
 		Len        uint32
 		DataPtr    uint64
