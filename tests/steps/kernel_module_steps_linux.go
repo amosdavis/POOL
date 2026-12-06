@@ -147,11 +147,49 @@ func (k *kernelCtx) noKernelPanicOrDeadlockOccurs() error {
 	return nil
 }
 
+/* allSessionResourcesAreFreed asserts the thing the scenario is about: that
+ * the module let go of everything the sessions held.
+ *
+ * It used to check only whether pool.ko was still in lsmod, and lsmod is the
+ * wrong instrument twice over. IsModuleLoaded greps for the substring "pool",
+ * so any module with "pool" in its name answers true. And the scenario under
+ * test unloads pool first, so the interesting moment — after unload, when the
+ * session table, the RX threads and the fragment buffers are what a leak would
+ * show up in — was the one it could not observe. A module that leaked a slot
+ * would have passed it every time.
+ *
+ * The real check is the module's own answer: POOL_IOC_SESSIONS reports how many
+ * sessions it still counts as active. Zero means the table went with the
+ * sessions rather than outliving them. */
 func (k *kernelCtx) allSessionResourcesAreFreed() error {
-	if !IsModuleLoaded() {
-		return nil // module unloaded, resources freed
+	/*
+	 * PoolFD < 0 means the device is gone, which is what cleanup guarantees.
+	 * That is the weaker of the two answers — it says nothing about what the
+	 * module gave up before the fd closed — so it is accepted only when the
+	 * module itself is gone too, and otherwise the ioctl has to be answered.
+	 */
+	if k.PoolFD < 0 {
+		if IsModuleLoaded() {
+			return fmt.Errorf("the module is loaded but the test closed the " +
+				"/dev/pool fd without checking the session table")
+		}
+		return nil
 	}
-	return fmt.Errorf("module still loaded — resources may not be freed")
+
+	var list poolSessionList
+	list.MaxSessions = poolMaxSessions
+	_, _, _, errno := k.poolIoctl(poolIOCSessions,
+		iorw(poolIOCMagic, poolIOCSessions, unsafe.Sizeof(list)),
+		unsafe.Pointer(&list))
+	if errno != 0 {
+		return fmt.Errorf("POOL_IOC_SESSIONS failed after the sessions were " +
+			"released: " + errno.Error())
+	}
+	if list.Count != 0 {
+		return fmt.Errorf("%d session(s) still active after the module " +
+			"released them", list.Count)
+	}
+	return nil
 }
 
 func (k *kernelCtx) iAttemptToSendBytesOnTheSession(numBytes int) error {
@@ -258,8 +296,30 @@ func (k *kernelCtx) theConnectionAttemptFailsWithinSeconds(seconds int) error {
 	return nil
 }
 
+/* theSessionSlotIsFreed is the step two scenarios end on: "Handshake times out
+ * when peer does not respond" and "Dead peer is detected and session cleaned
+ * up". Both are about a session the module abandoned, so the claim being made
+ * is that its table slot came back. It was `return nil` — a step that cannot
+ * fail, in a suite that otherwise asserts on the module's own answers.
+ *
+ * POOL_IOC_SESSIONS settles it: the count must be zero once the peer is gone
+ * and the timed-out session has been reaped. Takeover sessions are excluded by
+ * the module's own listing (pool_main.c skips s->takeover), which is right —
+ * those belong to an application socket, not to /dev/pool. */
 func (k *kernelCtx) theSessionSlotIsFreed() error {
-	// Verified by checking that session_alloc can succeed after the timeout
+	var list poolSessionList
+	list.MaxSessions = poolMaxSessions
+	_, _, _, errno := k.poolIoctl(poolIOCSessions,
+		iorw(poolIOCMagic, poolIOCSessions, unsafe.Sizeof(list)),
+		unsafe.Pointer(&list))
+	if errno != 0 {
+		return fmt.Errorf("POOL_IOC_SESSIONS failed after the peer went away: " +
+			errno.Error())
+	}
+	if list.Count != 0 {
+		return fmt.Errorf("%d session slot(s) still held after the peer went "+
+			"away", list.Count)
+	}
 	return nil
 }
 

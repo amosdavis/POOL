@@ -35,6 +35,16 @@ func TestRtkDefBodySelectsDefinitions(t *testing.T) {
 			rel: "driver/pool_km_session.c", fn: "pool_km_integrity_tick",
 			mustContain: []string{"pool_ct_eq"},
 		},
+		// RT-K08's own subject. pool_km_journal_publish is *called* at line 573
+		// and *defined* at 452, so the call site is the later occurrence and
+		// "last survivor wins" would have selected it. Its body is also the one
+		// thing a step asserts on that neither occurrence shares: the
+		// pool_km_notice that publishes the chain head.
+		{
+			rel: "driver/pool_km_session.c", fn: "pool_km_journal_publish",
+			mustContain: []string{"pool_km_notice", "journal_head"},
+			mustNotContain: []string{"pool_wsk_release"},
+		},
 		{
 			rel: "driver/pool_km_main.c", fn: "PoolDriverUnload",
 			mustContain: []string{"unloading", "pool_km_crypto_cleanup"},

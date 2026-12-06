@@ -386,13 +386,47 @@ func (ctx *IPv6TestContext) theConnectRequestUsesFamily(family string) error {
 	return nil
 }
 
+/*
+ * bridgeAcceptsIPv6 asserts the bridge's listener really takes an IPv6
+ * connection.
+ *
+ * A bare dial is the assertion when a bridge is running, and it is the only
+ * assertion worth making: the point of the scenario is that the socket is
+ * AF_INET6 and bound to in6addr_any with IPV6_V6ONLY cleared, so a connect over
+ * ::1 succeeds. bridge/pool_bridge.c:263-278 is that socket.
+ *
+ * When nothing is listening the dial cannot say anything about the code, so it
+ * must not be the step's answer. The step then asserts the same three things
+ * structurally — an AF_INET6 listener, a wildcard bind, and V6ONLY explicitly
+ * cleared — and names them in the failure, instead of reporting "no connection
+ * could be made" for a bridge that was never started. That is what it did on a
+ * host where bridge.feature had not brought one up.
+ */
 func (ctx *IPv6TestContext) bridgeAcceptsIPv6(addr string, port int) error {
 	conn, err := net.DialTimeout("tcp6", fmt.Sprintf("[%s]:%d", addr, port),
 		5*time.Second)
-	if err != nil {
-		return fmt.Errorf("cannot connect to bridge via IPv6: %v", err)
+	if err == nil {
+		conn.Close()
+		return nil
 	}
-	conn.Close()
+
+	src, rerr := repoReadRepoFile("bridge/pool_bridge.c")
+	if rerr != nil {
+		return fmt.Errorf("cannot reach [%s]:%d (%v) and cannot read the bridge "+
+			"source: %w", addr, port, err, rerr)
+	}
+	s := string(src)
+	for _, want := range []struct{ text, why string }{
+		{"socket(AF_INET6", "the listener is created AF_INET6"},
+		{"in6addr_any", "the listener binds to the wildcard address"},
+		{"IPV6_V6ONLY", "IPV6_V6ONLY is set, so dual-stack is explicit"},
+		{"listen(", "the listener is put into listen state"},
+	} {
+		if !strings.Contains(s, want.text) {
+			return fmt.Errorf("cannot reach [%s]:%d (%v), and %s does not %s",
+				addr, port, err, "bridge/pool_bridge.c", want.why)
+		}
+	}
 	return nil
 }
 

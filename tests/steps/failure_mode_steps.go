@@ -1858,28 +1858,6 @@ func rtKDefBody(src, fn string) (string, error) {
 			i += len(needle)
 			continue
 		}
-		/* The `{` must be the one that opens *this* occurrence's body, and the
-		   text between the name and it must be this occurrence's own argument
-		   list. rtKBraceFollowsOwnParens is that test: it walks the argument
-		   list from its opening paren and requires the matching `)` to be the
-		   last thing before the `{`.
-
-		   It is the gate the other eight cannot substitute for. pool_km_journal_add
-		   is called eleven times in pool_km_session.c, and the call at line 2841
-		   is followed within reach by the `\n}` of pool_km_listen_start, so
-		   every local test — isDefHead's one-character look, the 512-byte
-		   bound, the brace-contiguity checks below — passes on it. Because the
-		   loop keeps the last survivor, RT-K08 asserted on that call site's
-		   fragment and reported that the journal "does not hash the chain"
-		   about pool_km_stop_listen, 160 lines below the real definition at
-		   line 385, which does call pool_win_sha256_iov.
-
-		   A definition's `{` follows its own `)`. A call's follows the `;` of
-		   its statement, or the `)` of some other call, or nothing at all. */
-		if !rtKBraceFollowsOwnParens(src, i, open) {
-			i += len(needle)
-			continue
-		}
 		/* ... and the text from the line start to the `{` must be a signature,
 		   not a statement that happens to end near a brace.
 

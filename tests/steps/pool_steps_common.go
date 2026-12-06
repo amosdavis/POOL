@@ -156,6 +156,17 @@ type poolRecvReq struct {
 	DataPtr    uint64
 }
 
+/* poolSessionList matches struct pool_session_list in linux/pool.h. Count is
+ * out-only and only meaningful when the ioctl returns 0; MaxSessions is in and
+ * the module clamps it to POOL_MAX_SESSIONS. InfoPtr addresses a
+ * pool_session_info[] that the harness has no use for — it reads Count — so it
+ * is left nil and the module copies zero entries into it. */
+type poolSessionList struct {
+	Count       uint32
+	MaxSessions uint32
+	InfoPtr     uint64
+}
+
 type kernelCtx struct {
 	*PoolTestContext
 }
