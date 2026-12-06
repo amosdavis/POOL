@@ -3,7 +3,14 @@
 # Vectors come from tests/vectors/gen-hs2-vectors.mjs (node:crypto).
 CC     ?= cc
 CFLAGS ?= -O2 -g
-CFLAGS += -std=c99 -Wall -Wextra -Werror -Wno-unused-function -I../../common
+# -std=c99 is strict ISO C, which defines no feature-test macro, so <unistd.h>
+# withholds readlink() and common/pool_integrity.h's pool_integrity_self_path()
+# (added by the security audit) fails to compile under -Werror. The header now
+# defines _POSIX_C_SOURCE itself for that reason; -D_POSIX_C_SOURCE here keeps
+# the whole test build on the same feature set rather than depending on the
+# header being included first. -std=gnu99 would also work, but c99 is the
+# stricter statement of what these tests need.
+CFLAGS += -std=c99 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -Wno-unused-function -I../../common
 
 COMMON := ../../common/pool_ed25519.c ../../common/pool_ident.c ../../common/pool_hs2.c
 

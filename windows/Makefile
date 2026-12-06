@@ -23,9 +23,20 @@ COMMON_LIBS = -lbcrypt -lws2_32 -ladvapi32
 # -static: no runtime DLLs beyond Windows' own. With a posix-threads MinGW
 # (MSYS2), the __thread variable in pool_win_platform.c would otherwise
 # import libwinpthread-1.dll, which a clean Windows install doesn't have.
+#
+# -lssp/-lssp_nonshared are load-bearing for the same reason: -fstack-protector-
+# strong above makes gcc emit __stack_chk_fail/__stack_chk_guard, and linked
+# only with -static-libgcc the tools pull in libssp-0.dll — which exists in no
+# MSYS2 *package* (only libssp.a/libsspicli.a/libssp_nonshared.a ship), so
+# poolctl.exe/pool_bridge.exe/pool_test.exe died at launch with 0xC0000135
+# STATUS_DLL_NOT_FOUND. SVC_LDFLAGS was already immune because plain -static
+# covers libssp; the tools and thread-bearing targets were not.
+# (Note: this MinGW has no -static-libssp driver option, hence the explicit
+# -Wl,-Bstatic pair.)
+LIBSSP = -Wl,-Bstatic -lssp -lssp_nonshared -Wl,-Bdynamic
 SVC_LDFLAGS = -municode -static $(COMMON_LIBS)
-TOOL_LDFLAGS = -static-libgcc $(COMMON_LIBS)
-THREAD_LDFLAGS = -static-libgcc -Wl,-Bstatic -lpthread -Wl,-Bdynamic $(COMMON_LIBS) -lm
+TOOL_LDFLAGS = -static-libgcc $(LIBSSP) $(COMMON_LIBS)
+THREAD_LDFLAGS = -static-libgcc $(LIBSSP) -Wl,-Bstatic -lpthread -Wl,-Bdynamic $(COMMON_LIBS) -lm
 
 TOOLS = poolctl.exe pool_bridge.exe pool_migrate.exe pool_vault.exe pool_relay.exe pool_test.exe
 
