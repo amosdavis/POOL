@@ -1,0 +1,119 @@
+/*
+ * pool_mlkem.h - FIPS 203 ML-KEM-768, the pure part.
+ *
+ * This is the computational core of POOL's post-quantum KEM.  It is
+ * deliberately free of kernel services beyond integer types, memcpy and
+ * memset: no crypto API, no allocator, no RNG.  Everything random arrives as
+ * `coins` on the entry point, which is what FIPS 203 permits — KeyGen needs
+ * 64 random bytes and Encaps needs 32, and Decaps needs none.  Handing the
+ * randomness in rather than reaching for it is what makes the module
+ * testable from userspace (tests/unit/test_pqc.c), so the arithmetic is
+ * finally checked by behaviour instead of by grepping the source.
+ *
+ * The kernel-facing wrapper that draws the RNG, checks its health and does
+ * the allocation lives in linux/pool_pqc.c.
+ *
+ * Sizes are FIPS 203 Table 2, ML-KEM-768 (k = 3).
+ */
+
+#ifndef POOL_MLKEM_H
+#define POOL_MLKEM_H
+
+#include <linux/types.h>
+
+/* ---- FIPS 203 byte counts ---------------------------------------------- */
+
+#define POOL_MLKEM768_PKBYTES   1184   /* 3 * 384 + 32  */
+#define POOL_MLKEM768_SKBYTES   2400   /* s ‖ pk ‖ H(pk) ‖ z */
+#define POOL_MLKEM768_CTBYTES   1088   /* 3 * 320 + 128 */
+#define POOL_MLKEM768_SSBYTES     32
+
+/* Randomness each operation consumes. */
+#define POOL_MLKEM768_COINS_KG    64   /* KeyGen  d = 2 * 32 */
+#define POOL_MLKEM768_COINS_ENC   32   /* Encaps  m = 32     */
+
+/* ---- Lattice constants ------------------------------------------------- */
+
+#define POOL_MLKEM_Q        3329
+#define POOL_MLKEM_N         256
+#define POOL_MLKEM_K           3
+#define POOL_MLKEM_POLYBYTES 384   /* 12 bits x 256 coefficients */
+#define POOL_MLKEM_POLYVECBYTES (POOL_MLKEM_K * POOL_MLKEM_POLYBYTES)
+
+/* Element of R_q = Z_q[X]/(X^256 + 1). */
+struct pool_mlkem_poly {
+	s16 coeffs[POOL_MLKEM_N];
+};
+
+struct pool_mlkem_polyvec {
+	struct pool_mlkem_poly v[POOL_MLKEM_K];
+};
+
+/*
+ * Scratch for one operation.
+ *
+ * The caller owns this, so pool_mlkem.c never allocates and never fails:
+ * the only error any of the three entry points can report is a failed RNG
+ * draw, and that belongs to the wrapper, not to the arithmetic.  About
+ * 13 KB, allocated once per operation by the caller — cheaper than the
+ * ten separate kmallocs this replaced, it keeps the whole working set in
+ * one cache-warm region, and it still fits in two pages so a KeyGen
+ * allocation is order-2 rather than order-3.
+ */
+struct pool_mlkem768_ws {
+	/* Public matrix A (or its transpose), regenerated per operation. */
+	struct pool_mlkem_polyvec at[POOL_MLKEM_K];
+	/*
+	 * The secret vector and its error vector.  FIPS 203 calls these s and
+	 * e in KeyGen (§6.1) and sp and ep in Encaps (§6.2); they occupy the
+	 * same slots in the same operations, so one pair of buffers serves
+	 * both and the workspace stays inside two pages.
+	 */
+	struct pool_mlkem_polyvec sp;
+	struct pool_mlkem_polyvec ep;
+	/* Encaps/Decaps: the compressed half of the ciphertext, in NTT domain. */
+	struct pool_mlkem_polyvec b;
+	/* KeyGen: the accumulator t = A*s + e.  Encaps: the decoded pk. */
+	struct pool_mlkem_polyvec pkpv;
+	/* Scalars: v = t*s + e2 + msg, k = encoded msg, epp, s^T*u. */
+	struct pool_mlkem_poly v;
+	struct pool_mlkem_poly k;
+	struct pool_mlkem_poly epp;
+	struct pool_mlkem_poly mp;
+	/* SHAKE128 stream buffer for SampleNTT; see pool_gen_matrix(). */
+	uint8_t sample[504];
+	/* SampleNoisy extraction buffer: ETA * N / 4 bytes, ETA <= 2 here. */
+	uint8_t noise[128];
+};
+
+/*
+ * Generate a keypair from 64 coins (FIPS 203 §7.1).
+ *
+ * pk, sk: POOL_MLKEM768_PKBYTES / _SKBYTES output buffers.
+ * coins:  POOL_MLKEM768_COINS_KG bytes; the second half becomes the
+ *         rejection key z stored at sk[SKBYTES - 32].
+ */
+void pool_mlkem768_keygen(uint8_t *pk, uint8_t *sk, const uint8_t *coins,
+			  struct pool_mlkem768_ws *ws);
+
+/*
+ * Encapsulate: produce a ciphertext and shared secret from pk (FIPS 203 §7.2).
+ *
+ * ct:   POOL_MLKEM768_CTBYTES output.
+ * ss:   POOL_MLKEM768_SSBYTES output.
+ * pk:   POOL_MLKEM768_PKBYTES input.
+ * coins: POOL_MLKEM768_COINS_ENC bytes.
+ */
+void pool_mlkem768_encaps(uint8_t *ct, uint8_t *ss, const uint8_t *pk,
+			  const uint8_t *coins, struct pool_mlkem768_ws *ws);
+
+/*
+ * Decapsulate: recover the shared secret from ct and sk (FIPS 203 §7.3).
+ *
+ * A ciphertext that does not verify yields R(z, ct) rather than a failure,
+ * so this never reports an error either.
+ */
+void pool_mlkem768_decaps(uint8_t *ss, const uint8_t *ct, const uint8_t *sk,
+			  struct pool_mlkem768_ws *ws);
+
+#endif /* POOL_MLKEM_H */

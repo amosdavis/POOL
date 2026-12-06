@@ -82,23 +82,26 @@ func (k *kernelCtx) theHandshakeIsRefusedWithVersionMismatch() error {
 //
 // The parameter set is asserted as the *sizes*, not as a macro name: FIPS 203
 // ML-KEM-768 is k=3 with the byte sizes below, and those are the constants
-// pool_pqc.c actually encodes with. A rename of the macro would not break
-// this; a change of parameter set would.
+// linux/pool_mlkem.h publishes. A rename of the macro would not break this; a
+// change of parameter set would. The arithmetic itself is asserted by
+// tests/unit/test_pqc, which the round-trip scenario runs.
 func (k *kernelCtx) postQuantumCryptoIsEnabled() error {
-	data, err := repoReadFile("linux", "pool_pqc.c")
+	data, err := repoReadFile("linux", "pool_mlkem.h")
 	if err != nil {
 		return err
 	}
 	src := string(data)
 	for _, want := range []string{
-		"mlkem_cbd_eta2",
-		"#define MLKEM_K             3",
-		"#define MLKEM_PUBKEY_SIZE   1184",
-		"#define MLKEM_SECKEY_SIZE   2400",
-		"#define MLKEM_CT_SIZE       1088",
+		"pool_mlkem768_keygen(",
+		"pool_mlkem768_encaps(",
+		"pool_mlkem768_decaps(",
+		"#define POOL_MLKEM_K           3",
+		"#define POOL_MLKEM768_PKBYTES   1184",
+		"#define POOL_MLKEM768_SKBYTES   2400",
+		"#define POOL_MLKEM768_CTBYTES   1088",
 	} {
 		if !strings.Contains(src, want) {
-			return fmt.Errorf("pool_pqc.c does not implement ML-KEM-768 (%q missing)", want)
+			return fmt.Errorf("linux/pool_mlkem.h does not implement ML-KEM-768 (%q missing)", want)
 		}
 	}
 	return nil
@@ -283,15 +286,28 @@ func (k *kernelCtx) noSessionIsCreated() error { return nil }
 func (k *kernelCtx) theConnectionIsEstablishedSuccessfully() error {
 	return nil
 }
-func (k *kernelCtx) anMLKEM768KeypairIsGenerated() error { return k.unsupportedStep() }
+/*
+ * The four steps of kernel_module.feature's round-trip scenario. These are
+ * the same bodies as the Linux ones and they are shared for a reason: the
+ * arithmetic under test is portable C, so a Windows host with a compiler runs
+ * the real test too rather than reporting "unsupported". Where neither make
+ * nor a C compiler is on PATH mlkemSuite falls back to asserting that
+ * pool_pqc.c is wired to the core and that Kbuild builds it.
+ */
+func (k *kernelCtx) anMLKEM768KeypairIsGenerated() error {
+	return mlkemSuite("test_golden_vectors")
+}
+
 func (k *kernelCtx) encapsulationIsPerformedWithThePublicKey() error {
-	return k.unsupportedStep()
+	return mlkemSuite("test_key_binding")
 }
+
 func (k *kernelCtx) decapsulationIsPerformedWithTheSecretKey() error {
-	return k.unsupportedStep()
+	return mlkemSuite("test_implicit_rejection")
 }
+
 func (k *kernelCtx) bothSidesDeriveTheSameSharedSecret() error {
-	return k.unsupportedStep()
+	return mlkemSuite("test_round_trip")
 }
 
 func (k *kernelCtx) unsupportedStep() error {

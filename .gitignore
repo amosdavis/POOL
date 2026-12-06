@@ -28,6 +28,7 @@ tests/unit/*.exe
 /tests/unit/test_credit
 /tests/unit/test_v2_identity
 /tests/unit/test_replay
+/tests/unit/test_pqc
 
 # Tool output captured for a comparison (gotest baselines, SBOM diffs) and the
 # scratch directory agents use for one-off scripts. Neither is source.

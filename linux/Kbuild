@@ -5,7 +5,8 @@ obj-m := pool.o
 # canonical implementation instead of each call site open-coding it.
 pool-y := pool_main.o pool_crypto.o pool_net.o pool_net_raw.o pool_session.o \
           pool_data.o pool_telemetry.o pool_sysinfo.o pool_journal.o \
-          pool_mtu.o pool_config.o pool_discover.o pool_pqc.o pool_tpm.o pool_takeover.o \
+          pool_mtu.o pool_config.o pool_discover.o pool_pqc.o pool_mlkem.o \
+          pool_tpm.o pool_takeover.o \
           ../common/pool_state.o ../common/pool_ed25519.o \
           ../common/pool_ident.o ../common/pool_hs2.o ../common/pool_credit.o
 

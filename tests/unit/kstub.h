@@ -284,7 +284,7 @@ static inline void *kzalloc(size_t n, int f) { (void)f; return (void *)n; }
 static inline void *kcalloc(size_t n, size_t s, int f)
 { (void)f; return (void *)(n * s); }
 static inline void  kfree(const void *p) { (void)p; }
-static inline void *kvfree(const void *p) { (void)p; }
+static inline void *kvfree(const void *p) { (void)p; return NULL; }
 static inline void  kmem_cache_free(void *c, void *p) { (void)c; (void)p; }
 static inline void  memzero_explicit(void *p, size_t n) { memset(p, 0, n); }
 static inline int   crypto_memneq(const void *a, const void *b, size_t n)

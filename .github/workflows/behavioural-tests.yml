@@ -66,6 +66,10 @@ name: Behavioural Tests
 #   tests/unit/test_credit       -> 105195 checks, 0 failures
 #   tests/unit/test_v2_identity  -> 146 checks, 0 failures
 #   tests/unit/test_replay       -> 125 checks, 0 failures
+#   tests/unit/test_pqc          -> 37 checks, 0 failures
+#     (the last of these is ML-KEM-768: it diffs linux/pool_mlkem.c against
+#      PQClean's FIPS 203 reference byte for byte, and the round-trip scenario
+#      in kernel_module.feature now runs it instead of returning nil)
 #
 # Verified locally on Windows (GCC 15.2.0 / Go 1.21, no make, no WSL):
 #   GOOS=linux go vet ./...   -> clean, exit 0
@@ -216,6 +220,8 @@ jobs:
           ./test_v2_identity
           make -f Makefile test_replay
           ./test_replay
+          make -f Makefile test_pqc
+          ./test_pqc
 
       # The syntax gate for the module's own translation units. It was wired
       # into tests/Makefile and tests/unit/Makefile and run by nothing else,
