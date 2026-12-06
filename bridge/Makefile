@@ -9,6 +9,16 @@ ifeq ($(POOL_WERROR),1)
 CFLAGS += -Werror
 endif
 LDFLAGS = -lpthread
+# Windows keeps Winsock out of libc: building with a mingw compiler (which is
+# how the Windows release build builds these two — windows/Makefile links
+# ../bridge/pool_bridge.c and ../bridge/pool_migrate.c with -lws2_32) every
+# socket call in pool_win_compat.h is an undefined import without it. That is
+# the reason `bridge/Makefile` could not produce pool_bridge.exe on a Windows
+# host, and therefore why the @bridge scenarios there saw ECONNREFUSED on the
+# TCP port the bridge never got to listen on. -lm is a no-op elsewhere.
+ifeq ($(OS),Windows_NT)
+LDFLAGS += -lws2_32 -lm
+endif
 
 all: pool_bridge pool_migrate
 
@@ -16,7 +26,7 @@ pool_bridge: pool_bridge.c ../linux/pool.h
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 pool_migrate: pool_migrate.c ../linux/pool.h
-	$(CC) $(CFLAGS) -o $@ $<
+	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 install: pool_bridge pool_migrate
 	install -m 755 pool_bridge /usr/sbin/
