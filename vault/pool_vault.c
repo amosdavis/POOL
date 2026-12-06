@@ -308,6 +308,14 @@ static int cmd_push(const char *peer_ip, const char *local_path,
     ssize_t n;
     uint64_t sent = 0;
     uint32_t idx;
+    /* Set when the peer answers VAULT_CMD_ERR instead of ACK, or does not
+     * answer at all. The server answers ERR when it cannot open the
+     * destination — a read-only serve directory, a path that does not
+     * resolve — and a push whose own writes all completed used to print
+     * "successfully" over that refusal, because cmd_push never read the
+     * response. cmd_pull does. */
+    int peer_refused = 0;
+    uint32_t len;
 
     if (stat(local_path, &st) < 0) {
         perror(local_path); return 1;
@@ -357,7 +365,22 @@ static int cmd_push(const char *peer_ip, const char *local_path,
     printf("\n");
     close(fd);
 
-    if (sent == (uint64_t)st.st_size) {
+    /* Read the peer's verdict, the way cmd_pull reads its own. A push that
+     * never read the answer could not tell "stored" from "refused", and a
+     * timeout here means the peer is gone, which is also a refusal: the bytes
+     * have been sent by then either way. */
+    len = sizeof(msg);
+    if (pool_recv(session, &msg, &len) < 0) {
+        peer_refused = 1;
+        fprintf(stderr, "Vault: no answer from %s: %s\n",
+                peer_ip, strerror(errno));
+    } else if (msg.cmd == VAULT_CMD_ERR) {
+        peer_refused = 1;
+        fprintf(stderr, "Vault: %s:%s refused the push: remote error\n",
+                peer_ip, remote_path);
+    }
+
+    if (sent == (uint64_t)st.st_size && !peer_refused) {
         printf("✓ File pushed successfully (encrypted end-to-end)\n");
         printf("  Transport authentication: HMAC-SHA256\n");
         printf("  Audit: logged in POOL journal on both nodes\n");
@@ -366,7 +389,7 @@ static int cmd_push(const char *peer_ip, const char *local_path,
     /* Close session */
     idx = (uint32_t)session;
     pool_dev_ioctl(pool_fd, POOL_IOC_CLOSE_SESS, &idx);
-    return (sent == (uint64_t)st.st_size) ? 0 : 1;
+    return (sent == (uint64_t)st.st_size && !peer_refused) ? 0 : 1;
 }
 
 /* ---- Pull a file from a peer ---- */
