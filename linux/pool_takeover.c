@@ -1167,7 +1167,6 @@ static void pool_tko_ulp_release(struct sock *sk)
     rcu_assign_pointer(icsk->icsk_ulp_data, NULL);
     if (t) {
         WARN_ON_ONCE(t->sess || t->ksock);
-        WRITE_ONCE(t->state, POOL_TKO_TCP);
         /* The ULP's reference and the ULP's module reference, both taken
          * by pool_tko_probe (TKO-09): the socket is going away, so the
          * watcher goes with it.
@@ -1178,11 +1177,22 @@ static void pool_tko_ulp_release(struct sock *sk)
          * so a t still reachable from icsk_ulp_data here means nobody has
          * dropped yet. Without the state test the pair was dropped twice
          * and module_put warned under pool_bridge, which is the WARNING
-         * this file's own dmesg tail surfaced. */
+         * this file's own dmesg tail surfaced.
+         *
+         * The state write belongs AFTER the test, not before it. Writing
+         * POOL_TKO_TCP first made the test read back the value it had
+         * just stored, so the condition was false on every single call
+         * and this pair was dead: every socket destroyed without first
+         * going back to plain TCP stranded both of its references. That
+         * is what lsmod's refcount showed -- a steady 7 on a module whose
+         * every userspace process had exited, because 7 sockets reached
+         * here. The test now sees the state the socket arrived in
+         * (WATCH, HS or POOL), which is the question it means to ask. */
         if (READ_ONCE(t->state) != POOL_TKO_TCP) {
             pool_tko_put(t);
             module_put(THIS_MODULE);
         }
+        WRITE_ONCE(t->state, POOL_TKO_TCP);
     }
 }
 
