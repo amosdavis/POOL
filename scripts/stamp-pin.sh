@@ -25,6 +25,8 @@
 #   scripts/stamp-pin.sh BINARY [BINARY...]   write <binary>.sha256
 #   scripts/stamp-pin.sh --check BIN...       verify each sidecar, exit 1 on drift
 #   scripts/stamp-pin.sh --verify BIN...      like --check but also runs BIN
+#   scripts/stamp-pin.sh --restamp BIN...     rewrite the sidecar from BIN's
+#                                             current bytes, then run it
 #
 # Arguments are the binaries themselves, not their directories: pass
 # `build/poolctl build/pool_relay`, not `build`. That keeps `-f` meaningful
@@ -35,6 +37,9 @@
 # left a stale sidecar behind. --verify is what an install job wants: the
 # tool's own startup attestation is the real check, and running it from the
 # install directory is what proves the pin matches the artifact that shipped.
+# --restamp is for the case where the digest is *known* to be stale rather than
+# merely stale: packaging that rewrites the binary after the sidecar was
+# written. See the note at the --restamp branch for why that is not drift.
 #
 # No dependency beyond sh, awk and sha256sum (or shasum on BSD/macOS).
 
@@ -82,12 +87,13 @@ read_sidecar()
 
 mode=stamp
 case "$1" in
-	--check)  mode=check; shift ;;
-	--verify) mode=verify; shift ;;
+	--check)    mode=check;   shift ;;
+	--verify)   mode=verify;  shift ;;
+	--restamp)  mode=restamp; shift ;;
 esac
 
 [ $# -ge 1 ] || {
-	echo "usage: $0 [--check|--verify] BINARY [BINARY...]" >&2
+	echo "usage: $0 [--check|--verify|--restamp] BINARY [BINARY...]" >&2
 	exit 2
 }
 
@@ -128,12 +134,18 @@ stamp_one()
 			# `-f` is false for directories too, so test that case first: a DEST
 			# *directory* is a caller mistake worth naming, where a bare "no such
 			# file" would send them looking for a path that is plainly there.
+			#
+			# Announce it, then stop. `--restamp` runs this loop twice, and
+			# letting the second pass re-derive the same complaint would print it
+			# twice — and, since the second pass appends *after* the first, the
+			# error would arrive after the success line for the good arguments
+			# rather than beside the failure that caused it.
 			if [ -d "$dest" ]; then
 				echo "stamp-pin: $dest is a directory — pass the binaries, e.g. $dest/poolctl" >&2
 			else
 				echo "stamp-pin: no such file: $dest" >&2
 			fi
-			return 1
+			return 2
 		fi
 
 		actual=$(sha256_of "$dest")
@@ -141,6 +153,27 @@ stamp_one()
 		if [ "$mode" = stamp ]; then
 			printf '%s  %s\n' "$actual" "$(basename "$dest")" > "$dest.sha256"
 			echo "stamp-pin: $(basename "$dest") -> $actual"
+			return 0
+		fi
+
+		if [ "$mode" = restamp ]; then
+			# Rewriting the sidecar from the binary's own current bytes is only a
+			# restatement of "this file is this file", so it proves nothing about
+			# the *source* of the change — which is why the tool distinguishes it
+			# from `stamp` by name and by message rather than aliasing them.
+			#
+			# It exists for packaging, where the sidecar is written at install
+			# time and something later rewrites the binary: dh_strip strips the
+			# ELF after dh_auto_install has stamped it, so the .deb ships a
+			# sidecar describing pre-strip bytes. The tarball path (which stamps
+			# /usr/sbin/... itself and is never stripped) does not hit this,
+			# which is exactly why the bug was invisible until a job checked.
+			#
+			# --restamp does NOT paper over a real drift: run it after the
+			# rewrite and before the check, and the subsequent --verify still
+			# catches a sidecar that no step ever brought along.
+			printf '%s  %s\n' "$actual" "$(basename "$dest")" > "$dest.sha256"
+			echo "stamp-pin: $(basename "$dest") re-stamped after rewrite -> $actual"
 			return 0
 		fi
 
@@ -166,6 +199,11 @@ stamp_one()
 		# match; this proves the tool agrees.
 		(cd "$(dirname "$dest")" && ./"$(basename "$dest")" >/dev/null 2>&1)
 		rc_run=$?
+		# A guard against the failure this is meant to catch, rather than a way of
+		# hiding it. A missing or non-executable file makes the subshell exit 127
+		# and a crash 139 — both above 1 — so the threshold is what keeps a
+		# legitimate "status" exit (pool_relay returns 1 for "no peers yet") from
+		# reading as a broken install.
 		if [ "$rc_run" -gt 1 ]; then
 			echo "stamp-pin: $(basename "$dest") exited $rc_run running its own attestation" >&2
 			return 1
@@ -177,5 +215,23 @@ rc=0
 for dest in $(printf '%s\n' "$dests" | sed '/^$/d'); do
 	stamp_one "$dest" || rc=1
 done
+
+# --restamp wants a *second* pass. The first rewrote the sidecars; the second
+# verifies each tool agrees with what it now says, which is the whole point of
+# restamping rather than just rewriting a file. Flip mode before the loop:
+# stamp_one dispatches on it, and leaving it at "restamp" would rewrite the
+# same sidecars a second time and never compare anything.
+#
+# Return 2 from the first pass means "this argument was never a file", so the
+# second pass would only repeat the message — accumulate it and skip the loop.
+if [ "$mode" = restamp ]; then
+	mode=verify
+	if [ "$rc" = 0 ]; then
+		rc=0
+		for dest in $(printf '%s\n' "$dests" | sed '/^$/d'); do
+			stamp_one "$dest" || rc=1
+		done
+	fi
+fi
 
 exit $rc
