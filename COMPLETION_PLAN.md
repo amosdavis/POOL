@@ -27,6 +27,14 @@ to ⚠️ PARTIAL: `pool_pqc.c` is compiled in and called by nothing) and
 §9.4 (downgraded), plus notes under §6.8 and §8.1 and a qualifier on §9.2.
 The table above is left as written.
 
+**§5.1's downgrade has since been reversed.** `pool_pqc.c` is no longer
+called by nothing. PR #18 wired ML-KEM-768 into the handshake, and the four
+call sites are `pool_pqc_responder_ready()` (`linux/pool_main.c:103`),
+`pool_pqc_keygen()` (`linux/pool_main.c:708`), `pool_pqc_decaps()`
+(`linux/pool_session.c:1582`) and `pool_pqc_encaps()`
+(`linux/pool_session.c:2109`). §5.1 reads ✅ DONE again, and Priority Order
+row 19 has been put back to match.
+
 Two cells in the table above are also stale on their own terms, recorded
 here rather than by editing the row:
 
@@ -255,7 +263,7 @@ These are features the spec promises but the code doesn't implement yet.
 | 16 | **P0** | macOS/BSD support (3.2) | ✅ Done |
 | 17 | **P0** | IP proto 253 native (1.5) | ✅ Done |
 | 18 | **P0** | Peer discovery (5.3) | ✅ Done |
-| 19 | **P0** | Post-quantum crypto (5.1) | ⚠️ Partial — code written and compiled, zero call sites (see 5.1) |
+| 19 | **P0** | Post-quantum crypto (5.1) | ✅ Done — wired into the handshake by PR #18; see 5.1 |
 
 ## Phase 6: Failure Mode Hardening
 
@@ -483,7 +491,11 @@ have since been widened — `windows-build.yml` now also watches `bridge/`,
 - Created `.github/copilot-instructions.md` with runtime integrity tenets
 - Ensures any future agent incorporates the tenets into design decisions
 
-### 9.4 Mitigation Implementation (P0–P3) — ⚠️ PARTIAL (RT-X01 unexecuted)
+### 9.4 Mitigation Implementation (P0–P3) — ⚠️ PARTIAL
+> Outstanding: `RT-K03`–`RT-K08` (six of the nine Windows modes, gaps
+> throughout), `RT-T01` (nothing counts a plaintext downgrade) and `RT-T04`
+> (`pool_tko_calls` is exported nowhere, so a hung `rmmod` is undiagnosable).
+> `RT-X01` — the reason this heading used to cite — is closed: see below.
 - P0-1: Journal Merkle chain linking (`pool_journal.c`)
 - P0-2: Periodic crypto self-test re-execution every ~60s (`pool_crypto.c`, `pool_telemetry.c`)
 - P0-3: Compiler security flags (`-fstack-protector-strong`, `-Wformat-security`)
