@@ -15,6 +15,7 @@ on:
       - 'tools/**'
       - 'debian/**'
       - 'scripts/generate-sbom.py'
+      - 'scripts/stamp-pin.sh'
       - '.github/workflows/debian-package.yml'
   pull_request:
     branches: [master]
@@ -28,6 +29,7 @@ on:
       - 'tools/**'
       - 'debian/**'
       - 'scripts/generate-sbom.py'
+      - 'scripts/stamp-pin.sh'
       - '.github/workflows/debian-package.yml'
   workflow_dispatch:
 
