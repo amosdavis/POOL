@@ -21,6 +21,17 @@
 
 #ifdef __KERNEL__
 #include <linux/types.h>
+/*
+ * memcpy, memset and memzero_explicit, which the core below uses and which
+ * linux/pool_internal.h's include order used to supply by accident. This
+ * header is also included on its own by linux/pool_mlkem.c, and a build with
+ * no -I outside linux/ cannot borrow them from anywhere else.
+ *
+ * overflow.h is where memzero_explicit is declared on recent kernels and
+ * string.h on older ones; both are header-guarded.
+ */
+#include <linux/string.h>
+#include <linux/overflow.h>
 #else
 #include <stdint.h>
 #include <stddef.h>
