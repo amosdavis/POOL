@@ -217,6 +217,18 @@ jobs:
           make -f Makefile test_replay
           ./test_replay
 
+      # The syntax gate for the module's own translation units. It was wired
+      # into tests/Makefile and tests/unit/Makefile and run by nothing else,
+      # which is the audit's meta-finding reproducing one level up: a gate that
+      # exists, is reachable by hand, and is never executed by the pipeline
+      # reports green for the same reason the godog CLI did. `make check` does
+      # not cover it on purpose (its comment at tests/unit/Makefile:47-54 says
+      # why — a stub drift is a note about the stub, not a bug in the code), so
+      # it gets its own step rather than being folded into the unit tests.
+      - name: Kernel source syntax gate (kstub)
+        working-directory: tests/unit
+        run: make -f Makefile kstub-syntax
+
       # Regression gate for the extension steps: the harness exercises the
       # same step bodies the BDD suite drives, from Node.
       - name: Set up Node
