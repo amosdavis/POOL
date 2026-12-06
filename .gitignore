@@ -91,3 +91,6 @@ ri*.diff
 
 # kbuild's out-of-tree scratch directory, should anyone build with O=
 /build5/
+
+# The heredoc carrier for multi-line commit messages, not repo content.
+/.commitmsg.txt
