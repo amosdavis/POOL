@@ -63,7 +63,8 @@ overlay attacks. All future design must satisfy them:
 
 ### Documented Failure Modes
 
-20 failure modes are documented in `spec/RUNTIME_INTEGRITY.md` §2:
+36 failure modes are documented in `spec/RUNTIME_INTEGRITY.md` §2, in seven
+families:
 
 - **RT-C01–C06:** Crypto path tampering (binary mod after insmod, HMAC
   bypass, key extraction, nonce leak, HKDF replacement, RNG compromise)
@@ -73,6 +74,12 @@ overlay attacks. All future design must satisfy them:
   self-test falsification, telemetry manipulation)
 - **RT-U01–U05:** Userspace tampering (binary replacement, bridge plaintext
   intercept, shim redirect, vault path bypass, relay score manipulation)
+- **RT-X01:** Architecture lint (§2.5)
+- **RT-K01–K09:** The Windows kernel path — `pool.sys` and the user-mode
+  engine (§2.6)
+- **RT-T01–T06:** The Linux takeover path — POOL on any TCP port a
+  userspace listener owns, whose per-connection verdict is made at runtime
+  from bytes the peer chose (§2.7)
 
 **Before approving any code change, verify it does not create or worsen
 any of these failure modes.**
@@ -93,7 +100,7 @@ any of these failure modes.**
 | Protocol spec | `spec/PROTOCOL.md` |
 | Security playbook | `spec/SECURITY.md` |
 | Runtime integrity tenets | `spec/RUNTIME_INTEGRITY.md` |
-| Failure modes (existing 52) | `tests/features/failure_modes.feature` |
+| Failure modes (74 scenarios) | `tests/features/failure_modes.feature` |
 | Runtime integrity tests | `tests/features/runtime_integrity.feature` |
 | State machine | `common/pool_state.h` |
 | Crypto implementation | `linux/pool_crypto.c` |
