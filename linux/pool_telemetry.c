@@ -12,9 +12,9 @@
  *   sessions_lock > { send_lock > crypto_lock }
  *   sessions_lock > credit_lock
  *
- * It is released before msleep, so no lock is held while the sweep sleeps.
- * The order cannot invert: pool_session_alloc() takes sessions_lock and
- * nothing else, and pool_session_free() (which clears s->active) runs
+ * It is released before the beat sleep, so no lock is held while the sweep
+ * sleeps. The order cannot invert: pool_session_alloc() takes sessions_lock
+ * and nothing else, and pool_session_free() (which clears s->active) runs
  * without sessions_lock, so the slot cannot change hands between the
  * active/state check and the writes under the lock.
  */
@@ -23,6 +23,7 @@
 #include <linux/delay.h>
 #include <linux/crc32.h>
 #include <linux/module.h>
+#include <linux/sched.h>
 #include <linux/version.h>
 
 #include "pool_internal.h"
@@ -90,8 +91,14 @@ static int pool_heartbeat_fn(void *data)
      * start before session_init completes. Check that session array
      * is initialized by waiting for sessions_lock to be valid.
      */
-    while (!kthread_should_stop() && !pool.sessions_ready)
-        msleep(100);
+    while (!kthread_should_stop() && !pool.sessions_ready) {
+        /* Interruptible like the beat sleep below: an unload that lands
+         * here waits out at most 100 ms instead of a full slice. */
+        set_current_state(TASK_INTERRUPTIBLE);
+        if (!kthread_should_stop())
+            schedule_timeout(msecs_to_jiffies(100));
+        __set_current_state(TASK_RUNNING);
+    }
 
     while (!kthread_should_stop()) {
         int i;
@@ -224,7 +231,21 @@ static int pool_heartbeat_fn(void *data)
             }
         }
         mutex_unlock(&pool.sessions_lock);
-        msleep(POOL_HEARTBEAT_SEC * 1000);
+
+        /*
+         * Sleep until the next beat, interruptibly. msleep() here was the
+         * module's whole unload budget: kthread_stop() waits for the thread
+         * to leave the sleep and msleep() does not check for a pending
+         * stop, so an unload mid-beat sat out the rest of POOL_HEARTBEAT_SEC.
+         * Every unload measured ~5.0 s against a 5 s limit whatever state
+         * the module was in — 66.32 s to 71.34 s with one session up,
+         * 71.47 s to 76.46 s with nothing but a listener — which is the
+         * signature of a fixed sleep, not of teardown work.
+         */
+        set_current_state(TASK_INTERRUPTIBLE);
+        if (!kthread_should_stop())
+            schedule_timeout(POOL_HEARTBEAT_SEC * HZ);
+        __set_current_state(TASK_RUNNING);
     }
     return 0;
 }
