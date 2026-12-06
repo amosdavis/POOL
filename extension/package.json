@@ -1,0 +1,4 @@
+{
+  "//": "extension/src/*.js and extension/service-worker.js are ES modules. Without this the repo root has no package.json, so node resolves every .js as CommonJS and both gates fail on any node older than 20.19: `node --check extension/src/*.js` (extension-build.yml) and `node tests/extension-test-harness.mjs`. CI pins node 22, where ESM syntax in .js is auto-detected, which is why this stayed latent. See finding NODE-01.",
+  "type": "module"
+}
