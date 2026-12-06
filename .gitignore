@@ -106,3 +106,10 @@ ri*.diff
 # binary it pins, and every tool builds in its own subdirectory.
 *.exe.sha256
 *.so.sha256
+
+# windows/pool_exporter.py is copied from tools/ by windows/Makefile, and
+# windows/pool_behavioral_number.exe is built from tools/pool_behavioral_number.
+# Both are build outputs of files that are tracked in tools/, so neither is
+# source here.
+/windows/pool_exporter.py
+/windows/pool_behavioral_number.exe
