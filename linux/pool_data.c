@@ -20,13 +20,25 @@
 /* Maximum payload per DATA packet (after encryption overhead) */
 #define POOL_DATA_MTU  (POOL_DEFAULT_MTU - POOL_HEADER_SIZE - POOL_TAG_SIZE)
 
-/* Dynamic data MTU based on session's discovered path MTU */
+/* Dynamic data MTU based on session's discovered path MTU: the payload one
+ * DATA packet can carry. pool_data_frag_cap is the fragment-sized form. */
 static inline uint16_t pool_data_mtu(struct pool_session *sess)
 {
     uint16_t mtu = pool_mtu_effective(sess);
     if (mtu < POOL_HEADER_SIZE + POOL_TAG_SIZE + 1)
         return 1;
     return mtu - POOL_HEADER_SIZE - POOL_TAG_SIZE;
+}
+
+/* Largest payload one fragment carries: the data MTU less the fragment
+ * header. The subtraction used to happen at the call sites in unsigned
+ * arithmetic, so an MTU too small to leave room for a byte of payload
+ * wrapped instead of being reported. */
+static inline int pool_data_frag_cap(struct pool_session *sess)
+{
+    int cap = (int)pool_data_mtu(sess) - (int)sizeof(struct pool_frag_header);
+
+    return cap > 0 ? cap : -EINVAL;
 }
 
 static int pool_credit_charge(struct pool_session *sess, uint8_t ch,
@@ -54,14 +66,18 @@ int pool_data_send(struct pool_session *sess, uint8_t channel,
      * "fragment timeout". Used by the BDD fragment-timeout scenario,
      * which needs a message whose send is cut short. */
     if (flags & POOL_FLAG_PARTIAL) {
-        uint32_t chunk = len;
+        uint32_t chunk;
         uint16_t pflags = POOL_FLAG_FRAGMENT | POOL_FLAG_REQUIRE_ACK;
         struct pool_frag_header fhdr;
         uint8_t *pkt_data;
         uint32_t pkt_len;
+        int cap;
 
-        if (chunk > pool_data_mtu(sess) - sizeof(struct pool_frag_header))
-            chunk = pool_data_mtu(sess) - sizeof(struct pool_frag_header);
+        cap = pool_data_frag_cap(sess);
+        if (cap < 0)
+            return cap;
+
+        chunk = len > (uint32_t)cap ? (uint32_t)cap : len;
 
         /* Charge credit for the fragment that actually goes out */
         ret = pool_credit_charge(sess, channel, chunk,
@@ -119,9 +135,14 @@ int pool_data_send_fragmented(struct pool_session *sess, uint8_t channel,
     uint32_t offset = 0;
     uint32_t msg_id;
     int ret = 0;
+    int cap;
 
     if (len > 0xFFFF)
         return -EMSGSIZE;
+
+    cap = pool_data_frag_cap(sess);
+    if (cap < 0)
+        return cap;
 
     mutex_lock(&sess->frag_send_lock);
     msg_id = sess->next_msg_id++;
@@ -133,8 +154,8 @@ int pool_data_send_fragmented(struct pool_session *sess, uint8_t channel,
         uint8_t *pkt_data;
         uint32_t pkt_len;
 
-        if (chunk > pool_data_mtu(sess) - sizeof(struct pool_frag_header))
-            chunk = pool_data_mtu(sess) - sizeof(struct pool_frag_header);
+        if (chunk > (uint32_t)cap)
+            chunk = (uint32_t)cap;
 
         /* Spec 14.1: the whole message is charged before its first packet
          * goes out, and the sender waits when the peer has no credit left.

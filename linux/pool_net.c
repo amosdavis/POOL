@@ -144,6 +144,19 @@ int pool_net_send_packet_locked(struct pool_session *sess, uint8_t type,
             kfree(enc_payload);
             goto out_unlock;
         }
+        /*
+         * payload_len travels as be16, and the tag the AEAD appends pushes
+         * the ciphertext past it whenever the payload is already near the
+         * ceiling. Refuse rather than wrap: a wrapped length still sends,
+         * still verifies as far as the header goes, and desynchronises the
+         * stream on the far side, which reads the rest of the packet as the
+         * next one.
+         */
+        if (enc_len > POOL_NET_MAX_PAYLOAD) {
+            kfree(enc_payload);
+            ret = -EMSGSIZE;
+            goto out_unlock;
+        }
         hdr.payload_len = cpu_to_be16(enc_len);
         flags |= POOL_FLAG_ENCRYPTED;
         hdr.flags = cpu_to_be16(flags);

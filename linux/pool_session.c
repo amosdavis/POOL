@@ -1124,7 +1124,22 @@ static int pool_hs_install(struct pool_session *sess, struct socket *sock,
     sess->state = st;
     sess->connect_time = ktime_get_ns();
     sess->last_heartbeat = sess->connect_time;
-    sess->telemetry.mtu_current = POOL_DEFAULT_MTU;
+    /*
+     * Spec 6.1: MTU starts at POOL_DEFAULT_MTU on establishment, before
+     * anything is sent. pool_mtu_init_session is also called from
+     * pool_session_free, which resets the slot for its next life — but a
+     * slot taken straight out of a module that memset it to zero had
+     * mtu == 0, and pool_data_mtu answers 1 for anything below the header
+     * plus tag. Every message then took the fragmenting path with an
+     * unclamped chunk, so a 65535-byte send went out as one packet whose
+     * ciphertext overflowed hdr.payload_len (be16) and failed its own
+     * HMAC on the far side. It also stamps telemetry.mtu_current and the
+     * probe bounds, which is what the line it replaces did.
+     */
+    pool_mtu_init_session(sess);
+    /* Probe from now, not from whenever the slot was last freed: the first
+     * re-probe is 60 seconds after establishment (pool_mtu.c). */
+    sess->mtu_last_probe = sess->connect_time;
     /* T3: Extend PCR with session establishment */
     pool_tpm_extend(sess->session_id, POOL_SESSION_ID_SIZE);
 
