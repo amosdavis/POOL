@@ -29,19 +29,20 @@
 
 #ifndef _WIN32
     /*
-     * readlink() and ssize_t for pool_integrity_self_path() below.
+     * readlink() and ssize_t for pool_integrity_self_path() below, and
+     * getc_unlocked() for the inline in <bits/stdio2.h> that <stdio.h>
+     * reaches.
      *
-     * -std=c99 asks glibc for strict C99, which drops the POSIX
-     * declarations <unistd.h> would otherwise give -- readlink() among
-     * them. tests/unit asks for C99 and builds with -Werror, so it also
-     * passes -D_DEFAULT_SOURCE on the command line: a feature macro only
-     * counts before glibc's first header fixes the mode, and both
-     * test_v2_identity.c and platform_hooks.c include <string.h> or
-     * <stdio.h> before they reach here.
+     * tests/unit compiles with -std=c99 -Werror, and strict C99 asks glibc
+     * for a feature set that leaves both of those out. The command line
+     * passes -D_DEFAULT_SOURCE, which is where a feature macro has to be:
+     * glibc picks its mode at the first header it sees, and every
+     * translation unit here reaches <string.h> or <stdio.h> before it
+     * reaches this header.
      *
-     * The __USE_MISC this sets is what <unistd.h> itself tests when it
-     * declares readlink(), so it works from this position too -- as the
-     * belt for anything built without that -D. Guarded on __USE_MISC so a
+     * What is left is only the belt for a build that does not pass it.
+     * __USE_MISC is the flag <unistd.h> itself tests when it declares
+     * readlink(), so it does take effect from this position. Guarded so a
      * build already in that mode is untouched.
      */
     #if !defined(__USE_MISC)
