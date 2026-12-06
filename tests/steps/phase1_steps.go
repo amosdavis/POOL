@@ -43,38 +43,87 @@ func (p *phase1Ctx) load(rel string) error {
 
 /* ---- L1-03: the fragment payload budget ---- */
 
-// l103PayloadTruncationGuard asserts the fragment budget is computed in uint32
-// and clamped, so a data MTU smaller than the fragment header yields -EMSGSIZE
-// instead of a truncated length.
+// theFragmentBudgetIsClamped asserts L1-03's property where it now lives: the
+// fragment payload cap is one signed subtraction of the fragment header, and a
+// path too narrow to carry one payload byte answers an errno instead of
+// wrapping.
 //
-// The bug was that `size_t budget = mtu - sizeof(header)` wrapped to 2^64-7
-// when mtu < sizeof(header), the clamp never fired, and cpu_to_be16 turned
-// 65559 into 23. Asserting on the string "budget" would have passed both
-// before and after; asserting on the comparison cannot.
+// Pre-c64c6a0 the subtraction was inlined at each clamp site:
+//
+//	if (chunk > pool_data_mtu(sess) - sizeof(struct pool_frag_header))
+//
+// pool_data_mtu() returns uint16_t and sizeof() is size_t, so that subtraction
+// is unsigned: an MTU of 104 gave 1 - 8 = 4294967289, the clamp never fired,
+// and the whole message went out as one chunk whose be16 payload_len truncated
+// 65559 to 23. An earlier revision of this step asserted on a variable named
+// `budget` instead, which matched a transient uint32_t rewrite and nothing
+// else -- the source moved on under it and the scenario went red on a name.
+// Asserting on the helper and on both call sites' `cap < 0` guard fails the
+// moment the wrap comes back, whatever the variable is called.
 func (p *phase1Ctx) theFragmentBudgetIsClamped() error {
 	if err := p.load("linux/pool_data.c"); err != nil {
 		return err
 	}
+
+	// (1) The subtraction happens exactly once, in signed arithmetic, against
+	// the fragment header. Both (int) casts are the proof: they are what stops
+	// pool_data_mtu()'s uint16_t from meeting sizeof()'s size_t. structlessBody
+	// rather than funcBodyAt, because pool_data_frag_cap is a `static inline`
+	// definition and funcBodyAt walks past its opening brace -- the signature
+	// would never land in range.
+	capSrc, err := structlessBody(p.sourceCode, "pool_data_frag_cap")
+	if err != nil {
+		return fmt.Errorf("L1-03: %w", err)
+	}
+	if !strings.Contains(capSrc,
+		"(int)pool_data_mtu(sess) - (int)sizeof(struct pool_frag_header)") {
+		return fmt.Errorf("L1-03: the fragment cap is not one signed " +
+			"subtraction of the fragment header; an unsigned subtraction here " +
+			"wraps when the MTU is smaller than the header and the clamp " +
+			"silently stops firing, so the whole message goes out as one " +
+			"chunk and be16 truncates its length")
+	}
+
+	// (2) A cap with no room for payload is reported, not handed back as a
+	// size. This is the "fails, not wraps" half of the scenario name.
+	if !strings.Contains(capSrc, "return cap > 0 ? cap : -EINVAL") {
+		return fmt.Errorf("L1-03: a cap that leaves no room for payload must " +
+			"answer an errno; returned as an unsigned size it is the wrapped " +
+			"65559-to-23 all over again, and the send loop spins instead of " +
+			"failing")
+	}
+
+	// (3) Both clamp sites route through the helper and honour its failure.
+	// c64c6a0 had to fix exactly two: pool_data_send's POOL_FLAG_PARTIAL branch
+	// (a ternary clamp) and pool_data_send_fragmented's loop (an if-clamp). A
+	// step that pinned only one leaves the other free to wrap again.
+	for _, fn := range []string{"pool_data_send", "pool_data_send_fragmented"} {
+		body, err := funcBodyAt(p.sourceCode, fn)
+		if err != nil {
+			return fmt.Errorf("L1-03: %w", err)
+		}
+		if !strings.Contains(body, "cap = pool_data_frag_cap(sess);") {
+			return fmt.Errorf("L1-03: %s does not take its payload cap from " +
+				"pool_data_frag_cap(); the subtraction it used to inline is " +
+				"unsigned, so a path MTU below the fragment header clamps to " +
+				"2^32-7 and never clamps at all", fn)
+		}
+		if !strings.Contains(body, "if (cap < 0)") {
+			return fmt.Errorf("L1-03: %s ignores the cap's errno; a path that " +
+				"cannot carry one payload byte is then used as a size, and " +
+				"the send loop spins rather than failing", fn)
+		}
+	}
+
+	// (4) The fragment loop still clamps, and clamps only where the cap is
+	// known positive. Without the clamp cpu_to_be16 truncates the length.
 	body, err := funcBodyAt(p.sourceCode, "pool_data_send_fragmented")
 	if err != nil {
 		return fmt.Errorf("L1-03: %w", err)
 	}
-	if !strings.Contains(body, "budget = pool_data_mtu(sess) >") {
-		return fmt.Errorf("L1-03: the fragment budget is not computed as a " +
-			"comparison against the header size; a subtraction here wraps when " +
-			"the MTU is smaller than the header")
-	}
-	if !strings.Contains(body, "uint32_t") && !strings.Contains(body, "budget") {
-		return fmt.Errorf("L1-03: no budget variable in the fragment loop")
-	}
-	if !strings.Contains(body, "if (budget == 0)") ||
-		!strings.Contains(body, "ret = -EMSGSIZE") {
-		return fmt.Errorf("L1-03: a zero budget must fail with -EMSGSIZE rather " +
-			"than send a fragment the path cannot carry")
-	}
-	if !strings.Contains(body, "if (chunk > budget)") ||
-		!strings.Contains(body, "chunk = budget") {
-		return fmt.Errorf("L1-03: the chunk must be clamped to the budget; " +
+	if !strings.Contains(body, "if (chunk > (uint32_t)cap)") ||
+		!strings.Contains(body, "chunk = (uint32_t)cap;") {
+		return fmt.Errorf("L1-03: the chunk must be clamped to the cap; " +
 			"without the clamp cpu_to_be16 truncates the length")
 	}
 	return nil
@@ -612,8 +661,14 @@ func InitializePhase1Scenario(ctx *godog.ScenarioContext) {
 		if err := p.load("linux/pool_data.c"); err != nil {
 			return err
 		}
-		if !strings.Contains(p.sourceCode, "pool_data_mtu") {
-			return fmt.Errorf("L1-03: linux/pool_data.c has no pool_data_mtu()")
+		// The declaration, not a bare mention of the symbol: a comment naming
+		// pool_data_mtu() would otherwise satisfy this while the function had
+		// been renamed or moved.
+		if !strings.Contains(p.sourceCode,
+			"static inline uint16_t pool_data_mtu(struct pool_session *sess)") {
+			return fmt.Errorf("L1-03: linux/pool_data.c no longer defines " +
+				"pool_data_mtu(); the scenario's path-MTU precondition has " +
+				"moved somewhere this step cannot see")
 		}
 		return nil
 	})
@@ -626,16 +681,41 @@ func InitializePhase1Scenario(ctx *godog.ScenarioContext) {
 		}
 		return nil
 	})
+	// "a zero budget fails with EMSGSIZE" is what the transient `uint32_t
+	// budget` revision of this code did (`if (budget == 0) { ret = -EMSGSIZE;
+	// break; }`). c64c6a0 replaced that with pool_data_frag_cap()'s -EINVAL and
+	// moved the subtraction out of the loop, so there is no `ret = -EMSGSIZE`
+	// left in pool_data_send_fragmented -- the only EMSGSIZE there is the
+	// len > 0xFFFF guard, which is a different failure. EINVAL is the right
+	// answer for "this path cannot carry a fragment": the never-edited
+	// failure_modes.feature reserves EMSGSIZE for the *message* being too big
+	// (an oversized IOCTL payload), and pool_main.c:111-114 says the same in
+	// prose ("This is EMSGSIZE, not EINVAL, so an oversized message is
+	// reported the same way here as in pool_data_send").
 	ctx.Step(`^a zero budget fails with EMSGSIZE rather than truncating$`, func() error {
 		if err := p.load("linux/pool_data.c"); err != nil {
 			return err
+		}
+		capSrc, err := structlessBody(p.sourceCode, "pool_data_frag_cap")
+		if err != nil {
+			return fmt.Errorf("L1-03: %w", err)
+		}
+		if !strings.Contains(capSrc, "return cap > 0 ? cap : -EINVAL") {
+			return fmt.Errorf("L1-03: a budget below the header size must " +
+				"fail with an errno rather than truncate. EMSGSIZE is this " +
+				"module's answer to an oversized *message*; a path too narrow " +
+				"for one payload byte is EINVAL, which is what " +
+				"pool_data_frag_cap() returns")
 		}
 		body, err := funcBodyAt(p.sourceCode, "pool_data_send_fragmented")
 		if err != nil {
 			return fmt.Errorf("L1-03: %w", err)
 		}
-		if !strings.Contains(body, "ret = -EMSGSIZE") {
-			return fmt.Errorf("L1-03: the fragment loop does not return -EMSGSIZE")
+		if !strings.Contains(body, "if (cap < 0)") ||
+			!strings.Contains(body, "return cap;") {
+			return fmt.Errorf("L1-03: the fragment loop must propagate the " +
+				"cap's errno rather than carry on; a zero or wrapped cap used " +
+				"as a chunk length sends a fragment the path cannot carry")
 		}
 		return nil
 	})
@@ -750,14 +830,23 @@ func InitializePhase1Scenario(ctx *godog.ScenarioContext) {
 		if err := p.load("linux/pool_data.c"); err != nil {
 			return err
 		}
-		body, err := structlessBody(p.sourceCode, "pool_data_mtu")
-		if err != nil {
-			return fmt.Errorf("L1-03: %w", err)
+		// Assert on the declaration, not on any unsigned type token in the
+		// body: the local `uint16_t mtu` inside pool_data_mtu satisfied the old
+		// check even had the function been changed to return int or size_t,
+		// which is precisely the shape that let the fragment budget wrap.
+		if !strings.Contains(p.sourceCode,
+			"static inline uint16_t pool_data_mtu(struct pool_session *sess)") {
+			return fmt.Errorf("L1-03: pool_data_mtu() no longer opens with an " +
+				"unsigned return type; a signed or size_t return is what let " +
+				"the fragment budget wrap")
 		}
-		if !strings.Contains(body, "uint32_t") && !strings.Contains(body, "uint16_t") {
-			return fmt.Errorf("L1-03: pool_data_mtu() returns neither uint32_t " +
-				"nor uint16_t; a signed or size_t return is what let the " +
-				"fragment budget wrap")
+		// And the floor itself. The degenerate 1 is *why* pool_data_frag_cap
+		// has to exist: a floor of 0 would subtract the fragment header
+		// straight off zero and re-wrap without tripping any type check.
+		if !strings.Contains(p.sourceCode, "return 1;") {
+			return fmt.Errorf("L1-03: pool_data_mtu() has lost its 1-byte " +
+				"floor; a 0 floor makes the fragment cap subtract the header " +
+				"off zero and wrap again")
 		}
 		return nil
 	})

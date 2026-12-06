@@ -1631,6 +1631,18 @@ static inline void put_device(struct device *d) { (void)d; }
  * rather than an error. Declaring them is what makes the check honest. */
 
 /* ---- seq_file: proc_ops carries the open/read members ---- */
+
+/* No owner member here, because the kernel has none: struct proc_ops in
+ * linux/proc_fs.h is proc_flags plus a set of proc_* pointers (eleven in 6.x
+ * and 7.0, ten in 5.9) and no module field in any version -- absent in 5.6,
+ * where the struct was introduced, as well as 5.9, 6.12 and 7.0. What the
+ * kernel keeps on the entry is synchronisation, not a refcount: fs/proc's
+ * use_pde() bumps pde->in_use and unuse_pde() completes pde_unload_completion,
+ * so proc_remove() drains readers and force-releases the rest. Neither this
+ * stub nor the seven tables in linux/pool_sysinfo.c declare an owner. A stub
+ * that did would keep approving a field the kernel does not have -- which is
+ * exactly how `.owner = THIS_MODULE` on all seven tables got as far as
+ * `make -C linux` before being caught. */
 struct proc_ops {
     int  (*proc_open)(struct inode *, struct file *);
     int  (*proc_release)(struct inode *, struct file *);

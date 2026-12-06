@@ -252,6 +252,13 @@ static int pool_heartbeat_fn(void *data)
 
 int pool_telemetry_init(void)
 {
+    /*
+     * Hold a reference on the heartbeat thread's task. kthread_run() does
+     * not, so a thread that exits on its own can have its task freed before
+     * kthread_stop() reaches it; the reference keeps the pointer valid until
+     * pool_telemetry_cleanup() has stopped it. Same pattern as
+     * pool_discover.c:596 and pool_session.c:1286.
+     */
     pool.heartbeat_thread = kthread_run(pool_heartbeat_fn, NULL,
                                         "pool_heartbeat");
     if (IS_ERR(pool.heartbeat_thread)) {
@@ -259,6 +266,7 @@ int pool_telemetry_init(void)
         pool.heartbeat_thread = NULL;
         return ret;
     }
+    get_task_struct(pool.heartbeat_thread);
     return 0;
 }
 
@@ -266,6 +274,7 @@ void pool_telemetry_cleanup(void)
 {
     if (pool.heartbeat_thread) {
         kthread_stop(pool.heartbeat_thread);
+        put_task_struct(pool.heartbeat_thread);
         pool.heartbeat_thread = NULL;
     }
 }

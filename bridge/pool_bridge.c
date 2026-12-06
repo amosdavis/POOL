@@ -325,7 +325,13 @@ static int run_tcp_to_pool(uint16_t tcp_port,
 
         ret = pool_dev_ioctl(bc->pool_fd, POOL_IOC_CONNECT, &creq);
         if (ret < 0) {
-            fprintf(stderr, "POOL connect failed\n");
+            /* Name the errno. This line used to print a constant, so CI could
+             * say "POOL connect failed" 225 times without ever saying why,
+             * and the reason (the module's 64-slot session table, doubled by
+             * the loopback topology) took three runs to find. :341-343 and
+             * :490-492 already do this for pthread_create; the connect gate
+             * was the one drop path that stayed silent. */
+            fprintf(stderr, "POOL connect failed: %s\n", strerror(errno));
             tcp_close(client_fd);
             pool_dev_close(bc->pool_fd);
             bc->active = 0;

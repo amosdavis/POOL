@@ -239,6 +239,11 @@ int pool_net_raw_listen(void)
             return ret;
     }
 
+    /*
+     * Same task reference as pool_net.c's listener thread: kthread_run()
+     * does not hold one, and kthread_stop() must not be the first thing to
+     * touch the task after the thread has exited on its own.
+     */
     pool.raw_listen_thread = kthread_run(pool_raw_listen_thread_fn, NULL,
                                          "pool_raw_rx");
     if (IS_ERR(pool.raw_listen_thread)) {
@@ -246,6 +251,7 @@ int pool_net_raw_listen(void)
         pool.raw_listen_thread = NULL;
         return ret;
     }
+    get_task_struct(pool.raw_listen_thread);
 
     pr_info("POOL: raw IP protocol 253 listener started\n");
     return 0;
@@ -255,6 +261,7 @@ void pool_net_raw_stop_listen(void)
 {
     if (pool.raw_listen_thread) {
         kthread_stop(pool.raw_listen_thread);
+        put_task_struct(pool.raw_listen_thread);
         pool.raw_listen_thread = NULL;
     }
 }
