@@ -86,6 +86,14 @@ declare -a MAPPING=(
                                    # declared component->framework edge
                                    # covers them.
   "linux/pool_takeover.c:component"   # any-port takeover (docs/linux-any-port.md)
+  # The build files are framework layer in model.toml; the linux/*.c default
+  # below does not cover them (they are not .c files), so they need entries.
+  "linux/Kbuild:framework"
+  "linux/Makefile:framework"
+  # The build files are framework layer in model.toml; the linux/*.c default
+  # below does not cover them (they are not .c files), so they need entries.
+  "linux/Kbuild:framework"
+  "linux/Makefile:framework"
   "macos:framework"
   "windows:framework"
   "bridge:framework"

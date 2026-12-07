@@ -6,6 +6,14 @@ on:
     paths:
       - 'linux/**'
       - 'common/**'
+      - 'bridge/**'
+      - 'relay/**'
+      - 'shim/**'
+      - 'vault/**'
+      - 'windows/**'
+      - 'macos/**'
+      - 'docs/architecture/**'
+      - 'scripts/check-architecture.sh'
   pull_request:
     branches: [master]
     paths:
@@ -15,6 +23,9 @@ on:
       - 'relay/**'
       - 'shim/**'
       - 'vault/**'
+      - 'windows/**'
+      - 'macos/**'
+      - 'docs/architecture/**'
       - 'scripts/check-architecture.sh'
 
 jobs:
@@ -30,9 +41,25 @@ jobs:
       # violation fails fast, and let a genuine failure fail the job.
       #
       # The script is mode 100755 in the index now (S6), so no chmod step.
+      #
+      # The path filters above carry the script's own data source too:
+      # docs/architecture/model.toml declares the layers the script's MAPPING
+      # table duplicates by hand ("if you change the model, update both"), so
+      # an edit to the model alone must re-run the linter or the duplicate can
+      # drift silently. windows/ and macos/ are mapped layers as well, so a
+      # push touching only those re-runs the linter on master too.
       - name: Architecture layering check (scripts/check-architecture.sh)
         run: |
           bash scripts/check-architecture.sh
+
+      # The tie-breaker for the duplication above: the linter's tables are a
+      # hand copy of model.toml, and this step fails when the two disagree, in
+      # either direction (mappings, ports, layer ranks). It runs after the
+      # linter so a tree that is already drifting fails on the drift itself
+      # first, with the more actionable message.
+      - name: Model consistency check (scripts/check-model-consistency.sh)
+        run: |
+          bash scripts/check-model-consistency.sh
 
       - name: Install kernel headers and build tools
         run: |

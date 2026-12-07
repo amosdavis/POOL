@@ -152,21 +152,21 @@ cat /proc/pool/journal
 
 `/proc/pool/sessions` is one line per active session, eight whitespace-separated
 columns: `IDX PEER PORT STATE SENT RECV PKTS_SENT REKEYS`
-(`linux/pool_sysinfo.c:155-157`), the values being `bytes_sent bytes_recv
-packets_sent packets_since_rekey` (`:163-168`). `tools/pool_exporter.py`
-parses it **positionally** — `SESSION_COLUMNS` at `:36-45` is the single
-table of column names, zipped against the split fields (`:78`), with an
-arity check that names a mismatch on stderr and skips the row (`:65-77`) —
-so an inserted, dropped or reordered kernel column silently mislabels an
-exporter metric rather than failing to parse. Two names already mislabel:
-`packets_recv` is fed `bytes_recv`, because the file carries no received
-packet count (`:90`), and `pool_session_rtt_microseconds` is emitted as a
-constant `0` because there is no per-session RTT column (`:185-192`).
-`/proc/pool/telemetry` is positionally coupled too — the exporter looks for
-`key: value` lines (`parse_telemetry()`, `:100-119`) — but the kernel prints
-a *positional* header row for it instead
-(`IDX RTT(us) JITTER(us) LOSS(ppm) THRU(Mbps) MTU UPTIME(s)`,
-`linux/pool_sysinfo.c:192-194`), so no telemetry value is ever parsed today.
+(`linux/pool_sysinfo.c:195-197`), the values being `bytes_sent bytes_recv
+packets_sent packets_since_rekey` (`:203-208`). `tools/pool_exporter.py`
+parses both proc files **positionally**: `SESSION_COLUMNS` is the single
+table of column names for `/proc/pool/sessions`, `TELEMETRY_COLUMNS` the
+single table for `/proc/pool/telemetry` (`IDX RTT(us) JITTER(us) LOSS(ppm)
+THRU(Mbps) MTU UPTIME(s)`, one row per ESTABLISHED session,
+`linux/pool_sysinfo.c:232-234`), and each parser carries an arity check
+that names a mismatch on stderr and skips the row instead of mislabelling
+it. The exporter no longer publishes a received-packet counter: the kernel
+exposes received *bytes* but no received-packet count, so the old
+`packets_recv` series — which was a byte counter under a packet name — is
+gone, and `pool_session_rtt_microseconds` now carries the real per-session
+RTT from the telemetry rows instead of a constant `0`. `python3
+tools/pool_exporter.py --self-test` pins both parsers to the kernel's exact
+formats without needing a Linux host.
 
 ## Handshake Flow
 
@@ -262,6 +262,8 @@ POOL/
 │   ├── SECURITY.md           # Vulnerability response playbook
 │   ├── MIGRATION.md          # Three-phase TCP→POOL migration strategy
 │   ├── OPERATORS.md          # Network operator incentive structure
+│   ├── RUNTIME_INTEGRITY.md  # Runtime binary-modification threat model
+│   ├── BEHAVIORAL_NUMBERS.md # Behavioural number analysis
 │   └── STALLED_PROTOCOLS.md  # Analysis of 18 failed protocols
 ├── linux/                    # Kernel module + core tools
 │   ├── pool.h                # Public API (packet types, ioctls, structs)
@@ -274,6 +276,11 @@ POOL/
 │   ├── pool_telemetry.c      # Heartbeat, RTT/jitter/throughput tracking
 │   ├── pool_sysinfo.c        # /proc/pool/* reporting
 │   ├── pool_journal.c        # SHA256-chained audit journal
+│   ├── pool_pqc.c            # ML-KEM-768 wrapper (RNG, allocation, wipe)
+│   ├── pool_mlkem.c          # FIPS 203 ML-KEM-768 core (pure arithmetic)
+│   ├── pool_takeover.c       # POOL on any TCP port a userspace listener owns
+│   ├── pool_discover.c       # LAN multicast / peer-exchange discovery
+│   ├── pool_tpm.c            # TPM PCR forwarding when available
 │   ├── poolctl.c             # CLI control tool
 │   ├── pool_test.c           # Benchmark tool (server/client/bench)
 │   ├── poold.c               # Daemon (starts listener)
@@ -292,9 +299,22 @@ POOL/
 ├── relay/                    # Operator incentive relay
 │   ├── pool_relay.c          # Relay daemon with generosity scoring
 │   └── Makefile
-├── windows/                  # (Future: Windows driver)
-├── common/                   # (Future: cross-platform code)
-└── tools/                    # (Future: additional tools)
+├── windows/                  # Windows service + native kernel driver (pool.sys)
+│   ├── driver/               #   WDM/WSK/WFP kernel driver sources
+│   ├── pool_win_service.c    #   Windows service with named-pipe control
+│   └── pool_win_platform.c   #   BCrypt/Winsock2 platform layer
+├── macos/                    # macOS/BSD daemon (launchd) + platform layer
+├── common/                   # Cross-platform frame code: state machine,
+│                             #   identity, handshake key schedule, credit,
+│                             #   crypto policy, platform abstraction
+├── tools/                    # Prometheus exporter, behavioural-number tool
+├── docs/                     # Architecture overview, typed layer model
+│   └── architecture/         #   model.toml, traceability matrix, C1-C48 doc
+├── scripts/                  # Architecture-drift linter, SBOM, pin stamping
+├── tests/                    # BDD suite (godog), C unit tests, kernel stubs
+├── debian/                   # DKMS + tools packaging
+├── ietf/                     # IETF drafts (draft-davis-pool)
+└── .github/                  # CI workflows + project rules
 ```
 
 ## License

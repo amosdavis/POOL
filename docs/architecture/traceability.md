@@ -1,9 +1,12 @@
 # POOL Requirements Traceability Matrix
 
 Maps each design tenet and failure mode in `spec/RUNTIME_INTEGRITY.md`
-to the BDD scenario in `tests/features/runtime_integrity.feature` that
-verifies it. This closes the gap between spec and tests: every tenet and
-every failure mode has at least one named scenario.
+to the BDD scenario that verifies it — in `tests/features/runtime_integrity.feature`
+for the tenets and the RT-C/RT-S/RT-A/RT-U/RT-X families, and in
+`tests/features/failure_modes.feature` for the RT-K (Windows kernel path,
+Category 8) and RT-T (Linux takeover path, Category 9) families. This closes
+the gap between spec and tests: every tenet and every failure mode has at
+least one named scenario.
 
 Derived from Chinese software-architecture research (jos_5749 SAMM
 typed-architecture modelling) — the matrix is the requirements-traceability
@@ -48,6 +51,21 @@ artifact that accompanies the typed architecture model in
 | RT-U04 Vault path bypass | `RT-U04 - Vault must reject path traversal attempts` | Userspace |
 | RT-U05 Relay score manipulation | `RT-U05 - Relay generosity score computation is documented with overlay limit` | Userspace |
 | RT-X01 Architecture drift | `RT-X01 - Typed architecture model declares five layers` + `RT-X01 - Architecture drift linter is present and executable` | Architecture |
+| RT-K01 Driver unload order | `RT-K01 - Driver unload order frees what an IRP still uses` | Windows kernel path |
+| RT-K02 WFP callout bypass | `RT-K02 - WFP callout fails closed when it has no flow context` + `RT-K02 - The interception port list is configurable, not fixed` + `RT-K02 - The port-list parse is run, not merely described` | Windows kernel path |
+| RT-K03 IRQL / non-paged-pool discipline | `RT-K03 - Every allocation is non-paged and memory-bounded` | Windows kernel path |
+| RT-K04 Buffered IOCTL boundary | `RT-K04 - The buffered IOCTL boundary validates every length` | Windows kernel path |
+| RT-K05 Three live replay windows | `RT-K05 - Three live replay windows are selected by HMAC key` | Windows kernel path |
+| RT-K06 Handshake replay cache exhaustion | `RT-K06 - The handshake replay cache fails closed when full` | Windows kernel path |
+| RT-K07 Driver integrity attestation | `RT-K07 - The driver attests its own loaded image` | Windows kernel path |
+| RT-K08 Degraded journal on Windows | `RT-K08 - A degraded Windows journal is distinguishable` | Windows kernel path |
+| RT-K09 Lifetime RNG count as health test | `RT-K09 - The RNG failure count is a window, not a lifetime total` | Windows kernel path |
+| RT-T01 Per-connection verdict from the stream | `RT-T01 - The per-connection verdict is the module's own listener's` | Takeover path |
+| RT-T02 Sniff bound wall-clock race | `RT-T02 - The sniff bound is finite and re-tested at every exit` | Takeover path |
+| RT-T03 ULP displacement | `RT-T03 - A socket that already carries a ULP is never watched` | Takeover path |
+| RT-T04 Reference disciplines and rmmod | `RT-T04 - Every reference the takeover path takes has a drop site` | Takeover path |
+| RT-T05 Takeover parameter re-read | `RT-T05 - The takeover parameter is re-read at every decision` | Takeover path |
+| RT-T06 Closed takeover session slot | `RT-T06 - A closed takeover session keeps its slot until close` | Takeover path |
 
 ## Implementation verification → Scenarios
 
@@ -77,12 +95,15 @@ spec, a corresponding row and BDD scenario must be added in the same
 change set — the architecture drift linter does not enforce this, so it is
 a manual review checkpoint (see RT-X01 gap note in the spec).
 
-**Outstanding:** the nine `RT-K*` Windows kernel-path modes
-(`spec/RUNTIME_INTEGRITY.md` §2.6) have no scenario in
-`tests/features/runtime_integrity.feature` yet — 46 of its 47 scenarios
-cover the other 21 modes — so they violate the rule above until one is
-added. Their IDs are also provisional in the spec: no file under
-`windows/`, `common/`, `tests/` or `.github/` cites them, and
-`tests/features/windows.feature` (`Feature: Windows POOL Service`, five
-scenarios) covers `pool_service.exe` behaviour, not the `RT-K*` failure
-modes.
+**Resolved:** the nine `RT-K*` Windows kernel-path modes
+(`spec/RUNTIME_INTEGRITY.md` §2.6) and the six `RT-T*` takeover-path modes
+(§2.7) each have a named scenario above — the `RT-K*` ones in
+`tests/features/failure_modes.feature` Category 8 (eleven scenarios; RT-K02
+carries three), the `RT-T*` ones in Category 9 (six scenarios, `@rtt`, one
+of which builds and runs `tests/unit/test_tko_verdict.c` rather than grepping
+the file). The `RT-K*` IDs are no longer un-cited: `windows/driver/pool_km_wfp.c`
+cites RT-K02, and `tests/steps/phase1_steps.go` cites RT-K05. They remain
+*provisional* in the spec in the narrower sense that §2.6 says so until a
+reviewer ratifies the numbering; the coverage rule above is satisfied
+either way, because it is about scenarios existing, not about the spec's
+provenance note.

@@ -136,21 +136,30 @@ These are features the spec promises but the code doesn't implement yet.
 - Exposes per-session and aggregate metrics on :9254/metrics
 - Health check endpoint on /health
 - **Note (S10):** the exporter parses `/proc/pool/sessions` *positionally* —
-  `SESSION_COLUMNS` is the single table of column names (`:36-45`), zipped
-  against the split fields (`:78`), with an arity check that names a mismatch
-  on stderr and skips the row (`:65-77`) — while the kernel prints
+  `SESSION_COLUMNS` is the single table of column names, zipped against the
+  split fields, with an arity check that names a mismatch on stderr and skips
+  the row — while the kernel prints
   `IDX PEER PORT STATE SENT RECV PKTS_SENT REKEYS` with values
   `bytes_sent bytes_recv packets_sent packets_since_rekey`
-  (`linux/pool_sysinfo.c:155-168`). A column change in the kernel therefore
+  (`linux/pool_sysinfo.c:195-208`). A column change in the kernel therefore
   silently mislabels rather than failing to parse. Two names already
   mislabel: `packets_recv` is fed `bytes_recv` because the file carries no
-  received packet count (`:90`), and `pool_session_rtt_microseconds` is
-  emitted as a constant `0` because there is no per-session RTT column
-  (`:185-192`).
+  received packet count, and `pool_session_rtt_microseconds` is
+  emitted as a constant `0` because there is no per-session RTT column.
   `/proc/pool/telemetry` is coupled the same way and worse: the exporter
-  looks for `key: value` lines (`parse_telemetry()`, `:100-119`) while the
-  kernel prints a positional header row for that file
-  (`linux/pool_sysinfo.c:192-194`), so no telemetry value is ever parsed today.
+  looked for `key: value` lines (`parse_telemetry()`) while the kernel prints
+  a positional header row for that file
+  (`linux/pool_sysinfo.c:232-234`), so no telemetry value was ever parsed.
+- **Since resolved (architecture reconciliation):** the exporter now parses
+  `/proc/pool/telemetry` *positionally* against a `TELEMETRY_COLUMNS` table
+  (`IDX RTT(us) JITTER(us) LOSS(ppm) THRU(Mbps) MTU UPTIME(s)`, one row per
+  ESTABLISHED session), so RTT, jitter, loss, throughput, MTU and uptime are
+  exported as per-session gauges; `pool_session_rtt_microseconds` carries the
+  real per-session RTT instead of a constant `0`; and the mislabelled
+  `packets_recv` series is gone (the kernel exposes received bytes, not a
+  received-packet count — a byte counter under a packet name is worse than no
+  series). `python3 tools/pool_exporter.py --self-test` pins both parsers to
+  the kernel's exact formats and runs anywhere, with or without a Linux host.
 
 #### 4.4 Security Hardening (Crypto Self-Tests) — ✅ DONE
 - Added HMAC-SHA256 known-answer test (RFC 4231 Test Case 2)
