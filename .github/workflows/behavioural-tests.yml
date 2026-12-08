@@ -249,15 +249,12 @@ jobs:
 
       - name: C unit tests
         working-directory: tests/unit
-        run: |
-          make -f Makefile test_credit
-          ./test_credit
-          make -f Makefile test_v2_identity
-          ./test_v2_identity
-          make -f Makefile test_replay
-          ./test_replay
-          make -f Makefile test_pqc
-          ./test_pqc
+        # `make check` runs all six unit tests (test_v2_identity, test_credit,
+        # test_replay, test_pqc, test_wfp_ports, test_tko_verdict). This step
+        # used to hand-list four of them, so test_wfp_ports and
+        # test_tko_verdict ran in tests.yml and nowhere else -- the divergence
+        # tests/unit/Makefile's check target exists to prevent.
+        run: make -f Makefile check
 
       # The syntax gate for the module's own translation units. It was wired
       # into tests/Makefile and tests/unit/Makefile and run by nothing else,

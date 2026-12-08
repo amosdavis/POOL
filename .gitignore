@@ -114,3 +114,11 @@ ri*.diff
 # source here.
 /windows/pool_exporter.py
 /windows/pool_behavioral_number.exe
+
+# Agent/audit scratch captured at the repo root: file-size and grep captures
+# (audit_*.txt), captured test-run logs (tests-run*.log), and the tracked-file
+# snapshot agents diff against (.scratch_files.txt). None is source; the
+# .scratch/ directory rule above covers the directory but not these shapes.
+/audit_*.txt
+/tests-run*.log
+/.scratch_files.txt
