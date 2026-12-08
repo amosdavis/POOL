@@ -37,8 +37,11 @@ drifts=0
 # ---- helpers ---------------------------------------------------------------
 
 # Print the body of a [section] of the TOML file, up to the next section.
+# The sed range ends on the next header when there is one; the file's last
+# section has none, so drop header lines rather than the final line, which
+# for the last section is its last entry.
 toml_section() {
-  sed -n "/^\[$2\]/,/^\[/p" "$model" | sed '1d;$d'
+  sed -n "/^\[$2\]/,/^\[/p" "$model" | sed -e '1d' -e '/^\[/d'
 }
 
 # The linter's MAPPING table as "path:layer" lines.
