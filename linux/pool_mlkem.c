@@ -351,10 +351,15 @@ static inline s16 pool_barrett_reduce(s16 a)
  * because ntt() and invntt() index it from both ends and negate entries for
  * the inverse direction.
  *
- * Regenerate with root of unity 17: tmp[0] = MONT, tmp[i] = tmp[i-1] *
- * (MONT * 17 mod q), then zetas[tree[i]] where tree is the bit-reversal
- * permutation.  Entries 121..127 of the previous table did not match this
- * construction — that was the root cause of the KEM never round-tripping.
+ * Regenerate with root of unity 17 and MONT = R mod q = 2285: take the chain
+ *   tmp[0] = MONT;  tmp[k] = tmp[k-1] * 17 mod q;
+ * and place each entry at the reversed index, zetas[bitrev7(k)] = tmp[k].
+ * The chain's ratio is 17, not MONT * 17 — carrying MONT into every step
+ * drifts one Montgomery factor per entry, which is how the previous recipe
+ * came to describe a table it did not produce.  Entries 121..127 of the
+ * previous table did not match this construction either, and that was the
+ * root cause of the KEM never round-tripping.  test_zeta_table() in
+ * tests/unit/test_pqc.c regenerates all 128 from this recipe.
  */
 static const s16 pool_zetas[128] = {
 	-1044,  -758,  -359, -1517,  1493,  1422,   287,   202,

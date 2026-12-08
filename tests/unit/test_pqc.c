@@ -20,8 +20,17 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "pool_mlkem.h"
 #include "mlkem768_golden.h"
+
+/*
+ * INCLUDE, not link.  Two of the fifteen findings name an internal the public
+ * entry points cannot reach: the message-decoding band of pool_poly_tomsg()
+ * (#1) and the twiddle table's construction (#6).  Both are `static`, so this
+ * compiles the core into the test rather than copying either of them -- the
+ * distinction test_tko_verdict.c draws for pool_tko_verdict().  Linking would
+ * leave those two findings answered by prose alone.
+ */
+#include "../../linux/pool_mlkem.c"
 
 static int failures;
 static int checks;
@@ -216,7 +225,116 @@ static void test_implicit_rejection(void)
     pool_mlkem768_decaps(again, ct, sk, ws);
     CHECK(memcmp(bad, again, sizeof(bad)) == 0, "implicit rejection is deterministic");
 
+    /* The all-zero ciphertext is the report's third case, and it is the
+     * degenerate one: no Encaps of this key produces it, so it must take the
+     * rejection path rather than the accept path, and the rejection must not
+     * coincide with the one-bit flip's. */
+    memset(ct, 0, sizeof(ct));
+    pool_mlkem768_decaps(bad, ct, sk, ws);
+    CHECK(memcmp(good, bad, sizeof(good)) != 0, "an all-zero ciphertext yields a different secret");
+    CHECK(memcmp(again, bad, sizeof(again)) != 0,
+          "and its rejection differs from a corrupted ciphertext's");
+
     free(ws);
+}
+
+/*
+ * Finding #1's boundary, by name.  The report asked for 832/833/2496/2497 to
+ * be tested; they are reachable only from inside the core, which is why this
+ * file includes linux/pool_mlkem.c.  2496 is the input the band test
+ * `t > q/4 && t < 3*q/4` dropped, and it is the only input that test got
+ * wrong -- so the second half below measures the band rather than restating
+ * the rounding expression.
+ */
+static void test_decode_band(void)
+{
+    struct pool_mlkem_poly p;
+    u8 msg[POOL_MLKEM_N / 8];
+    static const struct { int t; int bit; } edges[] = {
+        {  832, 0 },  /* below the band */
+        {  833, 1 },  /* the band's lower edge, inclusive */
+        { 2496, 1 },  /* the band's upper edge: the input the old test lost */
+        { 2497, 0 },  /* above the band */
+    };
+    size_t i;
+    int t, accepted = 0, first = -1, last = -1;
+
+    for (i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) {
+        memset(&p, 0, sizeof(p));
+        p.coeffs[0] = (s16)edges[i].t;
+        pool_poly_tomsg(msg, &p);
+        CHECK(((msg[0] & 1u) != 0u) == (edges[i].bit != 0),
+              "the coefficient at a band edge decodes as FIPS 203 says");
+    }
+
+    memset(&p, 0, sizeof(p));
+    for (t = 0; t < POOL_MLKEM_Q; t++) {
+        p.coeffs[0] = (s16)t;
+        pool_poly_tomsg(msg, &p);
+        if (msg[0] & 1u) {
+            if (first < 0)
+                first = t;
+            last = t;
+            accepted++;
+        }
+    }
+
+    CHECK(accepted == 1664, "the acceptance band is 1664 inputs wide");
+    CHECK(first == 833 && last == 2496,
+          "and runs from 833 to 2496 inclusive, not 833 to 2495");
+}
+
+/* 7-bit reversal: the index permutation the twiddle table is stored under. */
+static u32 bitrev7(u32 v)
+{
+    u32 r = 0;
+    int i;
+
+    for (i = 0; i < 7; i++)
+        r = (r << 1) | ((v >> i) & 1u);
+    return r;
+}
+
+/*
+ * Finding #6's suggested test, which the response had called subsumed by the
+ * golden vectors.  In one sense it is: the public key is a function of every
+ * entry, so a wrong entry fails test_golden_vectors().  But the golden
+ * vectors say the table is *right*, and nothing said it was right *for the
+ * reason the comment gives* -- and when the comment's regeneration recipe was
+ * checked against the table it turned out not to reproduce it.  Only a
+ * regeneration check can tell a recipe from a result.
+ */
+static void test_zeta_table(void)
+{
+    const u32 q = (u32)POOL_MLKEM_Q;
+    const size_t n = POOL_MLKEM_N / 2;
+    u32 want[POOL_MLKEM_N / 2];
+    u32 tmp = (1u << 16) % q; /* MONT = R mod q */
+    int k, bad = -1;
+
+    for (k = 0; k < (int)n; k++) {
+        want[k] = tmp;
+        tmp = tmp * 17u % q;
+    }
+
+    for (k = 0; k < (int)n; k++) {
+        s16 got = pool_zetas[bitrev7((u32)k)];
+
+        if ((u32)(got + (s16)q) % q != want[k] && bad < 0)
+            bad = k;
+    }
+
+    CHECK(bad < 0, "every twiddle factor regenerates from root of unity 17");
+    if (bad >= 0) {
+        u32 e = (1u << 16) % q;
+        int i;
+
+        for (i = 0; i < bad; i++)
+            e = e * 17u % q;
+        printf("      zetas[%u] is %d, MONT * 17^%u mod q is %u\n",
+               bitrev7((u32)bad), (int)pool_zetas[bitrev7((u32)bad)],
+               (u32)bad, e);
+    }
 }
 
 /*
@@ -331,6 +449,8 @@ int main(void)
     RUN(test_implicit_rejection);
     RUN(test_key_binding);
     RUN(test_workspace_is_reusable);
+    RUN(test_decode_band);
+    RUN(test_zeta_table);
 
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

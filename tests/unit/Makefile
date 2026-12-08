@@ -83,12 +83,20 @@ test_wfp_ports: test_wfp_ports.c ../../windows/driver/pool_wfp_ports.h \
 # constants and a basemul that applied one twiddle across 128 pairs go
 # unnoticed: the transform was self-consistent enough to round-trip in
 # principle and wrong in fact.
+#
+# The core is INCLUDEd rather than linked, for the reason test_tko_verdict.c
+# gives for pool_takeover.c: two of the fifteen security findings name an
+# internal that is `static` and so unreachable from the entry points --
+# pool_poly_tomsg()'s acceptance band (#1) and pool_zetas[]'s construction
+# (#6). Compiling the core into the test reaches both without exporting them.
+# ../../linux/pool_mlkem.c stays a prerequisite so an edit to it still
+# rebuilds this target.
 PQC_FLAGS := -std=gnu11 -Wall -Wextra -Werror \
 	     -Wno-unused-function -Wno-unused-parameter -Wno-comment \
 	     -include kstub.h -I../../linux -Ikstub -I../../common
 
 test_pqc: test_pqc.c ../../linux/pool_mlkem.c mlkem768_golden.h
-	$(CC) $(CFLAGS) $(PQC_FLAGS) -o $@ test_pqc.c ../../linux/pool_mlkem.c
+	$(CC) $(CFLAGS) $(PQC_FLAGS) -o $@ test_pqc.c
 
 # The takeover path's per-connection verdict (RT-T01/RT-T02, spec
 # RUNTIME_INTEGRITY.md section 2.7). pool_tko_verdict() is `static` in a kernel

@@ -213,7 +213,11 @@ These are features the spec promises but the code doesn't implement yet.
     ml-kem-768 reference byte for byte (`tests/unit/mlkem768_golden.h`,
     3 vectors: pk, sk, ct, ss and the implicit-rejection secret), then checks
     round-trip over 64 keypairs, implicit rejection, public-key binding and
-    workspace reuse. Wired into `make -C tests/unit check`.
+    workspace reuse. It also reaches two `static` internals the security
+    report named by number — `pool_poly_tomsg()`'s acceptance band and
+    `pool_zetas[]`'s construction — by **including** the core rather than
+    linking it, the way `test_tko_verdict.c` does for `pool_takeover.c`.
+    Wired into `make -C tests/unit check`.
   - The round-trip scenario in `tests/features/kernel_module.feature:192`
     now runs that test instead of four step bodies that returned nil.
 - **Wiring (`POOL_VERSION_PQC` 3):** `pool_pqc_keygen` runs at module load and
