@@ -44,11 +44,33 @@ drifts=0
 
 # Every "Scenario:" title in the feature files, one per line. \r is stripped
 # so a CRLF checkout and an LF checkout agree.
-scenario_titles() {
+#
+# Materialised ONCE, into a variable, rather than recomputed per citation.
+# Two reasons, and the second is a bug this file shipped with.
+#
+# Cost: the citation loop below has 39 iterations, and calling a function here
+# re-ran the grep over all 14 feature files on every one of them.
+#
+# Correctness: the old form was `scenario_titles | grep -qxF -- "$title"`,
+# which is wrong under `set -o pipefail` on any sed that buffers its output.
+# `grep -q` exits at the first match and closes the read end of the pipe, so
+# the producing `sed` is still writing when it dies of SIGPIPE and exits 141.
+# pipefail then reports the *producer's* status, not grep's, and a citation
+# that matched perfectly was counted as drift. Which citations were affected
+# depended on where their title sits in the concatenated feature list, so the
+# failure looked arbitrary: it took the 17 RT-K and RT-T rows — the ones whose
+# titles land early in `failure_modes.feature` — and left the rest alone.
+#
+# It reproduced only in CI, not on a Git Bash host, because that sed flushes
+# early enough to finish before grep closes the pipe. A gate that passes on
+# one shell and fails on another is not measuring what it claims to, so the
+# producer is gone entirely: `grep` now reads a here-string, and bash
+# implements those as a temporary file rather than a pipe.
+scenario_titles="$(
   grep -h -E '^[[:space:]]*Scenario:' "$features_dir"/*.feature \
     | sed -e 's/\r$//' -e 's/^[[:space:]]*Scenario:[[:space:]]*//' \
           -e 's/[[:space:]]*$//'
-}
+)"
 
 # Every `RT-…` id the spec names, one per line. The spec's prose and its
 # tables all name ids; the matrix must cite every one of them.
@@ -79,7 +101,7 @@ while IFS= read -r line; do
   while IFS= read -r title; do
     [[ -z "$title" ]] && continue
     n_citations=$((n_citations + 1))
-    if ! scenario_titles | grep -qxF -- "$title"; then
+    if ! grep -qxF -- "$title" <<<"$scenario_titles"; then
       echo "TRACEABILITY DRIFT: \"$title\" is cited by traceability row" \
            "\"$label\" but is no Scenario: title in $features_dir" >&2
       drifts=$((drifts + 1))
