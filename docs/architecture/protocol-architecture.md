@@ -212,7 +212,7 @@ knowledge. Everything here is unit-testable without a kernel.
 | C42 | BDD suite | — | `tests/features/*.feature`, `tests/steps/` | 14 feature files run by godog. The suite's invariant is **zero undefined steps** — a scenario that stops matching its step definition fails the build rather than passing silently. |
 | C43 | unit tests | — | `tests/unit/test_{credit,replay,v2_identity}.c`, `kstub.h` | Kernel-stubbed tests for the frame primitives: credit arithmetic, replay window, identity/KEL. |
 | C44 | HS2 vectors | — | `tests/vectors/hs2-vectors.json`, `hs2_vectors.h`, `gen-hs2-vectors.mjs` | Shared handshake vectors so the kernel and the C tests prove the same bytes. |
-| C45 | architecture linter | — | `scripts/check-architecture.sh` | Enforces §4; exit 0 clean, 1 drift, 2 misconfiguration (so an unresolvable include fails the job). |
+| C45 | architecture linter | — | `scripts/check-architecture.sh` | Enforces §4; exit 0 clean, 1 drift, 2 misconfiguration (so an unresolvable include fails the job). Run by `make arch` (`Makefile:49-50`) and by the CI step cited at §4. |
 | C46 | CI workflows | — | `.github/workflows/` | `kernel-build`, `windows-build`, `macos-build`, `behavioural-tests`, `attestation`, `debian-package`, `tests`. |
 | C47 | packaging & SBOM | — | `debian/`, `dist/`, `scripts/generate-sbom.py`, `scripts/stamp-pin.sh` | DKMS and tool packages, release artifacts (WiX), CycloneDX SBOM, and the `<binary>.sha256` pin sidecars C38 verifies. |
 | C48 | behavioural number | — | `tools/pool_behavioral_number/`, `spec/BEHAVIORAL_NUMBERS.md` | `BN(f,V) = hex(SHA-256(f(v₁)‖…‖f(vₙ)))` over fixed RFC vectors — a 64-character fingerprint of what a primitive *does*, not what it is (T2). |
@@ -239,8 +239,9 @@ knowledge. Everything here is unit-testable without a kernel.
 **The rule.** A layer may depend only on the layer immediately inside it, or —
 via Dependency Inversion — on a *port* an inner layer declares. A dependency
 that skips a layer or points outward is **architecture drift** (failure mode
-RT-X01) and is rejected by C45 in CI (`.github/workflows/kernel-build.yml` runs
-it as the "Architecture layering check" step, before anything is compiled).
+RT-X01) and is rejected by C45 in CI (`.github/workflows/kernel-build.yml:6-35`
+runs it as the "Architecture layering check" step, before anything is compiled;
+`Makefile:49-50` is the same gate under the name `make arch`).
 
 **Permitted edges** (`model.toml [edges]`):
 `L1 → L2`, `L2 → L3`, `L3 → L4`, `L4 → L5`.

@@ -14,6 +14,9 @@ on:
       - 'macos/**'
       - 'docs/architecture/**'
       - 'scripts/check-architecture.sh'
+      - 'scripts/check-model-consistency.sh'
+      - 'scripts/check-traceability.sh'
+      - 'tests/features/**'
   pull_request:
     branches: [master]
     paths:
@@ -27,6 +30,9 @@ on:
       - 'macos/**'
       - 'docs/architecture/**'
       - 'scripts/check-architecture.sh'
+      - 'scripts/check-model-consistency.sh'
+      - 'scripts/check-traceability.sh'
+      - 'tests/features/**'
 
 jobs:
   build-kernel-module:
@@ -60,6 +66,33 @@ jobs:
       - name: Model consistency check (scripts/check-model-consistency.sh)
         run: |
           bash scripts/check-model-consistency.sh
+
+      # CR-3: the traceability correspondence gate. The two steps above are
+      # about the model -- whether the include graph matches model.toml and
+      # whether the linter's hand copy of its tables still does. This one is
+      # about the documents: whether the failure modes in
+      # docs/architecture/traceability.md still name scenarios that exist in
+      # tests/features/ and RT ids that spec/RUNTIME_INTEGRITY.md still names.
+      # Those three files are maintained by hand and drift in the one
+      # direction a review cannot hold at once -- a row keeps citing a
+      # scenario that has since been renamed or deleted. A gate that only a
+      # person remembers to run is not a gate, so this is a CI obligation
+      # rather than a local habit; `make trace` is the same command on the
+      # host, and it is part of `make check` for the same reason.
+      #
+      # It runs after the two model gates so that a tree which is already
+      # drifting fails on the drift with the most actionable message first:
+      # an include-graph violation names the file and the layer, a model
+      # disagreement names the key, and a citation drift here would otherwise
+      # bury all three under one another.
+      #
+      # tests/features/** joins both path filters above for the same reason
+      # docs/architecture/** is there: the script's data source is the
+      # feature files, so an edit to a scenario title alone must re-run it or
+      # the check reads a stale matrix against a live feature file.
+      - name: Traceability correspondence check (scripts/check-traceability.sh)
+        run: |
+          bash scripts/check-traceability.sh
 
       - name: Install kernel headers and build tools
         run: |

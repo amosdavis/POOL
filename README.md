@@ -317,6 +317,15 @@ POOL/
 └── .github/                  # CI workflows + project rules
 ```
 
+The description behind that tree — why the layers are ordered the way they
+are, what each one promises, and what the build holds it to — lives in
+[`docs/architecture/`](docs/architecture/), written against ISO/IEC/IEEE 42010
+(architecture description) and 42020 (architecture description process).
+`make check` runs the three gates that keep it true: the include-graph linter,
+the model-consistency check and the traceability check. What is claimed, and
+where the evidence is, is argued in
+[`docs/architecture/conformance.md`](docs/architecture/conformance.md).
+
 ## License
 
 Proprietary. All rights reserved.
