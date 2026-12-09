@@ -122,3 +122,17 @@ ri*.diff
 /audit_*.txt
 /tests-run*.log
 /.scratch_files.txt
+/__*
+
+# The same root-level agent scratch under the names agents actually chose:
+# .wNN_*, _wNN_* and wNN_* (the last with no leading dot at all). The 27
+# files that were still untracked after every rule above are exactly those
+# three shapes, so they are patterns rather than one more list of names --
+# a pattern is what makes the next capture land here instead of becoming a
+# tracked orphan. None of them collides with a tracked path: there is no
+# root file or directory beginning with w, _ or .w. `/w*` does shadow
+# windows/ for ignore purposes; that directory is entirely tracked, so
+# nothing there is affected.
+/.w*
+/_*
+/w*

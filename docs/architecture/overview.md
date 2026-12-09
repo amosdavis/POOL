@@ -87,11 +87,25 @@ alone do not communicate.
 
 ## References
 
+- `docs/architecture/architecture-description.md` — the architecture
+  description itself: scope, the seven element types and where each lives, the
+  four correspondence rules, the known gaps
+- `docs/architecture/stakeholders.md` — the stakeholder register (S-01…S-12)
+  and the concern register (C-01…C-18), each concern naming the viewpoint that
+  answers it
+- `docs/architecture/conformance.md` — what the description does and does not
+  satisfy, clause by clause, with the departures listed as D-n items
+- `docs/architecture/viewpoints.md` — the seven viewpoints (V-01…V-07) and the
+  register of which view is governed by which
+- `docs/architecture/quality.md` — ISO/IEC 25010 quality characteristics mapped
+  to POOL's measures, and the numbered quality gaps
 - `docs/architecture/protocol-architecture.md` — detailed protocol and
   architecture explanation, with every component numbered (C1–C48) and
   defined; [HTML edition](protocol-architecture.html)
 - `docs/architecture/model.toml` — typed layer model (machine-checked)
 - `docs/architecture/traceability.md` — tenet/failure-mode → BDD scenario map
+- `docs/architecture/iso-references.md` — the citation register: which ISO
+  clause was read from which file, and which were not
 - `spec/PROTOCOL.md` — complete v1 protocol specification
 - `spec/RUNTIME_INTEGRITY.md` — runtime integrity tenets and failure modes
 - `scripts/check-architecture.sh` — architecture drift linter (RT-X01)

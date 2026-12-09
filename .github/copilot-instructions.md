@@ -86,12 +86,36 @@ any of these failure modes.**
 
 ## Code Quality Standards
 
-- Follow Clean Code Principles (Robert C. Martin)
+- Follow Clean Code Principles (Robert C. Martin). His 2017 *Clean Architecture*
+  is also the origin of the layering and its Dependency Rule — see
+  `docs/architecture/iso-references.md` §2.
 - All tests are BDD (Cucumber/godog) — see `tests/features/*.feature`
 - Use constant-time comparison (`crypto_memneq`) for all auth tag checks
 - Never use standard `memcmp` for security-sensitive comparisons
 - Kernel code must handle all error paths with proper cleanup (goto chains)
 - All state changes must go through the state machine in `pool_state.h`
+
+## Architecture Description and Gates
+
+`docs/architecture/` holds the repository's **ISO/IEC/IEEE 42010** architecture
+description and its **42020** process-conformance claim: `model.toml` is the
+typed layer model, `conformance.md` states the claim, `traceability.md` maps
+tenets and failure modes to BDD scenarios, and `protocol-architecture.md` /
+`.html` walk the system component by component (C1-C48).
+
+- Three gates check that description against the code:
+  `bash scripts/check-architecture.sh` (include graph vs `model.toml`),
+  `bash scripts/check-model-consistency.sh` (the linter's copied tables vs
+  `model.toml`) and `bash scripts/check-traceability.sh` (`traceability.md` vs
+  `tests/features/*.feature` and `spec/RUNTIME_INTEGRITY.md`).
+- `make check` runs all three plus `unit` and `exporter` — the same set CI
+  runs. Run it before pushing.
+- A change to `docs/architecture/model.toml`, or to a C file's `#include`s, must
+  be accompanied by `bash scripts/check-architecture.sh &&
+  bash scripts/check-model-consistency.sh` — an include the model does not
+  declare is architecture drift (failure mode RT-X01).
+- `docs/architecture/iso-references.md` is the citation register, and
+  `docs/architecture/conformance.md` is where a conformance claim is argued.
 
 ## Key Files
 

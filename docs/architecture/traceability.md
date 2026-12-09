@@ -107,3 +107,37 @@ cites RT-K02, and `tests/steps/phase1_steps.go` cites RT-K05. They remain
 reviewer ratifies the numbering; the coverage rule above is satisfied
 either way, because it is about scenarios existing, not about the spec's
 provenance note.
+
+## What the gate checks, and what it does not
+
+`scripts/check-traceability.sh` enforces the correspondence between the
+three hand-maintained inputs this matrix names: the matrix itself,
+`tests/features/*.feature`, and the `RT-` ids `spec/RUNTIME_INTEGRITY.md`
+names. It checks in both directions — that every back-ticked scenario title
+a row cites is a real `Scenario:` line in a feature file, that every `RT-`
+id a row cites is the id the row is labelled with, and that every id the
+spec names appears in a row here while every id cited here is named there.
+It runs in CI (`.github/workflows/kernel-build.yml`, with `tests/features/**`
+and the script path in both of that workflow's `paths:` filters so that an
+edit to a scenario title alone re-runs the gate that reads it), as
+`make trace`, and as part of `make check`. Exit 0 is correspondence, 1 is
+drift, and 2 is the linter not being able to read its inputs — 2 is a
+failure rather than a warning, so a truncated matrix cannot pass for having
+no rows. It prints the counts it reached those verdicts from (citations
+checked, traceability rows, spec ids, feature files), because a matcher that
+silently stops matching must not read as green.
+
+What the gate does **not** check is the expensive half, and this section is
+where that is recorded rather than left to be discovered. A row may cite a
+scenario that exists and still cite the wrong one: nothing here compares a
+row's failure mode with the steps under the scenario it names. A row may
+also cite two scenarios that both exist and be right about neither. And a
+*tenet* is not an `RT-` id — the Tenets table above is keyed `T1`–`T8`, so
+the id rule reads nothing from it and the spec→matrix coverage check covers
+the failure-mode half of CR-3 only; tenet coverage rests on the feature
+files and on review. Rule 2 is narrow for the same reason it is worth having:
+it checks that a cited scenario's title begins with the row's own `RT-` id,
+which rules out a row quietly covering two failure modes but not a row
+covering the wrong one. That is the narrower reason G-3 in
+`docs/architecture/architecture-description.md` §8 is recorded as closed *by
+a linter and narrower than the rule it stands for*, not as closed outright.
