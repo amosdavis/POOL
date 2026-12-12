@@ -36,6 +36,7 @@
  */
 #include "../../linux/pool_mlkem.h"
 #include "pool_ioctl.h"
+#include "pool_wfp_verdict.h"
 
 #ifndef BCRYPT_SHA256_ALGORITHM
 #define BCRYPT_SHA256_ALGORITHM            L"SHA256"
@@ -493,6 +494,7 @@ typedef struct _POOL_KM_SESSION {
      * responder also accepts the keys an initiator that switched at once
      * uses until it sees the reply (rk_alt). */
     BOOLEAN  is_client;
+    BOOLEAN  flow_owned;         /* owned by an intercepted flow (pool_km_flow.c) */
     int      rk_pending;
     int      rk_old_valid;
     int      rk_alt_valid;
@@ -582,6 +584,7 @@ typedef struct _POOL_KM_GLOBAL {
     volatile LONG stop_listen;
     uint16_t listen_port;
     BOOLEAN listening;
+    volatile LONG listen_port_active; /* 0 when stopped; safe to read at DISPATCH_LEVEL */
     POOL_KM_MUTEX listen_lock;
 
     POOL_KM_SESSION sessions[POOL_MAX_SESSIONS];
@@ -599,6 +602,7 @@ typedef struct _POOL_KM_GLOBAL {
 
     POOL_KM_MUTEX ident_lock;
     int      ident_loaded;
+    volatile LONG ident_loaded_flag; /* 1 once identity loaded; safe at DISPATCH_LEVEL */
     uint8_t *ident_kel;
     uint32_t ident_kel_len;
     struct pool_kel_state ident;
@@ -734,6 +738,9 @@ NTSTATUS pool_wsk_init(void);
 void     pool_wsk_cleanup(void);
 int      pool_wsk_connect(const uint8_t peer_addr[16], uint8_t addr_family,
                           uint16_t port, POOL_KM_SOCKET **out_sock);
+int      pool_wsk_connect_timeout(const uint8_t peer_addr[16], uint8_t addr_family,
+                                  uint16_t port, uint32_t timeout_ms,
+                                  POOL_KM_SOCKET **out_sock);
 int      pool_wsk_listen(uint16_t port, POOL_KM_SOCKET **out_sock);
 int      pool_wsk_accept(POOL_KM_SOCKET *listen_sock, POOL_KM_SOCKET **out_client,
                          uint8_t ip16[16], uint16_t *port, uint8_t *family);
@@ -743,6 +750,8 @@ int      pool_wsk_send_all(POOL_KM_SOCKET *sock, const void *buf, uint32_t len,
                            uint32_t timeout_ms);
 int      pool_wsk_recv_all(POOL_KM_SOCKET *sock, void *buf, uint32_t len,
                            uint32_t timeout_ms);
+int      pool_wsk_recv_some(POOL_KM_SOCKET *sock, void *buf, uint32_t max_len,
+                            uint32_t timeout_ms);
 void     pool_wsk_abort(POOL_KM_SOCKET *sock);
 void     pool_wsk_shutdown(POOL_KM_SOCKET *sock);
 void     pool_wsk_close(POOL_KM_SOCKET *sock);
@@ -769,6 +778,15 @@ int32_t  pool_km_connect(const struct pool_win_connect_req *req);
 #define POOL_KM_CONNECT_EPHEMERAL_OK 0x1u   /* no identity: ephemeral client */
 int32_t  pool_km_connect_ex(const struct pool_win_connect_req *req,
                             POOL_KM_SOCKET *external_sock, uint32_t flags);
+/* Accepts a POOL handshake on an external stream socket (flow_owned=TRUE). */
+int32_t  pool_km_accept_ex(POOL_KM_SOCKET *external_sock);
+/* Side-probes peer:port for a valid POOL CHALLENGE within timeout_ms (1/0). */
+int      pool_km_probe_peer(const struct pool_win_connect_req *req,
+                            uint32_t timeout_ms);
+int      pool_km_ident_loaded(void);
+int      pool_km_kem_present(void);
+int      pool_km_is_listen_port(uint16_t port);
+int      pool_km_session_is_flow_owned(uint32_t idx);
 int32_t  pool_km_send(uint32_t idx, uint8_t channel, uint8_t flags,
                       const uint8_t *data, uint32_t len);
 /* Idle deadline pool_km_recv waits with when the caller passes 0. Was a
@@ -808,6 +826,12 @@ void     pool_km_journal_add(uint16_t change_type, const char *detail);
 #define POOL_KM_FLOW_TO_WIRE 0  /* toward the remote peer */
 #define POOL_KM_FLOW_TO_APP  1  /* toward the local application */
 
+#define POOL_KM_FLOW_DIR_OUTBOUND 0
+#define POOL_KM_FLOW_DIR_INBOUND  1
+#define POOL_KM_FLOW_STRICT       0   /* configured Ports: fail closed */
+#define POOL_KM_FLOW_PREFER       1   /* any-port: prefer POOL, fallback to plain TCP */
+#define POOL_KM_PROBE_TIMEOUT_MS  400
+
 typedef struct _POOL_KM_FLOW POOL_KM_FLOW;
 
 /* copies the first len bytes of an indication (src is the transport's) */
@@ -824,6 +848,10 @@ typedef struct _POOL_KM_FLOW_IO {
     void (*resume_rx)(void *io_ctx);
     /* resets the connection both ways */
     void (*abort)(void *io_ctx);
+    /* optional, PASSIVE_LEVEL: side-probes peer for a POOL CHALLENGE (1/0) */
+    int  (*probe)(void *io_ctx, const struct pool_win_connect_req *req);
+    /* optional, IRQL <= DISPATCH_LEVEL: idempotently starts flow worker */
+    void (*start_worker)(void *io_ctx);
 } POOL_KM_FLOW_IO;
 
 int32_t       pool_km_flows_init(void);
@@ -833,6 +861,18 @@ void          pool_km_flows_cleanup(void);
 POOL_KM_FLOW *pool_km_flow_create(const struct pool_win_connect_req *req,
                                   const POOL_KM_FLOW_IO *io,
                                   size_t io_ctx_size, void **io_ctx);
+POOL_KM_FLOW *pool_km_flow_create_ex(const struct pool_win_connect_req *req,
+                                     const POOL_KM_FLOW_IO *io,
+                                     int dir, int policy, int cached_pool,
+                                     size_t io_ctx_size, void **io_ctx);
+/* PASSIVE_LEVEL: degrades a PREFER flow back to plain TCP if worker cannot start */
+void          pool_km_flow_degrade_to_tcp(POOL_KM_FLOW *flow);
+/* Peer capability cache (safe at any IRQL <= DISPATCH_LEVEL) */
+int           pool_km_peer_cache_lookup(const uint8_t addr[16], uint16_t port);
+void          pool_km_peer_cache_set(const uint8_t addr[16], uint16_t port,
+                                       uint8_t state);
+void          pool_km_peer_cache_invalidate(const uint8_t addr[16], uint16_t port);
+void          pool_km_peer_cache_clear(void);
 /* PASSIVE_LEVEL: starts the flow's thread */
 int32_t       pool_km_flow_start(POOL_KM_FLOW *flow);
 /* any IRQL <= DISPATCH_LEVEL: the stack's indications */
@@ -863,6 +903,8 @@ void          pool_km_flows_stats(uint32_t *active, uint64_t *total,
 NTSTATUS pool_km_wfp_init(PDRIVER_OBJECT drv, PDEVICE_OBJECT dev);
 void     pool_km_wfp_cleanup(void);
 void     pool_km_wfp_intercept(struct pool_win_intercept *req);
+void     pool_km_wfp_bypass_add(uint16_t local_port);
+void     pool_km_wfp_bypass_del(uint16_t local_port);
 #endif
 
 #ifdef POOL_KM_USERMODE

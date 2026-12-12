@@ -142,6 +142,12 @@ static NTSTATUS PoolDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             status = STATUS_INVALID_PARAMETER;
             break;
         }
+        if (pool_km_session_is_flow_owned(hdr.session_idx)) {
+            res = POOL_WIN_ERR_BUSY;
+            memcpy(buf, &res, sizeof(res));
+            info = sizeof(res);
+            break;
+        }
         res = pool_km_send(hdr.session_idx, hdr.channel, hdr.flags,
                            (const uint8_t *)buf + sizeof(hdr), hdr.length);
         memcpy(buf, &res, sizeof(res));
@@ -159,6 +165,13 @@ static NTSTATUS PoolDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             break;
         }
         memcpy(&hdr, buf, sizeof(hdr));
+        if (pool_km_session_is_flow_owned(hdr.session_idx)) {
+            out.result = POOL_WIN_ERR_BUSY;
+            out.len = 0;
+            info = sizeof(out);
+            memcpy(buf, &out, sizeof(out));
+            break;
+        }
         max_out = outLen - (uint32_t)sizeof(out);
         if (hdr.length < max_out)
             max_out = hdr.length;
@@ -187,6 +200,12 @@ static NTSTATUS PoolDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         }
         memcpy(&creq, buf, sizeof(creq));
         RtlZeroMemory(&cout, sizeof(cout));
+        if (pool_km_session_is_flow_owned(creq.session_idx)) {
+            cout.result = POOL_WIN_ERR_BUSY;
+            memcpy(buf, &cout, sizeof(cout));
+            info = sizeof(cout);
+            break;
+        }
         cout.result = pool_km_channel(creq.session_idx, creq.channel,
                                       creq.operation, cout.subs);
         memcpy(buf, &cout, sizeof(cout));
@@ -218,6 +237,12 @@ static NTSTATUS PoolDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             break;
         }
         memcpy(&idx, buf, sizeof(idx));
+        if (pool_km_session_is_flow_owned(idx)) {
+            res = POOL_WIN_ERR_BUSY;
+            memcpy(buf, &res, sizeof(res));
+            info = sizeof(res);
+            break;
+        }
         res = pool_km_close_session(idx);
         memcpy(buf, &res, sizeof(res));
         info = sizeof(res);

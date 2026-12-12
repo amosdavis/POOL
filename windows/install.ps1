@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Installs POOL Protected Overlay Transport (POOLProtocol), optional CLI tools,
     the TCP <-> POOL network bridge (pool_bridge.exe), and registers the POOL
@@ -14,6 +14,7 @@ param(
     # Forwarded to install-driver.ps1: the remote ports pool.sys intercepts.
     # Defaults to the driver's own 9253, so leaving it alone changes nothing.
     [int[]]$Ports = @(9253),
+    [int]$AnyPort = 1,
     [switch]$NonInteractive
 )
 
@@ -233,6 +234,7 @@ if ($installDriver) {
         if ($InstallTestCert) { $drvParams['InstallTestCert'] = $true }
         if ($StartDriver)     { $drvParams['Start'] = $true }
         if ($Ports)           { $drvParams['Ports'] = $Ports }
+        $drvParams['AnyPort'] = $AnyPort
         & $helper @drvParams
     }
 } elseif (Test-Path $DriverDstDir) {

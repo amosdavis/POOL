@@ -59,7 +59,9 @@ static const GUID POOL_WFP_STREAM_V6 =
 
 #define POOL_WFP_DEFAULT_PORT 9253
 #define POOL_WFP_REJECT       ((UINT64)1)  /* flow context: reset on first byte */
-#define POOL_WFP_NCALLOUTS    4             /* est v4, est v6, stream v4, stream v6 */
+#define POOL_WFP_BYPASS       ((UINT64)2)  /* flow context: pass through untouched */
+#define POOL_WFP_NCALLOUTS    4            /* est v4, est v6, stream v4, stream v6 */
+#define POOL_WFP_BYPASS_MAX   128
 
 /*
  * Interception ports are a configuration item, not a constant.
@@ -76,10 +78,17 @@ static const GUID POOL_WFP_STREAM_V6 =
  *
  * Absent or unreadable the list falls back to the single default port, so an
  * install that never wrote the value behaves exactly as before.
+ *
+ * HKLM\SYSTEM\CurrentControlSet\Services\POOLDriver\Parameters\AnyPort is a
+ * REG_DWORD (default 1). When non-zero, non-configured ports are also
+ * intercepted with preference given to POOL and plain TCP kept as fallback:
+ * outbound connections probe unknown peers over WSK and cache capability;
+ * inbound connections sniff the first segment for a POOL INIT header.
  */
 #define POOL_WFP_PORTS_KEY    L"\\Registry\\Machine\\System\\CurrentControlSet" \
                               L"\\Services\\POOLDriver\\Parameters"
 #define POOL_WFP_PORTS_VALUE  L"Ports"
+#define POOL_WFP_ANYPORT_VALUE L"AnyPort"
 
 /* a flow's WFP state; lives inside the flow (pool_km_flow_create io_ctx) */
 struct pool_wfp_flow {
@@ -89,8 +98,15 @@ struct pool_wfp_flow {
     UINT16 stream_layer;
     UINT32 stream_callout;
     UINT32 defer_flags;         /* stream flags of the deferred indication */
+    BOOLEAN strict;             /* TRUE: configured Ports (fail closed) */
     volatile LONG associated;
+    volatile LONG work_queued;  /* 0: unqueued, 1: queued, 2: cancelled on delete */
     PIO_WORKITEM work;
+};
+
+struct pool_wfp_bypass_slot {
+    uint16_t port;
+    uint16_t refs;
 };
 
 /* one injection in flight */
@@ -101,6 +117,8 @@ struct pool_wfp_inj {
     int      dir;
     uint8_t  data[1];
 };
+
+static volatile LONG g_wfp_bypass_ready;
 
 static struct {
     PDEVICE_OBJECT dev;
@@ -118,9 +136,21 @@ static struct {
     BOOLEAN filters_in;
 
     POOL_KM_MUTEX cfg_lock;
-    uint32_t enabled;
+    uint32_t enabled;           /* POOL_INTERCEPT_OFF / _PORTS_ONLY / _ANY_PORT */
+    uint32_t any_port;          /* 1 = any-port enabled (default) */
     uint32_t port_count;
     uint16_t ports[POOL_INTERCEPT_MAX_PORTS];
+
+    /* DISPATCH_LEVEL read-only snapshot of enabled/ports (policy_lock) */
+    KSPIN_LOCK policy_lock;
+    uint32_t snap_enabled;
+    uint32_t snap_port_count;
+    uint16_t snap_ports[POOL_INTERCEPT_MAX_PORTS];
+
+    /* Local ephemeral ports of pool.sys's own WSK connections / probes */
+    KSPIN_LOCK bypass_lock;
+    struct pool_wfp_bypass_slot bypass_ports[POOL_WFP_BYPASS_MAX];
+
     volatile LONG state;        /* POOL_WFP_* */
     int32_t last_error;
 
@@ -129,9 +159,123 @@ static struct {
     volatile LONG inflight;
     volatile LONG work_pending; /* wfp_start_work queued, not yet done */
     volatile LONG unloading;
-    volatile LONG reconfig;     /* new connections are refused meanwhile */
+    volatile LONG reconfig;     /* new strict connections are refused meanwhile */
     BOOLEAN inited;
 } g_wfp;
+
+static void wfp_sync_policy(void)
+{
+    KIRQL irql;
+
+    KeAcquireSpinLock(&g_wfp.policy_lock, &irql);
+    g_wfp.snap_enabled = g_wfp.enabled;
+    g_wfp.snap_port_count = g_wfp.port_count;
+    memcpy(g_wfp.snap_ports, g_wfp.ports, sizeof(g_wfp.snap_ports));
+    KeReleaseSpinLock(&g_wfp.policy_lock, irql);
+}
+
+void pool_km_wfp_bypass_add(uint16_t local_port)
+{
+    KIRQL irql;
+    int i, empty = -1;
+
+    if (local_port == 0 ||
+        InterlockedCompareExchange(&g_wfp_bypass_ready, 0, 0) == 0)
+        return;
+
+    KeAcquireSpinLock(&g_wfp.bypass_lock, &irql);
+    for (i = 0; i < POOL_WFP_BYPASS_MAX; i++) {
+        if (g_wfp.bypass_ports[i].refs > 0 &&
+            g_wfp.bypass_ports[i].port == local_port) {
+            if (g_wfp.bypass_ports[i].refs < 0xFFFFu)
+                g_wfp.bypass_ports[i].refs++;
+            KeReleaseSpinLock(&g_wfp.bypass_lock, irql);
+            return;
+        }
+        if (g_wfp.bypass_ports[i].refs == 0 && empty < 0)
+            empty = i;
+    }
+    if (empty >= 0) {
+        g_wfp.bypass_ports[empty].port = local_port;
+        g_wfp.bypass_ports[empty].refs = 1;
+    }
+    KeReleaseSpinLock(&g_wfp.bypass_lock, irql);
+}
+
+void pool_km_wfp_bypass_del(uint16_t local_port)
+{
+    KIRQL irql;
+    int i;
+
+    if (local_port == 0 ||
+        InterlockedCompareExchange(&g_wfp_bypass_ready, 0, 0) == 0)
+        return;
+
+    KeAcquireSpinLock(&g_wfp.bypass_lock, &irql);
+    for (i = 0; i < POOL_WFP_BYPASS_MAX; i++) {
+        if (g_wfp.bypass_ports[i].refs > 0 &&
+            g_wfp.bypass_ports[i].port == local_port) {
+            g_wfp.bypass_ports[i].refs--;
+            if (g_wfp.bypass_ports[i].refs == 0)
+                g_wfp.bypass_ports[i].port = 0;
+            break;
+        }
+    }
+    KeReleaseSpinLock(&g_wfp.bypass_lock, irql);
+}
+
+static BOOLEAN wfp_bypass_contains(uint16_t local_port)
+{
+    KIRQL irql;
+    int i;
+    BOOLEAN hit = FALSE;
+
+    if (local_port == 0)
+        return FALSE;
+
+    KeAcquireSpinLock(&g_wfp.bypass_lock, &irql);
+    for (i = 0; i < POOL_WFP_BYPASS_MAX; i++) {
+        if (g_wfp.bypass_ports[i].refs > 0 &&
+            g_wfp.bypass_ports[i].port == local_port) {
+            hit = TRUE;
+            break;
+        }
+    }
+    KeReleaseSpinLock(&g_wfp.bypass_lock, irql);
+    return hit;
+}
+
+static void wfp_query_policy(uint16_t port, BOOLEAN *is_strict,
+                             uint32_t *mode_out)
+{
+    KIRQL irql;
+    uint32_t i;
+    BOOLEAN strict = FALSE;
+
+    KeAcquireSpinLock(&g_wfp.policy_lock, &irql);
+    *mode_out = g_wfp.snap_enabled;
+    for (i = 0; i < g_wfp.snap_port_count; i++) {
+        if (g_wfp.snap_ports[i] == port) {
+            strict = TRUE;
+            break;
+        }
+    }
+    KeReleaseSpinLock(&g_wfp.policy_lock, irql);
+    *is_strict = strict;
+}
+
+static BOOLEAN wfp_is_preexisting_non_strict(const FWPS_INCOMING_VALUES0 *in)
+{
+    BOOLEAN v6 = (BOOLEAN)(in->layerId == FWPS_LAYER_STREAM_V6);
+    UINT16 rport;
+    BOOLEAN strict = FALSE;
+    uint32_t mode = 0;
+
+    rport = in->incomingValue[v6 ? FWPS_FIELD_STREAM_V6_IP_REMOTE_PORT
+                                 : FWPS_FIELD_STREAM_V4_IP_REMOTE_PORT].value.uint16;
+    wfp_query_policy(rport, &strict, &mode);
+    return (BOOLEAN)(mode == POOL_INTERCEPT_ANY_PORT && !strict);
+}
 
 /* ---- transport for pool_km_flow.c ---- */
 
@@ -230,10 +374,39 @@ static void wfp_abort(void *io_ctx)
     (void)FwpsFlowAbort0(w->flow_id);
 }
 
+static int wfp_probe(void *io_ctx, const struct pool_win_connect_req *req)
+{
+    UNREFERENCED_PARAMETER(io_ctx);
+    return pool_km_probe_peer(req, POOL_KM_PROBE_TIMEOUT_MS);
+}
+
+static VOID wfp_start_work(PDEVICE_OBJECT dev, PVOID ctx);
+
+static void wfp_request_start(void *io_ctx)
+{
+    struct pool_wfp_flow *w = (struct pool_wfp_flow *)io_ctx;
+
+    if (!w || !w->work)
+        return;
+    InterlockedIncrement(&g_wfp.work_pending);
+    if (InterlockedCompareExchange(&g_wfp.unloading, 0, 0) != 0) {
+        InterlockedDecrement(&g_wfp.work_pending);
+        return;
+    }
+    if (InterlockedCompareExchange(&w->work_queued, 1, 0) != 0) {
+        InterlockedDecrement(&g_wfp.work_pending);
+        return;
+    }
+    pool_km_flow_addref(w->flow);
+    IoQueueWorkItem(w->work, wfp_start_work, DelayedWorkQueue, w);
+}
+
 static const POOL_KM_FLOW_IO g_wfp_io = {
     wfp_inject,
     wfp_resume_rx,
-    wfp_abort
+    wfp_abort,
+    wfp_probe,
+    wfp_request_start
 };
 
 static void wfp_copy(void *dst, const void *src, size_t len)
@@ -250,10 +423,15 @@ static VOID wfp_start_work(PDEVICE_OBJECT dev, PVOID ctx)
     struct pool_wfp_flow *w = (struct pool_wfp_flow *)ctx;
     PIO_WORKITEM wi = w->work;
     POOL_KM_FLOW *f = w->flow;
+    BOOLEAN strict = w->strict;
 
     UNREFERENCED_PARAMETER(dev);
-    if (pool_km_flow_start(f) != 0)
-        pool_km_flow_fail(f, "too many intercepted connections");
+    if (pool_km_flow_start(f) != 0) {
+        if (strict)
+            pool_km_flow_fail(f, "too many intercepted connections");
+        else
+            pool_km_flow_degrade_to_tcp(f);
+    }
     pool_km_flow_release(f);            /* the work item's reference */
     IoFreeWorkItem(wi);
     InterlockedDecrement(&g_wfp.work_pending);
@@ -273,8 +451,12 @@ static void NTAPI wfp_flow_established(const FWPS_INCOMING_VALUES0 *in,
     BOOLEAN v6 = (BOOLEAN)(in->layerId == FWPS_LAYER_ALE_FLOW_ESTABLISHED_V6);
     UINT16 slayer = v6 ? FWPS_LAYER_STREAM_V6 : FWPS_LAYER_STREAM_V4;
     UINT32 scallout = g_wfp.callout_id[v6 ? 3 : 2];
-    UINT32 dir;
+    UINT32 dir, mode = POOL_INTERCEPT_OFF;
+    UINT16 local_port;
     UINT8 proto;
+    BOOLEAN strict = FALSE;
+    BOOLEAN unloading_or_reconf;
+    int flow_dir, flow_policy, cached_pool = 0;
     NTSTATUS st;
 
     UNREFERENCED_PARAMETER(layer_data);
@@ -292,19 +474,22 @@ static void NTAPI wfp_flow_established(const FWPS_INCOMING_VALUES0 *in,
                                : FWPS_FIELD_ALE_FLOW_ESTABLISHED_V4_DIRECTION].value.uint32;
     proto = in->incomingValue[v6 ? FWPS_FIELD_ALE_FLOW_ESTABLISHED_V6_IP_PROTOCOL
                                  : FWPS_FIELD_ALE_FLOW_ESTABLISHED_V4_IP_PROTOCOL].value.uint8;
-    if (dir != FWP_DIRECTION_OUTBOUND || proto != IPPROTO_TCP)
+    if (proto != IPPROTO_TCP ||
+        (dir != FWP_DIRECTION_OUTBOUND && dir != FWP_DIRECTION_INBOUND))
         return;
 
-    if (InterlockedCompareExchange(&g_wfp.unloading, 0, 0) != 0 ||
-        InterlockedCompareExchange(&g_wfp.reconfig, 0, 0) != 0)
-        goto reject;
+    local_port = in->incomingValue[v6 ? FWPS_FIELD_ALE_FLOW_ESTABLISHED_V6_IP_LOCAL_PORT
+                                      : FWPS_FIELD_ALE_FLOW_ESTABLISHED_V4_IP_LOCAL_PORT].value.uint16;
 
     RtlZeroMemory(&req, sizeof(req));
     if (v6) {
         const FWP_BYTE_ARRAY16 *a = in->incomingValue[
             FWPS_FIELD_ALE_FLOW_ESTABLISHED_V6_IP_REMOTE_ADDRESS].value.byteArray16;
-        if (!a)
-            goto reject;
+        if (!a) {
+            (void)FwpsFlowAssociateContext0(meta->flowHandle, slayer, scallout,
+                                            POOL_WFP_BYPASS);
+            return;
+        }
         memcpy(req.peer_addr, a->byteArray16, 16);
         req.addr_family = AF_INET6;
         req.peer_port = in->incomingValue[
@@ -324,24 +509,74 @@ static void NTAPI wfp_flow_established(const FWPS_INCOMING_VALUES0 *in,
     }
     req.pool_version = POOL_VERSION;
 
-    f = pool_km_flow_create(&req, &g_wfp_io, sizeof(*w), (void **)&w);
-    if (!f)
-        goto reject;
+    unloading_or_reconf = (BOOLEAN)(
+        InterlockedCompareExchange(&g_wfp.unloading, 0, 0) != 0 ||
+        InterlockedCompareExchange(&g_wfp.reconfig, 0, 0) != 0);
+
+    if (dir == FWP_DIRECTION_OUTBOUND) {
+        if (wfp_bypass_contains(local_port))
+            goto bypass;
+
+        wfp_query_policy(req.peer_port, &strict, &mode);
+        if (!strict && mode != POOL_INTERCEPT_ANY_PORT)
+            goto bypass;
+        if (mode == POOL_INTERCEPT_OFF)
+            goto bypass;
+        if (unloading_or_reconf) {
+            if (strict)
+                goto reject;
+            goto bypass;
+        }
+
+        flow_dir = POOL_KM_FLOW_DIR_OUTBOUND;
+        flow_policy = strict ? POOL_KM_FLOW_STRICT : POOL_KM_FLOW_PREFER;
+        if (!strict) {
+            int cst = pool_km_peer_cache_lookup(req.peer_addr, req.peer_port);
+            if (cst == POOL_WFP_PEER_NO)
+                goto bypass;
+            if (cst == POOL_WFP_PEER_YES)
+                cached_pool = 1;
+        }
+    } else {
+        /* Inbound TCP: any-port only, never on pool.sys's own listener port,
+         * and only when an identity is loaded and integrity is intact. */
+        wfp_query_policy(local_port, &strict, &mode);
+        strict = FALSE;
+        if (mode != POOL_INTERCEPT_ANY_PORT || unloading_or_reconf ||
+            pool_km_is_listen_port(local_port) ||
+            !pool_km_ident_loaded() || !pool_km_integrity_ok())
+            goto bypass;
+
+        flow_dir = POOL_KM_FLOW_DIR_INBOUND;
+        flow_policy = POOL_KM_FLOW_PREFER;
+    }
+
+    f = pool_km_flow_create_ex(&req, &g_wfp_io, flow_dir, flow_policy,
+                               cached_pool, sizeof(*w), (void **)&w);
+    if (!f) {
+        if (strict)
+            goto reject;
+        goto bypass;
+    }
     w->flow = f;
     w->flow_id = meta->flowHandle;
     w->stream_layer = slayer;
     w->stream_callout = scallout;
+    w->strict = strict;
     InitializeListHead(&w->link);
     w->work = IoAllocateWorkItem(g_wfp.dev);
     if (!w->work) {
         pool_km_flow_release(f);
-        goto reject;
+        if (strict)
+            goto reject;
+        goto bypass;
     }
     st = FwpsFlowAssociateContext0(meta->flowHandle, slayer, scallout,
                                    (UINT64)(ULONG_PTR)w);
     if (!NT_SUCCESS(st)) {
-        /* no context: the stream callout resets the connection */
+        /* no context: the stream callout resets strict ports; free work item */
         IoFreeWorkItem(w->work);
+        w->work = NULL;
         pool_km_flow_release(f);
         return;
     }
@@ -352,9 +587,27 @@ static void NTAPI wfp_flow_established(const FWPS_INCOMING_VALUES0 *in,
         InsertTailList(&g_wfp.flows, &w->link);
         KeReleaseSpinLock(&g_wfp.list_lock, irql);
     }
-    pool_km_flow_addref(f);             /* the work item's reference */
-    InterlockedIncrement(&g_wfp.work_pending);
-    IoQueueWorkItem(w->work, wfp_start_work, DelayedWorkQueue, w);
+
+    /* Outbound flows always run a worker (either strict POOL or side-probe);
+     * inbound flows start lazily only if the first bytes might be POOL. */
+    if (flow_dir == POOL_KM_FLOW_DIR_OUTBOUND) {
+        InterlockedIncrement(&g_wfp.work_pending);
+        if (InterlockedCompareExchange(&g_wfp.unloading, 0, 0) != 0) {
+            InterlockedDecrement(&g_wfp.work_pending);
+            return;
+        }
+        if (InterlockedCompareExchange(&w->work_queued, 1, 0) == 0) {
+            pool_km_flow_addref(f);         /* the work item's reference */
+            IoQueueWorkItem(w->work, wfp_start_work, DelayedWorkQueue, w);
+        } else {
+            InterlockedDecrement(&g_wfp.work_pending);
+        }
+    }
+    return;
+
+bypass:
+    (void)FwpsFlowAssociateContext0(meta->flowHandle, slayer, scallout,
+                                    POOL_WFP_BYPASS);
     return;
 
 reject:
@@ -374,7 +627,6 @@ static void NTAPI wfp_stream_classify(const FWPS_INCOMING_VALUES0 *in,
     FWPS_STREAM_DATA0 *sd;
     int res = POOL_KM_FLOW_DROP;
 
-    UNREFERENCED_PARAMETER(in);
     UNREFERENCED_PARAMETER(meta);
     UNREFERENCED_PARAMETER(classify_ctx);
 
@@ -390,23 +642,29 @@ static void NTAPI wfp_stream_classify(const FWPS_INCOMING_VALUES0 *in,
     io->streamAction = FWPS_STREAM_ACTION_NONE;
 
     if (flow_ctx != 0 && flow_ctx != POOL_WFP_REJECT) {
-        struct pool_wfp_flow *w = (struct pool_wfp_flow *)(ULONG_PTR)flow_ctx;
-        UINT32 fl = sd->flags;
-        int fin = (fl & (FWPS_STREAM_FLAG_SEND_DISCONNECT |
-                         FWPS_STREAM_FLAG_RECEIVE_DISCONNECT)) != 0;
-        int abort = (fl & (FWPS_STREAM_FLAG_SEND_ABORT |
-                           FWPS_STREAM_FLAG_RECEIVE_ABORT)) != 0;
+        if (flow_ctx == POOL_WFP_BYPASS) {
+            res = POOL_KM_FLOW_PERMIT;
+        } else {
+            struct pool_wfp_flow *w = (struct pool_wfp_flow *)(ULONG_PTR)flow_ctx;
+            UINT32 fl = sd->flags;
+            int fin = (fl & (FWPS_STREAM_FLAG_SEND_DISCONNECT |
+                             FWPS_STREAM_FLAG_RECEIVE_DISCONNECT)) != 0;
+            int abort = (fl & (FWPS_STREAM_FLAG_SEND_ABORT |
+                               FWPS_STREAM_FLAG_RECEIVE_ABORT)) != 0;
 
-        if (io->missedBytes != 0)
-            res = POOL_KM_FLOW_DROP;    /* bytes went by unseen: give up */
-        else if (fl & FWPS_STREAM_FLAG_SEND)
-            res = pool_km_flow_on_send(w->flow, sd->dataLength, fin, abort,
-                                       wfp_copy, sd);
-        else
-            res = pool_km_flow_on_recv(w->flow, sd->dataLength, fin, abort,
-                                       wfp_copy, sd);
-        if (res == POOL_KM_FLOW_DEFER)
-            w->defer_flags = fl;
+            if (io->missedBytes != 0)
+                res = POOL_KM_FLOW_DROP;    /* bytes went by unseen: give up */
+            else if (fl & FWPS_STREAM_FLAG_SEND)
+                res = pool_km_flow_on_send(w->flow, sd->dataLength, fin, abort,
+                                           wfp_copy, sd);
+            else
+                res = pool_km_flow_on_recv(w->flow, sd->dataLength, fin, abort,
+                                           wfp_copy, sd);
+            if (res == POOL_KM_FLOW_DEFER)
+                w->defer_flags = fl;
+        }
+    } else if (flow_ctx == 0 && wfp_is_preexisting_non_strict(in)) {
+        res = POOL_KM_FLOW_PERMIT;
     }
 
     switch (res) {
@@ -442,11 +700,16 @@ static void NTAPI wfp_flow_delete(UINT16 layer_id, UINT32 callout_id,
 
     UNREFERENCED_PARAMETER(layer_id);
     UNREFERENCED_PARAMETER(callout_id);
-    if (flow_ctx == 0 || flow_ctx == POOL_WFP_REJECT)
+    if (flow_ctx == 0 || flow_ctx == POOL_WFP_REJECT ||
+        flow_ctx == POOL_WFP_BYPASS)
         return;
     w = (struct pool_wfp_flow *)(ULONG_PTR)flow_ctx;
     if (InterlockedExchange(&w->associated, 0) == 0)
         return;
+    if (InterlockedCompareExchange(&w->work_queued, 2, 0) == 0 && w->work) {
+        IoFreeWorkItem(w->work);
+        w->work = NULL;
+    }
     KeAcquireSpinLock(&g_wfp.list_lock, &irql);
     RemoveEntryList(&w->link);
     InitializeListHead(&w->link);
@@ -497,26 +760,37 @@ static NTSTATUS wfp_add_filters(void)
         UINT32 n = 0;
 
         RtlZeroMemory(cond, sizeof(cond));
-        if (i < 2) {
-            /* outbound TCP connections only */
-            cond[n].fieldKey = FWPM_CONDITION_IP_PROTOCOL;
-            cond[n].matchType = FWP_MATCH_EQUAL;
-            cond[n].conditionValue.type = FWP_UINT8;
-            cond[n].conditionValue.uint8 = IPPROTO_TCP;
-            n++;
-            cond[n].fieldKey = FWPM_CONDITION_DIRECTION;
-            cond[n].matchType = FWP_MATCH_EQUAL;
-            cond[n].conditionValue.type = FWP_UINT32;
-            cond[n].conditionValue.uint32 = FWP_DIRECTION_OUTBOUND;
-            n++;
-        }
-        /* same field more than once: any of these ports */
-        for (p = 0; p < g_wfp.port_count; p++) {
-            cond[n].fieldKey = FWPM_CONDITION_IP_REMOTE_PORT;
-            cond[n].matchType = FWP_MATCH_EQUAL;
-            cond[n].conditionValue.type = FWP_UINT16;
-            cond[n].conditionValue.uint16 = g_wfp.ports[p];
-            n++;
+        if (g_wfp.enabled == POOL_INTERCEPT_ANY_PORT) {
+            if (i < 2) {
+                /* outbound and inbound TCP on any port */
+                cond[n].fieldKey = FWPM_CONDITION_IP_PROTOCOL;
+                cond[n].matchType = FWP_MATCH_EQUAL;
+                cond[n].conditionValue.type = FWP_UINT8;
+                cond[n].conditionValue.uint8 = IPPROTO_TCP;
+                n++;
+            }
+        } else {
+            if (i < 2) {
+                /* outbound TCP connections only */
+                cond[n].fieldKey = FWPM_CONDITION_IP_PROTOCOL;
+                cond[n].matchType = FWP_MATCH_EQUAL;
+                cond[n].conditionValue.type = FWP_UINT8;
+                cond[n].conditionValue.uint8 = IPPROTO_TCP;
+                n++;
+                cond[n].fieldKey = FWPM_CONDITION_DIRECTION;
+                cond[n].matchType = FWP_MATCH_EQUAL;
+                cond[n].conditionValue.type = FWP_UINT32;
+                cond[n].conditionValue.uint32 = FWP_DIRECTION_OUTBOUND;
+                n++;
+            }
+            /* same field more than once: any of these ports */
+            for (p = 0; p < g_wfp.port_count; p++) {
+                cond[n].fieldKey = FWPM_CONDITION_IP_REMOTE_PORT;
+                cond[n].matchType = FWP_MATCH_EQUAL;
+                cond[n].conditionValue.type = FWP_UINT16;
+                cond[n].conditionValue.uint16 = g_wfp.ports[p];
+                n++;
+            }
         }
 
         RtlZeroMemory(&flt, sizeof(flt));
@@ -529,7 +803,7 @@ static NTSTATUS wfp_add_filters(void)
                                 : FWP_ACTION_CALLOUT_TERMINATING;
         flt.action.calloutKey = *wfp_callout_key(i);
         flt.numFilterConditions = n;
-        flt.filterCondition = cond;
+        flt.filterCondition = n ? cond : NULL;
         st = FwpmFilterAdd0(g_wfp.engine, &flt, NULL, &g_wfp.filter_id[i]);
         if (!NT_SUCCESS(st))
             return st;
@@ -765,6 +1039,31 @@ static void wfp_unregister(void)
  * not fit is still the list in force, and a second entry for the tail would
  * read as a second configuration.
  */
+static size_t wfp_append_str(char *dst, size_t cap, size_t at, const char *s)
+{
+    while (*s && at + 1 < cap)
+        dst[at++] = *s++;
+    if (cap > 0)
+        dst[at] = '\0';
+    return at;
+}
+
+static size_t wfp_append_u32(char *dst, size_t cap, size_t at, uint32_t v)
+{
+    char rev[12];
+    size_t n = 0;
+
+    do {
+        rev[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    } while (v != 0 && n < sizeof(rev));
+    while (n > 0 && at + 1 < cap)
+        dst[at++] = rev[--n];
+    if (cap > 0)
+        dst[at] = '\0';
+    return at;
+}
+
 static void wfp_journal_ports(const uint16_t *ports, uint32_t n,
                               uint32_t dropped)
 {
@@ -775,31 +1074,26 @@ static void wfp_journal_ports(const uint16_t *ports, uint32_t n,
     size_t at = 0;
     uint32_t i;
 
+    list[0] = '\0';
     for (i = 0; i < n; i++) {
-        char num[8];
-        int w;
-        size_t j;
-
         if (i > 0) {
             if (at + 1 >= sizeof(list))
                 break;
             list[at++] = ',';
+            list[at] = '\0';
         }
-        w = snprintf(num, sizeof(num), "%u", (unsigned)ports[i]);
-        if (w <= 0 || (size_t)w > sizeof(list) - at - 1)
-            break;
-        for (j = 0; j < (size_t)w; j++)
-            list[at++] = num[j];
+        at = wfp_append_u32(list, sizeof(list), at, (uint32_t)ports[i]);
     }
-    list[at] = '\0';
 
-    if (dropped > 0)
-        snprintf(detail, sizeof(detail),
-                 "intercept: registry ports = %s (%u dropped)", list,
-                 (unsigned)dropped);
-    else
-        snprintf(detail, sizeof(detail), "intercept: registry ports = %s",
-                 list);
+    detail[0] = '\0';
+    at = wfp_append_str(detail, sizeof(detail), 0,
+                        "intercept: registry ports = ");
+    at = wfp_append_str(detail, sizeof(detail), at, list);
+    if (dropped > 0) {
+        at = wfp_append_str(detail, sizeof(detail), at, " (");
+        at = wfp_append_u32(detail, sizeof(detail), at, dropped);
+        (void)wfp_append_str(detail, sizeof(detail), at, " dropped)");
+    }
 
     pool_km_journal_add(POOL_JOURNAL_CONFIG, detail);
 }
@@ -900,6 +1194,55 @@ done:
     ZwClose(key);
 }
 
+static void wfp_read_any_port(void)
+{
+    UNICODE_STRING key_name, value_name;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE key = NULL;
+    KEY_VALUE_PARTIAL_INFORMATION *pv = NULL;
+    uint32_t len = 0;
+    NTSTATUS st;
+
+    g_wfp.any_port = 1;
+
+    RtlInitUnicodeString(&key_name, POOL_WFP_PORTS_KEY);
+    RtlInitUnicodeString(&value_name, POOL_WFP_ANYPORT_VALUE);
+    InitializeObjectAttributes(&oa, &key_name, OBJ_KERNEL_HANDLE, NULL, NULL);
+
+    st = ZwOpenKey(&key, KEY_READ, &oa);
+    if (!NT_SUCCESS(st))
+        return;
+
+    st = ZwQueryValueKey(key, &value_name, KeyValuePartialInformation,
+                         NULL, 0, &len);
+    if (!NT_SUCCESS(st) || len == 0 || len > 4096u)
+        goto done;
+
+    pv = (KEY_VALUE_PARTIAL_INFORMATION *)pool_km_zalloc(len);
+    if (!pv)
+        goto done;
+
+    st = ZwQueryValueKey(key, &value_name, KeyValuePartialInformation,
+                         pv, len, &len);
+    if (NT_SUCCESS(st)) {
+        if (pv->Type != REG_DWORD || pv->DataLength != sizeof(uint32_t)) {
+            pool_km_journal_add(POOL_JOURNAL_CONFIG,
+                                "intercept: AnyPort is not REG_DWORD");
+        } else {
+            uint32_t val = 0;
+            memcpy(&val, pv->Data, sizeof(val));
+            g_wfp.any_port = val ? 1u : 0u;
+            pool_km_journal_add(POOL_JOURNAL_CONFIG,
+                                g_wfp.any_port ? "intercept: any-port = on"
+                                               : "intercept: any-port = off");
+        }
+    }
+    pool_km_free(pv);
+
+done:
+    ZwClose(key);
+}
+
 NTSTATUS pool_km_wfp_init(PDRIVER_OBJECT drv, PDEVICE_OBJECT dev)
 {
     NET_BUFFER_LIST_POOL_PARAMETERS np;
@@ -908,10 +1251,16 @@ NTSTATUS pool_km_wfp_init(PDRIVER_OBJECT drv, PDEVICE_OBJECT dev)
     RtlZeroMemory(&g_wfp, sizeof(g_wfp));
     g_wfp.dev = dev;
     pool_km_mutex_init(&g_wfp.cfg_lock);
+    KeInitializeSpinLock(&g_wfp.policy_lock);
+    KeInitializeSpinLock(&g_wfp.bypass_lock);
     KeInitializeSpinLock(&g_wfp.list_lock);
     InitializeListHead(&g_wfp.flows);
-    g_wfp.enabled = 1;
     wfp_read_ports();
+    wfp_read_any_port();
+    g_wfp.enabled = g_wfp.any_port ? POOL_INTERCEPT_ANY_PORT
+                                   : POOL_INTERCEPT_PORTS_ONLY;
+    wfp_sync_policy();
+    InterlockedExchange(&g_wfp_bypass_ready, 1);
     g_wfp.inited = TRUE;
 
     g_wfp.ndis = NdisAllocateGenericObject(drv, POOL_KM_TAG, 0);
@@ -1034,6 +1383,8 @@ void pool_km_wfp_cleanup(void)
         g_wfp.ndis = NULL;
     }
     InterlockedExchange(&g_wfp.state, POOL_WFP_OFF);
+    InterlockedExchange(&g_wfp_bypass_ready, 0);
+    g_wfp.inited = FALSE;
 }
 
 /* ---- IOCTL_POOL_INTERCEPT ---- */
@@ -1044,7 +1395,7 @@ void pool_km_wfp_intercept(struct pool_win_intercept *r)
     int32_t res = 0;
 
     if (r->op == POOL_INTERCEPT_SET) {
-        if (r->enabled > 1 || r->port_count == 0 ||
+        if (r->enabled > POOL_INTERCEPT_ANY_PORT || r->port_count == 0 ||
             r->port_count > POOL_INTERCEPT_MAX_PORTS) {
             res = POOL_WIN_ERR_INVAL;
         } else {
@@ -1059,22 +1410,28 @@ void pool_km_wfp_intercept(struct pool_win_intercept *r)
         if (res == 0 && !g_wfp.inited)
             res = POOL_WIN_ERR_IO;
         if (res == 0) {
-            uint32_t old_en, old_n;
+            uint32_t old_en, old_any, old_n;
             uint16_t old_ports[POOL_INTERCEPT_MAX_PORTS];
             NTSTATUS st = STATUS_SUCCESS;
 
             pool_km_mutex_lock(&g_wfp.cfg_lock);
             old_en = g_wfp.enabled;
+            old_any = g_wfp.any_port;
             old_n = g_wfp.port_count;
             memcpy(old_ports, g_wfp.ports, sizeof(old_ports));
 
             /* Connections carrying POOL are reset first: a port that loses
              * its filter would otherwise let their bytes out in the clear.
-             * New connections meanwhile are refused (reset). */
+             * New strict connections meanwhile are refused (reset). */
             InterlockedExchange(&g_wfp.reconfig, 1);
             wfp_sweep(FALSE, "interception settings changed");
+            pool_km_peer_cache_clear();
 
             g_wfp.enabled = r->enabled;
+            if (r->enabled == POOL_INTERCEPT_ANY_PORT)
+                g_wfp.any_port = 1;
+            else if (r->enabled == POOL_INTERCEPT_PORTS_ONLY)
+                g_wfp.any_port = 0;
             g_wfp.port_count = r->port_count;
             RtlZeroMemory(g_wfp.ports, sizeof(g_wfp.ports));
             memcpy(g_wfp.ports, r->ports, r->port_count * sizeof(uint16_t));
@@ -1091,6 +1448,7 @@ void pool_km_wfp_intercept(struct pool_win_intercept *r)
                 if (!NT_SUCCESS(st)) {
                     /* the transaction left the old filters in place */
                     g_wfp.enabled = old_en;
+                    g_wfp.any_port = old_any;
                     g_wfp.port_count = old_n;
                     memcpy(g_wfp.ports, old_ports, sizeof(old_ports));
                     g_wfp.filters_in = old_en ? TRUE : FALSE;
@@ -1098,12 +1456,16 @@ void pool_km_wfp_intercept(struct pool_win_intercept *r)
                     res = POOL_WIN_ERR_IO;
                 }
             }
+            wfp_sync_policy();
             InterlockedExchange(&g_wfp.reconfig, 0);
             pool_km_mutex_unlock(&g_wfp.cfg_lock);
             if (res == 0)
                 pool_km_journal_add(POOL_JOURNAL_CONFIG,
-                                    g_wfp.enabled ? "intercept: ports set"
-                                                  : "intercept: off");
+                                    g_wfp.enabled == POOL_INTERCEPT_ANY_PORT
+                                        ? "intercept: any-port"
+                                        : g_wfp.enabled
+                                            ? "intercept: ports set"
+                                            : "intercept: off");
         }
     } else if (r->op != POOL_INTERCEPT_GET) {
         res = POOL_WIN_ERR_INVAL;

@@ -168,12 +168,12 @@
       </Directory>
     </StandardDirectory>
 
-    <!-- The interception port list, read by pool.sys at load
-         (wfp_read_ports, pool_km_wfp.c). The service is created by sc.exe, not
-         by ServiceInstall, so the key cannot ride along with it: it is written
-         here instead. A host whose site answers 80 rather than 9253 is
-         otherwise invisible to the driver: the default list holds one port and
-         nothing replaced it, so every connection left in the clear. -->
+    <!-- The interception port list and AnyPort toggle, read by pool.sys at load
+         (wfp_read_ports / wfp_read_any_port, pool_km_wfp.c). The service is
+         created by sc.exe, not by ServiceInstall, so the key cannot ride along
+         with it: it is written here instead. Ports defaults to 9253 (strict
+         fail-closed), while AnyPort (REG_DWORD, default 1) enables
+         bidirectional any-port POOL preference with transparent TCP fallback. -->
     <Component Id="PoolDriverPortsComponent" Guid="E4C9E4F2-7A8D-4C2B-9E12-4F5A8D1C2014">
       <RegistryValue Root="HKLM"
                      Key="SYSTEM\CurrentControlSet\Services\POOLDriver\Parameters"
@@ -181,6 +181,11 @@
                      Type="multiString"
                      Value="9253"
                      KeyPath="yes" />
+      <RegistryValue Root="HKLM"
+                     Key="SYSTEM\CurrentControlSet\Services\POOLDriver\Parameters"
+                     Name="AnyPort"
+                     Type="integer"
+                     Value="1" />
     </Component>
 
     <!-- Windows Installer cannot create kernel-driver services (ServiceInstall

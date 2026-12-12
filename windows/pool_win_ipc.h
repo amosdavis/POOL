@@ -58,6 +58,8 @@
 #define POOL_WIN_ERR_NOSPC     (-1008)
 /* no credit from the peer yet and the caller asked not to wait (spec 14) */
 #define POOL_WIN_ERR_AGAIN     (-1009)
+/* session owned by an intercepted flow; userspace ioctls cannot drive it */
+#define POOL_WIN_ERR_BUSY      (-1010)
 
 #pragma pack(push, 1)
 
@@ -96,9 +98,14 @@ struct pool_win_channel_req {
  * GET fills the rest; SET takes enabled, port_count and ports, then fills
  * the rest as GET does.
  */
-#define POOL_INTERCEPT_GET       0
-#define POOL_INTERCEPT_SET       1
-#define POOL_INTERCEPT_MAX_PORTS 16
+#define POOL_INTERCEPT_GET        0
+#define POOL_INTERCEPT_SET        1
+#define POOL_INTERCEPT_MAX_PORTS  16
+
+/* enabled modes for IOCTL_POOL_INTERCEPT */
+#define POOL_INTERCEPT_OFF        0   /* connections go out as plain TCP */
+#define POOL_INTERCEPT_PORTS_ONLY 1   /* intercept configured Ports only (fail closed) */
+#define POOL_INTERCEPT_ANY_PORT   2   /* strict Ports + bidirectional any-port POOL preference */
 
 /* wfp_state */
 #define POOL_WFP_OFF             0   /* not started */
@@ -108,7 +115,7 @@ struct pool_win_channel_req {
 
 struct pool_win_intercept {
     uint32_t op;            /* POOL_INTERCEPT_GET or POOL_INTERCEPT_SET */
-    uint32_t enabled;       /* 0 = connections go out as plain TCP */
+    uint32_t enabled;       /* POOL_INTERCEPT_OFF / _PORTS_ONLY / _ANY_PORT */
     uint32_t port_count;    /* 1..POOL_INTERCEPT_MAX_PORTS */
     uint16_t ports[POOL_INTERCEPT_MAX_PORTS];
     int32_t  result;        /* 0, or a negative POOL_WIN_ERR_* */

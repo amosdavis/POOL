@@ -11,7 +11,9 @@ param(
     # Remote ports pool.sys intercepts (HKLM\...\Services\POOLDriver\Parameters\Ports).
     # A site served on 80 rather than 9253 is otherwise invisible to the driver:
     # the default list holds one port and nothing in the tree ever replaced it.
-    [int[]]$Ports = @(9253)
+    [int[]]$Ports = @(9253),
+    # Enables bidirectional any-port POOL preference with TCP fallback (1 = enabled, 0 = strict Ports only).
+    [int]$AnyPort = 1
 )
 
 Set-StrictMode -Version Latest
@@ -77,14 +79,17 @@ Write-Host "Registered kernel driver service $DriverServiceName (auto-start: loa
 # not write it and pool.inf's AddReg does not apply -- both register the service
 # with sc.exe rather than through the INF -- so it has to be written here.
 $paramKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$DriverServiceName\Parameters"
+New-Item -Path $paramKey -Force | Out-Null
 $clean = @($Ports | Where-Object { $_ -ge 1 -and $_ -le 65535 } | Select-Object -Unique)
 if ($clean.Count -gt 0) {
-    New-Item -Path $paramKey -Force | Out-Null
     Set-ItemProperty -Path $paramKey -Name 'Ports' -Type MultiString -Value $clean
     Write-Host "Interception ports set to: $($clean -join ', ') (reboot or restart $DriverServiceName to apply)."
 } else {
     Write-Warning "No usable port in -Ports ($($Ports -join ', ')); the driver keeps its default of 9253."
 }
+$anyPortVal = if ($AnyPort -ne 0) { 1 } else { 0 }
+Set-ItemProperty -Path $paramKey -Name 'AnyPort' -Type DWord -Value $anyPortVal
+Write-Host "AnyPort interception set to: $anyPortVal (reboot or restart $DriverServiceName to apply)."
 
 if ($Start) {
     $startOut = & sc.exe start $DriverServiceName 2>&1

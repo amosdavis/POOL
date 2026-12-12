@@ -48,7 +48,7 @@ struct ports_case {
     const char *why;
 };
 
-static uint32_t mk_image(wchar_t *dst, uint32_t cap, const struct ports_case *c)
+static uint32_t mk_image(uint16_t *dst, uint32_t cap, const struct ports_case *c)
 {
     uint32_t at = 0;
     int i;
@@ -59,11 +59,11 @@ static uint32_t mk_image(wchar_t *dst, uint32_t cap, const struct ports_case *c)
 
         if (c->no_final_nul && i == c->n_items - 1) {
             for (j = 0; s[j] && at + 1 < cap; j++)
-                dst[at++] = (wchar_t)(unsigned char)s[j];
+                dst[at++] = (uint16_t)(unsigned char)s[j];
             break;
         }
         for (j = 0; s[j] && at + 1 < cap; j++)
-            dst[at++] = (wchar_t)(unsigned char)s[j];
+            dst[at++] = (uint16_t)(unsigned char)s[j];
         if (at + 1 < cap)
             dst[at++] = 0;
     }
@@ -116,7 +116,7 @@ static void render_ports(char *dst, size_t cap, const uint16_t *ports, int n)
 
 static void run_case(const struct ports_case *c)
 {
-    wchar_t img[IMG_CHARS];
+    uint16_t img[IMG_CHARS];
     uint16_t ports[POOL_INTERCEPT_MAX_PORTS];
     char in_label[160];
     char got_label[160];

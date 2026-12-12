@@ -50,7 +50,7 @@ ENGINE_SRCS = driver/pool_km_session.c driver/pool_km_crypto.c driver/pool_km_um
               ../linux/pool_mlkem.c \
               ../common/pool_ed25519.c ../common/pool_ident.c ../common/pool_hs2.c \
               ../common/pool_state.c ../common/pool_credit.c
-ENGINE_HDRS = driver/pool_km_internal.h driver/pool_km_um.h driver/pool_ioctl.h \
+ENGINE_HDRS = driver/pool_km_internal.h driver/pool_wfp_verdict.h driver/pool_km_um.h driver/pool_ioctl.h \
               pool_win_ipc.h pool_win_crypto.h ../common/pool_proto.h ../common/pool_hs2.h \
               ../common/pool_ident.h ../common/pool_state.h ../common/pool_credit.h \
               ../linux/pool_mlkem.h
@@ -64,7 +64,7 @@ ENGINE_CFLAGS = -DPOOL_KM_USERMODE -D_WIN32_WINNT=0x0A00 -Idriver
 PYTHON = python
 GO = go
 
-.PHONY: all tools clean test-service
+.PHONY: all tools clean test-service test-flow
 
 all: pool_service.exe $(TOOLS) pool_behavioral_number.exe pool_exporter.py stamp
 
@@ -93,6 +93,12 @@ pool_service_test.exe: pool_win_platform.c pool_win_service.c $(ENGINE_SRCS) $(E
 pool_test_test.exe: ../linux/pool_test.c ../linux/pool.h ../common/pool_win_compat.h pool_win_ipc.h driver/pool_ioctl.h
 	$(CC) $(CFLAGS) -DPOOL_SVC_TEST_PIPE -o $@ ../linux/pool_test.c $(TOOL_LDFLAGS)
 
+test_flow_anyport.exe: test_flow_anyport.c $(ENGINE_SRCS) $(ENGINE_HDRS) pool_win_platform.c ../common/pool_platform.h
+	$(CC) $(CFLAGS) $(ENGINE_CFLAGS) -o $@ test_flow_anyport.c pool_win_platform.c $(ENGINE_SRCS) -static $(COMMON_LIBS)
+
+test-flow: test_flow_anyport.exe
+	./test_flow_anyport.exe
+
 poolctl_test.exe: ../linux/poolctl.c ../common/pool_ed25519.c ../common/pool_ident.c ../linux/pool.h ../common/pool_win_compat.h ../common/pool_integrity.h pool_win_ipc.h driver/pool_ioctl.h
 	$(CC) $(CFLAGS) -DPOOL_SVC_TEST_PIPE -o $@ ../linux/poolctl.c ../common/pool_ed25519.c ../common/pool_ident.c $(TOOL_LDFLAGS)
 
@@ -115,7 +121,7 @@ pool_test.exe: ../linux/pool_test.c ../linux/pool.h ../common/pool_win_compat.h 
 	$(CC) $(CFLAGS) -o $@ ../linux/pool_test.c $(TOOL_LDFLAGS)
 
 clean:
-	rm -f pool_service.exe pool_service_test.exe poolctl_test.exe pool_test_test.exe $(TOOLS)
+	rm -f pool_service.exe pool_service_test.exe poolctl_test.exe pool_test_test.exe test_flow_anyport.exe $(TOOLS)
 	rm -f pool_behavioral_number.exe pool_exporter.py
 	rm -f *.exe.sha256
 

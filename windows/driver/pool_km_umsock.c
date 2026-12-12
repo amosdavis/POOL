@@ -128,11 +128,13 @@ static POOL_KM_SOCKET *pool_umsock_new(SOCKET s)
     return k;
 }
 
-int pool_wsk_connect(const uint8_t peer_addr[16], uint8_t addr_family,
-                     uint16_t port, POOL_KM_SOCKET **out_sock)
+int pool_wsk_connect_timeout(const uint8_t peer_addr[16], uint8_t addr_family,
+                             uint16_t port, uint32_t timeout_ms,
+                             POOL_KM_SOCKET **out_sock)
 {
     SOCKADDR_STORAGE ss;
     int sslen, af, rc, soerr = 0, soerr_len = sizeof(soerr);
+    uint32_t wait_ms = timeout_ms ? timeout_ms : POOL_NET_TIMEOUT_MS;
     POOL_KM_SOCKET *k;
     SOCKET s;
 
@@ -166,14 +168,14 @@ int pool_wsk_connect(const uint8_t peer_addr[16], uint8_t addr_family,
         return POOL_WIN_ERR_GENERIC;
     }
 
-    /* N01: a connect gives up after POOL_NET_TIMEOUT_MS */
+    /* N01: a connect gives up after wait_ms */
     if (connect(s, (struct sockaddr *)&ss, sslen) == SOCKET_ERROR) {
         int werr = WSAGetLastError();
         if (werr != WSAEWOULDBLOCK && werr != WSAEINPROGRESS) {
             pool_wsk_close(k);
             return pool_umsock_err(werr);
         }
-        rc = pool_umsock_wait(k, 1, GetTickCount64() + POOL_NET_TIMEOUT_MS);
+        rc = pool_umsock_wait(k, 1, GetTickCount64() + wait_ms);
         if (rc != 0) {
             pool_wsk_close(k);
             return rc;
@@ -189,6 +191,13 @@ int pool_wsk_connect(const uint8_t peer_addr[16], uint8_t addr_family,
     k->has_peer = TRUE;
     *out_sock = k;
     return 0;
+}
+
+int pool_wsk_connect(const uint8_t peer_addr[16], uint8_t addr_family,
+                     uint16_t port, POOL_KM_SOCKET **out_sock)
+{
+    return pool_wsk_connect_timeout(peer_addr, addr_family, port,
+                                    POOL_NET_TIMEOUT_MS, out_sock);
 }
 
 static SOCKET pool_umsock_listener(int af, uint16_t port)
@@ -363,6 +372,37 @@ int pool_wsk_recv_all(POOL_KM_SOCKET *sock, void *buf, uint32_t len,
         got += (uint32_t)n;
     }
     return (int)got;
+}
+
+int pool_wsk_recv_some(POOL_KM_SOCKET *sock, void *buf, uint32_t max_len,
+                       uint32_t timeout_ms)
+{
+    ULONGLONG deadline = timeout_ms ? GetTickCount64() + timeout_ms : 0;
+
+    if (!sock || InterlockedCompareExchange(&sock->closed, 0, 0) != 0)
+        return POOL_WIN_ERR_NOTCONN;
+    if (sock->stream_ops)
+        return POOL_WIN_ERR_INVAL;
+    if (max_len == 0)
+        return 0;
+    if (!buf)
+        return POOL_WIN_ERR_INVAL;
+
+    for (;;) {
+        int n, rc = pool_umsock_wait(sock, 0, deadline);
+        if (rc != 0)
+            return rc;
+        n = recv(sock->s, (char *)buf, (int)max_len, 0);
+        if (n == 0)
+            return POOL_WIN_ERR_CONNRESET;
+        if (n == SOCKET_ERROR) {
+            int werr = WSAGetLastError();
+            if (werr == WSAEWOULDBLOCK)
+                continue;
+            return pool_umsock_err(werr);
+        }
+        return n;
+    }
 }
 
 void pool_wsk_abort(POOL_KM_SOCKET *sock)

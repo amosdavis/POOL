@@ -39,8 +39,11 @@
 #include "pool_km_internal.h"
 
 #define FLOW_UNDECIDED 0
-#define FLOW_PASS      1    /* the application speaks POOL itself */
-#define FLOW_POOL      2    /* this file carries the connection */
+#define FLOW_PASS      1    /* the connection runs as plain TCP (or native POOL) */
+#define FLOW_POOL      2    /* this file carries the connection over POOL */
+#define FLOW_DRAINING  3    /* draining buffered bytes before switching to FLOW_PASS */
+
+#define FLOW_PROBE_GRACE_MS 10  /* brief wait for eager client write before side-probe */
 
 struct pool_km_flow_chunk {
     struct pool_km_flow_chunk *next;
@@ -62,8 +65,15 @@ struct _POOL_KM_FLOW {
     void *io_ctx;
 
     int      mode;          /* FLOW_* */
+    int      dir;           /* POOL_KM_FLOW_DIR_* */
+    int      policy;        /* POOL_KM_FLOW_STRICT / _PREFER */
+    BOOLEAN  cached_pool;   /* outbound peer cache hit POOL_WFP_PEER_YES */
+    BOOLEAN  app_seen_tx;   /* first outbound app write already inspected */
     struct pool_km_flow_q app_tx;   /* application bytes for the session */
     struct pool_km_flow_q wire_rx;  /* peer bytes for the engine */
+    uint8_t  sniff[POOL_HEADER_SIZE]; /* partial inbound header awaiting bytes */
+    uint32_t sniff_len;
+    uint64_t sniff_start_ns;
     BOOLEAN  app_fin;       /* the application sent its FIN */
     BOOLEAN  wire_fin;      /* the peer sent its FIN */
     BOOLEAN  rx_deferred;   /* the stack holds inbound data for us */
@@ -103,6 +113,8 @@ static volatile LONG   g_flows_active;
 static volatile LONG64 g_flows_total;
 static volatile LONG64 g_flows_failed;
 static volatile LONG64 g_flow_mem;      /* queued bytes, all flows */
+static KSPIN_LOCK g_peer_cache_lock;
+static struct pool_wfp_peer_cache g_peer_cache;
 
 #define FLOW_ALIGN(n) (((n) + 15u) & ~(size_t)15u)
 
@@ -520,12 +532,30 @@ int pool_km_flow_on_send(POOL_KM_FLOW *f, size_t len, int fin, int abort,
     struct pool_km_flow_chunk *c = NULL;
     KIRQL irql;
     int mode;
+    BOOLEAN need_worker = FALSE;
 
     if (!f)
         return POOL_KM_FLOW_DROP;
     KeAcquireSpinLock(&f->lock, &irql);
     mode = f->mode;
-    if (mode == FLOW_UNDECIDED && abort) {
+    if (mode == FLOW_UNDECIDED && f->dir == POOL_KM_FLOW_DIR_INBOUND) {
+        /* Server spoke before a full POOL INIT arrived: fall back to plain TCP. */
+        if (f->sniff_len == 0) {
+            f->mode = mode = FLOW_PASS;
+        } else {
+            struct pool_km_flow_chunk *sc = flow_chunk_alloc(f->sniff_len, 0);
+            if (!sc) {
+                KeReleaseSpinLock(&f->lock, irql);
+                flow_mark_failed(f, "no memory to flush sniff buffer");
+                return POOL_KM_FLOW_DROP;
+            }
+            memcpy(sc->data, f->sniff, f->sniff_len);
+            q_push(&f->wire_rx, sc);
+            f->sniff_len = 0;
+            f->mode = mode = FLOW_DRAINING;
+            need_worker = TRUE;
+        }
+    } else if (mode == FLOW_UNDECIDED && abort) {
         f->mode = mode = FLOW_PASS;          /* reset before any byte */
     } else if (mode == FLOW_UNDECIDED && len == 0 && fin) {
         f->mode = mode = FLOW_PASS;          /* closed before any byte */
@@ -543,21 +573,34 @@ int pool_km_flow_on_send(POOL_KM_FLOW *f, size_t len, int fin, int abort,
     if (flow_aborted(f))
         return POOL_KM_FLOW_DROP;
 
-    if (mode == FLOW_UNDECIDED && len > 0) {
-        uint8_t head[POOL_HEADER_SIZE];
-        size_t hn = len < sizeof(head) ? len : sizeof(head);
-        int want;
+    if (mode == FLOW_UNDECIDED && f->dir == POOL_KM_FLOW_DIR_OUTBOUND && len > 0) {
+        BOOLEAN already_seen;
 
-        copy(head, src, hn);
-        want = pool_km_flow_looks_like_pool(head, hn) ? FLOW_PASS : FLOW_POOL;
         KeAcquireSpinLock(&f->lock, &irql);
-        if (f->mode == FLOW_UNDECIDED)
-            f->mode = want;
-        mode = f->mode;
+        already_seen = f->app_seen_tx;
         KeReleaseSpinLock(&f->lock, irql);
-        KeSetEvent(&f->tx_ev, IO_NO_INCREMENT, FALSE);
-        if (mode == FLOW_PASS)
-            return POOL_KM_FLOW_PERMIT;
+
+        if (!already_seen) {
+            uint8_t head[POOL_HEADER_SIZE];
+            size_t hn = len < sizeof(head) ? len : sizeof(head);
+            int is_pool;
+
+            copy(head, src, hn);
+            is_pool = pool_km_flow_looks_like_pool(head, hn);
+            KeAcquireSpinLock(&f->lock, &irql);
+            f->app_seen_tx = TRUE;
+            if (f->mode == FLOW_UNDECIDED) {
+                if (is_pool)
+                    f->mode = FLOW_PASS;
+                else if (f->policy == POOL_KM_FLOW_STRICT)
+                    f->mode = FLOW_POOL;
+            }
+            mode = f->mode;
+            KeReleaseSpinLock(&f->lock, irql);
+            KeSetEvent(&f->tx_ev, IO_NO_INCREMENT, FALSE);
+            if (mode == FLOW_PASS)
+                return POOL_KM_FLOW_PERMIT;
+        }
     }
 
     if (len > 0) {
@@ -574,6 +617,13 @@ int pool_km_flow_on_send(POOL_KM_FLOW *f, size_t len, int fin, int abort,
     }
 
     KeAcquireSpinLock(&f->lock, &irql);
+    if (f->mode == FLOW_PASS) {
+        KeReleaseSpinLock(&f->lock, irql);
+        flow_chunk_free(c);
+        if (need_worker && f->io.start_worker)
+            f->io.start_worker(f->io_ctx);
+        return POOL_KM_FLOW_PERMIT;
+    }
     if (f->finished) {
         KeReleaseSpinLock(&f->lock, irql);
         flow_chunk_free(c);
@@ -593,6 +643,8 @@ int pool_km_flow_on_send(POOL_KM_FLOW *f, size_t len, int fin, int abort,
         f->app_fin = TRUE;
     KeReleaseSpinLock(&f->lock, irql);
     KeSetEvent(&f->tx_ev, IO_NO_INCREMENT, FALSE);
+    if (need_worker && f->io.start_worker)
+        f->io.start_worker(f->io_ctx);
     return POOL_KM_FLOW_ABSORB;
 }
 
@@ -603,13 +655,31 @@ int pool_km_flow_on_recv(POOL_KM_FLOW *f, size_t len, int fin, int abort,
     KIRQL irql;
     int mode;
     uint32_t queued;
+    BOOLEAN need_worker = FALSE;
 
     if (!f)
         return POOL_KM_FLOW_DROP;
     KeAcquireSpinLock(&f->lock, &irql);
     mode = f->mode;
-    if (mode == FLOW_UNDECIDED && (abort || (fin && len == 0)))
-        f->mode = mode = FLOW_PASS;          /* the server ended it first */
+    if (mode == FLOW_UNDECIDED && (abort || (fin && len == 0))) {
+        if (f->dir == POOL_KM_FLOW_DIR_INBOUND && f->sniff_len > 0) {
+            struct pool_km_flow_chunk *sc = flow_chunk_alloc(f->sniff_len, 0);
+            if (!sc) {
+                KeReleaseSpinLock(&f->lock, irql);
+                flow_mark_failed(f, "no memory to flush sniff buffer");
+                return POOL_KM_FLOW_DROP;
+            }
+            memcpy(sc->data, f->sniff, f->sniff_len);
+            q_push(&f->wire_rx, sc);
+            f->sniff_len = 0;
+            if (fin)
+                f->wire_fin = TRUE;
+            f->mode = mode = FLOW_DRAINING;
+            need_worker = TRUE;
+        } else {
+            f->mode = mode = FLOW_PASS;      /* ended before any decision */
+        }
+    }
     KeReleaseSpinLock(&f->lock, irql);
 
     if (mode == FLOW_PASS) {
@@ -623,15 +693,115 @@ int pool_km_flow_on_recv(POOL_KM_FLOW *f, size_t len, int fin, int abort,
     if (flow_aborted(f))
         return POOL_KM_FLOW_DROP;
 
+    if (mode == FLOW_UNDECIDED && f->dir == POOL_KM_FLOW_DIR_INBOUND) {
+        uint8_t seg_head[POOL_HEADER_SIZE];
+        size_t hn = len < sizeof(seg_head) ? len : sizeof(seg_head);
+        uint8_t comb[POOL_HEADER_SIZE];
+        size_t comb_len, take;
+        int verdict;
+
+        if (hn > 0)
+            copy(seg_head, src, hn);
+
+        KeAcquireSpinLock(&f->lock, &irql);
+        if (f->mode == FLOW_PASS) {
+            KeReleaseSpinLock(&f->lock, irql);
+            KeSetEvent(&f->tx_ev, IO_NO_INCREMENT, FALSE);
+            return POOL_KM_FLOW_PERMIT;
+        }
+        if (f->mode == FLOW_UNDECIDED) {
+            comb_len = f->sniff_len;
+            if (comb_len > sizeof(comb))
+                comb_len = sizeof(comb);
+            if (comb_len > 0)
+                memcpy(comb, f->sniff, comb_len);
+            take = sizeof(comb) - comb_len;
+            if (take > hn)
+                take = hn;
+            if (take > 0) {
+                memcpy(comb + comb_len, seg_head, take);
+                comb_len += take;
+            }
+
+            if (pool_km_ident_loaded() && pool_km_integrity_ok())
+                verdict = pool_wfp_inbound_verdict(comb, comb_len,
+                                                   pool_km_unix_ns(),
+                                                   pool_km_kem_present());
+            else
+                verdict = POOL_WFP_V_TCP;
+
+            /* A FIN before 80 bytes can never complete a POOL INIT. */
+            if (verdict == POOL_WFP_V_WAIT && fin)
+                verdict = POOL_WFP_V_TCP;
+
+            if (verdict == POOL_WFP_V_TCP) {
+                if (f->sniff_len == 0) {
+                    f->mode = FLOW_PASS;
+                    KeReleaseSpinLock(&f->lock, irql);
+                    KeSetEvent(&f->tx_ev, IO_NO_INCREMENT, FALSE);
+                    return POOL_KM_FLOW_PERMIT;
+                } else {
+                    struct pool_km_flow_chunk *sc = flow_chunk_alloc(f->sniff_len, 0);
+                    if (!sc) {
+                        KeReleaseSpinLock(&f->lock, irql);
+                        flow_mark_failed(f, "no memory to flush sniff buffer");
+                        return POOL_KM_FLOW_DROP;
+                    }
+                    memcpy(sc->data, f->sniff, f->sniff_len);
+                    q_push(&f->wire_rx, sc);
+                    f->sniff_len = 0;
+                    f->mode = FLOW_DRAINING;
+                    need_worker = TRUE;
+                }
+            } else if (verdict == POOL_WFP_V_WAIT) {
+                if (len > 0 && f->sniff_len + len < POOL_HEADER_SIZE) {
+                    memcpy(f->sniff + f->sniff_len, seg_head, len);
+                    f->sniff_len += (uint32_t)len;
+                }
+                if (f->sniff_start_ns == 0)
+                    f->sniff_start_ns = pool_km_mono_ns();
+                KeReleaseSpinLock(&f->lock, irql);
+                if (f->io.start_worker)
+                    f->io.start_worker(f->io_ctx);
+                return POOL_KM_FLOW_ABSORB;
+            } else {
+                /* POOL_WFP_V_POOL */
+                if (f->sniff_len > 0) {
+                    struct pool_km_flow_chunk *sc = flow_chunk_alloc(f->sniff_len, 0);
+                    if (!sc) {
+                        KeReleaseSpinLock(&f->lock, irql);
+                        flow_mark_failed(f, "no memory to flush sniff buffer");
+                        return POOL_KM_FLOW_DROP;
+                    }
+                    memcpy(sc->data, f->sniff, f->sniff_len);
+                    q_push(&f->wire_rx, sc);
+                    f->sniff_len = 0;
+                }
+                f->mode = FLOW_POOL;
+                need_worker = TRUE;
+            }
+        }
+        KeReleaseSpinLock(&f->lock, irql);
+        KeSetEvent(&f->tx_ev, IO_NO_INCREMENT, FALSE);
+    }
+
     KeAcquireSpinLock(&f->lock, &irql);
-    if (mode == FLOW_UNDECIDED) {
-        /* the server spoke first: hold it until the flow is decided */
+    if (f->mode == FLOW_PASS) {
+        KeReleaseSpinLock(&f->lock, irql);
+        if (need_worker && f->io.start_worker)
+            f->io.start_worker(f->io_ctx);
+        return POOL_KM_FLOW_PERMIT;
+    }
+    if (f->mode == FLOW_UNDECIDED) {
+        /* outbound server spoke first: hold it until the flow is decided */
         f->rx_deferred = TRUE;
         KeReleaseSpinLock(&f->lock, irql);
         return POOL_KM_FLOW_DEFER;
     }
     if (f->finished) {
         KeReleaseSpinLock(&f->lock, irql);
+        if (need_worker && f->io.start_worker)
+            f->io.start_worker(f->io_ctx);
         return POOL_KM_FLOW_ABSORB;          /* after the session: nothing to deliver */
     }
     queued = f->wire_rx.bytes;
@@ -641,6 +811,8 @@ int pool_km_flow_on_recv(POOL_KM_FLOW *f, size_t len, int fin, int abort,
              (LONG64)POOL_KM_FLOW_MEM_MAX)) {
         f->rx_deferred = TRUE;
         KeReleaseSpinLock(&f->lock, irql);
+        if (need_worker && f->io.start_worker)
+            f->io.start_worker(f->io_ctx);
         return POOL_KM_FLOW_DEFER;
     }
     KeReleaseSpinLock(&f->lock, irql);
@@ -654,6 +826,8 @@ int pool_km_flow_on_recv(POOL_KM_FLOW *f, size_t len, int fin, int abort,
                 KeAcquireSpinLock(&f->lock, &irql);
                 f->rx_deferred = TRUE;
                 KeReleaseSpinLock(&f->lock, irql);
+                if (need_worker && f->io.start_worker)
+                    f->io.start_worker(f->io_ctx);
                 return POOL_KM_FLOW_DEFER;
             }
             flow_mark_failed(f, "no memory to queue peer data");
@@ -663,12 +837,22 @@ int pool_km_flow_on_recv(POOL_KM_FLOW *f, size_t len, int fin, int abort,
     }
 
     KeAcquireSpinLock(&f->lock, &irql);
+    if (f->mode == FLOW_PASS) {
+        KeReleaseSpinLock(&f->lock, irql);
+        flow_chunk_free(c);
+        if (need_worker && f->io.start_worker)
+            f->io.start_worker(f->io_ctx);
+        return POOL_KM_FLOW_PERMIT;
+    }
     if (c)
         q_push(&f->wire_rx, c);
     if (fin)
         f->wire_fin = TRUE;
     KeReleaseSpinLock(&f->lock, irql);
     KeSetEvent(&f->rx_ev, IO_NO_INCREMENT, FALSE);
+    KeSetEvent(&f->tx_ev, IO_NO_INCREMENT, FALSE);
+    if (need_worker && f->io.start_worker)
+        f->io.start_worker(f->io_ctx);
     return POOL_KM_FLOW_ABSORB;
 }
 
@@ -694,14 +878,19 @@ void pool_km_flow_on_delete(POOL_KM_FLOW *f)
 int pool_km_flow_is_pool(POOL_KM_FLOW *f)
 {
     KIRQL irql;
-    int mode;
+    int mode, policy;
 
     if (!f)
         return 0;
     KeAcquireSpinLock(&f->lock, &irql);
     mode = f->mode;
+    policy = f->policy;
     KeReleaseSpinLock(&f->lock, irql);
-    return mode != FLOW_PASS;
+    if (mode == FLOW_POOL)
+        return 1;
+    if (policy == POOL_KM_FLOW_STRICT && mode != FLOW_PASS)
+        return 1;
+    return 0;
 }
 
 /* ---- the flow's threads (PASSIVE_LEVEL) ---- */
@@ -794,6 +983,247 @@ static int flow_decide(POOL_KM_FLOW *f)
     }
 }
 
+/* PASSIVE_LEVEL: drains buffered queues in strict FIFO order and switches to FLOW_PASS */
+static void flow_drain_to_pass(POOL_KM_FLOW *f)
+{
+    uint8_t *tx_buf = NULL;
+    uint8_t *rx_buf = NULL;
+
+    for (;;) {
+        struct pool_km_flow_chunk *done = NULL;
+        KIRQL irql;
+        uint32_t tx_n = 0, rx_n = 0;
+        BOOLEAN send_fin = FALSE, recv_fin = FALSE;
+        BOOLEAN inflight_wait = FALSE, resume = FALSE;
+        BOOLEAN more_queued = FALSE;
+
+        KeAcquireSpinLock(&f->lock, &irql);
+        if (f->mode == FLOW_PASS) {
+            KeReleaseSpinLock(&f->lock, irql);
+            break;
+        }
+        if (f->mode != FLOW_DRAINING)
+            f->mode = FLOW_DRAINING;
+
+        if (f->sniff_len > 0) {
+            struct pool_km_flow_chunk *sc = flow_chunk_alloc(f->sniff_len, 0);
+            if (!sc) {
+                KeReleaseSpinLock(&f->lock, irql);
+                flow_reset(f, "no memory to drain sniff buffer");
+                break;
+            }
+            memcpy(sc->data, f->sniff, f->sniff_len);
+            q_push(&f->wire_rx, sc);
+            f->sniff_len = 0;
+        }
+
+        if (f->app_tx.bytes > 0 &&
+            f->inflight[POOL_KM_FLOW_TO_WIRE] < POOL_KM_FLOW_INFLIGHT_MAX) {
+            uint32_t want = f->app_tx.bytes;
+            if (want > POOL_KM_FLOW_MSG_MAX)
+                want = POOL_KM_FLOW_MSG_MAX;
+            if (!tx_buf) {
+                KeReleaseSpinLock(&f->lock, irql);
+                tx_buf = (uint8_t *)pool_km_alloc(POOL_KM_FLOW_MSG_MAX);
+                if (!tx_buf) {
+                    flow_reset(f, "no memory to drain send queue");
+                    break;
+                }
+                continue;
+            }
+            tx_n = q_pop(&f->app_tx, tx_buf, want, &done);
+        }
+        if (f->app_tx.bytes == 0 && f->app_fin) {
+            send_fin = TRUE;
+            f->app_fin = FALSE;
+        }
+
+        if (f->wire_rx.bytes > 0 &&
+            f->inflight[POOL_KM_FLOW_TO_APP] < POOL_KM_FLOW_INFLIGHT_MAX) {
+            uint32_t want = f->wire_rx.bytes;
+            if (want > POOL_KM_FLOW_MSG_MAX)
+                want = POOL_KM_FLOW_MSG_MAX;
+            if (!rx_buf) {
+                KeReleaseSpinLock(&f->lock, irql);
+                flow_chunk_free(done);
+                rx_buf = (uint8_t *)pool_km_alloc(POOL_KM_FLOW_MSG_MAX);
+                if (!rx_buf) {
+                    flow_reset(f, "no memory to drain receive queue");
+                    break;
+                }
+                continue;
+            }
+            rx_n = q_pop(&f->wire_rx, rx_buf, want, &done);
+        }
+        if (f->wire_rx.bytes == 0 && f->wire_fin) {
+            recv_fin = TRUE;
+            f->wire_fin = FALSE;
+        }
+
+        if (tx_n == 0 && !send_fin && rx_n == 0 && !recv_fin &&
+            f->app_tx.bytes == 0 && f->wire_rx.bytes == 0) {
+            if (f->inflight[POOL_KM_FLOW_TO_WIRE] > 0 ||
+                f->inflight[POOL_KM_FLOW_TO_APP] > 0) {
+                inflight_wait = TRUE;
+                KeClearEvent(&f->inj_ev);
+            } else {
+                f->mode = FLOW_PASS;
+                resume = f->rx_deferred;
+                f->rx_deferred = FALSE;
+                KeReleaseSpinLock(&f->lock, irql);
+                flow_chunk_free(done);
+                if (resume)
+                    flow_resume_rx(f);
+                KeSetEvent(&f->tx_ev, IO_NO_INCREMENT, FALSE);
+                break;
+            }
+        } else if (tx_n == 0 && !send_fin && rx_n == 0 && !recv_fin) {
+            more_queued = TRUE;
+            KeClearEvent(&f->inj_ev);
+        }
+        KeReleaseSpinLock(&f->lock, irql);
+        flow_chunk_free(done);
+
+        if (flow_aborted(f) || InterlockedCompareExchange(&f->deleted, 0, 0) != 0)
+            break;
+
+        if (tx_n > 0 || send_fin) {
+            if (flow_inject(f, POOL_KM_FLOW_TO_WIRE, tx_buf, tx_n,
+                            send_fin ? 1 : 0) != 0) {
+                flow_reset(f, "could not inject plain send bytes");
+                break;
+            }
+        }
+        if (rx_n > 0 || recv_fin) {
+            if (flow_inject(f, POOL_KM_FLOW_TO_APP, rx_buf, rx_n,
+                            recv_fin ? 1 : 0) != 0) {
+                flow_reset(f, "could not inject plain receive bytes");
+                break;
+            }
+        }
+        if (inflight_wait || more_queued)
+            flow_wait(&f->inj_ev, 0);
+    }
+
+    if (tx_buf) {
+        RtlSecureZeroMemory(tx_buf, POOL_KM_FLOW_MSG_MAX);
+        pool_km_free(tx_buf);
+    }
+    if (rx_buf) {
+        RtlSecureZeroMemory(rx_buf, POOL_KM_FLOW_MSG_MAX);
+        pool_km_free(rx_buf);
+    }
+}
+
+/* PASSIVE_LEVEL: waits briefly for an eager native POOL client before probing/upgrading */
+static int flow_wait_eager_tx(POOL_KM_FLOW *f, uint32_t wait_ms)
+{
+    uint64_t deadline = pool_km_mono_ns() + (uint64_t)wait_ms * 1000000ULL;
+    KIRQL irql;
+    int mode;
+
+    for (;;) {
+        BOOLEAN seen;
+
+        KeAcquireSpinLock(&f->lock, &irql);
+        mode = f->mode;
+        seen = f->app_seen_tx;
+        if (mode == FLOW_UNDECIDED && !seen)
+            KeClearEvent(&f->tx_ev);
+        KeReleaseSpinLock(&f->lock, irql);
+
+        if (mode != FLOW_UNDECIDED || seen || flow_aborted(f) ||
+            pool_km_mono_ns() >= deadline)
+            return mode;
+        flow_wait(&f->tx_ev, deadline);
+    }
+}
+
+/* PASSIVE_LEVEL: waits for inbound sniff verdict or POOL_KM_FLOW_GRACE_MS timeout */
+static int flow_decide_inbound(POOL_KM_FLOW *f)
+{
+    KIRQL irql;
+    int mode;
+
+    for (;;) {
+        uint64_t start, deadline, now;
+
+        KeAcquireSpinLock(&f->lock, &irql);
+        mode = f->mode;
+        if (mode == FLOW_UNDECIDED) {
+            now = pool_km_mono_ns();
+            start = f->sniff_start_ns ? f->sniff_start_ns : now;
+            deadline = start + (uint64_t)POOL_KM_FLOW_GRACE_MS * 1000000ULL;
+            if (now >= deadline) {
+                if (f->sniff_len > 0) {
+                    struct pool_km_flow_chunk *sc = flow_chunk_alloc(f->sniff_len, 0);
+                    if (!sc) {
+                        KeReleaseSpinLock(&f->lock, irql);
+                        flow_reset(f, "no memory to drain sniff buffer");
+                        return FLOW_UNDECIDED;
+                    }
+                    memcpy(sc->data, f->sniff, f->sniff_len);
+                    q_push(&f->wire_rx, sc);
+                    f->sniff_len = 0;
+                }
+                f->mode = mode = FLOW_DRAINING;
+            } else {
+                KeClearEvent(&f->tx_ev);
+            }
+        }
+        KeReleaseSpinLock(&f->lock, irql);
+
+        if (mode != FLOW_UNDECIDED || flow_aborted(f))
+            return mode;
+        flow_wait(&f->tx_ev, deadline);
+    }
+}
+
+void pool_km_flow_degrade_to_tcp(POOL_KM_FLOW *f)
+{
+    if (!f)
+        return;
+    flow_drain_to_pass(f);
+}
+
+int pool_km_peer_cache_lookup(const uint8_t addr[16], uint16_t port)
+{
+    KIRQL irql;
+    int st;
+
+    KeAcquireSpinLock(&g_peer_cache_lock, &irql);
+    st = pool_wfp_peer_cache_lookup(&g_peer_cache, addr, port, pool_km_mono_ns());
+    KeReleaseSpinLock(&g_peer_cache_lock, irql);
+    return st;
+}
+
+void pool_km_peer_cache_set(const uint8_t addr[16], uint16_t port, uint8_t state)
+{
+    KIRQL irql;
+
+    KeAcquireSpinLock(&g_peer_cache_lock, &irql);
+    pool_wfp_peer_cache_set(&g_peer_cache, addr, port, state, pool_km_mono_ns());
+    KeReleaseSpinLock(&g_peer_cache_lock, irql);
+}
+
+void pool_km_peer_cache_invalidate(const uint8_t addr[16], uint16_t port)
+{
+    KIRQL irql;
+
+    KeAcquireSpinLock(&g_peer_cache_lock, &irql);
+    pool_wfp_peer_cache_invalidate(&g_peer_cache, addr, port);
+    KeReleaseSpinLock(&g_peer_cache_lock, irql);
+}
+
+void pool_km_peer_cache_clear(void)
+{
+    KIRQL irql;
+
+    KeAcquireSpinLock(&g_peer_cache_lock, &irql);
+    pool_wfp_peer_cache_init(&g_peer_cache);
+    KeReleaseSpinLock(&g_peer_cache_lock, irql);
+}
+
 static void flow_journal(POOL_KM_FLOW *f, const char *what)
 {
     char line[96];
@@ -820,7 +1250,70 @@ static VOID flow_worker_fn(PVOID ctx)
     int32_t sess = -1, rc;
     KIRQL irql;
     BOOLEAN resume, counted = FALSE;
-    int mode = flow_decide(f);
+    int mode;
+
+    if (f->dir == POOL_KM_FLOW_DIR_INBOUND) {
+        mode = flow_decide_inbound(f);
+        if (mode == FLOW_DRAINING && !flow_aborted(f)) {
+            flow_drain_to_pass(f);
+            goto out;
+        }
+        if (mode != FLOW_POOL || flow_aborted(f))
+            goto out;
+    } else if (f->policy == POOL_KM_FLOW_PREFER) {
+        mode = flow_wait_eager_tx(f, FLOW_PROBE_GRACE_MS);
+        if (mode == FLOW_PASS || flow_aborted(f)) {
+            KeAcquireSpinLock(&f->lock, &irql);
+            resume = f->rx_deferred;
+            f->rx_deferred = FALSE;
+            KeReleaseSpinLock(&f->lock, irql);
+            if (resume && !flow_aborted(f))
+                flow_resume_rx(f);
+            goto out;
+        }
+        if (!f->cached_pool && mode == FLOW_UNDECIDED) {
+            int probe_ok = f->io.probe ? f->io.probe(f->io_ctx, &f->req) : 0;
+
+            KeAcquireSpinLock(&f->lock, &irql);
+            mode = f->mode;
+            KeReleaseSpinLock(&f->lock, irql);
+            if (mode == FLOW_PASS || flow_aborted(f)) {
+                KeAcquireSpinLock(&f->lock, &irql);
+                resume = f->rx_deferred;
+                f->rx_deferred = FALSE;
+                KeReleaseSpinLock(&f->lock, irql);
+                if (resume && !flow_aborted(f))
+                    flow_resume_rx(f);
+                goto out;
+            }
+            if (probe_ok > 0) {
+                pool_km_peer_cache_set(f->req.peer_addr, f->req.peer_port,
+                                       POOL_WFP_PEER_YES);
+                KeAcquireSpinLock(&f->lock, &irql);
+                if (f->mode == FLOW_UNDECIDED)
+                    f->mode = FLOW_POOL;
+                mode = f->mode;
+                KeReleaseSpinLock(&f->lock, irql);
+                if (mode == FLOW_PASS || flow_aborted(f))
+                    goto out;
+            } else {
+                pool_km_peer_cache_set(f->req.peer_addr, f->req.peer_port,
+                                       POOL_WFP_PEER_NO);
+                flow_drain_to_pass(f);
+                goto out;
+            }
+        } else {
+            KeAcquireSpinLock(&f->lock, &irql);
+            if (f->mode == FLOW_UNDECIDED)
+                f->mode = FLOW_POOL;
+            mode = f->mode;
+            KeReleaseSpinLock(&f->lock, irql);
+            if (mode != FLOW_POOL || flow_aborted(f))
+                goto out;
+        }
+    } else {
+        mode = flow_decide(f);
+    }
 
     /* data the server sent first waits in the stack; let it come now
      * (as it is for a pass-through flow, to the engine otherwise) */
@@ -845,12 +1338,20 @@ static VOID flow_worker_fn(PVOID ctx)
         flow_reset(f, "no memory for the POOL socket");
         goto out;
     }
-    sess = pool_km_connect_ex(&f->req, sock, POOL_KM_CONNECT_EPHEMERAL_OK);
+    if (f->dir == POOL_KM_FLOW_DIR_INBOUND)
+        sess = pool_km_accept_ex(sock);
+    else
+        sess = pool_km_connect_ex(&f->req, sock, POOL_KM_CONNECT_EPHEMERAL_OK);
     if (sess < 0) {
-        const char *why = sess == POOL_WIN_ERR_NOSPC ? "no free POOL session"
-                        : sess == POOL_WIN_ERR_TIMEDOUT ? "POOL handshake timed out"
-                        : sess == POOL_WIN_ERR_IO ? "POOL handshake refused (integrity)"
-                        : "POOL handshake failed";
+        const char *why;
+        if (f->dir == POOL_KM_FLOW_DIR_OUTBOUND && f->policy == POOL_KM_FLOW_PREFER &&
+            f->cached_pool)
+            pool_km_peer_cache_invalidate(f->req.peer_addr, f->req.peer_port);
+        why = sess == POOL_WIN_ERR_NOSPC ? "no free POOL session"
+            : sess == POOL_WIN_ERR_TIMEDOUT ? "POOL handshake timed out"
+            : sess == POOL_WIN_ERR_IO ? "POOL handshake refused (integrity)"
+            : sess == POOL_WIN_ERR_ENOKEY ? "no node identity loaded"
+            : "POOL handshake failed";
         KeAcquireSpinLock(&f->lock, &irql);
         f->why = why;                       /* more exact than the socket's */
         KeReleaseSpinLock(&f->lock, irql);
@@ -960,6 +1461,8 @@ out:
 int32_t pool_km_flows_init(void)
 {
     KeInitializeSpinLock(&g_flows_lock);
+    KeInitializeSpinLock(&g_peer_cache_lock);
+    pool_wfp_peer_cache_init(&g_peer_cache);
     RtlZeroMemory(g_flows, sizeof(g_flows));
     InterlockedExchange(&g_flows_stopping, 0);
     InterlockedExchange(&g_flows_active, 0);
@@ -1028,11 +1531,13 @@ void pool_km_flows_cleanup(void)
             (void)KeDelayExecutionThread(KernelMode, FALSE, &t);
         }
     }
+    pool_km_peer_cache_clear();
 }
 
-POOL_KM_FLOW *pool_km_flow_create(const struct pool_win_connect_req *req,
-                                  const POOL_KM_FLOW_IO *io,
-                                  size_t io_ctx_size, void **io_ctx)
+POOL_KM_FLOW *pool_km_flow_create_ex(const struct pool_win_connect_req *req,
+                                     const POOL_KM_FLOW_IO *io,
+                                     int dir, int policy, int cached_pool,
+                                     size_t io_ctx_size, void **io_ctx)
 {
     POOL_KM_FLOW *f;
     size_t head = FLOW_ALIGN(sizeof(*f));
@@ -1057,11 +1562,22 @@ POOL_KM_FLOW *pool_km_flow_create(const struct pool_win_connect_req *req,
     f->io = *io;
     f->io_ctx = io_ctx_size ? (uint8_t *)f + head : NULL;
     f->mode = FLOW_UNDECIDED;
+    f->dir = dir;
+    f->policy = policy;
+    f->cached_pool = cached_pool ? TRUE : FALSE;
     f->sess_idx = -1;
     f->slot = -1;
     if (io_ctx)
         *io_ctx = f->io_ctx;
     return f;
+}
+
+POOL_KM_FLOW *pool_km_flow_create(const struct pool_win_connect_req *req,
+                                  const POOL_KM_FLOW_IO *io,
+                                  size_t io_ctx_size, void **io_ctx)
+{
+    return pool_km_flow_create_ex(req, io, POOL_KM_FLOW_DIR_OUTBOUND,
+                                  POOL_KM_FLOW_STRICT, 0, io_ctx_size, io_ctx);
 }
 
 int32_t pool_km_flow_start(POOL_KM_FLOW *f)
