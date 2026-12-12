@@ -582,6 +582,33 @@ static inline int pool_dev_close(int fd)
     return 0;
 }
 
+static inline int pool_win_get_intercept(int fd, struct pool_win_intercept *out)
+{
+    HANDLE dev_h = INVALID_HANDLE_VALUE;
+    int is_kernel = 0;
+    DWORD ret_bytes = 0;
+
+    if (!out) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (pool_win_fd_lookup(fd, &dev_h, &is_kernel) < 0) {
+        errno = EBADF;
+        return -1;
+    }
+    if (!is_kernel)
+        return 1;
+    memset(out, 0, sizeof(*out));
+    out->op = POOL_INTERCEPT_GET;
+    if (!DeviceIoControl(dev_h, IOCTL_POOL_INTERCEPT, out, sizeof(*out),
+                         out, sizeof(*out), &ret_bytes, NULL) ||
+        ret_bytes < sizeof(*out)) {
+        errno = EIO;
+        return -1;
+    }
+    return 0;
+}
+
 static int pool_win_km_ioctl(HANDLE h, unsigned long req, va_list ap)
 {
     DWORD ret_bytes = 0;

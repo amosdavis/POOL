@@ -996,6 +996,72 @@ int main(void)
         pipe_destroy(p);
     }
 
+    /* 12. Graceful CLOSE absorbs late wire RST; mid-session RST still aborts */
+    {
+        struct pool_win_connect_req req;
+        SOCKET s;
+        struct test_pipe *p;
+        uint32_t srv_idx, got = 0;
+        uint8_t buf[64];
+        uint8_t *big = (uint8_t *)malloc(16384);
+        int rst_res;
+
+        CHECK(big != NULL, "T12a alloc 16 KB");
+        if (big) {
+            memset(big, 'Z', 16384);
+            make_req(&req, any_port);
+            s = connect_loopback(any_port);
+            p = pipe_create(&req, s, POOL_KM_FLOW_DIR_OUTBOUND, POOL_KM_FLOW_PREFER, 1, 1);
+            CHECK(p != NULL, "T12a pipe created");
+            CHECK(pipe_app_send(p, "GET /big HTTP/1.0\r\n\r\n", 21, 0) == POOL_KM_FLOW_ABSORB,
+                  "T12a request absorbed");
+            srv_idx = wait_for_one_visible_session(5000);
+            CHECK(srv_idx != 0xFFFFFFFFu, "T12a upgraded to POOL session");
+            if (srv_idx != 0xFFFFFFFFu) {
+                CHECK(pool_km_recv(srv_idx, 0, buf, sizeof(buf), &got, 5000) == 21,
+                      "T12a listener received request");
+                CHECK(pool_km_send(srv_idx, 0, 0, big, 16384) == 16384,
+                      "T12a listener sent 16 KB response");
+                (void)pool_km_close_session(srv_idx);
+                CHECK(pipe_wait_app_rx(p, 16384, 0, 5000),
+                      "T12a app received all 16384 bytes");
+                CHECK(pipe_wait_app_rx(p, 16384, 1, 5000),
+                      "T12a app received clean FIN");
+                CHECK(p->app_aborted == 0 && p->app_rx_len == 16384 && p->app_rx_fin == 1,
+                      "T12a completed cleanly before late RST");
+                rst_res = pool_km_flow_on_recv(p->flow, 0, 0, 1, test_copy_buf, NULL);
+                CHECK(rst_res == POOL_KM_FLOW_ABSORB,
+                      "T12a late peer RST after graceful CLOSE absorbed");
+                CHECK(p->app_aborted == 0 && p->app_rx_len == 16384 && p->app_rx_fin == 1,
+                      "T12a app buffer and FIN preserved after late RST");
+            }
+            pipe_destroy(p);
+            close_all_sessions_direct();
+            free(big);
+        }
+
+        /* T12b: mid-session peer RST before CLOSE still propagates */
+        make_req(&req, any_port);
+        s = connect_loopback(any_port);
+        p = pipe_create(&req, s, POOL_KM_FLOW_DIR_OUTBOUND, POOL_KM_FLOW_PREFER, 1, 1);
+        CHECK(p != NULL, "T12b pipe created");
+        CHECK(pipe_app_send(p, "PING", 4, 0) == POOL_KM_FLOW_ABSORB,
+              "T12b request absorbed");
+        srv_idx = wait_for_one_visible_session(5000);
+        CHECK(srv_idx != 0xFFFFFFFFu, "T12b upgraded to POOL session");
+        if (srv_idx != 0xFFFFFFFFu) {
+            CHECK(pool_km_recv(srv_idx, 0, buf, sizeof(buf), &got, 5000) == 4 &&
+                  memcmp(buf, "PING", 4) == 0,
+                  "T12b listener received PING");
+            rst_res = pool_km_flow_on_recv(p->flow, 0, 0, 1, test_copy_buf, NULL);
+            CHECK(rst_res == POOL_KM_FLOW_PERMIT,
+                  "T12b mid-session peer RST before CLOSE propagated");
+            (void)pool_km_close_session(srv_idx);
+        }
+        pipe_destroy(p);
+        close_all_sessions_direct();
+    }
+
     InterlockedExchange(&fwd.stop, 1);
     InterlockedExchange(&http_srv.stop, 1);
     InterlockedExchange(&smtp_srv.stop, 1);

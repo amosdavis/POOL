@@ -5,6 +5,7 @@
  *   poolctl identity ...         - Create, show, rotate, load this node's identity
  *   poolctl listen <port>        - Start listening for connections
  *   poolctl connect <ip> <port> [address] - Connect to a remote POOL node
+ *   poolctl status               - Show driver, interception, and session status
  *   poolctl sessions             - List active sessions
  *   poolctl send <idx> <data>    - Send data on session
  *   poolctl close <idx>          - Close a session
@@ -154,6 +155,76 @@ static void cmd_sessions(void)
                (unsigned long long)s->bytes_recv,
                (unsigned long long)(s->telemetry.rtt_ns / 1000));
     }
+}
+
+static void cmd_status(void)
+{
+    struct pool_session_list list;
+    struct pool_session_info infos[POOL_MAX_SESSIONS];
+    int sessions_ok = 0;
+
+    memset(&list, 0, sizeof(list));
+    list.max_sessions = POOL_MAX_SESSIONS;
+    list.info_ptr = (uint64_t)(uintptr_t)infos;
+    if (pool_dev_ioctl(pool_fd, POOL_IOC_SESSIONS, &list) == 0)
+        sessions_ok = 1;
+
+#ifdef _WIN32
+    {
+        struct pool_win_intercept ir;
+        int rc = pool_win_get_intercept(pool_fd, &ir);
+
+        if (rc == 0) {
+            static const char *const mode_names[] = {
+                "off", "ports-only", "any-port"
+            };
+            static const char *const wfp_names[] = {
+                "off", "wait-bfe", "active", "failed"
+            };
+            uint32_t i, pc = ir.port_count;
+
+            if (pc > POOL_INTERCEPT_MAX_PORTS)
+                pc = POOL_INTERCEPT_MAX_PORTS;
+            printf("Driver: pool.sys (\\\\.\\POOL)\n");
+            printf("Intercept mode: %s (%u)\n",
+                   ir.enabled < 3 ? mode_names[ir.enabled] : "unknown",
+                   ir.enabled);
+            printf("WFP state: %s (%u)\n",
+                   ir.wfp_state < 4 ? wfp_names[ir.wfp_state] : "unknown",
+                   ir.wfp_state);
+            printf("Strict ports:");
+            if (pc == 0) {
+                printf(" (none)");
+            } else {
+                for (i = 0; i < pc; i++)
+                    printf(" %u", ir.ports[i]);
+            }
+            printf("\n");
+            printf("Intercepted flows: active=%u, total=%llu, failed=%llu\n",
+                   ir.flows_active,
+                   (unsigned long long)ir.flows_total,
+                   (unsigned long long)ir.flows_failed);
+            if (ir.result < 0)
+                printf("Last intercept error: %d\n", ir.result);
+        } else if (rc > 0) {
+            printf("Backend: POOLProtocol service (\\\\.\\pipe\\pool_control)\n");
+            printf("Kernel interception: run as Administrator to query \\\\.\\POOL\n");
+        } else {
+            printf("Driver: pool.sys (\\\\.\\POOL)\n");
+            printf("IOCTL_POOL_INTERCEPT failed: %s\n", strerror(errno));
+        }
+        if (sessions_ok)
+            printf("Direct sessions: %u\n", list.count);
+        else
+            perror("POOL_IOC_SESSIONS");
+    }
+#else
+    printf("Device: /dev/pool\n");
+    if (sessions_ok)
+        printf("Active sessions: %u\n", list.count);
+    else
+        perror("POOL_IOC_SESSIONS");
+#endif
 }
 
 static void cmd_send(int argc, char **argv)
@@ -815,6 +886,7 @@ static void usage(void)
         "  identity <command>         Node identity (run 'poolctl identity')\n"
         "  listen <port>              Start listening\n"
         "  connect <ip> <port> [addr] Connect to peer [that must prove addr]\n"
+        "  status                     Show driver, interception, and session status\n"
         "  sessions                   List sessions\n"
         "  send <idx> <data>          Send data\n"
         "  close <idx>                Close session\n"
@@ -853,6 +925,8 @@ int main(int argc, char **argv)
         cmd_listen(argc, argv);
     else if (strcmp(argv[1], "connect") == 0)
         cmd_connect(argc, argv);
+    else if (strcmp(argv[1], "status") == 0)
+        cmd_status();
     else if (strcmp(argv[1], "sessions") == 0)
         cmd_sessions();
     else if (strcmp(argv[1], "send") == 0)
