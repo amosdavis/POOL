@@ -21,7 +21,7 @@
  *      intact, switches to FLOW_PASS.
  */
 
-#include "pool_km_internal.h"
+#include "driver/pool_km_internal.h"
 #include "pool_win_crypto.h"
 
 #include <stdlib.h>
