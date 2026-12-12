@@ -687,6 +687,14 @@ int pool_km_flow_on_recv(POOL_KM_FLOW *f, size_t len, int fin, int abort,
         return POOL_KM_FLOW_PERMIT;
     }
     if (abort) {
+        BOOLEAN clean_end;
+
+        KeAcquireSpinLock(&f->lock, &irql);
+        clean_end = (BOOLEAN)((f->wire_done && f->wire_graceful) ||
+                              (f->finished && !flow_aborted(f)));
+        KeReleaseSpinLock(&f->lock, irql);
+        if (clean_end)
+            return POOL_KM_FLOW_ABSORB;
         flow_mark_gone(f, "reset by the peer");
         return POOL_KM_FLOW_PERMIT;          /* the application sees it */
     }

@@ -204,6 +204,8 @@ typedef unsigned int irqflags_t;
 #define MSG_DONTWAIT  0x40
 #define MSG_MORE      0x8000
 #define MSG_EOR       0x80
+#define SHUT_RD       0
+#define SHUT_WR       1
 #define SHUT_RDWR     2
 /*
  * The _IOC family, which <asm/ioctls.h> defines in the kernel and
@@ -1243,6 +1245,9 @@ struct sk_buff {
 static inline int skb_copy_bits(const struct sk_buff *skb, int offset,
                                 void *to, int len)
 { (void)skb; (void)offset; (void)to; (void)len; return 0; }
+static inline struct sk_buff *__skb_dequeue(struct sk_buff_head *q)
+{ (void)q; return (struct sk_buff *)0; }
+static inline void kfree_skb(struct sk_buff *skb) { (void)skb; }
 static inline int skwq_has_sleeper(struct socket_wq *w) { (void)w; return 0; }
 static inline void sk_wake_async(struct sock *sk, int how, int band)
 { (void)sk; (void)how; (void)band; }

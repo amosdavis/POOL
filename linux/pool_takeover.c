@@ -96,6 +96,7 @@ struct pool_tko {
     struct sock *sk;
     int state;                    /* POOL_TKO_* */
     int closing;                  /* the application is closing the socket */
+    int close_sent;               /* CLOSE packet sent (shutdown/teardown) */
     unsigned long first_jiffies;  /* part of a header was first seen */
     struct mutex lock;            /* the decision; readers */
     struct mutex wlock;           /* writers; also held while t->sess is cleared */
@@ -1126,6 +1127,15 @@ static void pool_tko_teardown(struct sock *sk, struct pool_tko *t)
     mutex_unlock(&t->lock);
 
     lock_sock(sk);
+    if (st >= POOL_TKO_HS) {
+        struct sk_buff *skb;
+
+        /* Discard unread peer ciphertext (such as echoed DISCOVER/HEARTBEAT
+         * frames) so tcp_close() flushes CLOSE + FIN instead of RST. */
+        while ((skb = __skb_dequeue(&sk->sk_receive_queue)) != NULL)
+            kfree_skb(skb);
+        WRITE_ONCE(tcp_sk(sk)->copied_seq, tcp_sk(sk)->rcv_nxt);
+    }
     if (inet_csk(sk)->icsk_ulp_ops == &pool_tko_ulp &&
         rcu_access_pointer(inet_csk(sk)->icsk_ulp_data) == t) {
         pool_tko_to_tcp_locked(sk, t);
@@ -1134,6 +1144,47 @@ static void pool_tko_teardown(struct sock *sk, struct pool_tko *t)
     release_sock(sk);
     if (dropped)
         pool_tko_drop_ulp(t);
+}
+
+/* proto_ops.shutdown runs without lock_sock(sk), so sending CLOSE before
+ * half-closing the underlying TCP socket cannot deadlock against write/lock. */
+static int pool_tko_a_shutdown(struct socket *sock, int how)
+{
+    bool held = pool_tko_enter();
+    struct sock *sk = sock->sk;
+    struct pool_tko *t;
+    int i, ret = 0;
+
+    if (!sk) {
+        pool_tko_leave(held);
+        return -ENOTCONN;
+    }
+    t = pool_tko_get(sk);
+    i = pool_tko_idx(sk);
+
+    if (t && (how == SHUT_WR || how == SHUT_RDWR)) {
+        if (READ_ONCE(t->state) == POOL_TKO_HS) {
+            long timeo = sock_sndtimeo(sk, false);
+            (void)pool_tko_wait_hs(sk, t, &timeo);
+        }
+        mutex_lock(&t->wlock);
+        if (READ_ONCE(t->state) == POOL_TKO_POOL && !t->close_sent) {
+            struct pool_session *s = READ_ONCE(t->sess);
+            if (s && READ_ONCE(s->active) &&
+                READ_ONCE(s->state) == POOL_STATE_ESTABLISHED) {
+                (void)pool_net_send_packet(s, POOL_PKT_CLOSE, 0, 0, NULL, 0);
+                t->close_sent = 1;
+            }
+        }
+        mutex_unlock(&t->wlock);
+    }
+
+    if (pool_tko_base[i] && pool_tko_base[i]->shutdown)
+        ret = pool_tko_base[i]->shutdown(sock, how);
+    if (t)
+        pool_tko_put(t);
+    pool_tko_leave(held);
+    return ret;
 }
 
 static void pool_tko_close(struct sock *sk, long timeout)
@@ -1404,6 +1455,7 @@ int pool_takeover_init(void)
         pool_tko_kops[i].read_skb = NULL;
 
         pool_tko_aops[i] = *pool_tko_base[i];
+        pool_tko_aops[i].shutdown = pool_tko_a_shutdown;
         pool_tko_aops[i].splice_read = NULL;    /* copy_splice_read */
         pool_tko_aops[i].read_sock = NULL;
         pool_tko_aops[i].read_skb = NULL;
