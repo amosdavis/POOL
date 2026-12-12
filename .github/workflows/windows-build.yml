@@ -345,6 +345,12 @@ jobs:
             throw "POOLDriver Parameters\Ports absent after default MSI install"
           }
           Write-Host "POOLDriver Ports = $($ports -join ', ')"
+          $anyPort = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\POOLDriver\Parameters' `
+                                       -Name AnyPort -ErrorAction SilentlyContinue).AnyPort
+          if ($anyPort -ne 1) {
+            throw "POOLDriver Parameters\AnyPort expected 1 after default MSI install, got: $anyPort"
+          }
+          Write-Host "POOLDriver AnyPort = $anyPort"
           Assert-MsiExec @('/x', $msiPath, '/qn', '/norestart') 'msi-default-uninstall.log'
           if (Get-Service -Name 'POOLProtocol' -ErrorAction SilentlyContinue) {
             throw 'POOLProtocol still present after default uninstall'
@@ -410,6 +416,12 @@ jobs:
             throw "POOLDriver Parameters\Ports absent after install.ps1"
           }
           Write-Host "POOLDriver Ports after install.ps1 = $($ports -join ', ')"
+          $anyPort = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\POOLDriver\Parameters' `
+                                       -Name AnyPort -ErrorAction SilentlyContinue).AnyPort
+          if ($anyPort -ne 1) {
+            throw "POOLDriver Parameters\AnyPort expected 1 after install.ps1, got: $anyPort"
+          }
+          Write-Host "POOLDriver AnyPort after install.ps1 = $anyPort"
           $svc = Get-Service -Name 'POOLProtocol' -ErrorAction Stop
           $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
           & '.\zip-check\uninstall.ps1'

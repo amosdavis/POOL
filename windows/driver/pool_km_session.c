@@ -1146,6 +1146,8 @@ int32_t pool_km_sessions_init(void)
         pool_km_mutex_init(&s->close_lock);
     }
     g_pool.sessions_ready = 1;
+    InterlockedExchange(&g_pool.ident_loaded_flag, 0);
+    InterlockedExchange(&g_pool.listen_port_active, 0);
 
     g_pool.hb_interval_ns = (uint64_t)POOL_HEARTBEAT_SEC * POOL_KM_HS_NSEC;
     g_pool.dead_peer_ns = (uint64_t)POOL_KM_DEAD_PEER_SEC * POOL_KM_HS_NSEC;
@@ -1239,6 +1241,7 @@ void pool_km_sessions_cleanup(void)
     }
     g_pool.ident_kel_len = 0;
     g_pool.ident_loaded = 0;
+    InterlockedExchange(&g_pool.ident_loaded_flag, 0);
     pool_km_mutex_unlock(&g_pool.ident_lock);
 
     pool_km_mutex_lock(&g_pool.hs_lock);
@@ -1323,6 +1326,7 @@ int32_t pool_km_set_identity(const uint8_t cert_sig[64],
     memcpy(g_pool.ident_cert, cert_sig, 64);
     memcpy(g_pool.node_addr, st->addr, POOL_ADDR_SIZE);
     g_pool.ident_loaded = 1;
+    InterlockedExchange(&g_pool.ident_loaded_flag, 1);
     pool_km_mutex_unlock(&g_pool.ident_lock);
 
     pool_km_free(st);
@@ -1556,6 +1560,7 @@ static POOL_KM_SESSION *pool_km_session_alloc(int32_t *out_idx)
             RtlZeroMemory(&s->rx_win, sizeof(s->rx_win));
             s->next_msg_id = 0;
             s->is_client = FALSE;
+            s->flow_owned = FALSE;
             s->rk_pending = 0;
             s->rk_old_valid = 0;
             s->rk_alt_valid = 0;
@@ -1594,12 +1599,14 @@ static int32_t pool_km_hs_install(POOL_KM_SESSION *sess, int32_t sess_idx,
                                   const struct pool_km_hs_keys *k,
                                   const uint8_t remote_pub[32],
                                   const uint8_t peer_node_addr[POOL_ADDR_SIZE],
-                                  uint64_t peer_kel_sn, BOOLEAN is_client)
+                                  uint64_t peer_kel_sn, BOOLEAN is_client,
+                                  BOOLEAN flow_owned)
 {
     PKTHREAD rx_thr = NULL;
 
     sess->sock = sock;
     sess->is_client = is_client;
+    sess->flow_owned = flow_owned;
     /* The version the handshake ran at, fixed for the life of the session
      * (POOL_KM_SESSION::version, as on Linux) */
     sess->version = version;
@@ -1732,6 +1739,7 @@ int32_t pool_km_close_session(uint32_t idx)
     RtlZeroMemory(s->session_id, sizeof(s->session_id));
     RtlZeroMemory(s->peer_node_addr, sizeof(s->peer_node_addr));
     s->state = POOL_STATE_IDLE;
+    s->flow_owned = FALSE;
     InterlockedExchange(&s->active, 0);
     pool_km_mutex_unlock(&s->state_lock);
     pool_km_mutex_unlock(&s->close_lock);
@@ -2560,7 +2568,9 @@ static int32_t pool_km_hs_on_response(POOL_KM_SOCKET *sock,
                                       const uint8_t ip[16],
                                       struct pool_km_hs_keys *k,
                                       int *sock_owned,
-                                      uint8_t version)
+                                      uint8_t version,
+                                      int32_t *out_sess_idx,
+                                      BOOLEAN flow_owned)
 {
     struct pool_hs2_resp r;
     struct pool_kel_state *cst = NULL;
@@ -2701,16 +2711,19 @@ static int32_t pool_km_hs_on_response(POOL_KM_SOCKET *sock,
 
     *sock_owned = 1;
     ret = pool_km_hs_install(sess, sess_idx, sock, version, sid, k, r.e_c,
-                             r.addr_c, peer_sn, FALSE);
+                             r.addr_c, peer_sn, FALSE, flow_owned);
     if (ret < 0) {
         sess->sock = NULL;
         *sock_owned = 0;
         InterlockedExchange(&sess->active, 0);
+    } else if (out_sess_idx) {
+        *out_sess_idx = sess_idx;
     }
     return ret;
 }
 
-static void pool_km_hs_serve(POOL_KM_SOCKET *sock, int *sock_owned)
+static void pool_km_hs_serve(POOL_KM_SOCKET *sock, int *sock_owned,
+                             int32_t *out_sess_idx, BOOLEAN flow_owned)
 {
     struct pool_km_hs_keys *k;
     struct pool_header hdr;
@@ -2721,6 +2734,8 @@ static void pool_km_hs_serve(POOL_KM_SOCKET *sock, int *sock_owned)
     int npkt;
 
     *sock_owned = 0;
+    if (out_sess_idx)
+        *out_sess_idx = -1;
     if (pool_wsk_peer_ip(sock, ip, NULL, NULL) != 0)
         return;
 
@@ -2780,7 +2795,7 @@ static void pool_km_hs_serve(POOL_KM_SOCKET *sock, int *sock_owned)
                 break;
         } else if (ptype == POOL_PKT_RESPONSE) {
             rc = pool_km_hs_on_response(sock, rx, plen, ip, k, sock_owned,
-                                        version);
+                                        version, out_sess_idx, flow_owned);
             if (*sock_owned)
                 sock = NULL;
             break;
@@ -2804,7 +2819,7 @@ static VOID pool_km_hs_worker_fn(PVOID ctx)
 
     pool_km_free(w);
 
-    pool_km_hs_serve(sock, &owned);
+    pool_km_hs_serve(sock, &owned, NULL, FALSE);
 
     pool_km_mutex_lock(&g_pool.hs_socks_lock);
     if (g_pool.hs_socks[slot] == sock)
@@ -2910,11 +2925,13 @@ int32_t pool_km_listen(uint16_t port)
     g_pool.listen_sock = lsock;
     g_pool.listen_port = port;
     g_pool.listening = TRUE;
+    InterlockedExchange(&g_pool.listen_port_active, (LONG)port);
 
     rc = pool_km_spawn_thread(pool_km_listen_thread_fn, lsock, &lthr);
     if (rc != 0) {
         g_pool.listen_sock = NULL;
         g_pool.listening = FALSE;
+        InterlockedExchange(&g_pool.listen_port_active, 0);
         pool_km_mutex_unlock(&g_pool.listen_lock);
         pool_wsk_close(lsock);
         return rc;
@@ -2937,6 +2954,7 @@ int32_t pool_km_stop_listen(void)
     g_pool.listen_sock = NULL;
     g_pool.listen_thread = NULL;
     g_pool.listening = FALSE;
+    InterlockedExchange(&g_pool.listen_port_active, 0);
     pool_km_mutex_unlock(&g_pool.listen_lock);
 
     if (lsock)
@@ -3277,7 +3295,8 @@ int32_t pool_km_connect_ex(const struct pool_win_connect_req *req,
     }
 
     ret = pool_km_hs_install(sess, sess_idx, sock, version, sid, &c->k,
-                             c->rx, c->ch.addr_s, c->st.sn, TRUE);
+                             c->rx, c->ch.addr_s, c->st.sn, TRUE,
+                             external_sock != NULL ? TRUE : FALSE);
     if (ret < 0) {
         sess->sock = NULL;
         InterlockedExchange(&sess->active, 0);
@@ -3296,6 +3315,175 @@ out:
 int32_t pool_km_connect(const struct pool_win_connect_req *req)
 {
     return pool_km_connect_ex(req, NULL, 0);
+}
+
+int pool_km_ident_loaded(void)
+{
+    return InterlockedCompareExchange(&g_pool.ident_loaded_flag, 0, 0) != 0 ? 1 : 0;
+}
+
+int pool_km_kem_present(void)
+{
+    return g_pool.kem_present ? 1 : 0;
+}
+
+int pool_km_is_listen_port(uint16_t port)
+{
+    LONG p = InterlockedCompareExchange(&g_pool.listen_port_active, 0, 0);
+    return (port != 0 && p == (LONG)port) ? 1 : 0;
+}
+
+int pool_km_session_is_flow_owned(uint32_t idx)
+{
+    POOL_KM_SESSION *s;
+
+    if (idx >= POOL_MAX_SESSIONS)
+        return 0;
+    s = &g_pool.sessions[idx];
+    if (InterlockedCompareExchange(&s->active, 0, 0) == 0)
+        return 0;
+    return s->flow_owned ? 1 : 0;
+}
+
+int32_t pool_km_accept_ex(POOL_KM_SOCKET *external_sock)
+{
+    int owned = 0;
+    int32_t sess_idx = -1;
+    LONG inflight;
+
+    if (!external_sock)
+        return POOL_WIN_ERR_INVAL;
+    if (!pool_km_integrity_ok()) {
+        pool_wsk_close(external_sock);
+        return POOL_WIN_ERR_IO;
+    }
+    if (!pool_km_ident_loaded()) {
+        pool_wsk_close(external_sock);
+        return POOL_WIN_ERR_ENOKEY;
+    }
+    if (!pool_km_session_slot_free()) {
+        pool_km_hs_send_close(external_sock, POOL_ERR_OVERLOAD);
+        pool_wsk_close(external_sock);
+        return POOL_WIN_ERR_NOSPC;
+    }
+
+    inflight = InterlockedIncrement(&g_pool.hs_inflight);
+    if (inflight > POOL_HS_MAX_INFLIGHT) {
+        InterlockedDecrement(&g_pool.hs_inflight);
+        pool_km_hs_send_close(external_sock, POOL_ERR_OVERLOAD);
+        pool_wsk_close(external_sock);
+        return POOL_WIN_ERR_NOSPC;
+    }
+
+    pool_km_hs_serve(external_sock, &owned, &sess_idx, TRUE);
+    InterlockedDecrement(&g_pool.hs_inflight);
+
+    if (!owned) {
+        pool_wsk_close(external_sock);
+        return POOL_WIN_ERR_CONNRESET;
+    }
+    if (sess_idx < 0)
+        return POOL_WIN_ERR_CONNRESET;
+    return sess_idx;
+}
+
+/*
+ * Ephemeral side-probe used by outbound any-port interception. Opens a
+ * separate TCP connection (bypassed by WFP via its local ephemeral port),
+ * sends a POOL v4 INIT, and checks whether the peer answers with a valid
+ * POOL CHALLENGE header within timeout_ms. Never touches the application's
+ * stream; aborts fast on any non-CHALLENGE first byte (e.g. HTTP/SSH/TLS).
+ */
+struct pool_km_probe_buf {
+    uint8_t e_priv[POOL_KEY_SIZE];
+    uint8_t e_pub[POOL_KEY_SIZE];
+    uint8_t c_priv[POOL_KEY_SIZE];
+    uint8_t c_pub[POOL_KEY_SIZE];
+    uint8_t addr_c[POOL_ADDR_SIZE];
+    struct pool_hs2_init in;
+    uint8_t pkt[POOL_HEADER_SIZE + POOL_HS_INIT_LEN];
+    uint8_t rx[POOL_HEADER_SIZE];
+};
+
+int pool_km_probe_peer(const struct pool_win_connect_req *req, uint32_t timeout_ms)
+{
+    struct pool_km_probe_buf *p;
+    POOL_KM_SOCKET *sock = NULL;
+    struct pool_header *hdr;
+    uint32_t wait_ms = timeout_ms ? timeout_ms : POOL_KM_PROBE_TIMEOUT_MS;
+    uint64_t deadline_ns, now_ns;
+    uint32_t got = 0;
+    int ok = 0;
+    int rc;
+
+    if (!req || !pool_km_integrity_ok())
+        return 0;
+
+    p = (struct pool_km_probe_buf *)pool_km_zalloc(sizeof(*p));
+    if (!p)
+        return 0;
+
+    if (pool_km_x25519_keypair(p->e_priv, p->e_pub) != 0 ||
+        pool_km_x25519_keypair(p->c_priv, p->c_pub) != 0 ||
+        pool_addr_ephemeral(p->c_pub, p->addr_c) != 0)
+        goto out;
+
+    memcpy(p->in.e_c, p->e_pub, 32);
+    memcpy(p->in.c, p->c_pub, 32);
+    memcpy(p->in.addr_c, p->addr_c, POOL_ADDR_SIZE);
+    p->in.kel_offset = 0;
+
+    if (pool_hs2_init_build(p->pkt + POOL_HEADER_SIZE, POOL_HS_INIT_LEN, &p->in) != 0)
+        goto out;
+
+    hdr = (struct pool_header *)p->pkt;
+    hdr->ver_type = pool_make_ver_type(POOL_VERSION, POOL_PKT_INIT);
+    hdr->timestamp = pool_km_be64(pool_km_unix_ns());
+    hdr->payload_len = pool_km_be16((uint16_t)POOL_HS_INIT_LEN);
+
+    rc = pool_wsk_connect_timeout(req->peer_addr, req->addr_family,
+                                  req->peer_port, wait_ms, &sock);
+    if (rc != 0 || !sock)
+        goto out;
+
+    deadline_ns = pool_km_mono_ns() + (uint64_t)wait_ms * 1000000ULL;
+    rc = pool_wsk_send_all(sock, p->pkt, (uint32_t)sizeof(p->pkt), wait_ms);
+    if (rc < 0)
+        goto out;
+
+    while (got < POOL_HEADER_SIZE) {
+        uint64_t rem_ns;
+        uint32_t rem_ms;
+        int n;
+
+        now_ns = pool_km_mono_ns();
+        if (now_ns >= deadline_ns)
+            break;
+        rem_ns = deadline_ns - now_ns;
+        rem_ms = (uint32_t)((rem_ns + 999999ULL) / 1000000ULL);
+        if (rem_ms == 0)
+            rem_ms = 1;
+
+        n = pool_wsk_recv_some(sock, p->rx + got,
+                               (uint32_t)(POOL_HEADER_SIZE - got), rem_ms);
+        if (n <= 0)
+            break;
+        got += (uint32_t)n;
+        /* Fast reject on the very first byte if the peer speaks something else */
+        if (p->rx[0] != pool_make_ver_type(POOL_VERSION, POOL_PKT_CHALLENGE))
+            break;
+    }
+
+    if (got == POOL_HEADER_SIZE)
+        ok = pool_wfp_challenge_valid(p->rx, POOL_HEADER_SIZE,
+                                      pool_km_unix_ns(), POOL_VERSION);
+
+out:
+    if (sock)
+        pool_wsk_close(sock);
+    RtlSecureZeroMemory(p, sizeof(*p));
+    pool_km_free(p);
+    return ok ? 1 : 0;
 }
 
 /* ---- IOCTL Data & Status API ---- */
@@ -3545,7 +3733,7 @@ uint32_t pool_km_list_sessions(struct pool_win_session_info *out,
 
     for (i = 0; i < POOL_MAX_SESSIONS && count < max_count; i++) {
         POOL_KM_SESSION *s = &g_pool.sessions[i];
-        if (InterlockedCompareExchange(&s->active, 0, 0) == 0)
+        if (InterlockedCompareExchange(&s->active, 0, 0) == 0 || s->flow_owned)
             continue;
         RtlZeroMemory(&out[count], sizeof(out[count]));
         out[count].index = i;

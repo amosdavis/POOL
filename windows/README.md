@@ -33,27 +33,28 @@ The tools use the kernel driver `\\.\POOL` when `POOLDriver` is running and fall
 
 ### POOL on ordinary connections (`pool.sys` only)
 
-With the kernel driver loaded, outbound TCP connections to a POOL port (9253 by default) carry POOL whatever program made them: no proxy, no HTTP bridge, no change to the program. This is the draft's socket interposition (section 13.2), done in the kernel with Windows Filtering Platform stream callouts (`driver/pool_km_wfp.c`, `driver/pool_km_flow.c`):
+With the kernel driver loaded, TCP connections can carry POOL transparently in both directions whatever program made or accepted them — no proxy, no HTTP bridge, no change to the program (`driver/pool_km_wfp.c`, `driver/pool_km_flow.c`). Two policies work together:
 
-- The driver runs the POOL handshake on the connection itself, then sends what the program writes as POOL DATA on channel 0 and hands it what the peer sends there. The program's own bytes never reach the network.
-- The client is the node's identity when one is loaded, and otherwise an ephemeral client (spec section 5).
-- A program that already speaks POOL (its first bytes are a POOL INIT, as `pool_service.exe` and the driver's own connections do) is left alone.
-- A program that waits for the server to speak first gets the handshake after 250 ms.
-- Fail closed: if the handshake fails (for example the server is not a POOL node), the connection is reset and nothing the program sent goes out. Each such failure is counted and adds an error entry (`intercept: <reason>`) to the driver's journal.
-- A clean close on either side ends the POOL session with CLOSE and the connection with FIN. POOL has no half-close, so a program's FIN ends the session once its data has gone.
-- Limits: the stack cannot hold back a program's sends, so up to 8 MiB not yet sent as POOL are queued per connection (64 MiB across all) and a connection that goes past that is reset. At most 64 intercepted connections at once, sharing the engine's 64 sessions. Connections already open when the driver loads are not touched.
-- The list of intercepted ports is `HKLM\System\CurrentControlSet\Services\POOLDriver\Parameters\Ports`, a `REG_MULTI_SZ` read when the driver loads. It holds one port by default (9253); the MSI and `install.ps1` / `install-driver.ps1 -Ports` write it. A value that is the wrong type, empty, or holds nothing between 1 and 65535 leaves the default in place. Changing it needs a reboot, or a driver reload:
+- **Configured POOL ports (`Ports`, fail closed):** Outbound TCP connections to remote ports listed in `HKLM\System\CurrentControlSet\Services\POOLDriver\Parameters\Ports` (`REG_MULTI_SZ`, `9253` by default) are required to speak POOL:
+  - The driver runs the POOL handshake on the connection itself, then sends what the program writes as POOL DATA on channel 0 and hands it what the peer sends there. The program's own bytes never reach the network.
+  - A program that already speaks POOL (its first bytes are a POOL INIT, as `pool_service.exe` and the driver's own connections do) is left alone.
+  - A program that waits for the server to speak first gets the handshake after 250 ms.
+  - Fail closed: if the handshake fails (for example the server is not a POOL node), the connection is reset and nothing the program sent goes out. Each such failure is counted and adds an error entry (`intercept: <reason>`) to the driver's journal.
+- **Any-port POOL preference (`AnyPort`, fallback to plain TCP):** Controlled by `HKLM\System\CurrentControlSet\Services\POOLDriver\Parameters\AnyPort` (`REG_DWORD`, enabled (`1`) by default):
+  - **Outbound:** For connections to non-configured ports (80, 443, 8443, etc.), the driver side-probes unknown `(peer_ip, port)` endpoints over WSK with a v4 INIT (fast-failing on any non-CHALLENGE reply and caching results per `(IP, port)` — 15 min for POOL-capable peers, 5 min for plain-TCP peers). If the peer answers with a valid CHALLENGE, the driver upgrades the connection to POOL; otherwise it drains any buffered bytes in FIFO order and releases the connection as untouched plain TCP.
+  - **Inbound:** When a node identity is loaded (`poolctl identity load`), accepted TCP connections on any port other than `pool.sys`'s own listener port are inspected on their first segment (`pool_wfp_inbound_verdict`). A valid POOL v4/v3 INIT is answered via `pool_km_accept_ex` and plain bytes on channel 0 are delivered to the local server application; plain protocols (HTTP, TLS, SSH, server-speaks-first banners) pass straight through unchanged.
+- A clean close on either side ends a POOL-carried session with CLOSE and the connection with FIN. POOL has no half-close, so a program's FIN ends the session once its data has gone.
+- Limits: the stack cannot hold back a program's sends, so up to 8 MiB not yet sent as POOL are queued per connection (64 MiB across all) and a connection that goes past that is reset. At most 64 intercepted connections at once, sharing the engine's 64 sessions. Any-port sessions are omitted from `IOCTL_POOL_SESSIONS` and reject `SEND`/`RECV`/`CHANNEL`/`CLOSE_SESS` with `EBUSY` (`POOL_WIN_ERR_BUSY`). Pre-existing connections to non-configured ports opened before the driver loads are left untouched.
+- The `Ports` value (`REG_MULTI_SZ`) replaces the default list rather than adding to it, as `IOCTL_POOL_INTERCEPT`'s SET does — a host that wants 80 and 9253 fail-closed lists both. What the driver actually read is journalled as `intercept: registry ports = …`, with the tail appended (`(2 dropped)`) when more ports were listed than the 16-slot array holds. A value that holds no port between 1 and 65535 says so in the journal too, and an install that never wrote the value stays quiet. Changing `Ports` or `AnyPort` in the registry needs a reboot or driver reload:
 
   ```powershell
-  # Intercept port 80 as well as 9253, so a plain HTTP site is carried too
+  # Require POOL (fail closed) on port 80 as well as 9253
   Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\POOLDriver\Parameters' `
                    -Name Ports -Type MultiString -Value @('80','9253')
   ```
 
-  The value *replaces* the list rather than adding to it, as `IOCTL_POOL_INTERCEPT`'s SET does — a host that wants 80 and 9253 lists both. What the driver actually read is journalled as `intercept: registry ports = …`, with the tail appended (`(2 dropped)`) when more ports were listed than the 16-slot array holds. A value that holds no port between 1 and 65535 says so in the journal too, and an install that never wrote the value stays quiet — the same journal the `intercept: <reason>` failures go to.
-  Listing a port says nothing about what crosses it: POOL is a preference, not a filter. A connection on a listed port that does not begin with a POOL INIT still runs in the clear, so adding 80 costs the plain-TCP sites nothing and a POOL peer on 80 is carried.
-- The parse is `pool_wfp_ports_parse` in `driver/pool_wfp_ports.h`, shared with `tests/unit/test_wfp_ports.c`, which runs it over 22 cases — a comma inside one element, a value that wraps 2^32, duplicates, and a list longer than the array. `make -C tests/unit check` is the gate.
-- `IOCTL_POOL_INTERCEPT` (`pool_win_ipc.h`) reads the state and counters, turns interception off, or sets up to 16 ports until the next load. Changing it resets the connections that carry POOL at that moment. There is no `poolctl` command for it yet. It exists for a caller inside the driver tree; the registry is how an installation sets the list.
+- The parse is `pool_wfp_ports_parse` in `driver/pool_wfp_ports.h`, shared with `tests/unit/test_wfp_ports.c`; the inbound verdict, CHALLENGE validation, and peer cache live in `driver/pool_wfp_verdict.h`, shared with `tests/unit/test_wfp_anyport.c`.
+- `IOCTL_POOL_INTERCEPT` (`pool_win_ipc.h`) reads the state and counters, turns interception off (`0`), restricts it to configured `Ports` only (`1`), or enables strict `Ports` + bidirectional any-port preference (`2`), and sets up to 16 strict ports until the next load.
 - The user-mode service cannot do this: it needs the kernel driver.
 
 ## Installation
