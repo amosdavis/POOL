@@ -796,6 +796,7 @@ int pool_km_flow_on_recv(POOL_KM_FLOW *f, size_t len, int fin, int abort,
         /* outbound server spoke first: hold it until the flow is decided */
         f->rx_deferred = TRUE;
         KeReleaseSpinLock(&f->lock, irql);
+        KeSetEvent(&f->tx_ev, IO_NO_INCREMENT, FALSE);
         return POOL_KM_FLOW_DEFER;
     }
     if (f->finished) {
@@ -1139,6 +1140,52 @@ static int flow_wait_eager_tx(POOL_KM_FLOW *f, uint32_t wait_ms)
     }
 }
 
+/* PASSIVE_LEVEL: waits for first app write/close, abort/delete, or server-first RX */
+static int flow_wait_first_tx_or_rx(POOL_KM_FLOW *f,
+                                    BOOLEAN *out_seen_tx,
+                                    BOOLEAN *out_rx_def,
+                                    BOOLEAN *out_app_fin)
+{
+    KIRQL irql;
+    int mode;
+
+    for (;;) {
+        BOOLEAN seen, rx_def, app_fin;
+
+        KeAcquireSpinLock(&f->lock, &irql);
+        mode = f->mode;
+        seen = f->app_seen_tx;
+        rx_def = f->rx_deferred;
+        app_fin = f->app_fin;
+        if (mode == FLOW_UNDECIDED && !seen && !rx_def && !app_fin)
+            KeClearEvent(&f->tx_ev);
+        KeReleaseSpinLock(&f->lock, irql);
+
+        if (mode != FLOW_UNDECIDED || seen || rx_def || app_fin ||
+            flow_aborted(f) ||
+            InterlockedCompareExchange(&f->deleted, 0, 0) != 0) {
+            *out_seen_tx = seen;
+            *out_rx_def = rx_def;
+            *out_app_fin = app_fin;
+            return mode;
+        }
+        flow_wait(&f->tx_ev, 0);
+    }
+}
+
+static void flow_resume_deferred_rx(POOL_KM_FLOW *f)
+{
+    KIRQL irql;
+    BOOLEAN resume;
+
+    KeAcquireSpinLock(&f->lock, &irql);
+    resume = f->rx_deferred;
+    f->rx_deferred = FALSE;
+    KeReleaseSpinLock(&f->lock, irql);
+    if (resume && !flow_aborted(f))
+        flow_resume_rx(f);
+}
+
 /* PASSIVE_LEVEL: waits for inbound sniff verdict or POOL_KM_FLOW_GRACE_MS timeout */
 static int flow_decide_inbound(POOL_KM_FLOW *f)
 {
@@ -1261,14 +1308,11 @@ static VOID flow_worker_fn(PVOID ctx)
         if (mode != FLOW_POOL || flow_aborted(f))
             goto out;
     } else if (f->policy == POOL_KM_FLOW_PREFER) {
+        BOOLEAN seen_tx = FALSE, rx_def = FALSE, app_fin = FALSE;
+
         mode = flow_wait_eager_tx(f, FLOW_PROBE_GRACE_MS);
         if (mode == FLOW_PASS || flow_aborted(f)) {
-            KeAcquireSpinLock(&f->lock, &irql);
-            resume = f->rx_deferred;
-            f->rx_deferred = FALSE;
-            KeReleaseSpinLock(&f->lock, irql);
-            if (resume && !flow_aborted(f))
-                flow_resume_rx(f);
+            flow_resume_deferred_rx(f);
             goto out;
         }
         if (!f->cached_pool && mode == FLOW_UNDECIDED) {
@@ -1278,39 +1322,41 @@ static VOID flow_worker_fn(PVOID ctx)
             mode = f->mode;
             KeReleaseSpinLock(&f->lock, irql);
             if (mode == FLOW_PASS || flow_aborted(f)) {
-                KeAcquireSpinLock(&f->lock, &irql);
-                resume = f->rx_deferred;
-                f->rx_deferred = FALSE;
-                KeReleaseSpinLock(&f->lock, irql);
-                if (resume && !flow_aborted(f))
-                    flow_resume_rx(f);
+                flow_resume_deferred_rx(f);
                 goto out;
             }
             if (probe_ok > 0) {
                 pool_km_peer_cache_set(f->req.peer_addr, f->req.peer_port,
                                        POOL_WFP_PEER_YES);
-                KeAcquireSpinLock(&f->lock, &irql);
-                if (f->mode == FLOW_UNDECIDED)
-                    f->mode = FLOW_POOL;
-                mode = f->mode;
-                KeReleaseSpinLock(&f->lock, irql);
-                if (mode == FLOW_PASS || flow_aborted(f))
-                    goto out;
             } else {
                 pool_km_peer_cache_set(f->req.peer_addr, f->req.peer_port,
                                        POOL_WFP_PEER_NO);
                 flow_drain_to_pass(f);
                 goto out;
             }
-        } else {
-            KeAcquireSpinLock(&f->lock, &irql);
-            if (f->mode == FLOW_UNDECIDED)
-                f->mode = FLOW_POOL;
-            mode = f->mode;
-            KeReleaseSpinLock(&f->lock, irql);
-            if (mode != FLOW_POOL || flow_aborted(f))
-                goto out;
         }
+        mode = flow_wait_first_tx_or_rx(f, &seen_tx, &rx_def, &app_fin);
+        if (flow_aborted(f) ||
+            InterlockedCompareExchange(&f->deleted, 0, 0) != 0)
+            goto out;
+        if (mode == FLOW_PASS) {
+            flow_resume_deferred_rx(f);
+            goto out;
+        }
+        if (rx_def && !seen_tx) {
+            flow_drain_to_pass(f);
+            goto out;
+        }
+        if (app_fin && !seen_tx && mode == FLOW_UNDECIDED)
+            goto out;
+
+        KeAcquireSpinLock(&f->lock, &irql);
+        if (f->mode == FLOW_UNDECIDED)
+            f->mode = FLOW_POOL;
+        mode = f->mode;
+        KeReleaseSpinLock(&f->lock, irql);
+        if (mode != FLOW_POOL || flow_aborted(f))
+            goto out;
     } else {
         mode = flow_decide(f);
     }

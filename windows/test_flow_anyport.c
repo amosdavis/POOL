@@ -589,8 +589,11 @@ static uint32_t wait_for_one_visible_session(DWORD timeout_ms)
 
     while (GetTickCount64() < dl) {
         uint32_t n = pool_km_list_sessions(infos, POOL_MAX_SESSIONS);
-        if (n > 0)
-            return infos[0].index;
+        uint32_t i;
+        for (i = 0; i < n; i++) {
+            if (infos[i].state == POOL_STATE_ESTABLISHED)
+                return infos[i].index;
+        }
         Sleep(10);
     }
     return 0xFFFFFFFFu;
@@ -957,6 +960,39 @@ int main(void)
         res = pool_km_flow_on_recv(p->flow, 4, 0, 0, test_copy_buf, "rest");
         CHECK(res == POOL_KM_FLOW_PERMIT,
               "T10 subsequent bytes permitted directly");
+        pipe_destroy(p);
+    }
+
+    /* 11. Outbound ANY-PORT (cached_pool=1) -> delayed app write (>10ms) upgrades cleanly */
+    {
+        struct pool_win_connect_req req;
+        SOCKET s;
+        struct test_pipe *p;
+        uint32_t srv_idx, got = 0;
+        uint8_t buf[64];
+
+        make_req(&req, any_port);
+        s = connect_loopback(any_port);
+        p = pipe_create(&req, s, POOL_KM_FLOW_DIR_OUTBOUND, POOL_KM_FLOW_PREFER, 1, 1);
+        CHECK(p != NULL, "T11 pipe created");
+        Sleep(150);
+        CHECK(wait_for_one_visible_session(50) == 0xFFFFFFFFu,
+              "T11 waits for first app write before opening POOL session");
+        CHECK(pipe_app_send(p, "Delayed HTTP", 12, 0) == POOL_KM_FLOW_ABSORB,
+              "T11 delayed HTTP request absorbed into POOL");
+        srv_idx = wait_for_one_visible_session(5000);
+        CHECK(srv_idx != 0xFFFFFFFFu, "T11 upgraded to POOL after delayed write");
+        if (srv_idx != 0xFFFFFFFFu) {
+            CHECK(pool_km_recv(srv_idx, 0, buf, sizeof(buf), &got, 5000) == 12 &&
+                  memcmp(buf, "Delayed HTTP", 12) == 0,
+                  "T11 listener received Delayed HTTP");
+            CHECK(pool_km_send(srv_idx, 0, 0, (const uint8_t *)"DelayedOK", 9) == 9,
+                  "T11 listener replied DelayedOK");
+            CHECK(pipe_wait_app_rx(p, 9, 0, 5000) &&
+                  memcmp(p->app_rx, "DelayedOK", 9) == 0,
+                  "T11 client received DelayedOK");
+            (void)pool_km_close_session(srv_idx);
+        }
         pipe_destroy(p);
     }
 

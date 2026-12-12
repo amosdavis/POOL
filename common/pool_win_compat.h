@@ -369,6 +369,7 @@ static int pool_win_set_errno(int32_t code)
 static HANDLE pool_win_open_pipe_handle(void)
 {
     HANDLE h;
+    DWORD last_err = ERROR_FILE_NOT_FOUND;
     int attempt;
     for (attempt = 0; attempt < 5; attempt++) {
         h = CreateFileA(POOL_PIPE_NAME_A, GENERIC_READ | GENERIC_WRITE,
@@ -378,11 +379,12 @@ static HANDLE pool_win_open_pipe_handle(void)
             SetNamedPipeHandleState(h, &mode, NULL, NULL);
             return h;
         }
-        if (GetLastError() != ERROR_PIPE_BUSY)
+        last_err = GetLastError();
+        if (last_err != ERROR_PIPE_BUSY)
             break;
         WaitNamedPipeA(POOL_PIPE_NAME_A, 1000);
     }
-    errno = ENOENT;
+    errno = (last_err == ERROR_ACCESS_DENIED) ? EACCES : ENOENT;
     return INVALID_HANDLE_VALUE;
 }
 

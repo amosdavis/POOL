@@ -259,6 +259,10 @@ static void pool_wsk_teardown(POOL_KM_SOCKET *sock, ULONG disconnect_flags)
     ws = sock->sock;
     sock->sock = NULL;
     (void)pool_wsk_close_raw(ws);
+    if (sock->bypass_port != 0) {
+        pool_km_wfp_bypass_del(sock->bypass_port);
+        sock->bypass_port = 0;
+    }
 }
 
 void pool_wsk_abort(POOL_KM_SOCKET *sock)
@@ -459,9 +463,9 @@ int pool_wsk_connect_timeout(const uint8_t peer_addr[16], uint8_t addr_family,
     st = conn->WskConnect(ws, (PSOCKADDR)remote_ss, 0, irp);
     st = pool_wsk_wait_irp(irp, &ev, st, wait_ms, NULL);
     IoFreeIrp(irp);
-    if (local_port != 0)
-        pool_km_wfp_bypass_del(local_port);
     if (!NT_SUCCESS(st)) {
+        if (local_port != 0)
+            pool_km_wfp_bypass_del(local_port);
         pool_wsk_close_raw(ws);
         pool_km_free(local_ss);
         pool_km_free(remote_ss);
@@ -475,6 +479,7 @@ int pool_wsk_connect_timeout(const uint8_t peer_addr[16], uint8_t addr_family,
     kms->has_peer = TRUE;
     kms->is_listen = FALSE;
     kms->closed = 0;
+    kms->bypass_port = local_port;
 
     pool_km_free(local_ss);
     pool_km_free(remote_ss);

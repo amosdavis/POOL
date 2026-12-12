@@ -216,6 +216,24 @@
                      Value="1" />
     </Component>
 
+    <Component Id="PoolDriverStartComponent" Guid="E4C9E4F2-7A8D-4C2B-9E12-4F5A8D1C2015">
+      <RegistryValue Root="HKLM"
+                     Key="SYSTEM\CurrentControlSet\Services\POOLDriver\Parameters"
+                     Name="AutoStartAttempt"
+                     Type="integer"
+                     Value="1"
+                     KeyPath="yes" />
+    </Component>
+
+    <Component Id="PoolAutoIdentityComponent" Guid="E4C9E4F2-7A8D-4C2B-9E12-4F5A8D1C2016">
+      <RegistryValue Root="HKLM"
+                     Key="SYSTEM\CurrentControlSet\Services\POOLProtocol\Parameters"
+                     Name="AutoLoadIdentity"
+                     Type="integer"
+                     Value="1"
+                     KeyPath="yes" />
+    </Component>
+
     <!-- Windows Installer cannot create kernel-driver services (ServiceInstall
          has no kernel type, WIX0073), so sc.exe registers POOLDriver as an
          auto-start driver: Windows loads it at every boot. The MSI itself
@@ -253,6 +271,26 @@
                   Execute="deferred"
                   Return="check"
                   Impersonate="no" />
+    <SetProperty Id="PoolDriverTrustAndStart"
+                 Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -File &quot;[DRIVERFOLDER]install-driver.ps1&quot; -TrustAndStartOnly"
+                 Before="PoolDriverTrustAndStart"
+                 Sequence="execute" />
+    <CustomAction Id="PoolDriverTrustAndStart"
+                  BinaryRef="Wix4UtilCA_X64"
+                  DllEntry="WixQuietExec"
+                  Execute="deferred"
+                  Return="ignore"
+                  Impersonate="no" />
+    <SetProperty Id="PoolInitIdentity"
+                 Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -File &quot;[INSTALLFOLDER]install.ps1&quot; -InitIdentityOnly"
+                 Before="PoolInitIdentity"
+                 Sequence="execute" />
+    <CustomAction Id="PoolInitIdentity"
+                  BinaryRef="Wix4UtilCA_X64"
+                  DllEntry="WixQuietExec"
+                  Execute="deferred"
+                  Return="ignore"
+                  Impersonate="no" />
     <InstallExecuteSequence>
       <Custom Action="PoolDriverUnregisterStale"
               After="InstallFiles"
@@ -263,6 +301,12 @@
       <Custom Action="PoolDriverRegister"
               After="PoolDriverRegisterRollback"
               Condition="&amp;PoolDriverFeature=3 AND NOT !PoolDriverFeature=3" />
+      <Custom Action="PoolDriverTrustAndStart"
+              After="PoolDriverRegister"
+              Condition="&amp;PoolDriverStartFeature=3" />
+      <Custom Action="PoolInitIdentity"
+              Before="StartServices"
+              Condition="&amp;PoolAutoIdentityFeature=3" />
     </InstallExecuteSequence>
 
     <Feature Id="PoolServiceFeature"
@@ -288,6 +332,14 @@
         <ComponentRef Id="PoolDriverCertComponent" />
         <ComponentRef Id="PoolDriverInstallPs1Component" />
         <ComponentRef Id="PoolDriverPortsComponent" />
+
+        <Feature Id="PoolDriverStartFeature"
+                 Title="Trust Test Certificate &amp; Start Kernel Driver"
+                 Description="Imports pool-test.cer into LocalMachine Root/TrustedPublisher and attempts to start POOLDriver immediately (non-fatal if Test Signing is off). Uncheck to register the driver without trusting the test certificate or starting it."
+                 Level="1"
+                 AllowAdvertise="no">
+          <ComponentRef Id="PoolDriverStartComponent" />
+        </Feature>
       </Feature>
 
       <Feature Id="PoolToolsFeature"
@@ -302,6 +354,14 @@
         <ComponentRef Id="PoolTestComponent" />
         <ComponentRef Id="PoolBehavioralNumberComponent" />
         <ComponentRef Id="PoolExporterPyComponent" />
+
+        <Feature Id="PoolAutoIdentityFeature"
+                 Title="Initialize &amp; Auto-Load Node Identity"
+                 Description="Automatically creates C:\ProgramData\POOL\identity (if absent) and loads it into POOLProtocol and POOLDriver on install and service startup. Uncheck to manage node identity manually with poolctl."
+                 Level="1"
+                 AllowAdvertise="no">
+          <ComponentRef Id="PoolAutoIdentityComponent" />
+        </Feature>
       </Feature>
 
       <Feature Id="PoolBridgeFeature"

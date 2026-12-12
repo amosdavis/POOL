@@ -378,6 +378,7 @@ typedef struct _POOL_KM_SOCKET {
     BOOLEAN has_peer;
     BOOLEAN is_listen;
     volatile LONG closed;
+    uint16_t bypass_port;
     const POOL_KM_STREAM_OPS *stream_ops;
     void *stream_ctx;
 } POOL_KM_SOCKET;

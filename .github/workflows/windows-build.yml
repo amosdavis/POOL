@@ -84,6 +84,16 @@ jobs:
             windows/mingw-libs.json
           if-no-files-found: error
 
+      - name: Cross-compile Windows flow test binary
+        run: make -C windows CC=x86_64-w64-mingw32-gcc test_flow_anyport.exe
+
+      - name: Upload Windows flow test artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pool-windows-flow-test
+          path: windows/test_flow_anyport.exe
+          if-no-files-found: error
+
   package-and-verify-windows:
     needs: build-windows-binaries
     runs-on: windows-latest
@@ -96,6 +106,21 @@ jobs:
         with:
           name: pool-windows-c-bins
           path: windows
+
+      - name: Download Windows flow test binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: pool-windows-flow-test
+          path: ${{ runner.temp }}/pool-flow-test
+
+      - name: Run Windows any-port flow engine tests (T1-T11)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & "$env:RUNNER_TEMP\pool-flow-test\test_flow_anyport.exe"
+          if ($LASTEXITCODE -ne 0) {
+            throw "test_flow_anyport.exe failed with code $LASTEXITCODE"
+          }
 
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
@@ -244,7 +269,13 @@ jobs:
           $ErrorActionPreference = 'Stop'
 
           function Assert-MsiExec([string[]]$MsiArgs, [string]$LogFile) {
-            $proc = Start-Process msiexec.exe -ArgumentList ($MsiArgs + @('/l*v', $LogFile)) -Wait -PassThru
+            $proc = Start-Process msiexec.exe -ArgumentList ($MsiArgs + @('/l*v', $LogFile)) -PassThru
+            if (-not $proc.WaitForExit(90000)) {
+              try { $proc.Kill() } catch {}
+              if (Test-Path $LogFile) { Get-Content $LogFile -Tail 120 | Write-Host }
+              throw "msiexec $($MsiArgs -join ' ') timed out after 90s"
+            }
+            $proc.WaitForExit()
             if ($proc.ExitCode -ne 0) {
               if (Test-Path $LogFile) { Get-Content $LogFile -Tail 80 | Write-Host }
               throw "msiexec $($MsiArgs -join ' ') failed with exit code $($proc.ExitCode)"
@@ -392,6 +423,22 @@ jobs:
             throw "POOLDriver Parameters\AnyPort expected 1 after default MSI install, got: $anyPort"
           }
           Write-Host "POOLDriver AnyPort = $anyPort"
+          $autoId = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\POOLProtocol\Parameters' `
+                                      -Name AutoLoadIdentity -ErrorAction SilentlyContinue).AutoLoadIdentity
+          if ($autoId -ne 1) {
+            throw "POOLProtocol Parameters\AutoLoadIdentity expected 1 after default MSI install, got: $autoId"
+          }
+          if (-not (Test-Path 'C:\ProgramData\POOL\identity')) {
+            throw "C:\ProgramData\POOL\identity was not initialized after default MSI install"
+          }
+          $listenOut = (cmd /c "`"$installDir\poolctl.exe`" listen 19253 2>&1" | Out-String)
+          Write-Host "poolctl listen output: $($listenOut.Trim())"
+          if ($LASTEXITCODE -ne 0 -or $listenOut -notmatch 'Listening on port 19253') {
+            throw "poolctl.exe listen failed without manual identity load (expected AutoLoadIdentity=1): $listenOut"
+          }
+          Write-Host 'Stopping listener and uninstalling...'
+          $null = cmd /c "`"$installDir\poolctl.exe`" stop 2>&1"
+          $global:LASTEXITCODE = 0
           Assert-MsiExec @('/x', $msiPath, '/qn', '/norestart') 'msi-default-uninstall.log'
           if (Get-Service -Name 'POOLProtocol' -ErrorAction SilentlyContinue) {
             throw 'POOLProtocol still present after default uninstall'
@@ -433,6 +480,7 @@ jobs:
 
           # 4. Portable ZIP + install.ps1 / uninstall.ps1
           Write-Host '=== Case 4: Portable ZIP + install.ps1 / uninstall.ps1 ==='
+          Remove-Item 'C:\ProgramData\POOL\identity', 'C:\ProgramData\POOL\next*.key' -Force -ErrorAction SilentlyContinue
           Expand-Archive -Path 'dist\pool-windows-amd64.zip' -DestinationPath 'zip-check' -Force
           foreach ($f in ($allInstalled + ($pinnedExes | ForEach-Object { "$_.sha256" }) + @('install.ps1', 'uninstall.ps1', 'README.md', 'driver\pool.sys', 'driver\pool.inf', 'driver\pool-test.cer', 'driver\install-driver.ps1'))) {
             if (-not (Test-Path (Join-Path 'zip-check' $f))) {
@@ -470,8 +518,25 @@ jobs:
           if ($svcZipAttest -notmatch 'self-integrity verified' -or $svcZipAttest -match 'SELF-INTEGRITY FAILED|pin=ABSENT') {
             throw "Installed pool_service.exe failed RT-U01 self-integrity after install.ps1: $svcZipAttest"
           }
+          $autoIdZip = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\POOLProtocol\Parameters' `
+                                         -Name AutoLoadIdentity -ErrorAction SilentlyContinue).AutoLoadIdentity
+          if ($autoIdZip -ne 1) {
+            throw "POOLProtocol Parameters\AutoLoadIdentity expected 1 after install.ps1, got: $autoIdZip"
+          }
+          if (-not (Test-Path 'C:\ProgramData\POOL\identity')) {
+            throw "C:\ProgramData\POOL\identity was not initialized after install.ps1"
+          }
+          $listenZipOut = (cmd /c "`"$installDir\poolctl.exe`" listen 19253 2>&1" | Out-String)
+          Write-Host "poolctl zip listen output: $($listenZipOut.Trim())"
+          if ($LASTEXITCODE -ne 0 -or $listenZipOut -notmatch 'Listening on port 19253') {
+            throw "poolctl.exe listen failed after install.ps1 (expected AutoLoadIdentity=1): $listenZipOut"
+          }
+          Write-Host 'Stopping listener and uninstalling...'
+          $null = cmd /c "`"$installDir\poolctl.exe`" stop 2>&1"
+          $global:LASTEXITCODE = 0
           & '.\zip-check\uninstall.ps1'
           if ($LASTEXITCODE -ne 0) { throw "uninstall.ps1 exited with code $LASTEXITCODE" }
+          Remove-Item 'C:\ProgramData\POOL\identity', 'C:\ProgramData\POOL\next*.key' -Force -ErrorAction SilentlyContinue
           if (Get-Service -Name 'POOLProtocol' -ErrorAction SilentlyContinue) {
             throw 'POOLProtocol still present after uninstall.ps1'
           }
