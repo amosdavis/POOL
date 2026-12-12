@@ -53,7 +53,7 @@ static NTSTATUS PoolCreateClose(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 
     UNREFERENCED_PARAMETER(DeviceObject);
 
-    if (irpSp->MinorFunction == IRP_MJ_CREATE) {
+    if (irpSp->MajorFunction == IRP_MJ_CREATE) {
         InterlockedIncrement(&g_pool.open_count);
         if (InterlockedCompareExchange(&g_pool.unloading, 0, 0) != 0) {
             /* the device is going away: hand back what was just taken */
@@ -63,7 +63,7 @@ static NTSTATUS PoolCreateClose(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             IoCompleteRequest(Irp, IO_NO_INCREMENT);
             return STATUS_DELETE_PENDING;
         }
-    } else {
+    } else if (irpSp->MajorFunction == IRP_MJ_CLOSE) {
         InterlockedDecrement(&g_pool.open_count);
     }
 
