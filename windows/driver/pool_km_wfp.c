@@ -264,12 +264,29 @@ static void wfp_query_policy(uint16_t port, BOOLEAN *is_strict,
     *is_strict = strict;
 }
 
+static BOOLEAN wfp_is_loopback(const uint8_t addr[16], uint8_t family)
+{
+    static const uint8_t v6_loopback[16] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+    };
+    if (family == AF_INET)
+        return (BOOLEAN)(addr[12] == 127);
+    if (memcmp(addr, v6_loopback, 16) == 0)
+        return TRUE;
+    return (BOOLEAN)(pool_km_is_v4mapped(addr) && addr[12] == 127);
+}
+
 static BOOLEAN wfp_is_preexisting_non_strict(const FWPS_INCOMING_VALUES0 *in)
 {
     BOOLEAN v6 = (BOOLEAN)(in->layerId == FWPS_LAYER_STREAM_V6);
-    UINT16 rport;
+    UINT16 lport, rport;
     BOOLEAN strict = FALSE;
     uint32_t mode = 0;
+
+    lport = in->incomingValue[v6 ? FWPS_FIELD_STREAM_V6_IP_LOCAL_PORT
+                                 : FWPS_FIELD_STREAM_V4_IP_LOCAL_PORT].value.uint16;
+    if (wfp_bypass_contains(lport) || pool_km_is_listen_port(lport))
+        return TRUE;
 
     rport = in->incomingValue[v6 ? FWPS_FIELD_STREAM_V6_IP_REMOTE_PORT
                                  : FWPS_FIELD_STREAM_V4_IP_REMOTE_PORT].value.uint16;
@@ -485,11 +502,8 @@ static void NTAPI wfp_flow_established(const FWPS_INCOMING_VALUES0 *in,
     if (v6) {
         const FWP_BYTE_ARRAY16 *a = in->incomingValue[
             FWPS_FIELD_ALE_FLOW_ESTABLISHED_V6_IP_REMOTE_ADDRESS].value.byteArray16;
-        if (!a) {
-            (void)FwpsFlowAssociateContext0(meta->flowHandle, slayer, scallout,
-                                            POOL_WFP_BYPASS);
-            return;
-        }
+        if (!a)
+            goto bypass;
         memcpy(req.peer_addr, a->byteArray16, 16);
         req.addr_family = AF_INET6;
         req.peer_port = in->incomingValue[
@@ -531,7 +545,10 @@ static void NTAPI wfp_flow_established(const FWPS_INCOMING_VALUES0 *in,
         flow_dir = POOL_KM_FLOW_DIR_OUTBOUND;
         flow_policy = strict ? POOL_KM_FLOW_STRICT : POOL_KM_FLOW_PREFER;
         if (!strict) {
-            int cst = pool_km_peer_cache_lookup(req.peer_addr, req.peer_port);
+            int cst;
+            if (wfp_is_loopback(req.peer_addr, req.addr_family))
+                goto bypass;
+            cst = pool_km_peer_cache_lookup(req.peer_addr, req.peer_port);
             if (cst == POOL_WFP_PEER_NO)
                 goto bypass;
             if (cst == POOL_WFP_PEER_YES)
@@ -543,6 +560,7 @@ static void NTAPI wfp_flow_established(const FWPS_INCOMING_VALUES0 *in,
         wfp_query_policy(local_port, &strict, &mode);
         strict = FALSE;
         if (mode != POOL_INTERCEPT_ANY_PORT || unloading_or_reconf ||
+            wfp_is_loopback(req.peer_addr, req.addr_family) ||
             pool_km_is_listen_port(local_port) ||
             !pool_km_ident_loaded() || !pool_km_integrity_ok())
             goto bypass;
@@ -606,13 +624,10 @@ static void NTAPI wfp_flow_established(const FWPS_INCOMING_VALUES0 *in,
     return;
 
 bypass:
-    (void)FwpsFlowAssociateContext0(meta->flowHandle, slayer, scallout,
-                                    POOL_WFP_BYPASS);
     return;
 
 reject:
-    (void)FwpsFlowAssociateContext0(meta->flowHandle, slayer, scallout,
-                                    POOL_WFP_REJECT);
+    return;
 }
 
 static void NTAPI wfp_stream_classify(const FWPS_INCOMING_VALUES0 *in,
@@ -1017,7 +1032,7 @@ static void wfp_unregister(void)
         if (!g_wfp.registered[i])
             continue;
         /* busy while a flow still has our context: wait for flow deletes */
-        for (tries = 0; tries < 500; tries++) {
+        for (tries = 0; tries < 100; tries++) {
             if (FwpsCalloutUnregisterById0(g_wfp.callout_id[i]) != STATUS_DEVICE_BUSY)
                 break;
             wfp_sleep_ms(20);
@@ -1336,7 +1351,7 @@ void pool_km_wfp_cleanup(void)
     }
     /* flows made just before: let their start work run first (it starts
      * no thread now and resets the connection) */
-    for (i = 0; i < 500 &&
+    for (i = 0; i < 250 &&
          InterlockedCompareExchange(&g_wfp.work_pending, 0, 0) != 0; i++)
         wfp_sleep_ms(20);
 
@@ -1351,7 +1366,7 @@ void pool_km_wfp_cleanup(void)
     pool_km_mutex_unlock(&g_wfp.cfg_lock);
 
     wfp_sweep(TRUE, "driver stopping");
-    for (i = 0; i < 500; i++) {         /* flow deletes, injections: <= 10 s */
+    for (i = 0; i < 250; i++) {         /* flow deletes, injections: <= 5 s */
         KIRQL irql;
         BOOLEAN empty;
 
@@ -1367,7 +1382,7 @@ void pool_km_wfp_cleanup(void)
         g_wfp.inj = NULL;
     }
     wfp_unregister();
-    for (i = 0; i < 500 &&
+    for (i = 0; i < 250 &&
          InterlockedCompareExchange(&g_wfp.bfe_work_queued, 0, 0) != 0; i++)
         wfp_sleep_ms(20);
     if (g_wfp.bfe_work) {

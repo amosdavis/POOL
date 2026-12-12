@@ -84,6 +84,16 @@ jobs:
             windows/mingw-libs.json
           if-no-files-found: error
 
+      - name: Cross-compile Windows flow test binary
+        run: make -C windows CC=x86_64-w64-mingw32-gcc test_flow_anyport.exe
+
+      - name: Upload Windows flow test artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pool-windows-flow-test
+          path: windows/test_flow_anyport.exe
+          if-no-files-found: error
+
   package-and-verify-windows:
     needs: build-windows-binaries
     runs-on: windows-latest
@@ -96,6 +106,21 @@ jobs:
         with:
           name: pool-windows-c-bins
           path: windows
+
+      - name: Download Windows flow test binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: pool-windows-flow-test
+          path: ${{ runner.temp }}/pool-flow-test
+
+      - name: Run Windows any-port flow engine tests (T1-T11)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & "$env:RUNNER_TEMP\pool-flow-test\test_flow_anyport.exe"
+          if ($LASTEXITCODE -ne 0) {
+            throw "test_flow_anyport.exe failed with code $LASTEXITCODE"
+          }
 
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0

@@ -346,10 +346,6 @@ static VOID PoolDriverUnload(PDRIVER_OBJECT DriverObject)
         IoDeleteSymbolicLink(&symName);
         g_pool.symlink_created = FALSE;
     }
-    if (g_pool.device_obj) {
-        IoDeleteDevice(g_pool.device_obj);
-        g_pool.device_obj = NULL;
-    }
 
     /* intercepted connections first: they use sessions and the device */
     pool_km_wfp_cleanup();
@@ -357,6 +353,11 @@ static VOID PoolDriverUnload(PDRIVER_OBJECT DriverObject)
 
     pool_wsk_cleanup();
     pool_km_crypto_cleanup();
+
+    if (g_pool.device_obj) {
+        IoDeleteDevice(g_pool.device_obj);
+        g_pool.device_obj = NULL;
+    }
     KdPrint(("POOL: pool.sys unloaded\n"));
 }
 
