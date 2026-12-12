@@ -589,8 +589,11 @@ static uint32_t wait_for_one_visible_session(DWORD timeout_ms)
 
     while (GetTickCount64() < dl) {
         uint32_t n = pool_km_list_sessions(infos, POOL_MAX_SESSIONS);
-        if (n > 0)
-            return infos[0].index;
+        uint32_t i;
+        for (i = 0; i < n; i++) {
+            if (infos[i].state == POOL_STATE_ESTABLISHED)
+                return infos[i].index;
+        }
         Sleep(10);
     }
     return 0xFFFFFFFFu;
