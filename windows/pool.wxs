@@ -272,7 +272,7 @@
                   Return="check"
                   Impersonate="no" />
     <SetProperty Id="PoolDriverTrustAndStart"
-                 Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[DRIVERFOLDER]install-driver.ps1&quot; -TrustAndStartOnly"
+                 Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -File &quot;[DRIVERFOLDER]install-driver.ps1&quot; -TrustAndStartOnly"
                  Before="PoolDriverTrustAndStart"
                  Sequence="execute" />
     <CustomAction Id="PoolDriverTrustAndStart"
@@ -282,7 +282,7 @@
                   Return="ignore"
                   Impersonate="no" />
     <SetProperty Id="PoolInitIdentity"
-                 Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[INSTALLFOLDER]install.ps1&quot; -InitIdentityOnly"
+                 Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -File &quot;[INSTALLFOLDER]install.ps1&quot; -InitIdentityOnly"
                  Before="PoolInitIdentity"
                  Sequence="execute" />
     <CustomAction Id="PoolInitIdentity"

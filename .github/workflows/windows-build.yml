@@ -244,7 +244,13 @@ jobs:
           $ErrorActionPreference = 'Stop'
 
           function Assert-MsiExec([string[]]$MsiArgs, [string]$LogFile) {
-            $proc = Start-Process msiexec.exe -ArgumentList ($MsiArgs + @('/l*v', $LogFile)) -Wait -PassThru
+            $proc = Start-Process msiexec.exe -ArgumentList ($MsiArgs + @('/l*v', $LogFile)) -PassThru
+            if (-not $proc.WaitForExit(90000)) {
+              try { $proc.Kill() } catch {}
+              if (Test-Path $LogFile) { Get-Content $LogFile -Tail 120 | Write-Host }
+              throw "msiexec $($MsiArgs -join ' ') timed out after 90s"
+            }
+            $proc.WaitForExit()
             if ($proc.ExitCode -ne 0) {
               if (Test-Path $LogFile) { Get-Content $LogFile -Tail 80 | Write-Host }
               throw "msiexec $($MsiArgs -join ' ') failed with exit code $($proc.ExitCode)"
@@ -401,9 +407,11 @@ jobs:
             throw "C:\ProgramData\POOL\identity was not initialized after default MSI install"
           }
           $listenOut = (cmd /c "`"$installDir\poolctl.exe`" listen 19253 2>&1" | Out-String)
-          if ($LASTEXITCODE -ne 0) {
+          Write-Host "poolctl listen output: $($listenOut.Trim())"
+          if ($LASTEXITCODE -ne 0 -or $listenOut -notmatch 'Listening on port 19253') {
             throw "poolctl.exe listen failed without manual identity load (expected AutoLoadIdentity=1): $listenOut"
           }
+          Write-Host 'Stopping listener and uninstalling...'
           $null = cmd /c "`"$installDir\poolctl.exe`" stop 2>&1"
           $global:LASTEXITCODE = 0
           Assert-MsiExec @('/x', $msiPath, '/qn', '/norestart') 'msi-default-uninstall.log'
@@ -494,9 +502,11 @@ jobs:
             throw "C:\ProgramData\POOL\identity was not initialized after install.ps1"
           }
           $listenZipOut = (cmd /c "`"$installDir\poolctl.exe`" listen 19253 2>&1" | Out-String)
-          if ($LASTEXITCODE -ne 0) {
+          Write-Host "poolctl zip listen output: $($listenZipOut.Trim())"
+          if ($LASTEXITCODE -ne 0 -or $listenZipOut -notmatch 'Listening on port 19253') {
             throw "poolctl.exe listen failed after install.ps1 (expected AutoLoadIdentity=1): $listenZipOut"
           }
+          Write-Host 'Stopping listener and uninstalling...'
           $null = cmd /c "`"$installDir\poolctl.exe`" stop 2>&1"
           $global:LASTEXITCODE = 0
           & '.\zip-check\uninstall.ps1'
