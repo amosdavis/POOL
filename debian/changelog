@@ -1,3 +1,15 @@
+pool (2.0.6-1) unstable; urgency=medium
+
+  * Windows kernel driver: send and receive POOL traffic over any TCP port
+    (AnyPort=1 default) with side-probe upgrade, per-(IP, port) capability
+    cache, and transparent TCP fallback, while keeping configured Ports
+    (default 9253) fail-closed.
+  * Windows installer: write POOLDriver Parameters\AnyPort=1 in MSI and
+    install-driver.ps1/install.ps1.
+  * Align Linux, Windows, and macOS packages on POOL v2.0.6.
+
+ -- POOL Protocol Maintainers <pool-dev@example.com>  Sat, 12 Dec 2026 14:00:00 +0000
+
 pool (2.0.5-1) unstable; urgency=medium
 
   * Remove the browser extension and its WebSocket and HTTP stack. POOL is
