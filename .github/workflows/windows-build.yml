@@ -68,7 +68,9 @@ jobs:
           make -C windows CC=x86_64-w64-mingw32-gcc
           for exe in pool_service.exe poolctl.exe pool_bridge.exe pool_migrate.exe pool_vault.exe pool_relay.exe pool_test.exe; do
             test -s "windows/${exe}"
+            test -s "windows/${exe}.sha256"
           done
+          sh scripts/stamp-pin.sh --check windows/pool_service.exe windows/poolctl.exe windows/pool_bridge.exe windows/pool_migrate.exe windows/pool_vault.exe windows/pool_relay.exe windows/pool_test.exe
           file windows/*.exe
           python3 scripts/generate-sbom.py mingw-libs --verify --out windows/mingw-libs.json
 
@@ -78,6 +80,7 @@ jobs:
           name: pool-windows-c-bins
           path: |
             windows/*.exe
+            windows/*.exe.sha256
             windows/mingw-libs.json
           if-no-files-found: error
 
@@ -158,8 +161,20 @@ jobs:
             'pool_test.exe',
             'pool_behavioral_number.exe'
           )
+          $pinnedExes = @(
+            'pool_service.exe',
+            'poolctl.exe',
+            'pool_bridge.exe',
+            'pool_migrate.exe',
+            'pool_vault.exe',
+            'pool_relay.exe',
+            'pool_test.exe'
+          )
           foreach ($e in $exes) {
             if (-not (Test-Path (Join-Path 'windows' $e))) { throw "windows\$e missing" }
+          }
+          foreach ($e in $pinnedExes) {
+            if (-not (Test-Path (Join-Path 'windows' "$e.sha256"))) { throw "windows\$e.sha256 missing" }
           }
           foreach ($df in @('windows\driver\pool.sys', 'windows\driver\pool.inf', 'windows\driver\pool-test.cer', 'windows\install-driver.ps1')) {
             if (-not (Test-Path $df)) { throw "$df missing" }
@@ -169,6 +184,9 @@ jobs:
           foreach ($e in $exes) {
             Copy-Item (Join-Path 'windows' $e) (Join-Path 'dist' $e) -Force
             Copy-Item (Join-Path 'windows' $e) (Join-Path 'dist\stage\pool-windows-amd64' $e) -Force
+          }
+          foreach ($e in $pinnedExes) {
+            Copy-Item (Join-Path 'windows' "$e.sha256") (Join-Path 'dist\stage\pool-windows-amd64' "$e.sha256") -Force
           }
           Copy-Item 'tools\pool_exporter.py' 'dist\pool_exporter.py' -Force
           Copy-Item 'tools\pool_exporter.py' 'dist\stage\pool-windows-amd64\pool_exporter.py' -Force
@@ -320,6 +338,20 @@ jobs:
             'pool_vault.exe', 'pool_relay.exe', 'pool_test.exe', 'pool_behavioral_number.exe',
             'pool_exporter.py'
           )
+          $pinnedExes = @(
+            'pool_service.exe', 'poolctl.exe', 'pool_bridge.exe', 'pool_migrate.exe',
+            'pool_vault.exe', 'pool_relay.exe', 'pool_test.exe'
+          )
+
+          # Regression check: seed a stale unversioned sidecar whose LastWriteTime > CreationTime
+          # (matching a prior install.ps1 overwrite), which causes Windows Installer to skip
+          # overwriting unversioned files unless pool.wxs uses <RemoveFile ... On="install" />.
+          New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+          $staleSidecar = Join-Path $installDir 'pool_service.exe.sha256'
+          [System.IO.File]::WriteAllText($staleSidecar, ('0' * 64) + "  pool_service.exe`n", (New-Object System.Text.UTF8Encoding($false)))
+          $staleItem = Get-Item $staleSidecar
+          $staleItem.CreationTime = (Get-Date).AddHours(-2)
+          $staleItem.LastWriteTime = (Get-Date).AddHours(-1)
 
           # 1. Default MSI install (POOLProtocol + POOLDriver + CLI tools + pool_bridge.exe)
           Write-Host '=== Case 1: Default MSI install (Service + Driver + CLI Tools + Bridge) ==='
@@ -328,8 +360,17 @@ jobs:
             $p = Join-Path $installDir $f
             if (-not (Test-Path $p)) { throw "Missing $p after default MSI install" }
           }
+          foreach ($pe in $pinnedExes) {
+            $sp = Join-Path $installDir "$pe.sha256"
+            if (-not (Test-Path $sp)) { throw "Missing $sp after default MSI install" }
+          }
           $svc = Get-Service -Name 'POOLProtocol' -ErrorAction Stop
           $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
+          $svcAttest = (cmd /c "`"$installDir\pool_service.exe`" --help 2>&1" | Out-String)
+          $global:LASTEXITCODE = 0
+          if ($svcAttest -notmatch 'self-integrity verified' -or $svcAttest -match 'SELF-INTEGRITY FAILED|pin=ABSENT') {
+            throw "Installed pool_service.exe failed RT-U01 self-integrity after stale-sidecar MSI install: $svcAttest"
+          }
           if (-not (Test-Path $sysDrv)) { throw "Missing $sysDrv after default MSI install" }
           $qcOut = (& sc.exe qc POOLDriver | Out-String)
           if ($LASTEXITCODE -ne 0 -or $qcOut -notmatch 'KERNEL_DRIVER' -or $qcOut -notmatch 'AUTO_START' -or $qcOut -notmatch 'drivers\\pool\.sys') {
@@ -393,14 +434,14 @@ jobs:
           # 4. Portable ZIP + install.ps1 / uninstall.ps1
           Write-Host '=== Case 4: Portable ZIP + install.ps1 / uninstall.ps1 ==='
           Expand-Archive -Path 'dist\pool-windows-amd64.zip' -DestinationPath 'zip-check' -Force
-          foreach ($f in ($allInstalled + @('install.ps1', 'uninstall.ps1', 'README.md', 'driver\pool.sys', 'driver\pool.inf', 'driver\pool-test.cer', 'driver\install-driver.ps1'))) {
+          foreach ($f in ($allInstalled + ($pinnedExes | ForEach-Object { "$_.sha256" }) + @('install.ps1', 'uninstall.ps1', 'README.md', 'driver\pool.sys', 'driver\pool.inf', 'driver\pool-test.cer', 'driver\install-driver.ps1'))) {
             if (-not (Test-Path (Join-Path 'zip-check' $f))) {
               throw "Missing $f inside pool-windows-amd64.zip"
             }
           }
           & '.\zip-check\install.ps1' -NonInteractive
           if ($LASTEXITCODE -ne 0) { throw "install.ps1 exited with code $LASTEXITCODE" }
-          foreach ($f in ($allInstalled + @('driver\pool.sys', 'driver\pool.inf', 'driver\pool-test.cer', 'driver\install-driver.ps1'))) {
+          foreach ($f in ($allInstalled + ($pinnedExes | ForEach-Object { "$_.sha256" }) + @('driver\pool.sys', 'driver\pool.inf', 'driver\pool-test.cer', 'driver\install-driver.ps1'))) {
             if (-not (Test-Path (Join-Path $installDir $f))) { throw "Missing $f after install.ps1" }
           }
           if (-not (Test-Path $sysDrv)) { throw "Missing $sysDrv after install.ps1" }
@@ -424,6 +465,11 @@ jobs:
           Write-Host "POOLDriver AnyPort after install.ps1 = $anyPort"
           $svc = Get-Service -Name 'POOLProtocol' -ErrorAction Stop
           $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
+          $svcZipAttest = (cmd /c "`"$installDir\pool_service.exe`" --help 2>&1" | Out-String)
+          $global:LASTEXITCODE = 0
+          if ($svcZipAttest -notmatch 'self-integrity verified' -or $svcZipAttest -match 'SELF-INTEGRITY FAILED|pin=ABSENT') {
+            throw "Installed pool_service.exe failed RT-U01 self-integrity after install.ps1: $svcZipAttest"
+          }
           & '.\zip-check\uninstall.ps1'
           if ($LASTEXITCODE -ne 0) { throw "uninstall.ps1 exited with code $LASTEXITCODE" }
           if (Get-Service -Name 'POOLProtocol' -ErrorAction SilentlyContinue) {

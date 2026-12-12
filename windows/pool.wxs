@@ -23,6 +23,10 @@
                 Name="pool_service.exe"
                 Source="windows/pool_service.exe"
                 KeyPath="yes" />
+          <RemoveFile Id="RemoveStalePoolServiceSha256" Name="pool_service.exe.sha256" On="install" />
+          <File Id="PoolServiceSha256"
+                Name="pool_service.exe.sha256"
+                Source="windows/pool_service.exe.sha256" />
           <ServiceInstall Id="PoolServiceInstall"
                           Name="POOLProtocol"
                           DisplayName="POOL Protected Overlay Transport"
@@ -64,6 +68,10 @@
                 Name="pool_bridge.exe"
                 Source="windows/pool_bridge.exe"
                 KeyPath="yes" />
+          <RemoveFile Id="RemoveStalePoolBridgeSha256" Name="pool_bridge.exe.sha256" On="install" />
+          <File Id="PoolBridgeSha256"
+                Name="pool_bridge.exe.sha256"
+                Source="windows/pool_bridge.exe.sha256" />
         </Component>
 
         <Component Id="PoolCtlComponent" Guid="E4C9E4F2-7A8D-4C2B-9E12-4F5A8D1C2008">
@@ -71,6 +79,10 @@
                 Name="poolctl.exe"
                 Source="windows/poolctl.exe"
                 KeyPath="yes" />
+          <RemoveFile Id="RemoveStalePoolCtlSha256" Name="poolctl.exe.sha256" On="install" />
+          <File Id="PoolCtlSha256"
+                Name="poolctl.exe.sha256"
+                Source="windows/poolctl.exe.sha256" />
         </Component>
 
         <Component Id="PoolMigrateComponent" Guid="E4C9E4F2-7A8D-4C2B-9E12-4F5A8D1C2009">
@@ -78,6 +90,10 @@
                 Name="pool_migrate.exe"
                 Source="windows/pool_migrate.exe"
                 KeyPath="yes" />
+          <RemoveFile Id="RemoveStalePoolMigrateSha256" Name="pool_migrate.exe.sha256" On="install" />
+          <File Id="PoolMigrateSha256"
+                Name="pool_migrate.exe.sha256"
+                Source="windows/pool_migrate.exe.sha256" />
         </Component>
 
         <Component Id="PoolVaultComponent" Guid="E4C9E4F2-7A8D-4C2B-9E12-4F5A8D1C200A">
@@ -85,6 +101,10 @@
                 Name="pool_vault.exe"
                 Source="windows/pool_vault.exe"
                 KeyPath="yes" />
+          <RemoveFile Id="RemoveStalePoolVaultSha256" Name="pool_vault.exe.sha256" On="install" />
+          <File Id="PoolVaultSha256"
+                Name="pool_vault.exe.sha256"
+                Source="windows/pool_vault.exe.sha256" />
         </Component>
 
         <Component Id="PoolRelayComponent" Guid="E4C9E4F2-7A8D-4C2B-9E12-4F5A8D1C200B">
@@ -92,6 +112,10 @@
                 Name="pool_relay.exe"
                 Source="windows/pool_relay.exe"
                 KeyPath="yes" />
+          <RemoveFile Id="RemoveStalePoolRelaySha256" Name="pool_relay.exe.sha256" On="install" />
+          <File Id="PoolRelaySha256"
+                Name="pool_relay.exe.sha256"
+                Source="windows/pool_relay.exe.sha256" />
         </Component>
 
         <Component Id="PoolTestComponent" Guid="E4C9E4F2-7A8D-4C2B-9E12-4F5A8D1C200C">
@@ -99,6 +123,10 @@
                 Name="pool_test.exe"
                 Source="windows/pool_test.exe"
                 KeyPath="yes" />
+          <RemoveFile Id="RemoveStalePoolTestSha256" Name="pool_test.exe.sha256" On="install" />
+          <File Id="PoolTestSha256"
+                Name="pool_test.exe.sha256"
+                Source="windows/pool_test.exe.sha256" />
         </Component>
 
         <Component Id="PoolBehavioralNumberComponent" Guid="E4C9E4F2-7A8D-4C2B-9E12-4F5A8D1C200D">
