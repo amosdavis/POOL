@@ -14,7 +14,8 @@
                         Comments="POOL Windows Package v$(var.Version)" />
 
     <MediaTemplate EmbedCab="yes" />
-    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="POOL">
@@ -186,10 +187,10 @@
                 Name="pool.sys"
                 Source="windows/driver/pool.sys"
                 KeyPath="yes" />
-          <!-- Created by PoolDriverRegister below; stopped and deleted here -->
+          <!-- Created/updated by PoolDriverRegister below; stopped on install/upgrade/uninstall and removed on uninstall -->
           <ServiceControl Id="PoolDriverServiceControl"
                           Name="POOLDriver"
-                          Stop="uninstall"
+                          Stop="both"
                           Remove="uninstall"
                           Wait="yes" />
         </Component>
@@ -235,22 +236,9 @@
     </Component>
 
     <!-- Windows Installer cannot create kernel-driver services (ServiceInstall
-         has no kernel type, WIX0073), so sc.exe registers POOLDriver as an
-         auto-start driver: Windows loads it at every boot. The MSI itself
-         never loads it (a failed start would roll the install back where
-         Test Signing is off, and a fault would stop Windows mid-install). A POOLDriver left by
-         install-driver.ps1 is deleted first; if it cannot be (still loaded),
-         the create fails and the install rolls back. -->
-    <SetProperty Id="PoolDriverUnregisterStale"
-                 Value="&quot;[System64Folder]sc.exe&quot; delete POOLDriver"
-                 Before="PoolDriverUnregisterStale"
-                 Sequence="execute" />
-    <CustomAction Id="PoolDriverUnregisterStale"
-                  BinaryRef="Wix4UtilCA_X64"
-                  DllEntry="WixQuietExec"
-                  Execute="deferred"
-                  Return="ignore"
-                  Impersonate="no" />
+         has no kernel type, WIX0073), so install-driver.ps1 -RegisterOnly creates
+         or updates POOLDriver in place via sc.exe create / sc.exe config as an
+         auto-start driver without marking an active service for deletion. -->
     <SetProperty Id="PoolDriverRegisterRollback"
                  Value="&quot;[System64Folder]sc.exe&quot; delete POOLDriver"
                  Before="PoolDriverRegisterRollback"
@@ -262,7 +250,7 @@
                   Return="ignore"
                   Impersonate="no" />
     <SetProperty Id="PoolDriverRegister"
-                 Value="&quot;[System64Folder]sc.exe&quot; create POOLDriver type= kernel start= auto error= normal binPath= System32\drivers\pool.sys DisplayName= &quot;POOL Protected Overlay Transport Kernel Driver&quot;"
+                 Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -File &quot;[DRIVERFOLDER]install-driver.ps1&quot; -RegisterOnly"
                  Before="PoolDriverRegister"
                  Sequence="execute" />
     <CustomAction Id="PoolDriverRegister"
@@ -292,15 +280,12 @@
                   Return="ignore"
                   Impersonate="no" />
     <InstallExecuteSequence>
-      <Custom Action="PoolDriverUnregisterStale"
-              After="InstallFiles"
-              Condition="&amp;PoolDriverFeature=3 AND NOT !PoolDriverFeature=3" />
       <Custom Action="PoolDriverRegisterRollback"
-              After="PoolDriverUnregisterStale"
+              After="InstallFiles"
               Condition="&amp;PoolDriverFeature=3 AND NOT !PoolDriverFeature=3" />
       <Custom Action="PoolDriverRegister"
               After="PoolDriverRegisterRollback"
-              Condition="&amp;PoolDriverFeature=3 AND NOT !PoolDriverFeature=3" />
+              Condition="&amp;PoolDriverFeature=3" />
       <Custom Action="PoolDriverTrustAndStart"
               After="PoolDriverRegister"
               Condition="&amp;PoolDriverStartFeature=3" />

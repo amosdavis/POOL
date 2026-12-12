@@ -7,6 +7,7 @@
 param(
     [switch]$InstallTestCert,
     [switch]$Start,
+    [switch]$RegisterOnly,
     [switch]$TrustAndStartOnly,
     [switch]$Uninstall,
     # Remote ports pool.sys intercepts (HKLM\...\Services\POOLDriver\Parameters\Ports).
@@ -47,7 +48,30 @@ function Import-PoolTestCert([string]$Path) {
     }
 }
 
+function Register-PoolDriverService {
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $null = & sc.exe query $DriverServiceName 2>&1
+        $exists = ($LASTEXITCODE -eq 0)
+        $scVerb = if ($exists) { 'config' } else { 'create' }
+        $scOut = & sc.exe $scVerb $DriverServiceName type= kernel start= auto error= normal binPath= "System32\drivers\pool.sys" DisplayName= "$DisplayName" 2>&1
+        $scRc = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEAP
+    }
+    if ($scRc -ne 0) {
+        throw "sc.exe $scVerb $DriverServiceName failed: $scOut"
+    }
+    Write-Host "Registered kernel driver service $DriverServiceName via sc.exe $scVerb (auto-start: loads at every boot)."
+}
+
 function Start-PoolDriverService([string]$Name) {
+    $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
+    if ($svc -and $svc.Status -eq 'Running') {
+        Write-Host "$Name is already running and exposing \\.\POOL."
+        return
+    }
     $prevEAP = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
@@ -55,6 +79,10 @@ function Start-PoolDriverService([string]$Name) {
         $startRc = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prevEAP
+    }
+    if ($startRc -eq 1056) {
+        Write-Host "$Name is already running and exposing \\.\POOL."
+        return
     }
     if ($startRc -ne 0) {
         $msg = ($startOut | Out-String).Trim()
@@ -68,6 +96,11 @@ function Start-PoolDriverService([string]$Name) {
     } else {
         Write-Host "$Name started and exposing \\.\POOL."
     }
+}
+
+if ($RegisterOnly) {
+    Register-PoolDriverService
+    exit 0
 }
 
 if ($TrustAndStartOnly) {
