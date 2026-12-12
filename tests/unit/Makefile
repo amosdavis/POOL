@@ -65,6 +65,11 @@ test_wfp_ports: test_wfp_ports.c ../../windows/driver/pool_wfp_ports.h \
                 ../../windows/pool_win_ipc.h
 	$(CC) $(CFLAGS) -o $@ test_wfp_ports.c
 
+test_wfp_anyport: test_wfp_anyport.c ../../windows/driver/pool_wfp_verdict.h \
+                  ../../common/pool_hs2.h ../../common/pool_proto.h \
+                  ../../common/pool_ident.h
+	$(CC) $(CFLAGS) -o $@ test_wfp_anyport.c
+
 # Behavioural test for linux/pool_mlkem.c, POOL's FIPS 203 ML-KEM-768.
 #
 # Separate flags for two reasons. It links linux/pool_mlkem.c and linux's
@@ -121,12 +126,13 @@ test_tko_verdict: test_tko_verdict.c ../../linux/pool_takeover.c kstub.h
 	$(CC) $(CFLAGS) $(TKO_FLAGS) -o $@ test_tko_verdict.c
 
 check: test_v2_identity test_credit test_replay test_pqc test_wfp_ports \
-       test_tko_verdict
+       test_wfp_anyport test_tko_verdict
 	./test_v2_identity
 	./test_credit
 	./test_replay
 	./test_pqc
 	./test_wfp_ports
+	./test_wfp_anyport
 	./test_tko_verdict
 
 # Syntax-check the module's translation units against kstub.h, the approximated
@@ -175,4 +181,5 @@ clean:
 	rm -f test_v2_identity test_v2_identity.exe test_credit test_credit.exe \
 	      test_replay test_replay.exe test_pqc test_pqc.exe \
 	      test_wfp_ports test_wfp_ports.exe \
+	      test_wfp_anyport test_wfp_anyport.exe \
 	      test_tko_verdict test_tko_verdict.exe platform_hooks.o

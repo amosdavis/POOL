@@ -320,8 +320,9 @@ void pool_wsk_close(POOL_KM_SOCKET *sock)
     pool_wsk_release(sock);
 }
 
-int pool_wsk_connect(const uint8_t peer_addr[16], uint8_t addr_family,
-                     uint16_t port, POOL_KM_SOCKET **out_sock)
+int pool_wsk_connect_timeout(const uint8_t peer_addr[16], uint8_t addr_family,
+                             uint16_t port, uint32_t timeout_ms,
+                             POOL_KM_SOCKET **out_sock)
 {
     POOL_KM_SOCKET *kms = NULL;
     SOCKADDR_STORAGE *local_ss = NULL;
@@ -332,6 +333,8 @@ int pool_wsk_connect(const uint8_t peer_addr[16], uint8_t addr_family,
     PIRP irp = NULL;
     KEVENT ev;
     ULONG_PTR info = 0;
+    uint32_t wait_ms = timeout_ms ? timeout_ms : POOL_NET_TIMEOUT_MS;
+    uint16_t local_port = 0;
     NTSTATUS st;
 
     *out_sock = NULL;
@@ -388,7 +391,7 @@ int pool_wsk_connect(const uint8_t peer_addr[16], uint8_t addr_family,
         NULL,
         NULL,
         irp);
-    st = pool_wsk_wait_irp(irp, &ev, st, POOL_NET_TIMEOUT_MS, &info);
+    st = pool_wsk_wait_irp(irp, &ev, st, wait_ms, &info);
     IoFreeIrp(irp);
     if (!NT_SUCCESS(st) || !info) {
         pool_km_free(local_ss);
@@ -413,7 +416,7 @@ int pool_wsk_connect(const uint8_t peer_addr[16], uint8_t addr_family,
     }
     pool_wsk_prepare_irp(irp, &ev);
     st = conn->WskBind(ws, (PSOCKADDR)local_ss, 0, irp);
-    st = pool_wsk_wait_irp(irp, &ev, st, POOL_NET_TIMEOUT_MS, NULL);
+    st = pool_wsk_wait_irp(irp, &ev, st, wait_ms, NULL);
     IoFreeIrp(irp);
     if (!NT_SUCCESS(st)) {
         pool_wsk_close_raw(ws);
@@ -423,8 +426,29 @@ int pool_wsk_connect(const uint8_t peer_addr[16], uint8_t addr_family,
         return pool_wsk_status_to_err(st);
     }
 
+    /* Obtain the ephemeral local port before WskConnect so WFP can bypass
+     * pool.sys's own outbound WSK sockets and probes without recursion. */
+    irp = IoAllocateIrp(1, FALSE);
+    if (irp) {
+        RtlZeroMemory(local_ss, sizeof(*local_ss));
+        pool_wsk_prepare_irp(irp, &ev);
+        st = conn->WskGetLocalAddress(ws, (PSOCKADDR)local_ss, irp);
+        st = pool_wsk_wait_irp(irp, &ev, st, 1000, NULL);
+        IoFreeIrp(irp);
+        if (NT_SUCCESS(st)) {
+            if (local_ss->ss_family == AF_INET6)
+                local_port = pool_km_be16(((const SOCKADDR_IN6 *)local_ss)->sin6_port);
+            else if (local_ss->ss_family == AF_INET)
+                local_port = pool_km_be16(((const SOCKADDR_IN *)local_ss)->sin_port);
+        }
+    }
+    if (local_port != 0)
+        pool_km_wfp_bypass_add(local_port);
+
     irp = IoAllocateIrp(1, FALSE);
     if (!irp) {
+        if (local_port != 0)
+            pool_km_wfp_bypass_del(local_port);
         pool_wsk_close_raw(ws);
         pool_km_free(local_ss);
         pool_km_free(remote_ss);
@@ -433,8 +457,10 @@ int pool_wsk_connect(const uint8_t peer_addr[16], uint8_t addr_family,
     }
     pool_wsk_prepare_irp(irp, &ev);
     st = conn->WskConnect(ws, (PSOCKADDR)remote_ss, 0, irp);
-    st = pool_wsk_wait_irp(irp, &ev, st, POOL_NET_TIMEOUT_MS, NULL);
+    st = pool_wsk_wait_irp(irp, &ev, st, wait_ms, NULL);
     IoFreeIrp(irp);
+    if (local_port != 0)
+        pool_km_wfp_bypass_del(local_port);
     if (!NT_SUCCESS(st)) {
         pool_wsk_close_raw(ws);
         pool_km_free(local_ss);
@@ -454,6 +480,13 @@ int pool_wsk_connect(const uint8_t peer_addr[16], uint8_t addr_family,
     pool_km_free(remote_ss);
     *out_sock = kms;
     return 0;
+}
+
+int pool_wsk_connect(const uint8_t peer_addr[16], uint8_t addr_family,
+                     uint16_t port, POOL_KM_SOCKET **out_sock)
+{
+    return pool_wsk_connect_timeout(peer_addr, addr_family, port,
+                                    POOL_NET_TIMEOUT_MS, out_sock);
 }
 
 static int pool_wsk_create_listener(ADDRESS_FAMILY af, uint16_t port,
@@ -804,4 +837,76 @@ int pool_wsk_recv_all(POOL_KM_SOCKET *sock, void *buf, uint32_t len,
     memcpy(buf, np_buf, len);
     pool_km_free(np_buf);
     return (int)rcvd;
+}
+
+int pool_wsk_recv_some(POOL_KM_SOCKET *sock, void *buf, uint32_t max_len,
+                       uint32_t timeout_ms)
+{
+    const WSK_PROVIDER_CONNECTION_DISPATCH *conn;
+    uint8_t *np_buf;
+    WSK_BUF wbuf;
+    PMDL mdl;
+    PIRP irp;
+    KEVENT ev;
+    ULONG_PTR xfer = 0;
+    uint32_t copy_len;
+    NTSTATUS st;
+
+    if (!sock || InterlockedCompareExchange(&sock->closed, 0, 0) != 0)
+        return POOL_WIN_ERR_NOTCONN;
+    if (sock->stream_ops)
+        return POOL_WIN_ERR_INVAL;
+    if (max_len == 0)
+        return 0;
+    if (!buf)
+        return POOL_WIN_ERR_INVAL;
+
+    np_buf = (uint8_t *)pool_km_alloc(max_len);
+    if (!np_buf)
+        return POOL_WIN_ERR_GENERIC;
+
+    mdl = IoAllocateMdl(np_buf, max_len, FALSE, FALSE, NULL);
+    if (!mdl) {
+        pool_km_free(np_buf);
+        return POOL_WIN_ERR_GENERIC;
+    }
+    MmBuildMdlForNonPagedPool(mdl);
+
+    irp = IoAllocateIrp(1, FALSE);
+    if (!irp) {
+        IoFreeMdl(mdl);
+        pool_km_free(np_buf);
+        return POOL_WIN_ERR_GENERIC;
+    }
+
+    wbuf.Mdl = mdl;
+    wbuf.Offset = 0;
+    wbuf.Length = max_len;
+
+    if (!ExAcquireRundownProtection(&sock->rundown)) {
+        IoFreeIrp(irp);
+        IoFreeMdl(mdl);
+        pool_km_free(np_buf);
+        return POOL_WIN_ERR_NOTCONN;
+    }
+    conn = (const WSK_PROVIDER_CONNECTION_DISPATCH *)sock->sock->Dispatch;
+    pool_wsk_prepare_irp(irp, &ev);
+    st = conn->WskReceive(sock->sock, &wbuf, 0, irp);
+    ExReleaseRundownProtection(&sock->rundown);
+    st = pool_wsk_wait_irp(irp, &ev, st, timeout_ms, &xfer);
+    IoFreeIrp(irp);
+    IoFreeMdl(mdl);
+
+    if (!NT_SUCCESS(st)) {
+        pool_km_free(np_buf);
+        return pool_wsk_status_to_err(st);
+    }
+    if (xfer == 0) {
+        pool_km_free(np_buf);
+        return POOL_WIN_ERR_CONNRESET;
+    }
+    copy_len = (xfer > (ULONG_PTR)max_len) ? max_len : (uint32_t)xfer;
+    memcpy(buf, np_buf, copy_len);
+    pool_km_free(np_buf);
+    return (int)copy_len;
 }

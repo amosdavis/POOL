@@ -354,6 +354,9 @@ static int pool_win_set_errno(int32_t code)
     case POOL_WIN_ERR_AGAIN:
         errno = EAGAIN;
         break;
+    case POOL_WIN_ERR_BUSY:
+        errno = EBUSY;
+        break;
     case POOL_WIN_ERR_IO:
     case POOL_WIN_ERR_GENERIC:
     default:
