@@ -436,10 +436,40 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $listenOut -notmatch 'Listening on port 19253') {
             throw "poolctl.exe listen failed without manual identity load (expected AutoLoadIdentity=1): $listenOut"
           }
-          Write-Host 'Stopping listener and uninstalling...'
-          $null = cmd /c "`"$installDir\poolctl.exe`" stop 2>&1"
-          $global:LASTEXITCODE = 0
-          Assert-MsiExec @('/x', $msiPath, '/qn', '/norestart') 'msi-default-uninstall.log'
+
+          Write-Host '=== Case 1b: Same-version MSI upgrade ==='
+          $upgradeMsi = Join-Path $env:TEMP 'pool-same-ver-upgrade.msi'
+          Remove-Item -Force -ErrorAction SilentlyContinue $upgradeMsi
+          try {
+            wix build -arch x64 -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext -d "Version=$env:VERSION" -o $upgradeMsi 'windows\pool.wxs'
+            if ($LASTEXITCODE -ne 0) { throw "wix build for same-version upgrade MSI failed with code $LASTEXITCODE" }
+            Assert-MsiExec @('/i', $upgradeMsi, '/qn', '/norestart') 'msi-same-ver-upgrade.log'
+            $svc = Get-Service -Name 'POOLProtocol' -ErrorAction Stop
+            $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
+            $qcUp = (& sc.exe qc POOLDriver | Out-String)
+            if ($LASTEXITCODE -ne 0 -or $qcUp -notmatch 'KERNEL_DRIVER' -or $qcUp -notmatch 'AUTO_START' -or $qcUp -notmatch 'drivers\\pool\.sys') {
+              throw "POOLDriver service not properly registered after same-version MSI upgrade: $qcUp"
+            }
+            $anyUp = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\POOLDriver\Parameters' -Name AnyPort -ErrorAction SilentlyContinue).AnyPort
+            if ($anyUp -ne 1) {
+              throw "POOLDriver Parameters\AnyPort expected 1 after same-version MSI upgrade, got: $anyUp"
+            }
+            $autoUp = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\POOLProtocol\Parameters' -Name AutoLoadIdentity -ErrorAction SilentlyContinue).AutoLoadIdentity
+            if ($autoUp -ne 1) {
+              throw "POOLProtocol Parameters\AutoLoadIdentity expected 1 after same-version MSI upgrade, got: $autoUp"
+            }
+            $listenUp = (cmd /c "`"$installDir\poolctl.exe`" listen 19253 2>&1" | Out-String)
+            Write-Host "poolctl listen after upgrade: $($listenUp.Trim())"
+            if ($LASTEXITCODE -ne 0 -or $listenUp -notmatch 'Listening on port 19253') {
+              throw "poolctl.exe listen failed after same-version MSI upgrade: $listenUp"
+            }
+            Write-Host 'Stopping listener and uninstalling...'
+            $null = cmd /c "`"$installDir\poolctl.exe`" stop 2>&1"
+            $global:LASTEXITCODE = 0
+            Assert-MsiExec @('/x', $upgradeMsi, '/qn', '/norestart') 'msi-default-uninstall.log'
+          } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue $upgradeMsi
+          }
           if (Get-Service -Name 'POOLProtocol' -ErrorAction SilentlyContinue) {
             throw 'POOLProtocol still present after default uninstall'
           }
