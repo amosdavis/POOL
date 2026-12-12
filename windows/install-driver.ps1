@@ -7,6 +7,7 @@
 param(
     [switch]$InstallTestCert,
     [switch]$Start,
+    [switch]$TrustAndStartOnly,
     [switch]$Uninstall,
     # Remote ports pool.sys intercepts (HKLM\...\Services\POOLDriver\Parameters\Ports).
     # A site served on 80 rather than 9253 is otherwise invisible to the driver:
@@ -29,6 +30,51 @@ $DisplayName = 'POOL Protected Overlay Transport Kernel Driver'
 $SysSrc = Join-Path $PSScriptRoot 'pool.sys'
 $CerSrc = Join-Path $PSScriptRoot 'pool-test.cer'
 $SysDst = Join-Path $env:SystemRoot 'System32\drivers\pool.sys'
+
+function Import-PoolTestCert([string]$Path) {
+    if (-not (Test-Path $Path)) { return }
+    # Repo placeholder is a 4-byte 'stub'; only import an actual DER/X.509 certificate.
+    if ((Get-Item $Path).Length -le 32) {
+        Write-Warning "Skipping test certificate import ($Path is a placeholder stub)."
+        return
+    }
+    try {
+        Import-Certificate -FilePath $Path -CertStoreLocation 'Cert:\LocalMachine\Root' | Out-Null
+        Import-Certificate -FilePath $Path -CertStoreLocation 'Cert:\LocalMachine\TrustedPublisher' | Out-Null
+        Write-Host "Imported $Path into LocalMachine\Root and TrustedPublisher."
+    } catch {
+        Write-Warning "Could not import test certificate ${Path}: $($_.Exception.Message)"
+    }
+}
+
+function Start-PoolDriverService([string]$Name) {
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $startOut = & sc.exe start $Name 2>&1
+        $startRc = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEAP
+    }
+    if ($startRc -ne 0) {
+        $msg = ($startOut | Out-String).Trim()
+        Write-Warning "Could not start ${Name}: $msg"
+        Write-Host 'On 64-bit Windows, loading a test-signed kernel driver requires Test Signing mode:'
+        Write-Host '  1. Disable Secure Boot in UEFI/BIOS if enabled'
+        Write-Host '  2. Run: bcdedit /set testsigning on'
+        Write-Host '  3. Reboot Windows, run install-driver.ps1 -InstallTestCert -Start'
+        Write-Host 'For production hosts with Secure Boot enabled, countersign pool.sys via Microsoft Partner Center Attestation/WHQL.'
+        Write-Host 'Meanwhile, the POOLProtocol userspace service fallback (\\.\pipe\pool_control) remains available.'
+    } else {
+        Write-Host "$Name started and exposing \\.\POOL."
+    }
+}
+
+if ($TrustAndStartOnly) {
+    Import-PoolTestCert $CerSrc
+    Start-PoolDriverService $DriverServiceName
+    exit 0
+}
 
 if ($Uninstall) {
     $existing = Get-Service -Name $DriverServiceName -ErrorAction SilentlyContinue
@@ -63,10 +109,8 @@ if ($existing) {
 
 Copy-Item -Path $SysSrc -Destination $SysDst -Force
 
-if ($InstallTestCert -and (Test-Path $CerSrc)) {
-    Import-Certificate -FilePath $CerSrc -CertStoreLocation 'Cert:\LocalMachine\Root' | Out-Null
-    Import-Certificate -FilePath $CerSrc -CertStoreLocation 'Cert:\LocalMachine\TrustedPublisher' | Out-Null
-    Write-Host "Imported $CerSrc into LocalMachine\Root and TrustedPublisher."
+if ($InstallTestCert) {
+    Import-PoolTestCert $CerSrc
 }
 
 $scOut = & sc.exe create $DriverServiceName type= kernel start= auto error= normal binPath= "System32\drivers\pool.sys" DisplayName= "$DisplayName" 2>&1
@@ -92,17 +136,5 @@ Set-ItemProperty -Path $paramKey -Name 'AnyPort' -Type DWord -Value $anyPortVal
 Write-Host "AnyPort interception set to: $anyPortVal (reboot or restart $DriverServiceName to apply)."
 
 if ($Start) {
-    $startOut = & sc.exe start $DriverServiceName 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        $msg = ($startOut | Out-String).Trim()
-        Write-Warning "Could not start ${DriverServiceName}: $msg"
-        Write-Host 'On 64-bit Windows, loading a test-signed kernel driver requires Test Signing mode:'
-        Write-Host '  1. Disable Secure Boot in UEFI/BIOS if enabled'
-        Write-Host '  2. Run: bcdedit /set testsigning on'
-        Write-Host '  3. Reboot Windows, run install-driver.ps1 -InstallTestCert -Start'
-        Write-Host 'For production hosts with Secure Boot enabled, countersign pool.sys via Microsoft Partner Center Attestation/WHQL.'
-        Write-Host 'Meanwhile, the POOLProtocol userspace service fallback (\\.\pipe\pool_control) remains available.'
-    } else {
-        Write-Host "$DriverServiceName started and exposing \\.\POOL."
-    }
+    Start-PoolDriverService $DriverServiceName
 }

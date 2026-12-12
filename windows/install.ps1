@@ -9,8 +9,11 @@ param(
     [switch]$SkipTools,
     [switch]$SkipBridge,
     [switch]$SkipDriver,
+    [switch]$SkipDriverStart,
+    [switch]$SkipAutoIdentity,
     [switch]$InstallTestCert,
     [switch]$StartDriver,
+    [switch]$InitIdentityOnly,
     # Forwarded to install-driver.ps1: the remote ports pool.sys intercepts.
     # Defaults to the driver's own 9253, so leaving it alone changes nothing.
     [int[]]$Ports = @(9253),
@@ -24,6 +27,39 @@ $ErrorActionPreference = 'Stop'
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Run install.ps1 from an elevated (Administrator) PowerShell prompt.'
+}
+
+function Initialize-PoolNodeIdentity([string]$PoolctlPath) {
+    $idDir = 'C:\ProgramData\POOL'
+    $idPath = Join-Path $idDir 'identity'
+    if (Test-Path $idPath) { return }
+    if (-not (Test-Path $PoolctlPath)) {
+        Write-Warning "poolctl.exe not found at $PoolctlPath; skipping identity initialization."
+        return
+    }
+    New-Item -ItemType Directory -Force -Path $idDir | Out-Null
+    $nextPath = Join-Path $idDir 'next.key'
+    if (Test-Path $nextPath) {
+        $nextPath = Join-Path $idDir "next-$(Get-Date -Format 'yyyyMMddHHmmss')-$PID.key"
+    }
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $PoolctlPath identity new --next-out $nextPath
+        $idRc = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEAP
+    }
+    if ($idRc -ne 0 -or -not (Test-Path $idPath)) {
+        Write-Warning "poolctl.exe identity new exited with code $idRc; run 'poolctl.exe identity new' manually."
+    } else {
+        Write-Host "Initialized node identity at $idPath (recovery next key: $nextPath)."
+    }
+}
+
+if ($InitIdentityOnly) {
+    Initialize-PoolNodeIdentity (Join-Path $PSScriptRoot 'poolctl.exe')
+    exit 0
 }
 
 $ServiceName = 'POOLProtocol'
@@ -51,6 +87,8 @@ $BridgeFile = 'pool_bridge.exe'
 $installTools = -not $SkipTools
 $installBridge = -not $SkipBridge
 $installDriver = (-not $SkipDriver) -and (Test-Path (Join-Path $DriverSrcDir 'pool.sys'))
+$trustAndStartDriver = $installDriver -and (($InstallTestCert -or $StartDriver) -or (-not $SkipDriverStart))
+$autoIdentity = $installTools -and (-not $SkipAutoIdentity)
 
 if (-not $NonInteractive -and
     -not $PSBoundParameters.ContainsKey('SkipTools') -and
@@ -62,6 +100,12 @@ if (-not $NonInteractive -and
     $toolsAns = Read-Host 'Install POOL CLI Tools (poolctl, pool_vault, pool_relay, pool_migrate, pool_test)? [Y/n]'
     if ($toolsAns -match '^(n|no)$') {
         $installTools = $false
+        $autoIdentity = $false
+    } elseif (-not $PSBoundParameters.ContainsKey('SkipAutoIdentity')) {
+        $idAns = Read-Host 'Initialize and auto-load POOL node identity (C:\ProgramData\POOL\identity)? [Y/n]'
+        if ($idAns -match '^(n|no)$') {
+            $autoIdentity = $false
+        }
     }
 
     if (Test-Path (Join-Path $PSScriptRoot $BridgeFile)) {
@@ -77,6 +121,12 @@ if (-not $NonInteractive -and
         $drvAns = Read-Host 'Register POOL Kernel Driver (pool.sys / \\.\POOL)? [Y/n]'
         if ($drvAns -match '^(n|no)$') {
             $installDriver = $false
+            $trustAndStartDriver = $false
+        } elseif (-not $PSBoundParameters.ContainsKey('SkipDriverStart')) {
+            $drvStartAns = Read-Host 'Trust test certificate and start POOL Kernel Driver now? [Y/n]'
+            if ($drvStartAns -match '^(n|no)$') {
+                $trustAndStartDriver = $false
+            }
         }
     }
 }
@@ -231,8 +281,8 @@ if ($installDriver) {
     $helper = Join-Path $DriverDstDir 'install-driver.ps1'
     if (Test-Path $helper) {
         $drvParams = @{}
-        if ($InstallTestCert) { $drvParams['InstallTestCert'] = $true }
-        if ($StartDriver)     { $drvParams['Start'] = $true }
+        if ($trustAndStartDriver -or $InstallTestCert) { $drvParams['InstallTestCert'] = $true }
+        if ($trustAndStartDriver -or $StartDriver)     { $drvParams['Start'] = $true }
         if ($Ports)           { $drvParams['Ports'] = $Ports }
         $drvParams['AnyPort'] = $AnyPort
         & $helper @drvParams
@@ -253,6 +303,16 @@ $entries = @($machinePath -split ';' | Where-Object { $_ -and $_.Trim() })
 if ($entries -notcontains $InstallDir) {
     [Environment]::SetEnvironmentVariable('Path', (($entries + $InstallDir) -join ';'), 'Machine')
     Write-Host "Added $InstallDir to system PATH."
+}
+
+# Record AutoLoadIdentity setting and initialize C:\ProgramData\POOL\identity if opted in
+# (enabled by default unless -SkipAutoIdentity / uncheck) before starting POOLProtocol.
+$svcParamsKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName\Parameters"
+New-Item -Path $svcParamsKey -Force | Out-Null
+$autoIdVal = if ($autoIdentity) { 1 } else { 0 }
+Set-ItemProperty -Path $svcParamsKey -Name 'AutoLoadIdentity' -Type DWord -Value $autoIdVal
+if ($autoIdentity) {
+    Initialize-PoolNodeIdentity (Join-Path $InstallDir 'poolctl.exe')
 }
 
 # pool_service.exe writes its self-integrity attestation to stderr on every

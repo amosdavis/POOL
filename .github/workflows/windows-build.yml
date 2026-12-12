@@ -392,6 +392,20 @@ jobs:
             throw "POOLDriver Parameters\AnyPort expected 1 after default MSI install, got: $anyPort"
           }
           Write-Host "POOLDriver AnyPort = $anyPort"
+          $autoId = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\POOLProtocol\Parameters' `
+                                      -Name AutoLoadIdentity -ErrorAction SilentlyContinue).AutoLoadIdentity
+          if ($autoId -ne 1) {
+            throw "POOLProtocol Parameters\AutoLoadIdentity expected 1 after default MSI install, got: $autoId"
+          }
+          if (-not (Test-Path 'C:\ProgramData\POOL\identity')) {
+            throw "C:\ProgramData\POOL\identity was not initialized after default MSI install"
+          }
+          $listenOut = (cmd /c "`"$installDir\poolctl.exe`" listen 19253 2>&1" | Out-String)
+          if ($LASTEXITCODE -ne 0) {
+            throw "poolctl.exe listen failed without manual identity load (expected AutoLoadIdentity=1): $listenOut"
+          }
+          $null = cmd /c "`"$installDir\poolctl.exe`" stop 2>&1"
+          $global:LASTEXITCODE = 0
           Assert-MsiExec @('/x', $msiPath, '/qn', '/norestart') 'msi-default-uninstall.log'
           if (Get-Service -Name 'POOLProtocol' -ErrorAction SilentlyContinue) {
             throw 'POOLProtocol still present after default uninstall'
@@ -433,6 +447,7 @@ jobs:
 
           # 4. Portable ZIP + install.ps1 / uninstall.ps1
           Write-Host '=== Case 4: Portable ZIP + install.ps1 / uninstall.ps1 ==='
+          Remove-Item 'C:\ProgramData\POOL\identity', 'C:\ProgramData\POOL\next*.key' -Force -ErrorAction SilentlyContinue
           Expand-Archive -Path 'dist\pool-windows-amd64.zip' -DestinationPath 'zip-check' -Force
           foreach ($f in ($allInstalled + ($pinnedExes | ForEach-Object { "$_.sha256" }) + @('install.ps1', 'uninstall.ps1', 'README.md', 'driver\pool.sys', 'driver\pool.inf', 'driver\pool-test.cer', 'driver\install-driver.ps1'))) {
             if (-not (Test-Path (Join-Path 'zip-check' $f))) {
@@ -470,8 +485,23 @@ jobs:
           if ($svcZipAttest -notmatch 'self-integrity verified' -or $svcZipAttest -match 'SELF-INTEGRITY FAILED|pin=ABSENT') {
             throw "Installed pool_service.exe failed RT-U01 self-integrity after install.ps1: $svcZipAttest"
           }
+          $autoIdZip = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\POOLProtocol\Parameters' `
+                                         -Name AutoLoadIdentity -ErrorAction SilentlyContinue).AutoLoadIdentity
+          if ($autoIdZip -ne 1) {
+            throw "POOLProtocol Parameters\AutoLoadIdentity expected 1 after install.ps1, got: $autoIdZip"
+          }
+          if (-not (Test-Path 'C:\ProgramData\POOL\identity')) {
+            throw "C:\ProgramData\POOL\identity was not initialized after install.ps1"
+          }
+          $listenZipOut = (cmd /c "`"$installDir\poolctl.exe`" listen 19253 2>&1" | Out-String)
+          if ($LASTEXITCODE -ne 0) {
+            throw "poolctl.exe listen failed after install.ps1 (expected AutoLoadIdentity=1): $listenZipOut"
+          }
+          $null = cmd /c "`"$installDir\poolctl.exe`" stop 2>&1"
+          $global:LASTEXITCODE = 0
           & '.\zip-check\uninstall.ps1'
           if ($LASTEXITCODE -ne 0) { throw "uninstall.ps1 exited with code $LASTEXITCODE" }
+          Remove-Item 'C:\ProgramData\POOL\identity', 'C:\ProgramData\POOL\next*.key' -Force -ErrorAction SilentlyContinue
           if (Get-Service -Name 'POOLProtocol' -ErrorAction SilentlyContinue) {
             throw 'POOLProtocol still present after uninstall.ps1'
           }

@@ -63,8 +63,10 @@ With the kernel driver loaded, TCP connections can carry POOL transparently in b
 
 The setup wizard offers:
 - **POOL Windows Service** (required): `pool_service.exe` (`POOLProtocol`), and adds `C:\Program Files\POOL` to `PATH`.
-- **POOL Kernel Driver (`pool.sys`)** (selected by default): installs `driver\pool.sys`, `pool.inf`, `pool-test.cer` and `install-driver.ps1`, and registers `POOLDriver` as an auto-start kernel driver, so Windows loads it at every boot. The installer does not load it itself; see below.
+- **POOL Kernel Driver (`pool.sys`)** (selected by default): installs `driver\pool.sys`, `pool.inf`, `pool-test.cer` and `install-driver.ps1`, and registers `POOLDriver` as an auto-start kernel driver, so Windows loads it at every boot.
+  - **Trust Test Certificate & Start Kernel Driver** (selected by default under the driver feature; uncheckable): imports `pool-test.cer` into `LocalMachine\Root` and `TrustedPublisher` and attempts to start `POOLDriver` immediately (non-fatal if Test Signing is off).
 - **POOL CLI Tools** (selected by default): `poolctl.exe`, `pool_migrate.exe`, `pool_vault.exe`, `pool_relay.exe`, `pool_test.exe`, `pool_behavioral_number.exe` and `pool_exporter.py`.
+  - **Initialize & Auto-Load Node Identity** (selected by default under CLI Tools; uncheckable): creates `C:\ProgramData\POOL\identity` if absent and sets `AutoLoadIdentity=1` so `POOLProtocol` automatically loads the identity into `POOLProtocol` (and `POOLDriver` if running) on every start.
 - **POOL TCP-to-POOL Bridge** (selected by default): `pool_bridge.exe`.
 
 #### Silent `msiexec` options
@@ -114,11 +116,11 @@ Run `install.ps1` from an elevated (Administrator) PowerShell prompt. Without sw
 # Interactive prompts
 .\install.ps1
 
-# Silent install with all components (registers POOLDriver as auto-start)
+# Silent install with all components (registers POOLDriver, trusts test cert & tries starting driver, initializes/auto-loads identity)
 .\install.ps1 -NonInteractive
 
-# Also trust the bundled test certificate and try to start POOLDriver (Test Signing mode only)
-.\install.ps1 -NonInteractive -InstallTestCert -StartDriver
+# Opt out of automatic driver start/cert trust or automatic node identity creation/load
+.\install.ps1 -NonInteractive -SkipDriverStart -SkipAutoIdentity
 
 # Silent install without pool_bridge.exe, the CLI tools or the kernel driver
 .\install.ps1 -NonInteractive -SkipBridge

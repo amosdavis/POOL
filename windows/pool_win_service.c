@@ -397,6 +397,178 @@ static DWORD WINAPI pipe_listener_thread(LPVOID param)
 
 /* ---- Engine lifetime ---- */
 
+#ifndef POOL_SVC_TEST_PIPE
+#define POOL_SVC_IDENTITY_PATH "C:\\ProgramData\\POOL\\identity"
+#define POOL_SVC_PARAMS_KEY    "SYSTEM\\CurrentControlSet\\Services\\POOLProtocol\\Parameters"
+#define POOL_SVC_IDENT_MAGIC   "POOLID02"
+#define POOL_SVC_IDENT_HDR     48u
+
+static int service_autoload_identity_enabled(void)
+{
+    HKEY key = NULL;
+    DWORD type = 0, val = 0, sz = sizeof(val);
+    LONG rc;
+
+    rc = RegOpenKeyExA(HKEY_LOCAL_MACHINE, POOL_SVC_PARAMS_KEY,
+                       0, KEY_QUERY_VALUE, &key);
+    if (rc != ERROR_SUCCESS)
+        return 0;
+    rc = RegQueryValueExA(key, "AutoLoadIdentity", NULL, &type,
+                          (LPBYTE)&val, &sz);
+    RegCloseKey(key);
+    return (rc == ERROR_SUCCESS && type == REG_DWORD &&
+            sz == sizeof(val) && val != 0);
+}
+
+static void service_push_identity_to_driver(const uint8_t sk[64],
+                                            const struct pool_kel_state *st,
+                                            const uint8_t *kel,
+                                            uint32_t kel_len)
+{
+    HANDLE drv;
+    uint8_t hs_pub[POOL_KEY_SIZE];
+    uint8_t cert[64];
+    uint8_t *payload;
+    DWORD ret_bytes = 0;
+    int32_t res = 0;
+    BOOL ok;
+
+    drv = CreateFileA(POOL_WIN_DEVICE_PATH_A, GENERIC_READ | GENERIC_WRITE,
+                      0, NULL, OPEN_EXISTING, 0, NULL);
+    if (drv == INVALID_HANDLE_VALUE)
+        return;
+
+    if (!DeviceIoControl(drv, IOCTL_POOL_HSKEY, NULL, 0,
+                         hs_pub, sizeof(hs_pub), &ret_bytes, NULL) ||
+        ret_bytes < sizeof(hs_pub)) {
+        pool_log_warn("auto-load: failed to read handshake key from \\\\.\\POOL");
+        CloseHandle(drv);
+        return;
+    }
+
+    if (pool_hscert_sign(sk, st->aid, st->sn, hs_pub, cert) != 0) {
+        pool_log_warn("auto-load: failed to sign driver handshake cert");
+        SecureZeroMemory(hs_pub, sizeof(hs_pub));
+        CloseHandle(drv);
+        return;
+    }
+
+    payload = (uint8_t *)malloc(64u + (size_t)kel_len);
+    if (payload) {
+        memcpy(payload, cert, 64u);
+        memcpy(payload + 64u, kel, kel_len);
+        ok = DeviceIoControl(drv, IOCTL_POOL_SET_IDENTITY,
+                             payload, (DWORD)(64u + (size_t)kel_len),
+                             &res, sizeof(res), &ret_bytes, NULL);
+        SecureZeroMemory(payload, 64u + (size_t)kel_len);
+        free(payload);
+        if (ok && ret_bytes >= sizeof(res) && res == 0)
+            pool_log_info("auto-loaded node identity into \\\\.\\POOL (%u KEL bytes)",
+                          kel_len);
+        else
+            pool_log_warn("auto-load: \\\\.\\POOL rejected identity (ok=%d res=%d)",
+                          (int)ok, (int)res);
+    }
+
+    SecureZeroMemory(hs_pub, sizeof(hs_pub));
+    SecureZeroMemory(cert, sizeof(cert));
+    CloseHandle(drv);
+}
+
+static void service_try_autoload_identity(void)
+{
+    HANDLE f;
+    size_t cap = POOL_SVC_IDENT_HDR + (size_t)POOL_KEL_MAX_LEN + 1u;
+    uint8_t *buf;
+    size_t len = 0;
+    uint32_t kel_len;
+    const uint8_t *kel;
+    uint8_t pk[32], sk[64], hs_pub[POOL_KEY_SIZE], cert[64];
+    struct pool_kel_state st;
+
+    if (!service_autoload_identity_enabled())
+        return;
+
+    f = CreateFileA(POOL_SVC_IDENTITY_PATH, GENERIC_READ, FILE_SHARE_READ,
+                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) {
+        pool_log_info("no identity file at %s; waiting for manual load",
+                      POOL_SVC_IDENTITY_PATH);
+        return;
+    }
+
+    buf = (uint8_t *)malloc(cap);
+    if (!buf) {
+        CloseHandle(f);
+        return;
+    }
+
+    while (len < cap) {
+        DWORD chunk = 0;
+        if (!ReadFile(f, buf + len, (DWORD)(cap - len), &chunk, NULL)) {
+            pool_log_warn("auto-load: error reading %s (%lu)",
+                          POOL_SVC_IDENTITY_PATH, GetLastError());
+            goto out;
+        }
+        if (chunk == 0)
+            break;
+        len += (size_t)chunk;
+    }
+
+    if (len < POOL_SVC_IDENT_HDR ||
+        memcmp(buf, POOL_SVC_IDENT_MAGIC, 8) != 0) {
+        pool_log_warn("auto-load: %s is not a valid POOL identity file",
+                      POOL_SVC_IDENTITY_PATH);
+        goto out;
+    }
+
+    kel_len = pool_get_be32(buf + 8);
+    if (kel_len == 0 || kel_len > POOL_KEL_MAX_LEN ||
+        len != POOL_SVC_IDENT_HDR + (size_t)kel_len) {
+        pool_log_warn("auto-load: %s has invalid key event log length (%u)",
+                      POOL_SVC_IDENTITY_PATH, kel_len);
+        goto out;
+    }
+
+    kel = buf + POOL_SVC_IDENT_HDR;
+    memset(&st, 0, sizeof(st));
+    if (pool_kel_verify(kel, kel_len, &st) != 0) {
+        pool_log_warn("auto-load: %s key event log failed verification",
+                      POOL_SVC_IDENTITY_PATH);
+        goto out;
+    }
+
+    pool_ed25519_keypair(buf + 16, pk, sk);
+    if (memcmp(pk, st.key, 32) != 0) {
+        pool_log_warn("auto-load: %s stored key mismatches key event log",
+                      POOL_SVC_IDENTITY_PATH);
+        goto out;
+    }
+
+    if (pool_km_get_hskey(hs_pub) != 0 ||
+        pool_hscert_sign(sk, st.aid, st.sn, hs_pub, cert) != 0 ||
+        pool_km_set_identity(cert, kel, kel_len) != 0) {
+        pool_log_warn("auto-load: failed to install identity into POOLProtocol");
+        goto out;
+    }
+
+    pool_log_info("auto-loaded node identity (%u KEL bytes)", kel_len);
+    service_push_identity_to_driver(sk, &st, kel, kel_len);
+
+out:
+    SecureZeroMemory(pk, sizeof(pk));
+    SecureZeroMemory(sk, sizeof(sk));
+    SecureZeroMemory(hs_pub, sizeof(hs_pub));
+    SecureZeroMemory(cert, sizeof(cert));
+    SecureZeroMemory(&st, sizeof(st));
+    SecureZeroMemory(buf, cap);
+    free(buf);
+    CloseHandle(f);
+}
+#else
+static void service_try_autoload_identity(void) {}
+#endif
+
 static int engine_start(void)
 {
     if (!NT_SUCCESS(pool_km_crypto_init())) {
@@ -420,6 +592,7 @@ static int engine_start(void)
         pool_km_crypto_cleanup();
         return -1;
     }
+    service_try_autoload_identity();
     return 0;
 }
 
