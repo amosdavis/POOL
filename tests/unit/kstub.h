@@ -2087,4 +2087,12 @@ static inline void device_destroy(struct class *c, int devid)
 { (void)c; (void)devid; }
 #endif
 
+#ifndef get_user
+#define get_user(x, ptr) ({ (x) = *(ptr); 0; })
+#endif
+
+#ifndef put_user
+#define put_user(x, ptr) ({ *(ptr) = (x); 0; })
+#endif
+
 #endif /* POOL_KSTUB_H */
