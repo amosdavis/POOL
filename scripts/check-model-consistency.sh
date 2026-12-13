@@ -73,7 +73,7 @@ linter_resolves() {
   fi
   # directory entry covering it (macos/..., windows/..., ...)
   local d
-  for d in macos windows bridge shim relay vault; do
+  for d in macos windows bridge shim relay vault nginx; do
     if [[ "$p" == "$d"/* ]] && linter_mapping | grep -qxF "$d:$layer"; then
       return 0
     fi
@@ -122,7 +122,7 @@ while IFS= read -r entry; do
   fi
   # a model directory entry covering it
   covered=0
-  for d in macos windows bridge shim relay vault; do
+  for d in macos windows bridge shim relay vault nginx; do
     if [[ "$path" == "$d"/* ]] && toml_section x mapping | grep -qE "^\"$d\"[[:space:]]*=[[:space:]]*\"$layer\""; then
       covered=1; break
     fi
