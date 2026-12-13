@@ -59,12 +59,28 @@ void pool_telemetry_record_send(struct pool_session *sess, uint32_t bytes)
     sess->bytes_sent += bytes;
     if (sess->connect_time) {
         uint64_t elapsed_ns = ktime_get_ns() - sess->connect_time;
+        uint64_t bps;
+
         if (elapsed_ns > 0) {
-            /* bytes_sent * 8 * 1e9 / elapsed_ns = bps */
-            uint64_t bps = (sess->bytes_sent * 8ULL * 1000000000ULL) /
-                           elapsed_ns;
-            sess->telemetry.throughput_bps = (uint32_t)(bps > 0xFFFFFFFF ?
-                                             0xFFFFFFFF : bps);
+            /*
+             * bps = bytes_sent * 8e9 / elapsed_ns. The multiply must come
+             * first: dividing first would truncate bytes_sent / elapsed_ns to
+             * zero for every session slower than one byte per nanosecond.
+             *
+             * The multiply wraps once the cumulative bytes_sent passes
+             * UINT64_MAX / 8e9 (~2.3 EB). Since bytes_sent never resets, the
+             * wrap would corrupt every later sample, not just one, so bound
+             * the counter instead: past that point the answer exceeds the
+             * 32-bit wire field's 4.29 Gbps ceiling anyway, so saturate.
+             */
+            const uint64_t max_bytes = UINT64_MAX / 8000000000ULL;
+
+            if (sess->bytes_sent > max_bytes)
+                bps = 0xFFFFFFFFULL;
+            else
+                bps = (sess->bytes_sent * 8000000000ULL) / elapsed_ns;
+            sess->telemetry.throughput_bps = (uint32_t)(bps > 0xFFFFFFFFULL ?
+                                             0xFFFFFFFFU : bps);
         }
     }
 }
@@ -77,8 +93,31 @@ void pool_telemetry_record_recv(struct pool_session *sess, uint32_t bytes)
     uint64_t total = sess->packets_recv + sess->packets_lost;
 
     if (total > 0) {
-        sess->telemetry.loss_rate_ppm =
-            (uint32_t)((sess->packets_lost * 1000000ULL) / total);
+        /*
+         * loss_ppm = packets_lost * 1e6 / total. The multiply must come
+         * first: dividing first would truncate packets_lost / total to zero
+         * for every session that has not lost its entire send.
+         *
+         * The multiply wraps once packets_lost passes UINT64_MAX / 1e6, and
+         * because the counter is cumulative every later sample would be
+         * wrong, not just one. Bound it as above: past that point the ratio
+         * is what the 32-bit wire field carries anyway (100%), so saturate
+         * rather than wrap. The quotient is clamped too, because
+         * packets_lost is fed by the gap accounting in
+         * pool_net_recv_packet() and a gap can overshoot the true loss.
+         */
+        const uint64_t max_lost = UINT64_MAX / 1000000ULL;
+        uint64_t ppm;
+
+        if (sess->packets_lost >= max_lost ||
+            sess->packets_lost >= total)
+            ppm = 1000000ULL;          /* everything lost: the field's 100% */
+        else {
+            ppm = (sess->packets_lost * 1000000ULL) / total;
+            if (ppm > 1000000ULL)
+                ppm = 1000000ULL;
+        }
+        sess->telemetry.loss_rate_ppm = (uint32_t)ppm;
     }
 }
 
