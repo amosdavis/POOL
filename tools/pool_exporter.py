@@ -7,7 +7,7 @@ Reads POOL kernel module telemetry from /proc/pool/sessions and
 on an HTTP endpoint (default :9254/metrics).
 
 Usage:
-    python3 pool_exporter.py [--port 9254] [--interval 5]
+    python3 pool_exporter.py [--port 9254] [--interval 5] [--address 127.0.0.1]
     python3 pool_exporter.py --self-test
 """
 
@@ -20,6 +20,12 @@ import time
 
 DEFAULT_PORT = 9254
 DEFAULT_INTERVAL = 5
+# Loopback, not the empty string. /metrics carries peer addresses, byte and
+# packet counters, session states, MTU and RTT, and there is no auth on the
+# endpoint, so binding "" (every interface) hands all of it to anyone who can
+# route to :9254. A scrape normally happens on the node itself; an operator
+# who wants a remote Prometheus opts in with --address.
+DEFAULT_ADDRESS = "127.0.0.1"
 
 PROC_SESSIONS = "/proc/pool/sessions"
 PROC_TELEMETRY = "/proc/pool/telemetry"
@@ -501,6 +507,13 @@ def main():
         "--port", type=int, default=DEFAULT_PORT, help="HTTP port (default: 9254)"
     )
     parser.add_argument(
+        "--address",
+        default=DEFAULT_ADDRESS,
+        help="Address to bind (default: 127.0.0.1, i.e. this node only; "
+             "pass an explicit address such as :: or 0.0.0.0 to serve "
+             "metrics to other hosts -- the endpoint has no auth)",
+    )
+    parser.add_argument(
         "--interval",
         type=int,
         default=DEFAULT_INTERVAL,
@@ -516,7 +529,7 @@ def main():
     if args.self_test:
         sys.exit(_self_test())
 
-    print(f"POOL Prometheus exporter starting on :{args.port}")
+    print(f"POOL Prometheus exporter starting on {args.address}:{args.port}")
 
     # Initial collection
     collect_metrics()
@@ -525,7 +538,7 @@ def main():
     t = threading.Thread(target=collector_loop, args=(args.interval,), daemon=True)
     t.start()
 
-    server = http.server.HTTPServer(("", args.port), MetricsHandler)
+    server = http.server.HTTPServer((args.address, args.port), MetricsHandler)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

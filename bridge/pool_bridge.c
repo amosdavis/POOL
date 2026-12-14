@@ -412,6 +412,12 @@ static int run_pool_to_tcp(uint16_t pool_port,
         list.info_ptr = (uint64_t)(uintptr_t)infos;
         pool_dev_ioctl(pool_fd_global, POOL_IOC_SESSIONS, &list);
 
+        /* infos[] is sized by POOL_MAX_SESSIONS; bound the count independently so
+         * a bogus list.count cannot walk off the end of the array (the same
+         * clamp vault/pool_vault.c applies). */
+        if (list.count > POOL_MAX_SESSIONS)
+            list.count = POOL_MAX_SESSIONS;
+
         for (i = 0; i < list.count; i++) {
             int found = 0, j;
             struct bridge_conn *bc;
@@ -566,6 +572,18 @@ static int resolve_addr(const char *host, struct sockaddr_storage *out)
     if (h[0] == '[') {
         size_t len = strlen(h);
         if (len > 2 && h[len - 1] == ']') {
+            /* clean[] is only as large as the widest address a numeric host
+             * can be, and the resolution below deliberately retries without
+             * AI_NUMERICHOST, so `h` here can be an arbitrary name. Copy the
+             * inside of the brackets only while it fits and reject the rest:
+             * a bracketed host longer than the buffer is not something this
+             * function can address, and truncating it would hand getaddrinfo()
+             * a name that silently means something else. */
+            if (len - 2 >= sizeof(clean)) {
+                fprintf(stderr, "Cannot resolve '%s': host is longer than "
+                                "%zu characters\n", host, sizeof(clean) - 1);
+                return -1;
+            }
             memcpy(clean, h + 1, len - 2);
             clean[len - 2] = '\0';
             h = clean;
@@ -657,6 +675,18 @@ int main(int argc, char **argv)
     }
     else if (strcmp(argv[1], "pool2tcp") == 0) {
         uint16_t pool_port = (uint16_t)atoi(argv[2]);
+        /* tcp_port has no sensible default — unlike tcp2pool's pool_port,
+         * which falls back to the module's listen port, this is the port of an
+         * arbitrary TCP service. `if (argc < 4)` above only proved argv[3] is
+         * there, so argv[4] was read off the end of the array and handed to
+         * atoi(); an omitted TCP port is a usage error, not a guess. */
+        if (argc < 5) {
+            fprintf(stderr, "pool_bridge: pool2tcp needs a tcp_port "
+                            "(pool_bridge pool2tcp <pool_port> <tcp_dest> "
+                            "<tcp_port>)\n");
+            usage();
+            return 1;
+        }
         uint16_t tcp_port = (uint16_t)atoi(argv[4]);
         if (resolve_addr(argv[3], &dest_addr) < 0) return 1;
         return run_pool_to_tcp(pool_port, &dest_addr, tcp_port);

@@ -16,6 +16,7 @@
 #include <linux/kernel.h>
 #include <linux/string.h>
 #include <linux/slab.h>
+#include <linux/unaligned.h>
 
 #include "pool_internal.h"
 
@@ -91,7 +92,16 @@ void pool_mtu_handle_discover(struct pool_session *sess,
     if (plen < sizeof(uint16_t))
         return;
 
-    probe_mtu = be16_to_cpu(*(const uint16_t *)payload);
+    /*
+     * payload is an offset into the decrypted receive buffer, not a struct
+     * the allocator laid out, so its 2-byte alignment is not guaranteed —
+     * an odd offset through a `*(const uint16_t *)` is a load that faults on
+     * some ARM and is UB everywhere. get_unaligned_be16() reads the same two
+     * bytes either way and the byte order is unchanged: the sender writes
+     * cpu_to_be16(probe_size) into a kzalloc'd buffer at
+     * pool_mtu_send_probe().
+     */
+    probe_mtu = get_unaligned_be16(payload);
 
     if (flags & POOL_FLAG_REQUIRE_ACK) {
         /* This is a probe request — echo it back as an ACK */

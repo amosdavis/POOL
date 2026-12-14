@@ -57,6 +57,9 @@ static void cmd_status(void)
     list.info_ptr = (uint64_t)(uintptr_t)infos;
     pool_dev_ioctl(pool_fd, POOL_IOC_SESSIONS, &list);
 
+    if (list.count > POOL_MAX_SESSIONS)
+        list.count = POOL_MAX_SESSIONS;
+
     printf("Active POOL sessions: %u\n\n", list.count);
 
     if (list.count > 0) {

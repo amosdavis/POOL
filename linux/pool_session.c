@@ -177,6 +177,16 @@ struct pool_session *pool_session_alloc(void)
             pool.sessions[i].active = 1;
             pool.sessions[i].state = POOL_STATE_IDLE;
             pool.sessions[i].peer_sess_idx = -1;
+            /* N02/L1-02: an empty anti-replay window for the new slot. The
+             * loop above already does this; a slot taken here goes through
+             * pool_session_reclaim() -> pool_session_free(), which resets
+             * them too, but the two loops must not be allowed to drift
+             * apart — this one runs on the path that reclaims, and a
+             * sequence number left over from the last tenant would let the
+             * new session accept the peer's first packet as a duplicate. */
+            memset(&pool.sessions[i].rx_replay, 0,
+                   sizeof(pool.sessions[i].rx_replay));
+            pool.sessions[i].expected_remote_seq = 0;
             mutex_unlock(&pool.sessions_lock);
             return &pool.sessions[i];
         }
@@ -445,7 +455,43 @@ static int pool_rx_thread_fn(void *data)
                     pool_telemetry_record_recv(sess, assembled_len);
 
                     /* Loopback relay: also queue on the peer's queue so the
-                     * sender can recv() the data back (same module only). */
+                     * sender can recv() the data back (same module only).
+                     *
+                     * peer_sess_idx is read here with no lock held. pool_session_free()
+                     * clears it (both the peer's pointer to us and any other
+                     * session's pointer to it) taking no lock at all -- its
+                     * callers hold the CLOSING session's lock, and the two
+                     * writes to a peer's field are guarded only by the
+                     * `peer->peer_sess_idx == sess_idx` symmetry test -- so
+                     * the index can go stale between this read and the
+                     * list_add_tail below: if the peer slot is closed and
+                     * REUSED in that window the message lands on the new
+                     * tenant's queue.
+                     *
+                     * That is misdirection, not corruption, and it is worth
+                     * stating why it cannot be worse. pool.sessions[] is a
+                     * static array whose slots are never kfree'd -- free only
+                     * resets fields -- so &pool.sessions[idx] is always valid
+                     * memory however stale idx is, and the spinlock taken on
+                     * peer->rx_lock belongs to a real, initialised session.
+                     * The worst case is plaintext arriving at the wrong local
+                     * session in the loopback-test topology, which is the only
+                     * topology where peer_sess_idx >= 0 at all (it is set in
+                     * pool_session_pair() only when both endpoints live in
+                     * this module; a real two-node deployment leaves it -1).
+                     *
+                     * The strict fix is to revalidate that the slot is still
+                     * active and still carries the session id this one paired
+                     * with, or to hold sessions_lock across the relay. Both are
+                     * deliberately not done: the relay runs on the rx hot path,
+                     * and buying exactness for a misdirection that only a local
+                     * test can observe would put a lock on every fragment. Note
+                     * that sessions_lock is not free here either -- the
+                     * heartbeat sweep holds it across the whole table, so
+                     * taking it per fragment serialises the relay against
+                     * unrelated sessions. If this branch ever starts carrying
+                     * data for a real remote peer, revalidate first.
+                     */
                     if (sess->peer_sess_idx >= 0) {
                         struct pool_session *peer = &pool.sessions[sess->peer_sess_idx];
                         struct pool_rx_entry *peer_entry;
@@ -675,7 +721,8 @@ static int pool_rx_thread_fn(void *data)
                                                 integrity_resp,
                                                 int_resp_len);
                 mutex_unlock(&sess->send_lock);
-            } else if (plen > 16 && sess->integrity_challenge_pending) {
+            } else if (plen > 16 + POOL_TAG_SIZE &&
+                       sess->integrity_challenge_pending) {
                 /*
                  * Incoming response: verify against our pending challenge.
                  * pool_net_recv_packet stripped the *outer* layer, so
@@ -686,10 +733,32 @@ static int pool_rx_thread_fn(void *data)
                  * Comparing the ciphertext against the nonce could never
                  * match, so every challenge failed and T8 then refused
                  * every session for the life of the module.
+                 *
+                 * The bound is plen == 16 + POOL_TAG_SIZE, not merely
+                 * "> 16": pool_crypto_decrypt() writes
+                 * cipher_len - POOL_TAG_SIZE bytes into `decrypted`
+                 * before the caller can look at dec_len (pool_crypto.c),
+                 * and plen is peer-controlled up to 65535. A 16 K-byte
+                 * INTEGRITY packet therefore overflowed this 16-byte
+                 * stack array by 16 KB — past the frame and into the next
+                 * one, with no canary to catch it, because
+                 * -fstack-protector only instruments frames that have
+                 * arrays the compiler saw being written past. Anything
+                 * larger than the response we could have sent is a
+                 * protocol error now, and says so.
                  */
                 uint8_t decrypted[16];
                 int dec_len = 0;
                 int rc;
+
+                if (plen != 16 + POOL_TAG_SIZE) {
+                    pr_crit("POOL: peer integrity response is %d bytes, "
+                            "want %d — crypto behavior mismatch\n",
+                            plen, 16 + (int)POOL_TAG_SIZE);
+                    sess->integrity_challenge_pending = 0;
+                    pool.integrity_compromised = 1;
+                    break;
+                }
 
                 mutex_lock(&sess->crypto_lock);
                 rc = pool_crypto_decrypt(&sess->crypto,

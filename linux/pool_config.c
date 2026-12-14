@@ -77,6 +77,27 @@ struct pool_config_payload {
 #define POOL_CFG_MTU_CEIL       POOL_MAX_PAYLOAD
 
 /*
+ * The version ceiling. version and prev_version were the two fields
+ * payload_to_config() stored raw, and version is the one that pins the
+ * global: current_config.version only ever rises and the next CONFIG is
+ * accepted only when its version is strictly greater, so a peer sending
+ * 0xFFFFFFFF would park the whole module at 4294967295 and every later
+ * CONFIG from every peer would be rejected for the life of the module --
+ * one peer's out-of-range field, exactly the leak MISC-02 is about.
+ *
+ * 1<<24 is not a guess at a workload: at one config every ten seconds it is
+ * five years of configs, and the field is uint32_t so nothing on the wire
+ * changes. The floor of 1 is the initial value pool_config_init() stores; a
+ * version of 0 is below it, so no peer can hand back a version this module
+ * has already passed. For prev_version the floor has one live effect -- a
+ * peer that counts from 0 has its 0 lifted to the module's own initial
+ * version, which is the only case where the two readings of "this is my
+ * first config" differ, and it reverts as soon as the first config applies.
+ */
+#define POOL_CFG_VERSION_MIN    1
+#define POOL_CFG_VERSION_MAX    ((uint32_t)1 << 24)
+
+/*
  * The MTU floor. The audit asks for at least sizeof(struct pool_frag_header)
  * + 1, which is well below the header+tag+1 the fragmenter and the takeover
  * chunker subtract. Use the stricter of the two, so a peer-configured window
@@ -151,15 +172,17 @@ static void payload_to_config(const struct pool_config_payload *pl,
 {
     uint32_t mtu_min, mtu_max;
 
-    cfg->version = be32_to_cpu(pl->version);
-    cfg->prev_version = be32_to_cpu(pl->prev_version);
+    /* MISC-02: bound the peer-controlled fields before storing them.
+     * These reach current_config, which every session reads. The two
+     * version fields are peer-controlled too and were stored raw; the
+     * ceiling on them is what stops one peer's version from pinning the
+     * global for the life of the module. */
+    cfg->version = pool_cfg_clamp(be32_to_cpu(pl->version),
+        POOL_CFG_VERSION_MIN, POOL_CFG_VERSION_MAX, "version");
+    cfg->prev_version = pool_cfg_clamp(be32_to_cpu(pl->prev_version),
+        POOL_CFG_VERSION_MIN, POOL_CFG_VERSION_MAX, "prev_version");
     memcpy(cfg->config_hash, pl->config_hash, POOL_HMAC_SIZE);
     memcpy(cfg->prev_hash, pl->prev_hash, POOL_HMAC_SIZE);
-    cfg->timestamp = be64_to_cpu(pl->timestamp);
-    cfg->rollback_deadline_ns = be64_to_cpu(pl->rollback_deadline_ns);
-
-    /* MISC-02: bound the peer-controlled fields before storing them.
-     * These reach current_config, which every session reads. */
     cfg->puzzle_difficulty = (uint8_t)pool_cfg_clamp(pl->puzzle_difficulty,
         POOL_CFG_PUZZLE_MIN, POOL_CFG_PUZZLE_MAX, "puzzle_difficulty");
     cfg->heartbeat_sec = (uint16_t)pool_cfg_clamp(

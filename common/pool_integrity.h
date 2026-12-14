@@ -205,18 +205,51 @@ static void pool_sha256_final(struct pool_sha256_ctx *c, uint8_t out[32])
     uint64_t bit_len = c->total_len * 8;
     int i;
 
-    /* Append 0x80, pad with zeros, append 64-bit big-endian bit length */
+    /* Append 0x80, pad with zeros, append 64-bit big-endian bit length.
+     *
+     * The padding is one explicit update() of a computed count, not a loop
+     * that runs until c->buf_len happens to read 56. FIPS 180-4 wants the
+     * length field to start at the first offset >= 56 congruent to 56 mod 64,
+     * so with b the residual length on entry the zero count is
+     *
+     *     k = (55 - b) mod 64
+     *
+     * -- 55 rather than 56, because the 0x80 already took one byte of it:
+     *
+     *   b <  56 -> 55 - b   (0..55; the 0x80 stays inside the current block)
+     *   b >= 56 -> 119 - b  (56..63; the 0x80 landed in the next block, which
+     *                        now carries the length field, so it can hold at
+     *                        most 63 zeros)
+     *
+     * The b >= 56 branch is not two cases: at b == 56 the residual is 57 and
+     * the count is 63 -- which is what `119 - b` gives, and what the `56 - b`
+     * a first reading suggests would underflow a size_t on. k is 0..63
+     * throughout, so ONE update() always finishes the padding; it may straddle
+     * the flush internally, which is exactly what the old per-byte loop did
+     * across iterations. That is what makes the loop impossible rather than
+     * merely bounded.
+     *
+     * The old form was `while (c->buf_len != 56)`. It yields the same k
+     * (traced both branches: 55 - b short of a boundary, or 63 - b + 56 past
+     * one), but only because the update's flush-and-reset makes buf_len pass
+     * through 56 by accident -- an equality test, not a bound. Change that
+     * flush rule and the loop never ends. */
     {
+        /* 64 bytes so one update() covers the whole padding without reading
+         * past a one-byte object: the old loop passed &zero with length 1 for
+         * precisely that reason. */
         static const uint8_t pad80 = 0x80;
-        static const uint8_t zero = 0x00;
+        static const uint8_t zeros[64] = { 0 };
         uint8_t len_be[8];
+        size_t b = c->buf_len;
+        size_t k;
 
         pool_sha256_update(c, &pad80, 1);
         c->total_len -= 1; /* padding does not count */
-        while (c->buf_len != 56) {
-            pool_sha256_update(c, &zero, 1);
-            c->total_len -= 1;
-        }
+        k = (b < 56) ? (55 - b) : (119 - b);
+        if (k > 0)
+            pool_sha256_update(c, zeros, k);
+        c->total_len -= k;  /* padding does not count, as above */
         for (i = 0; i < 8; i++)
             len_be[i] = (uint8_t)(bit_len >> (56 - i * 8));
         pool_sha256_update(c, len_be, 8);

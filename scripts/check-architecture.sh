@@ -88,10 +88,12 @@ declare -a MAPPING=(
   "linux/pool_takeover.c:component"   # any-port takeover (docs/linux-any-port.md)
   # The build files are framework layer in model.toml; the linux/*.c default
   # below does not cover them (they are not .c files), so they need entries.
-  "linux/Kbuild:framework"
-  "linux/Makefile:framework"
-  # The build files are framework layer in model.toml; the linux/*.c default
-  # below does not cover them (they are not .c files), so they need entries.
+  #
+  # One entry per path. The duplicates this replaced were harmless to
+  # layer_of(), which returns on the first match — but check-model-consistency.
+  # 's linter_mapping() reads this table straight out of the file and feeds one
+  # loop per line, so a repeated row ran that loop twice and could double-count
+  # a drift. Keep this table duplicate-free.
   "linux/Kbuild:framework"
   "linux/Makefile:framework"
   "macos:framework"

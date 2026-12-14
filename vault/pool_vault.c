@@ -49,6 +49,43 @@
 #define VAULT_MAX_PATH  4096
 
 /*
+ * O_NOFOLLOW, and the errno a refused symlink raises.
+ *
+ * The vault opens a peer-named destination with O_CREAT, and O_CREAT follows a
+ * symlink in the FINAL component: a link inside the serve directory pointing
+ * anywhere at all made O_TRUNC overwrite the link TARGET, at the mode that
+ * file already had, and the write still came back as a success. What the
+ * server then reported — "✓ Received (encrypted, sha256 ...)" against the
+ * bytes it hashed — was the link target's, not the vault's.
+ *
+ * vault_path_is_safe() is not the fix for this: it rejects the ways a path can
+ * walk out of the serve directory in TEXT ("..", an absolute path, an embedded
+ * NUL, and on Windows a drive or stream), and a symlink reaches outside it
+ * without spelling it. So the final component is opened with O_NOFOLLOW, which
+ * fails with ELOOP instead of following.
+ *
+ * Neither name is universal: MSVC's <fcntl.h> has no O_NOFOLLOW, and MinGW's
+ * <errno.h> has no ELOOP. Both are given a stand-in the way
+ * common/pool_win_compat.h already guards O_CLOEXEC, rather than a caller
+ * testing its own errno against a value the platform never defines. A zero
+ * O_NOFOLLOW leaves the old behaviour on Windows, which is the honest one:
+ * Windows carries the mode and the DACL, not the POSIX final-component
+ * follow rule this is closing.
+ */
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
+#ifndef ELOOP
+#define ELOOP EINVAL
+#endif
+
+/* The final component of a destination is opened with this: never follow a
+ * symlink out of the serve directory, and refuse rather than overwrite the
+ * target. See O_NOFOLLOW above. */
+#define VAULT_OPEN_DEST O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | \
+                        POOL_OPEN_BINARY
+
+/*
  * Validate a path for safety: reject directory traversal and absolute paths.
  * Returns 0 if safe, -1 if unsafe.
  */

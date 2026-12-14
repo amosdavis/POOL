@@ -4,17 +4,74 @@ export DH_VERBOSE = 1
 export DEB_BUILD_MAINT_OPTIONS = hardening=+all
 
 # Hand dpkg-buildflags to the Makefiles. Each of bridge/, relay/, shim/ and
-# vault/ now uses `CFLAGS ?=` (as linux/Makefile already did), so a
-# caller-supplied CFLAGS is picked up instead of being shadowed by an in-tree
+# vault/ now uses `CFLAGS ?=` and `LDFLAGS ?=` followed by `+=` for the
+# libraries its own target needs, and linux/ and macos/ use `?=` plain, so a
+# caller-supplied flag set is picked up instead of being shadowed by an in-tree
 # assignment. Without this, the .deb binaries silently lose -pie,
 # -z relro -z now and -z defs even though hardening=+all is requested.
 #
 # Note for the reader: `CFLAGS ?=` only takes an *inherited* value, so the
 # flags have to reach make as a variable, not merely as a DEB_* name.
+#
+# They also have to reach the SUB-MAKES, which the `export` above did not do:
+# each of those Makefiles used `LDFLAGS =` (not `?=`), and make's rule that an
+# in-tree assignment wins over an environment variable meant the .deb shipped
+# without a single hardening link flag -- while this file's own comment claimed
+# hardening=+all reached them. Each `$(MAKE) -C` below therefore passes LDFLAGS
+# on the command line, which outranks every in-tree assignment, and the `+=` in
+# those Makefiles is what keeps -lpthread / -lm / -ldl on the link.
 POOL_HARDENING_CFLAGS := $(shell dpkg-buildflags --get CFLAGS 2>/dev/null)
 POOL_HARDENING_LDFLAGS := $(shell dpkg-buildflags --get LDFLAGS 2>/dev/null)
 export CFLAGS := $(POOL_HARDENING_CFLAGS)
 export LDFLAGS := $(POOL_HARDENING_LDFLAGS)
+
+# ---- the version guard (B3) -------------------------------------------------
+#
+# Three places carried the package version and two of them were hardcoded:
+#   * debian/changelog's version, which is where POOL_VERSION below comes from;
+#   * linux/packaging/dkms.conf's PACKAGE_VERSION, which is what DKMS names the
+#     module tree and what every workflow greps to name the .deb;
+#   * debian/pool-dkms.install's `usr/src/pool-2.0.6/` -- a third copy, now
+#     deleted along with debian/pool-tools.install, because override_dh_install
+#     is a no-op comment below and neither .install file was ever read.
+#
+# Nothing compared the first two. A 2.0.7 bump therefore produced a package
+# called pool-dkms_2.0.7-1 containing /usr/src/pool-2.0.7 whose own dkms.conf
+# still said PACKAGE_VERSION="2.0.6", and dkms either refused to build the tree
+# or built a module named for a version it did not have -- and it did so at
+# *install* time on the user's machine, not at build time here.
+#
+# The variables come first because `$(error ...)` expands at parse time and
+# reads POOL_VERSION, so the guard has to sit below it. They are parse-time
+# assignments, which is the point: the check runs before any build, and so also
+# under `dpkg-buildpackage -S`, `make -n` and a lintian run. An empty
+# DKMS_VERSION means dkms.conf was missing or unreadable, which is a different
+# failure and is reported as one.
+POOL_VERSION := $(shell dpkg-parsechangelog -SVersion | cut -d- -f1)
+# The version the DKMS module tree is named after. NOT the same thing as
+# POOL_VERSION even though the guard below proves they are equal: POOL_VERSION
+# is the *package* version (changelog, .deb filename, dpkg), DKMS_VERSION is the
+# *module* version (dkms.conf's PACKAGE_VERSION, the name of /usr/src/pool-*,
+# and what `dkms status` reports). Keeping the two names distinct is the point:
+# a reader can then see which of the two each use below is asking for.
+DKMS_CONF := linux/packaging/dkms.conf
+# `[^"]*` and then `.*` rather than `\(.*\)"$$`: dkms.conf is checked out with
+# CRLF on some trees (this one is), and a `"`-before-end-of-line anchor does not
+# match when a `\r` sits between the quote and the newline -- which read as "no
+# PACKAGE_VERSION at all" and failed the guard for a file that plainly had one.
+# A version number contains no quote, so `[^"]*` is the precise form.
+DKMS_VERSION := $(shell sed -n 's/^PACKAGE_VERSION="\([^"]*\)".*/\1/p' $(DKMS_CONF) 2>/dev/null)
+ifeq ($(DKMS_VERSION),)
+  $(error $(DKMS_CONF) carries no PACKAGE_VERSION="..." line; \
+          every workflow and install.sh greps it to name the module tree)
+endif
+ifneq ($(DKMS_VERSION),$(POOL_VERSION))
+  $(error version mismatch: debian/changelog says $(POOL_VERSION) but \
+          $(DKMS_CONF) says PACKAGE_VERSION="$(DKMS_VERSION)". DKMS names the \
+          module tree after POOL_VERSION while the tree's own dkms.conf claims \
+          DKMS_VERSION, so one of the two is wrong and dkms finds out at \
+          install time on the user's machine. Bump both, or neither.)
+endif
 
 # Reproducible SBOM (S9): scripts/generate-sbom.py honours SOURCE_DATE_EPOCH for
 # metadata.timestamp and derives serialNumber from the component set, so two
@@ -33,7 +90,9 @@ ifeq ($(SOURCE_DATE_EPOCH),)
 endif
 export SOURCE_DATE_EPOCH
 
-POOL_VERSION := $(shell dpkg-parsechangelog -SVersion | cut -d- -f1)
+# POOL_VERSION and DKMS_VERSION are set in the block above, before the guard
+# that compares them; the rest of this file asks the guard's result for the tree
+# name it installs and the version dh_dkms is given.
 DKMS_SRC = debian/pool-dkms/usr/src/pool-$(POOL_VERSION)
 TOOLS_DST = debian/pool-tools
 
@@ -42,11 +101,11 @@ TOOLS_DST = debian/pool-tools
 
 override_dh_auto_build:
 	# Build userspace tools only — kernel module is built via DKMS at install time
-	$(MAKE) -C linux tools
-	$(MAKE) -C bridge
-	$(MAKE) -C shim
-	$(MAKE) -C relay
-	$(MAKE) -C vault
+	$(MAKE) -C linux LDFLAGS="$(LDFLAGS)" tools
+	$(MAKE) -C bridge LDFLAGS="$(LDFLAGS)"
+	$(MAKE) -C shim LDFLAGS="$(LDFLAGS)"
+	$(MAKE) -C relay LDFLAGS="$(LDFLAGS)"
+	$(MAKE) -C vault LDFLAGS="$(LDFLAGS)"
 
 override_dh_auto_install:
 	# Install DKMS kernel module source
@@ -70,6 +129,10 @@ override_dh_auto_install:
 	# the executable and refuses to run on a mismatch. The sidecar travels with
 	# the binary into the package, so an installed tree is pinned, not
 	# pin=ABSENT.
+	#
+	# Unprefixed, unlike the Makefiles' own stamp lines: this is the build of
+	# record, a drifted sidecar has to fail it, and override_dh_strip below
+	# re-pins after dh_strip has rewritten every ELF anyway.
 	scripts/stamp-pin.sh \
 		$(TOOLS_DST)/usr/sbin/poolctl \
 		$(TOOLS_DST)/usr/sbin/poold \
@@ -98,22 +161,43 @@ override_dh_auto_install:
 	# Install man pages
 	install -d $(TOOLS_DST)/usr/share/man/man8
 	install -m 644 linux/packaging/man/*.8 $(TOOLS_DST)/usr/share/man/man8/
-	# Install runtime directories
+	# Install runtime directories, each with its mode in the same `install -d`
+	# that creates it, so none of them ever exists at umask's default.
+	#
+	# /var/lib/pool holds this node's identity and the signing key inside it is
+	# written 0600, so 0700 is load-bearing rather than tidy. /var/log/pool
+	# holds the daemon's log. /var/log/pool used to be installed by a bare
+	# `install -d` and so inherited the umask, which is how two paths in one rule
+	# could end up with different modes. pool-module.service and
+	# linux/packaging/install.sh now create the same two at the same modes, so
+	# the modes no longer depend on which path a node took.
+	#
+	# /etc/pool is what pool_migrate reads and what pool-bridge.service reads
+	# via its `-`-prefixed EnvironmentFile=, and nothing created it -- which the
+	# `-` made look like a missing file rather than a missing directory. Created
+	# here rather than by a unit so the package owns it and dpkg can remove it
+	# on purge. 0755 rather than 0700: an operator edits it, nothing in it is
+	# secret, and the daemon never writes to it.
 	install -d -m 700 $(TOOLS_DST)/var/lib/pool
-	install -d $(TOOLS_DST)/var/log/pool
+	install -d -m 700 $(TOOLS_DST)/var/log/pool
+	install -d -m 755 $(TOOLS_DST)/etc/pool
 
 override_dh_auto_clean:
-	$(MAKE) -C linux clean || true
-	$(MAKE) -C bridge clean || true
-	$(MAKE) -C shim clean || true
-	$(MAKE) -C relay clean || true
-	$(MAKE) -C vault clean || true
+	$(MAKE) -C linux LDFLAGS="$(LDFLAGS)" clean || true
+	$(MAKE) -C bridge LDFLAGS="$(LDFLAGS)" clean || true
+	$(MAKE) -C shim LDFLAGS="$(LDFLAGS)" clean || true
+	$(MAKE) -C relay LDFLAGS="$(LDFLAGS)" clean || true
+	$(MAKE) -C vault LDFLAGS="$(LDFLAGS)" clean || true
 
 override_dh_install:
 	# Installation handled entirely by override_dh_auto_install
 
 override_dh_dkms:
-	dh_dkms -p pool-dkms -V $(POOL_VERSION)
+	# $(DKMS_VERSION) rather than $(POOL_VERSION): dh_dkms -V names the tree it
+	# builds, and the tree's own dkms.conf claims DKMS_VERSION. The guard above
+	# has already proved the two equal, so this is a naming fix rather than a
+	# behaviour change -- it says which of the two the flag is asking for.
+	dh_dkms -p pool-dkms -V $(DKMS_VERSION)
 
 # Re-pin after dh_strip. This is not tidying up: dh_strip runs *after*
 # dh_auto_install and rewrites every ELF in the package in place, removing

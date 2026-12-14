@@ -27,7 +27,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install kernel headers and build tools
         run: |
@@ -39,7 +39,7 @@ jobs:
             linux-modules-extra-$(uname -r) || true
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: "1.22"
           cache: false
@@ -278,6 +278,18 @@ jobs:
       # platform-gated step's GODOG_PATHS safe. It is still run, by the step
       # that owns it, and this check still fails if it ever loses that too.
       #
+      #
+      # `kernel_step` is the line number of the @kernel step's env assignment,
+      # and `head -1` is what makes it work: a future BDD step carrying the same
+      # GODOG_TAGS=@kernel pattern above this one would make the grep return two
+      # lines, and without head -1 the `cut -d: -f1` would read BOTH numbers
+      # into one variable and the error message below would print garbage. With
+      # it, the FIRST match wins -- and the first match is the step that owns
+      # the tree-wide run, because that step is at the top of this file. So the
+      # @kernel step's POSITION is load-bearing, not just its presence: moving it
+      # below another step with the same pattern would silently point this check
+      # at the wrong line. If a second @kernel step is ever added above it, make
+      # the pattern more specific rather than dropping the head -1.
       - name: Every feature file is covered by a BDD step
         if: ${{ !cancelled() }}
         working-directory: tests
@@ -365,7 +377,7 @@ jobs:
 
       - name: Keep the kernel log
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: kernel-log
           path: dmesg.txt

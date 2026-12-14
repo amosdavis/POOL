@@ -474,9 +474,12 @@ footer .fi{max-width:1180px;margin:0 auto;display:flex;flex-wrap:wrap;gap:1rem;j
   </table></div>
   <p><strong>Why the directories are still OS-named.</strong> A pure restructuring would
      rename <code>linux/</code>, <code>windows/</code> and <code>macos/</code>. The kernel build
-     (<code>linux/Kbuild</code>), DKMS packaging (<code>debian/pool-dkms.dkms</code>) and the
-     platform service units all encode those paths. The typed model carries the intent
-     instead, so the directory names stay buildable.</p>
+     (<code>linux/Kbuild</code>, whose <code>pool-y</code> object list reaches into
+      <code>../common/</code>), DKMS packaging (<code>linux/packaging/dkms.conf</code>,
+      plus the <code>usr/src/pool-&lt;version&gt;/{linux,common}</code> tree
+      <code>debian/rules</code> stages that config into) and the platform service
+      units all encode those paths. The typed model carries the intent
+      instead, so the directory names stay buildable.</p>
 </div>
 </section>
 

@@ -3,39 +3,65 @@
 poold \- POOL protocol daemon
 .SH SYNOPSIS
 .B poold
-.RI [ options ]
+.RI [ port ]
 .SH DESCRIPTION
 .B poold
-is the POOL protocol daemon. It loads the pool kernel module (if not already
-loaded), starts a listener, and manages session lifecycle including automatic
-rekeying and heartbeat monitoring.
+is the POOL protocol daemon. It opens the POOL kernel module's device, issues
+POOL_IOC_LISTEN to bring up a listener, and keeps the module active until it is
+asked to stop. Session rekeying and heartbeat monitoring are the module's, not
+the daemon's.
 .PP
-.B poold
-is typically started via systemd:
-.RS
-.B systemctl start poold
-.RE
-.SH OPTIONS
+The node identity must already be loaded into the module, or POOL_IOC_LISTEN
+fails with ENOKEY and the daemon exits: run
+.BR poolctl (8) " identity load"
+first (pool-module.service does this at load).
+.SH ARGUMENTS
 .TP
-.B \-p \fIport\fR
-Listen on the specified port (default: 9253).
+.I port
+Port to listen on, 0..65535. Defaults to 9253
+.RI ( POOL_LISTEN_PORT ).
+Must be a plain decimal number with nothing after it; a value that is not a
+number, or is out of range, is an error rather than a silent wrap.
+.PP
+There are no options: the port is the only argument, and poold takes no
+configuration file. Everything else is the module's or systemd's.
+.SH SIGNALS
 .TP
-.B \-d
-Run in foreground (do not daemonize). Useful with systemd.
+.BR SIGINT , " " SIGTERM
+Stop the listener and exit.
 .TP
-.B \-v
-Verbose logging to stderr.
+.B SIGHUP
+Sent by
+.BR "systemctl reload poold" " (" ExecReload
+in poold.service). Nothing is re-read — poold has no configuration file — so
+the daemon logs the signal and carries on. It does
+.I not
+exit, which is the point: before SIGHUP was handled it took the default
+disposition, killed the process, and
+.B Restart=on-failure
+started a new one, making a reload indistinguishable from a restart. The
+line it writes to the journal is
+.BR "POOL daemon: SIGHUP received; nothing to re-read (poold takes no configuration file). Still listening on port " n "."
 .SH FILES
 .TP
 .I /dev/pool
 POOL kernel module device.
 .TP
-.I /etc/pool/poold.conf
-Optional configuration file.
-.TP
 .I /var/lib/pool/
-State directory.
+State directory (the node identity file lives here; see
+.BR poolctl (8)).
+.PP
+The other six
+.I /proc/pool
+entries are the operator-facing view of the same module and are documented in
+.BR poolctl (8);
+all seven are 0444, and none of them pins the module. poold never closes the
+.I /dev/pool
+descriptor it opens at start, so the daemon holds one for as long as it runs —
+the daemon's lifetime is what keeps the module loaded, not any descriptor's
+refcount.
 .SH SEE ALSO
 .BR poolctl (8),
 .BR pool_bridge (8),
-.BR pool_relay (8)
+.BR pool_relay (8),
+.BR pool_exporter (8)

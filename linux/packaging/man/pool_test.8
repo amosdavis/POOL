@@ -1,38 +1,322 @@
 .TH POOL_TEST 8 "2025" "POOL Protocol" "System Administration"
 .SH NAME
-pool_test \- POOL protocol testing and benchmarking tool
+pool_test \- POOL data transfer test and throughput benchmark
 .SH SYNOPSIS
 .B pool_test
-.I command
-.RI [ options ]
+.B server
+.RI [ port ]
+.br
+.B pool_test
+.B client
+.I ip port
+.RI [ mb ]
+.br
+.B pool_test
+.B bench
+.IR ip " " port
 .SH DESCRIPTION
 .B pool_test
-provides testing and benchmarking capabilities for the POOL protocol.
-It can verify connectivity, measure throughput, and stress-test the
-kernel module.
-.SH COMMANDS
+moves a known byte pattern over one POOL session in one direction and reports
+what it sent, how long it took and what it checksummed to. It is the
+transport-level stress test for the kernel module, and it is also the
+receive-side peer the behavioural test suite runs: a module that will not
+answer
+.I POOL_IOC_SESSIONS
+fails a CI step here rather than hanging it.
+.PP
+Every mode needs
+.IR /dev/pool .
+There are exactly three modes —
+.BR server ,
+.B client
+and
+.B bench
+— and anything else is
+.B "Unknown mode"
+followed by the usage text on stderr.
+.SH MODES
 .TP
-.B bench \fIpeer_ip\fR [\fIsize_mb\fR]
-Run a throughput benchmark transferring the specified amount of data
-(default: 100 MB) to the peer and measuring encrypted transfer speed.
+.BI server " [port]"
+Listen and receive.
+.I port
+defaults to
+.IR POOL_LISTEN_PORT " (9253)"
+and is otherwise parsed as strictly as
+.B pool_test
+parses anything (see
+.BR ARGUMENTS ).
+.I POOL_IOC_LISTEN
+brings the listener up — and a failed listen is a
+.I perror
+and a return, so the line below is never printed — and the tool then prints
+.B "Server listening on port N, waiting for connection..."
+and polls
+.I POOL_IOC_SESSIONS
+every 100 ms for a slot in
+.IR POOL_STATE_ESTABLISHED ,
+using
+.I that slot's index
+rather than assuming slot 0 — a listener that has already served a session may
+find the next one anywhere in the table. When the ioctl itself fails the tool
+reports it and returns instead of looping forever, which is the difference
+between a CI step that fails and one that hangs.
+.PP
+On a connection it prints
+.BR "Connection accepted (session N)! Starting receive..." ,
+allocates a buffer of
+.I CHUNK_SIZE
+.RI ( POOL_MAX_PAYLOAD ,
+.IR 65535 " bytes)"
+and receives on channel 0
+until
+.I 60 consecutive
+.I ETIMEDOUT
+answers, or the peer resets or closes the session
+.RI ( ECONNRESET ", " ENOTCONN ),
+or any other error. A successful receive resets the counter, so the exit is
+"idle for roughly a minute", not "one message short of a minute". A reported
+length larger than the buffer is reported rather than trusted, because
+.I POOL_IOC_RECV
+overwrites the length with the size the message
+.I needed
+when the buffer is too small.
 .TP
-.B ping \fIpeer_ip\fR [\fIcount\fR]
-Send heartbeat packets and measure RTT. Defaults to 10 pings.
+.BI client " ip port [mb]"
+Connect to
+.I ip
+and send
+.I mb
+megabytes. The default is
+.BR 500 ;
+anything outside
+.B 1..4096
+is refused with
+.BI "mb must be 1..4096, not " arg
+before the host is resolved, so a bad argument costs nothing. It is a bound on
+the value
+.IR atoi ()
+produced rather than a check on the argument, and it is what makes a
+non-numeric
+.I mb
+an error instead of a zero-byte transfer:
+.I atoi
+rejects nothing, so
+.B pool_test client <ip> <port> abc
+is refused as 0 and
+.B pool_test client <ip> <port> 0
+as well.
+.I ip
+is resolved with
+.IR getaddrinfo ()
+and may be an IPv4 address, an IPv6 address or a hostname.
+.I POOL_IOC_CONNECT
+returns the session's slot, which is the session every send below uses, and the
+tool prints
+.BI "Connected (session N), sending " mb " MB..."
+then fills and sends one
+.I CHUNK_SIZE
+chunk at a time on channel 0. Progress is reported roughly every 10 MB.
 .TP
-.B stress \fIpeer_ip\fR [\fIsessions\fR]
-Open multiple simultaneous sessions and transfer data to stress-test
-the module's concurrency handling.
+.BI bench " ip port"
+The 500 MB benchmark: exactly
+.B client
+.IR ip " " port " " 500 ,
+with no size argument of its own.
+.SH ARGUMENTS
+Port parsing is strict and identical in both places it appears
+.RI ( server ,
+.BR client ).
+A port must be a plain decimal number in 0..65535 with nothing after it: an
+empty argument is rejected, so is one with no digits, trailing junk, an
+overflow, or a value above 65535. Out of range is an error rather than a clamp,
+because a clamp fails in the direction that matters —
+.B pool_test server 70000
+would come up on 4464 and look healthy while the client dialled 70000 and was
+refused. An empty argument is rejected for the same reason:
+.IR strtoul ()
+consumes nothing on "", and a listener on the default port nobody named is not
+an improvement over an error.
+.PP
+Note the order in
+.BR client :
+the host is resolved
+.I first
+and the port is parsed after, because the resolution branch has to release
+.IR res .
+A bad host is therefore reported before a bad port in that mode, and before
+anything at all in
+.BR server .
+.PP
+In
+.B client
+and
+.B bench
+the
+.I mb
+argument is parsed with
+.IR atoi (),
+which rejects nothing: a non-numeric
+.I mb
+is 0 and fails the 1..4096 bound, and an out-of-range one is read whole rather
+than truncated — so the bound is what makes the argument safe, not the parser.
+Note also that
+.B pool_test bench
+takes no size and
+.B client
+takes an optional one, so
+.B pool_test client <ip> <port> 9000
+is the benchmark at 9000 MB and
+.B pool_test bench <ip> <port>
+is 500 MB every time.
 .SH OUTPUT
-Benchmark results include:
-.RS
-- Throughput in MB/s and Mbps
-.br
-- RTT (mean, min, max, jitter)
-.br
-- Packet loss rate (parts per million)
-.br
-- Rekey events during transfer
-.RE
+The receive side ends with
+.B === Server Results ===
+followed by
+.BR "Total received" ,
+.BR Time ,
+and
+.BR Throughput .
+The first reports the byte count in bytes and in megabytes;
+.I Time
+is seconds and
+.I Throughput
+is Mbps.
+.PP
+The send side ends with
+.B === POOL Data Transfer Complete ===
+followed by
+.BR "Total sent" ,
+.BR Time ,
+.BR Throughput ,
+.BR "Data checksum" ,
+.B Encrypted
+and
+.BR Authenticated .
+The first and third behave as above;
+.I Data checksum
+is an eight-digit hex value,
+.B Encrypted
+names ChaCha20\-Poly1305 and
+.B Authenticated
+names HMAC\-SHA256.
+.PP
+The checksum is
+.I compute_checksum
+over the pattern the tool sent: each byte is
+.RI ( sent " + " i ") * 7 + 13,"
+a per-chunk sum is
+.RI "sum " " * 31 + byte" ,
+and the chunks are folded into the result with XOR. It is a
+checksum of the bytes this side
+.IR sent ,
+not a comparison against anything the peer reported —
+.B pool_test
+does not read a verdict back, so a truncated transfer shows up in
+.BR Total " " sent
+rather than in a mismatch.
+.PP
+Throughput is
+.I bytes " * 8 / " elapsed " / " 1000000
+in Mbps, measured from the first send (or first receive) to the last.
+.SH WHAT pool_test DOES NOT MEASURE
+There is no
+.B ping
+mode and no
+.B stress
+mode, and no RTT, jitter, loss or rekey figure appears in this tool's output.
+Those measurements exist — per-session RTT in microseconds, jitter, loss in
+parts-per-million, throughput in Mbps, current MTU and uptime — but they are
+the module's telemetry, published in
+.I /proc/pool/telemetry
+for established sessions and exported by
+.BR pool_exporter (8).
+Read them there, or with
+.BR poolctl (8)
+.BR sessions ,
+which prints an RTT column from the same counters. A benchmark run here tells
+you what the transport carried; it does not tell you how it felt.
+.SH EXIT STATUS
+.TP
+.B 0
+A mode ran. Note that a
+.B failed send
+still exits zero: the mode functions return void and
+.B main()
+reports only the usage, unknown-mode and
+.I /dev/pool
+open failures. A script that needs the transfer to have worked has to parse the
+output, not the status.
+.TP
+.B 1
+No mode, an unknown mode,
+.B client
+or
+.B bench
+without both required arguments, an
+.I mb
+outside 1..4096, an unresolvable host, a bad port, or
+.I /dev/pool
+not openable
+.RI ( "open /dev/pool"
+on stderr).
+.SH SELF\-CHECK
+.B pool_test
+does
+.I not
+call
+.I pool_integrity_selfcheck
+.RI ( common/pool_integrity.h ),
+although
+.BR install.sh ,
+.B debian/rules
+and
+.B macos/Makefile
+all pin its binary with a
+.I .sha256
+sidecar written by
+.BR scripts/stamp-pin.sh .
+Five of the seven installed tools read theirs at startup and refuse to run on a
+mismatch;
+.B pool_test
+and
+.B pool_migrate
+are the two that do not, so a drifted pin here is reported by
+.BR "stamp-pin.sh --check" ,
+not by the tool.
+.PP
+Its
+.I TEST_PATTERN
+constant
+.RI ( 0xA5 )
+is defined and never used: the pattern the tool actually sends is derived from
+the offset, not from that constant.
+.SH FILES
+.TP
+.I /dev/pool
+POOL kernel module device. Needed by every mode.
+.TP
+.I /proc/pool/telemetry
+RTT, jitter, loss, throughput, MTU and uptime for established sessions — the
+measurements this tool does not print. Mode 0444.
+.TP
+.I /proc/pool/sessions
+The session table the tool polls for an established slot in
+.BR server .
+Mode 0444.
+.PP
+The other five
+.I /proc/pool
+entries are the operator-facing view of the same module and are documented in
+.BR poolctl (8);
+all seven are 0444, and none of them pins the module.
+.I pool_test
+closes its descriptor on both exits from
+.IR main (),
+so a finished run leaves none behind.
 .SH SEE ALSO
 .BR poolctl (8),
-.BR poold (8)
+.BR poold (8),
+.BR pool_migrate (8),
+.BR pool_exporter (8)
+.SH AUTHORS
+POOL Protocol Team

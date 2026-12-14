@@ -21,6 +21,18 @@
 
 #define POOL_JOURNAL_MAX 1024
 
+/*
+ * The ceiling detail_length can carry. The field is a uint16_t (linux/pool.h)
+ * and detail_len is an int used raw in both the store below and the hash, so
+ * an argument over 65535 would wrap the stored length while the hash still
+ * consumed all of it — a verifier recomputing the chain would read an entry
+ * whose declared length disagrees with the bytes it covers. Every caller in
+ * the tree passes a short literal today; this is the guard that keeps the
+ * next one from being the first, and it is what the Windows driver already
+ * does (windows/driver/pool_km_session.c:414).
+ */
+#define POOL_JOURNAL_DETAIL_MAX 0xFFFF
+
 int pool_journal_init(void)
 {
     pool.journal = kzalloc(sizeof(struct pool_journal_entry) * POOL_JOURNAL_MAX,
@@ -51,6 +63,23 @@ void pool_journal_add(uint16_t change_type, uint32_t ver_before,
     int count;
     int hashed = 0;
     int degraded;
+    /*
+     * Clamped here, above the lock and before either use, so the stored
+     * length and the hashed length are the same number by construction.
+     * Truncated, not dropped: the first POOL_JOURNAL_DETAIL_MAX bytes are
+     * still worth recording, and the hash then covers exactly what the
+     * entry declares. Clamping only at the store would have the hash run
+     * past the bytes the entry says it contains.
+     */
+    int dlen = detail_len;
+
+    if (dlen > (int)POOL_JOURNAL_DETAIL_MAX) {
+        pr_warn_ratelimited("POOL: journal detail %d bytes exceeds %d — truncated\n",
+                            dlen, (int)POOL_JOURNAL_DETAIL_MAX);
+        dlen = (int)POOL_JOURNAL_DETAIL_MAX;
+    }
+    if (dlen < 0)
+        dlen = 0;
 
     mutex_lock(&pool.journal_lock);
 
@@ -67,7 +96,7 @@ void pool_journal_add(uint16_t change_type, uint32_t ver_before,
     e->config_ver_before = ver_before;
     e->config_ver_after = ver_after;
     e->change_type = change_type;
-    e->detail_length = (detail_len > 0) ? detail_len : 0;
+    e->detail_length = (uint16_t)dlen;
 
     /* Compute change hash (T5: Merkle chain — includes previous entry hash) */
     sha = crypto_alloc_shash("sha256", 0, 0);
@@ -84,8 +113,8 @@ void pool_journal_add(uint16_t change_type, uint32_t ver_before,
             if (crypto_shash_update(desc, (uint8_t *)&e->timestamp, 8) ||
                 crypto_shash_update(desc, (uint8_t *)&change_type, 2))
                 goto unhashed;
-            if (detail && detail_len > 0 &&
-                crypto_shash_update(desc, detail, detail_len))
+            if (detail && dlen > 0 &&
+                crypto_shash_update(desc, detail, dlen))
                 goto unhashed;
             if (crypto_shash_final(desc, e->change_hash))
                 goto unhashed;

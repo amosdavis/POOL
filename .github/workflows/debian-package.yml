@@ -34,13 +34,24 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  pages: write
-  id-token: write
+  # Least privilege. Everything this job does that WRITES -- the gh-pages
+  # publish push, the Cosign signing/attestation (which needs id-token for the
+  # OIDC certificate) and the GitHub Release -- is gated on a non-pull_request
+  # ref, so the pull_request path (dpkg-buildpackage, generate-sbom.py
+  # --verify, `sudo apt-get install ./dist/*.deb`, dkms build, all running
+  # repo-supplied code) needs no write at all. The write permissions move onto
+  # the build-deb job behind the same gate as the steps that use them.
+  contents: read
+  pages: read
+  id-token: read
 
 jobs:
   build-deb:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write      # push to gh-pages, and the GitHub Release
+      pages: write         # publish the APT repository index
+      id-token: write      # Cosign's OIDC certificate
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -56,11 +67,53 @@ jobs:
       - name: Extract version
         id: version
         run: |
-          VERSION=$(grep '^PACKAGE_VERSION=' linux/packaging/dkms.conf | cut -d'"' -f2)
-          TAG_VERSION=${GITHUB_REF#refs/tags/v}
+          set -euo pipefail
+
+          # debian/changelog is the ONLY source of the .deb version. dpkg-
+          # buildpackage names every binary <pkg>_<changelog version>_<arch>.deb,
+          # so the string emitted below IS the filename the Collect / Verify /
+          # Cosign / Release steps must use -- which is why none of them spells
+          # the Debian revision out any more. They all hardcoded `-1` while
+          # reading the version from a *different* file, so the day the
+          # changelog moved to 2.0.7 the job would have built fine and then
+          # looked for pool-dkms_2.0.7-1_all.deb, which nothing had written.
+          #
+          # debian/rules derives POOL_VERSION from the same command (its B3
+          # guard), so Makefile and workflow now agree by construction instead
+          # of by coincidence. dpkg-dev is installed by the step above, which
+          # is why dpkg-parsechangelog is available here.
+          PKGVER=$(dpkg-parsechangelog -SVersion)
+
+          # The upstream part is a genuinely different thing and still comes
+          # from dkms.conf: it names the DKMS tree (/usr/src/pool-<upstream>)
+          # and is what `dkms status` reports. Two sources, kept because they
+          # answer two questions -- asserted equal below rather than trusted.
+          VERSION=$(sed -n 's/^PACKAGE_VERSION="\([^"]*\)".*/\1/p' linux/packaging/dkms.conf)
+
+          # The revision is for the log line only. Filenames use $PKGVER
+          # verbatim, so a native changelog carrying no revision yields
+          # pool-dkms_<upstream>_all.deb -- the name dpkg would give it --
+          # instead of a `-1` invented here that dpkg never wrote.
+          case "$PKGVER" in
+            *-*) REV=${PKGVER#*-} ;;
+            *)   REV=none ;;
+          esac
+
+          if [ -z "$VERSION" ]; then
+            echo '::error::linux/packaging/dkms.conf carries no PACKAGE_VERSION="..." line'
+            exit 1
+          fi
+          if [ "$VERSION" != "${PKGVER%%-*}" ]; then
+            echo "::error::version mismatch: debian/changelog says $PKGVER but " \
+                 "linux/packaging/dkms.conf says PACKAGE_VERSION=\"$VERSION\"; " \
+                 "the .deb filename and the DKMS tree name would disagree"
+            exit 1
+          fi
+
           echo "dkms=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "tag=$TAG_VERSION" >> "$GITHUB_OUTPUT"
-          echo "Building version: $VERSION (tag: $TAG_VERSION)"
+          echo "deb=$PKGVER" >> "$GITHUB_OUTPUT"
+          echo "tag=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
+          echo "Building version: $PKGVER (dkms $VERSION, revision ${REV}, tag: ${GITHUB_REF#refs/tags/v})"
 
       - name: Make debian/rules executable
         run: chmod +x debian/rules
@@ -71,37 +124,112 @@ jobs:
       - name: Collect .deb files and build portable Linux tarball
         env:
           VERSION: ${{ steps.version.outputs.dkms }}
+          DEB: ${{ steps.version.outputs.deb }}
         run: |
           set -euo pipefail
           mkdir -p dist
           cp ../*.deb dist/
-          cp "dist/pool-dkms_${VERSION}-1_all.deb" dist/pool-dkms.deb
-          cp "dist/pool-tools_${VERSION}-1_amd64.deb" dist/pool-tools-amd64.deb
+          # $DEB is the changelog's full package version, i.e. exactly the string
+          # dpkg-buildpackage put in these two filenames. Nothing here spells the
+          # Debian revision.
+          cp "dist/pool-dkms_${DEB}_all.deb" dist/pool-dkms.deb
+          cp "dist/pool-tools_${DEB}_amd64.deb" dist/pool-tools-amd64.deb
 
           STAGE="dist/stage/pool-${VERSION}-linux-amd64"
           mkdir -p "${STAGE}/linux/packaging" "${STAGE}/common" "${STAGE}/bridge" "${STAGE}/shim" "${STAGE}/relay" "${STAGE}/vault" "${STAGE}/tools"
           cp linux/poolctl linux/poold linux/pool_test linux/*.c linux/*.h linux/Kbuild linux/Makefile "${STAGE}/linux/"
           cp -r linux/packaging/* "${STAGE}/linux/packaging/"
           chmod +x "${STAGE}/linux/packaging/install.sh"
+          # dkms.conf must ALSO sit at the top of linux/, not only inside
+          # linux/packaging/: install_dkms() in that same script reads
+          # "${SCRIPT_DIR}/dkms.conf", i.e. linux/dkms.conf, and the tarball is
+          # the only place its --dkms path is ever exercised. debian/rules
+          # installs it from linux/packaging/dkms.conf too, so the two copies
+          # below are the same file -- which is why this is a copy of the one
+          # already in linux/packaging/ rather than a third literal.
+          cp "${STAGE}/linux/packaging/dkms.conf" "${STAGE}/linux/dkms.conf"
           cp common/*.c common/*.h "${STAGE}/common/"
+          # The pin script, and the sidecars the binaries ship with. Both were
+          # missing and both matter:
+          #
+          #   scripts/stamp-pin.sh -- the tarball's own install.sh calls it by
+          #     path (../scripts/stamp-pin.sh) to pin what it installs, so
+          #     without it every tool in the tree reports pin=ABSENT.
+          #
+          #   the .sha256 sidecars -- a copy that loses the sidecar loses the
+          #     pin, and the tool then prints pin=ABSENT and attests nothing,
+          #     which is the L3-05 symptom this whole stamping exercise exists
+          #     to remove. Every binary above is stamped in its own build tree
+          #     (bridge/relay/vault/shim/linux each have a `stamp` target), so
+          #     the sidecars exist here and only need to travel.
+          #
+          # Both are `|| true`-free on purpose: a missing sidecar is a build
+          # mistake, not an optional extra.
+          mkdir -p "${STAGE}/scripts"
+          cp scripts/stamp-pin.sh "${STAGE}/scripts/stamp-pin.sh"
           cp bridge/pool_bridge bridge/pool_migrate "${STAGE}/bridge/"
+          cp bridge/pool_bridge.sha256 bridge/pool_migrate.sha256 "${STAGE}/bridge/"
           cp shim/libpool_shim.so "${STAGE}/shim/"
+          cp shim/libpool_shim.so.sha256 "${STAGE}/shim/"
           cp relay/pool_relay "${STAGE}/relay/"
+          cp relay/pool_relay.sha256 "${STAGE}/relay/"
           cp vault/pool_vault "${STAGE}/vault/"
+          cp vault/pool_vault.sha256 "${STAGE}/vault/"
           cp tools/pool_exporter.py "${STAGE}/tools/"
+          cp linux/poolctl.sha256 linux/pool_test.sha256 linux/poold.sha256 "${STAGE}/linux/"
 
           tar -C dist/stage -czf "dist/pool-${VERSION}-linux-amd64.tar.gz" "pool-${VERSION}-linux-amd64"
           cp "dist/pool-${VERSION}-linux-amd64.tar.gz" dist/pool-linux-amd64.tar.gz
           cp shim/libpool_shim.so dist/libpool_shim.so
           rm -rf dist/stage
 
+          # The tarball is the artefact a user downloads and untars, so prove
+          # it is complete rather than trusting the cp lines above: unpack it
+          # into a fresh directory and check every path install.sh --dkms and
+          # the README's install instructions need actually exists. Without
+          # this the failure mode is a tarball that looks right in the release
+          # page and breaks on the first `./install.sh --dkms`.
+          PROBE=$(mktemp -d)
+          tar -C "$PROBE" -xzf "dist/pool-${VERSION}-linux-amd64.tar.gz"
+          ROOT="$PROBE/pool-${VERSION}-linux-amd64"
+          for p in \
+            linux/poolctl linux/poold linux/pool_test \
+            linux/Kbuild linux/Makefile \
+            linux/dkms.conf \
+            linux/packaging/install.sh linux/packaging/dkms.conf \
+            linux/poolctl.sha256 linux/poold.sha256 linux/pool_test.sha256 \
+            common/pool_ident.c common/pool_hs2.c \
+            bridge/pool_bridge bridge/pool_migrate \
+            bridge/pool_bridge.sha256 bridge/pool_migrate.sha256 \
+            relay/pool_relay relay/pool_relay.sha256 \
+            vault/pool_vault vault/pool_vault.sha256 \
+            shim/libpool_shim.so shim/libpool_shim.so.sha256 \
+            scripts/stamp-pin.sh \
+            tools/pool_exporter.py; do
+            if [ ! -e "$ROOT/$p" ]; then
+              echo "::error::the tarball is missing $p"
+              missing=1
+            fi
+          done
+          # And that the two version sources inside the tarball agree, which is
+          # the same assertion debian/rules makes at parse time (B3). It is
+          # repeated here because the tarball is a DIFFERENT artefact built by
+          # different cp lines, and this is the one that ships to users.
+          TARBALL_VERSION=$(grep '^PACKAGE_VERSION=' "$ROOT/linux/dkms.conf" | cut -d'"' -f2)
+          if [ "$TARBALL_VERSION" != "$VERSION" ]; then
+            echo "::error::tarball's dkms.conf says $TARBALL_VERSION but the .deb is $VERSION"
+            missing=1
+          fi
+          rm -rf "$PROBE"
+          exit "${missing:-0}"
+
           python3 scripts/generate-sbom.py linux --version "${VERSION}" --verify --out dist/sbom-linux.cdx.json
 
           (
             cd dist
             sha256sum \
-              "pool-dkms_${VERSION}-1_all.deb" \
-              "pool-tools_${VERSION}-1_amd64.deb" \
+              "pool-dkms_${DEB}_all.deb" \
+              "pool-tools_${DEB}_amd64.deb" \
               "pool-dkms.deb" \
               "pool-tools-amd64.deb" \
               "pool-${VERSION}-linux-amd64.tar.gz" \
@@ -115,13 +243,14 @@ jobs:
       - name: Verify real Debian package & DKMS installation
         env:
           VERSION: ${{ steps.version.outputs.dkms }}
+          DEB: ${{ steps.version.outputs.deb }}
         run: |
           set -euo pipefail
           if [ ! -d "/lib/modules/$(uname -r)/build" ]; then
             sudo apt-get update -qq
             sudo apt-get install -y --no-install-recommends "linux-headers-$(uname -r)"
           fi
-          sudo apt-get install -y "./dist/pool-dkms_${VERSION}-1_all.deb" "./dist/pool-tools_${VERSION}-1_amd64.deb"
+          sudo apt-get install -y "./dist/pool-dkms_${DEB}_all.deb" "./dist/pool-tools_${DEB}_amd64.deb"
           dkms status | grep -q "pool/${VERSION}"
           modinfo pool
           test -x /usr/sbin/poolctl
@@ -190,10 +319,21 @@ jobs:
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
 
+          # Authenticate with the workflow token WITHOUT putting it in the URL:
+          # an "https://x-access-token:$TOKEN@..." remote is written verbatim
+          # into gh-pages-dir/.git/config, so the token survives in the checkout
+          # this step publishes. A credential helper reads the token from the
+          # environment instead, so the value stored in config contains no
+          # secret -- only the expansion of $GITHUB_TOKEN, which git does at
+          # prompt time.
+          REPO_URL="https://github.com/${GITHUB_REPOSITORY}.git"
+          CRED_HELPER='!f() { echo username=x-access-token; echo "password=$GITHUB_TOKEN"; }; f'
+
           # Clone or create gh-pages branch
-          REPO_URL="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
-            git clone --single-branch --branch gh-pages "$REPO_URL" gh-pages-dir
+          if git -c credential.helper="$CRED_HELPER" \
+                ls-remote --exit-code --heads "$REPO_URL" gh-pages >/dev/null 2>&1; then
+            git -c credential.helper="$CRED_HELPER" \
+              clone --single-branch --branch gh-pages "$REPO_URL" gh-pages-dir
           else
             mkdir gh-pages-dir
             cd gh-pages-dir
@@ -202,6 +342,12 @@ jobs:
             git remote add origin "$REPO_URL"
             cd ..
           fi
+
+          # The final `git push` needs the same credential. gh-pages-dir's own
+          # config is where to put it: the helper value names $GITHUB_TOKEN but
+          # contains no secret itself, so storing it here leaks nothing -- which
+          # is exactly what putting the token in REPO_URL did.
+          git -C gh-pages-dir config --local credential.helper "$CRED_HELPER"
 
           # Set up APT repo structure
           mkdir -p gh-pages-dir/pool/dists/stable/main/binary-amd64
@@ -254,7 +400,8 @@ jobs:
           </html>
           EOF
 
-          # Commit and push
+          # Commit and push. Same credential helper as the clone above: the
+          # remote in gh-pages-dir/.git/config is deliberately token-free now.
           cd gh-pages-dir
           git add -A
           git commit -m "Update APT repository: ${{ steps.version.outputs.tag }}"
@@ -268,12 +415,13 @@ jobs:
         if: github.event_name != 'pull_request'
         env:
           VERSION: ${{ steps.version.outputs.dkms }}
+          DEB: ${{ steps.version.outputs.deb }}
         run: |
           set -euo pipefail
           CERT_ID="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/debian-package.yml@${GITHUB_REF}"
           for f in \
-            "dist/pool-dkms_${VERSION}-1_all.deb" \
-            "dist/pool-tools_${VERSION}-1_amd64.deb" \
+            "dist/pool-dkms_${DEB}_all.deb" \
+            "dist/pool-tools_${DEB}_amd64.deb" \
             "dist/pool-dkms.deb" \
             "dist/pool-tools-amd64.deb" \
             "dist/pool-${VERSION}-linux-amd64.tar.gz" \
@@ -289,8 +437,8 @@ jobs:
           done
 
           for target in \
-            "dist/pool-dkms_${VERSION}-1_all.deb" \
-            "dist/pool-tools_${VERSION}-1_amd64.deb" \
+            "dist/pool-dkms_${DEB}_all.deb" \
+            "dist/pool-tools_${DEB}_amd64.deb" \
             "dist/pool-dkms.deb" \
             "dist/pool-tools-amd64.deb" \
             "dist/pool-${VERSION}-linux-amd64.tar.gz" \
@@ -318,8 +466,8 @@ jobs:
           name: POOL v${{ steps.version.outputs.dkms }}
           make_latest: true
           files: |
-            dist/pool-dkms_${{ steps.version.outputs.dkms }}-1_all.deb
-            dist/pool-tools_${{ steps.version.outputs.dkms }}-1_amd64.deb
+            dist/pool-dkms_${{ steps.version.outputs.deb }}_all.deb
+            dist/pool-tools_${{ steps.version.outputs.deb }}_amd64.deb
             dist/pool-dkms.deb
             dist/pool-tools-amd64.deb
             dist/pool-${{ steps.version.outputs.dkms }}-linux-amd64.tar.gz

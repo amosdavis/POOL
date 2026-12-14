@@ -107,6 +107,10 @@ struct pool_wfp_flow {
 struct pool_wfp_bypass_slot {
     uint16_t port;
     uint16_t refs;
+    /* When this slot was last added to or hit, in the same clock
+     * pool_km_mono_ns() reports. Only the ordering matters, and it is read and
+     * written under bypass_lock, so no interlock is owed here. */
+    uint64_t last_used_ns;
 };
 
 /* one injection in flight */
@@ -119,6 +123,29 @@ struct pool_wfp_inj {
 };
 
 static volatile LONG g_wfp_bypass_ready;
+
+/*
+ * The bypass table's clock, and the eviction counter that rate-limits its
+ * journal.
+ *
+ * Both are plain increments, not interlocked, because every writer of them
+ * holds bypass_lock -- pool_wsk_connect()'s add and pool_wsk_teardown()'s del,
+ * the only two places that reach this table, both PASSIVE_LEVEL. bypass_lock is
+ * what makes a slot consistent across the two IRQLs that read it (the WSK paths
+ * at PASSIVE, the stream callout's lookup at DISPATCH), so the lock is the
+ * interlock here and a second one on a counter nobody reads is noise.
+ *
+ * The counter counts evictions rather than marking time, so the journal's rate
+ * limit is "one entry per N evictions": exact, and it needs no clock
+ * conversion. (Nothing here reads the clock on the dispatch-level path -- the
+ * callout's lookup only compares ports.)
+ */
+static volatile LONG64 g_wfp_bypass_clock;
+static volatile LONG64 g_wfp_bypass_evictions;
+
+/* Evictions between two bypass journal entries. See
+ * pool_km_wfp_bypass_journal: a full table evicts on every add. */
+#define POOL_WFP_BYPASS_JOURNAL_EVERY 64
 
 static struct {
     PDEVICE_OBJECT dev;
@@ -174,6 +201,55 @@ static void wfp_sync_policy(void)
     KeReleaseSpinLock(&g_wfp.policy_lock, irql);
 }
 
+/* The number formatters wfp_journal_ports uses; defined further down, next to
+ * the registry-port journal they were written for. */
+static size_t wfp_append_str(char *dst, size_t cap, size_t at, const char *s);
+static size_t wfp_append_u32(char *dst, size_t cap, size_t at, uint32_t v);
+
+/*
+ * Record one bypass-table eviction.
+ *
+ * A full bypass table evicts on every subsequent add, so an unthrottled entry
+ * per eviction would be one journal line per new WSK connection for the rest of
+ * the driver's life -- the journal is bounded and append-only, so the eviction
+ * lines would push the entries that matter (connects, rekeys, config) out of
+ * the window peers read in heartbeats. Every POOL_WFP_BYPASS_JOURNAL_EVERY-th
+ * eviction journals instead, carrying the running total, so the rate is visible
+ * without one line per connection.
+ *
+ * Both ports are named because the eviction alone does not say what it cost:
+ * the evicted port's bytes go back to being inspected until that port's next
+ * indication re-adds it, and the new port is the connection that paid for it.
+ * RT-K02's impact is a driver reporting itself intercepting while its own
+ * bypass is short of slots, and this is the only record of that trade.
+ *
+ * PASSIVE_LEVEL only: pool_km_journal_add takes a KMUTEX and hashes. Its only
+ * caller is pool_km_wfp_bypass_add, which pool_wsk_connect() calls while
+ * opening a socket, and that is PASSIVE_LEVEL. Called after
+ * KeReleaseSpinLock(&g_wfp.bypass_lock) for exactly this reason.
+ */
+static void pool_km_wfp_bypass_journal(uint16_t evicted_port,
+                                       uint16_t new_port)
+{
+    char detail[160];
+    size_t at = 0;
+    uint64_t n;
+
+    at = wfp_append_str(detail, sizeof(detail), 0, "intercept: bypass table full");
+    at = wfp_append_str(detail, sizeof(detail), at, " (evicted port ");
+    at = wfp_append_u32(detail, sizeof(detail), at, (uint32_t)evicted_port);
+    at = wfp_append_str(detail, sizeof(detail), at, " for ");
+    at = wfp_append_u32(detail, sizeof(detail), at, (uint32_t)new_port);
+    at = wfp_append_str(detail, sizeof(detail), at, ")");
+    n = (uint64_t)InterlockedCompareExchange64(&g_wfp_bypass_evictions, 0, 0);
+    if (n > 1u) {
+        at = wfp_append_str(detail, sizeof(detail), at, " x");
+        at = wfp_append_u32(detail, sizeof(detail), at, (uint32_t)n);
+    }
+
+    pool_km_journal_add(POOL_JOURNAL_CONFIG, detail);
+}
+
 void pool_km_wfp_bypass_add(uint16_t local_port)
 {
     KIRQL irql;
@@ -189,15 +265,68 @@ void pool_km_wfp_bypass_add(uint16_t local_port)
             g_wfp.bypass_ports[i].port == local_port) {
             if (g_wfp.bypass_ports[i].refs < 0xFFFFu)
                 g_wfp.bypass_ports[i].refs++;
+            g_wfp.bypass_ports[i].last_used_ns = ++g_wfp_bypass_clock;
             KeReleaseSpinLock(&g_wfp.bypass_lock, irql);
             return;
         }
         if (g_wfp.bypass_ports[i].refs == 0 && empty < 0)
             empty = i;
     }
+    /* Every slot taken, and the caller still needs one.
+     *
+     * The table is the set of local ephemeral ports of this node's own WSK
+     * connections and probes -- the sockets through which pool.sys talks to
+     * itself, so that interception does not recurse. Each distinct port holds
+     * a slot with a reference count, so the 128 entries are shared by every
+     * connection that happens to reuse a port, but they are not unbounded:
+     * 128 concurrent POOL connections each on their own local port exhaust
+     * it, and POOL_KM_MAX_FLOWS is 64, so this is reachable.
+     *
+     * Silently dropping the add was the worse answer. wfp_is_preexisting_
+     * non_strict() and the outbound path both consult wfp_bypass_contains()
+     * and skip interception when it hits, so a port with no slot is a port
+     * whose bytes get inspected -- and for pool.sys's own WSK connection to
+     * another POOL node, inspection means starting a flow, which means a new
+     * WSK connection, whose local port wants a slot. Recursion is bounded
+     * only by POOL_KM_MAX_FLOWS running out, and the failure arrives as a
+     * flow that resets rather than as anything that names this table.
+     *
+     * So steal the slot: drop the least-recently-used entry's reference
+     * count. The port it belonged to is a live one, so its next indication
+     * finds no slot and re-adds itself -- one re-add per port per eviction,
+     * and a port that is used often enough to matter keeps its slot, because
+     * a hit refreshes last_used_ns. An eviction is journalled, throttled,
+     * because a driver reporting itself intercepting while its own bypass is
+     * short of slots is RT-K02's impact by another route.
+     *
+     * The steal happens under bypass_lock, which every reader of this table
+     * takes, so no reader can observe a half-evicted entry. */
+    if (empty < 0) {
+        int lru = 0;
+        uint16_t evicted_port;
+        BOOLEAN do_journal;
+
+        for (i = 1; i < POOL_WFP_BYPASS_MAX; i++) {
+            if (g_wfp.bypass_ports[i].last_used_ns <
+                g_wfp.bypass_ports[lru].last_used_ns)
+                lru = i;
+        }
+        evicted_port = g_wfp.bypass_ports[lru].port;
+        g_wfp.bypass_ports[lru].port = local_port;
+        g_wfp.bypass_ports[lru].refs = 1;
+        g_wfp.bypass_ports[lru].last_used_ns = ++g_wfp_bypass_clock;
+        g_wfp_bypass_evictions++;
+        do_journal = (BOOLEAN)(g_wfp_bypass_evictions %
+                               POOL_WFP_BYPASS_JOURNAL_EVERY == 0);
+        KeReleaseSpinLock(&g_wfp.bypass_lock, irql);
+        if (do_journal)
+            pool_km_wfp_bypass_journal(evicted_port, local_port);
+        return;
+    }
     if (empty >= 0) {
         g_wfp.bypass_ports[empty].port = local_port;
         g_wfp.bypass_ports[empty].refs = 1;
+        g_wfp.bypass_ports[empty].last_used_ns = ++g_wfp_bypass_clock;
     }
     KeReleaseSpinLock(&g_wfp.bypass_lock, irql);
 }

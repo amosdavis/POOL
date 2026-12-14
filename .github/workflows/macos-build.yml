@@ -12,6 +12,12 @@ on:
       - 'vault/**'
       - 'relay/**'
       - 'scripts/generate-sbom.py'
+      # The pin script this job now runs twice: `--check` over the build tree
+      # and `--restamp` over the staged one. Both were added below the line
+      # that makes them load-bearing, and neither was in the filter, so an edit
+      # to the script alone could not re-run the job that depends on it -- the
+      # same omission kernel-build.yml made of check-model-consistency.sh.
+      - 'scripts/stamp-pin.sh'
       - '.github/workflows/macos-build.yml'
   pull_request:
     branches: [master]
@@ -22,6 +28,7 @@ on:
       - 'vault/**'
       - 'relay/**'
       - 'scripts/generate-sbom.py'
+      - 'scripts/stamp-pin.sh'
       - '.github/workflows/macos-build.yml'
   workflow_dispatch:
 
@@ -50,29 +57,80 @@ jobs:
           test -f vault/pool_vault
           test -f relay/pool_relay
 
+      # RT-U01's refusal branch has to be live on the artefact that ships, and
+      # macos/Makefile now stamps what it builds: this is the check that it did.
+      # It compares the sidecar against the binary rather than trusting the
+      # build, so a source edit that left a stale sidecar behind fails here
+      # instead of shipping a .pkg whose poold_darwin reports pin=ABSENT.
+      #
+      # The four other binaries in the stage come from ../bridge, ../vault and
+      # ../relay and each of those Makefiles stamps its own build tree, so their
+      # sidecars already exist beside them; they are checked too, because the
+      # .pkg copies them and a copy that loses the sidecar loses the pin.
+      - name: Verify the pin sidecars the .pkg will carry
+        run: |
+          sh scripts/stamp-pin.sh --check \
+            macos/poold_darwin \
+            bridge/pool_bridge \
+            bridge/pool_migrate \
+            vault/pool_vault \
+            relay/pool_relay
+
       - name: Create .pkg installer
         id: pkg
         run: |
           VERSION=$(grep '^PACKAGE_VERSION=' linux/packaging/dkms.conf | cut -d'"' -f2)
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-          # Stage install layout. /var/pool and /var/log/pool are part of the
-          # payload because the launchd job sets WorkingDirectory=/var/pool and
-          # writes its stdout/stderr to /var/log/pool; without them the job
-          # fails to exec and launchd retries it forever. Library/Scripts is
-          # picked up by pkgbuild as the --scripts directory.
+          # Stage install layout. /var/pool, /var/log/pool and /var/lib/pool are
+          # part of the payload: the launchd job sets WorkingDirectory=/var/pool
+          # and writes its stdout/stderr to /var/log/pool, so without them the
+          # job fails to exec and launchd retries it forever. /var/lib/pool is
+          # what the TOOLS need and is easy to miss -- poolctl's identity is
+          # /var/lib/pool/identity (POOL_IDENT_FILE_DEFAULT, linux/poolctl.c:395),
+          # pool_relay's state is /var/lib/pool/relay_state.dat
+          # (RELAY_STATE_FILE, relay/pool_relay.c:59, whose own comment at :177
+          # says fopen() does not create parents), and pool_vault writes
+          # /var/lib/pool/vault/. And /etc/pool is where pool_migrate reads its
+          # config (bridge/pool_migrate.c:32) and pool-bridge.service its
+          # EnvironmentFile.
+          #
+          # `install -d -m` rather than `mkdir -p` for the runtime directories,
+          # because pkgbuild records the mode as staged: postinstall's
+          # `install -d -m 700` cannot fix a directory the payload already
+          # placed, so a bare mkdir here shipped /var/pool world-readable and
+          # disagreed with `make install`, debian/rules and install.sh, all of
+          # which install these at 0700. /var/lib/pool holds the identity's
+          # signing key, written 0600 inside it, so it gets the same mode.
           STAGE=$(mktemp -d)
           mkdir -p "$STAGE/usr/local/sbin"
           mkdir -p "$STAGE/Library/LaunchDaemons"
           mkdir -p "$STAGE/Library/Scripts"
-          mkdir -p "$STAGE/var/pool"
-          mkdir -p "$STAGE/var/log/pool"
+          install -d -m 700 "$STAGE/var/pool"
+          install -d -m 700 "$STAGE/var/log/pool"
+          install -d -m 700 "$STAGE/var/lib/pool"
+          install -d -m 755 "$STAGE/etc/pool"
 
           cp macos/poold_darwin "$STAGE/usr/local/sbin/"
           cp bridge/pool_bridge "$STAGE/usr/local/sbin/"
           cp bridge/pool_migrate "$STAGE/usr/local/sbin/"
           cp vault/pool_vault "$STAGE/usr/local/sbin/"
           cp relay/pool_relay "$STAGE/usr/local/sbin/"
+          # Each tool reads <binary>.sha256 beside the file it is ACTUALLY
+          # running, so a copy that loses the sidecar loses the pin and
+          # poold_darwin reports pin=ABSENT in the .pkg -- RT-U01's refusal
+          # branch dead, the same L3-05 symptom windows/Makefile and
+          # debian/rules were each fixed for. --restamp rewrites the sidecars
+          # from the staged bytes and then re-verifies them, so a copy that
+          # landed without its pin fails here rather than in the field. The
+          # Makefile's own `stamp` target covers macos/poold_darwin; this covers
+          # the staged tree, which is the artefact that ships.
+          sh scripts/stamp-pin.sh --restamp \
+            "$STAGE/usr/local/sbin/poold_darwin" \
+            "$STAGE/usr/local/sbin/pool_bridge" \
+            "$STAGE/usr/local/sbin/pool_migrate" \
+            "$STAGE/usr/local/sbin/pool_vault" \
+            "$STAGE/usr/local/sbin/pool_relay"
           cp macos/com.pool.protocol.plist "$STAGE/Library/LaunchDaemons/"
           cp macos/postinstall "$STAGE/Library/Scripts/postinstall"
           chmod 755 "$STAGE/Library/Scripts/postinstall"
@@ -95,10 +153,15 @@ jobs:
           name: pool-macos
           path: |
             macos/poold_darwin
+            macos/poold_darwin.sha256
             bridge/pool_bridge
+            bridge/pool_bridge.sha256
             bridge/pool_migrate
+            bridge/pool_migrate.sha256
             vault/pool_vault
+            vault/pool_vault.sha256
             relay/pool_relay
+            relay/pool_relay.sha256
             pool-*.pkg
             sbom-macos.cdx.json
             SHA256SUMS-macos.txt

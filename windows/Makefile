@@ -56,12 +56,19 @@ ENGINE_HDRS = driver/pool_km_internal.h driver/pool_wfp_verdict.h driver/pool_km
               ../linux/pool_mlkem.h
 ENGINE_CFLAGS = -DPOOL_KM_USERMODE -D_WIN32_WINNT=0x0A00 -Idriver
 
+# Two guards rather than the `-` the stamp lines carried: a tree with no
+# scripts/stamp-pin.sh or no SHA-256 tool cannot be pinned and every tool then
+# reports pin=ABSENT rather than lying, but a drifted sidecar must fail rather
+# than print and pass. Same convention as bridge/Makefile.
+POOL_STAMP_GUARD = test -x ../scripts/stamp-pin.sh || exit 0
+POOL_HASH_GUARD  = command -v sha256sum >/dev/null 2>&1 \
+                   || command -v shasum  >/dev/null 2>&1 || exit 0
+
 # install.ps1 requires both of these beside itself, but nothing in the tree
 # produced them: a fresh clone built every .exe and still failed the install
 # with "pool_behavioral_number.exe not found next to install.ps1". Neither is
 # tracked (no .exe is, and pool_exporter.py lives in tools/), so both need a
 # rule rather than a copy.
-PYTHON = python
 GO = go
 
 .PHONY: all tools clean test-service test-flow
@@ -73,8 +80,19 @@ tools: $(TOOLS)
 # Go build, statically linked like the C tools so it needs no runtime on the
 # target. Deliberately left out of the stamp target: pool_behavioral_number has
 # no self-check, so a sidecar it never reads would be inert.
+#
+# -trimpath and the size-stripping ldflags are here because CI builds this same
+# target that way (windows-build.yml: CGO_ENABLED=0, `go build -trimpath
+# -ldflags="-s -w"`), and a bare `go build` embeds the build directory in the
+# binary -- so `make -C windows` produced a *different* pool_behavioral_number.exe
+# from the one the release pipeline produced, from identical sources. That is the
+# thing SOURCE_DATE_EPOCH exists to prevent in debian/rules, undone one target
+# over. CGO_ENABLED=0 also keeps the cross-build off the host C toolchain.
+#
+# GO = go, so a caller can override the toolchain (`make GO=go1.22rc1`).
 pool_behavioral_number.exe: ../tools/pool_behavioral_number/main.go ../tools/pool_behavioral_number/go.mod
-	cd ../tools/pool_behavioral_number && $(GO) build -o ../../windows/pool_behavioral_number.exe .
+	cd ../tools/pool_behavioral_number && CGO_ENABLED=0 $(GO) build -trimpath -ldflags="-s -w" \
+	  -o ../../windows/pool_behavioral_number.exe .
 
 # A script, not a binary — the "build" is placing it where install.ps1 looks.
 pool_exporter.py: ../tools/pool_exporter.py
@@ -143,6 +161,8 @@ clean:
 # no self-check of its own, so it is deliberately absent: a stamp it never
 # reads would be inert.
 stamp: $(TOOLS) pool_service.exe
-	-../scripts/stamp-pin.sh pool_service.exe $(TOOLS)
+	$(POOL_STAMP_GUARD)
+	$(POOL_HASH_GUARD)
+	../scripts/stamp-pin.sh pool_service.exe $(TOOLS)
 
 .PHONY: stamp

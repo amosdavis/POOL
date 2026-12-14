@@ -12,14 +12,22 @@
 # at install time (macos-build.yml); `make install` creates them directly.
 #
 # $PKG_INSTALL_ROOT is set by installer(8); empty for a bare install.
+#
+# 0700, not 0755, for the two runtime directories, matching `make install`
+# (macos/Makefile), debian/rules and linux/packaging/install.sh: /var/pool
+# holds this node's identity (its signing key is written 0600 inside) and
+# /var/log/pool holds the daemon's log, and neither should ever be
+# world-readable. pkg(5) applies this mode only on a fresh create -- it does
+# not chmod a directory the package payload already placed -- so an operator
+# who opened one up keeps their own choice.
 
 set -e
 
 POOL_PREFIX=${POOL_PREFIX:-/usr/local}
 
 install -d -m 755 "$PKG_INSTALL_ROOT${POOL_PREFIX}/sbin"
-install -d -m 755 "$PKG_INSTALL_ROOT/var/pool"
-install -d -m 755 "$PKG_INSTALL_ROOT/var/log/pool"
+install -d -m 700 "$PKG_INSTALL_ROOT/var/pool"
+install -d -m 700 "$PKG_INSTALL_ROOT/var/log/pool"
 
 # Point launchd at the daemon it was actually installed as. The plist and the
 # installer must agree; the Makefile and the .pkg both use sbin/poold_darwin.

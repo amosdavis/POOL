@@ -1,0 +1,344 @@
+.TH POOL_MIGRATE 8 "2025" "POOL Protocol" "System Administration"
+.SH NAME
+pool_migrate \- TCP to POOL migration status and connectivity test
+.SH SYNOPSIS
+.B pool_migrate
+.B status
+.br
+.B pool_migrate
+.B test
+.I ip port
+.SH DESCRIPTION
+.B pool_migrate
+answers the two questions an operator asks while moving a network from TCP to
+POOL: is the module up and what is it carrying, and does a path to a named peer
+actually complete a POOL handshake. It is the verification step of a
+.BR pool_bridge (8)
+and
+.I libpool_shim.so
+rollout, not a control plane — it changes nothing. The applications it helps
+move are the ones
+.B pool_bridge
+bridges and the ones launched under
+.IR LD_PRELOAD=libpool_shim.so ;
+the shim has no man page of its own.
+.PP
+It reads
+.I /etc/pool/migrate.conf
+.RI ( MIGRATE_CONF ,
+.IR bridge/pool_migrate.c )
+and echoes it under a heading of its own, so the two together are the answer to
+"what did we decide about this node".
+.I /dev/pool
+is opened by both commands —
+.B status
+degrades to
+.B "POOL module: NOT LOADED"
+when it cannot be, which is the point of that command.
+.SH COMMANDS
+.TP
+.B status
+Print two sections.
+.IP
+The first is
+.B === POOL Migration Status ===
+and reports on the module: either
+.B POOL module: LOADED
+followed by
+.B Active POOL sessions: %u
+and, when there are any, a table
+.B IDX PEER PORT SENT(MB) RECV(MB) RTT(us)
+— one row per session, addresses printed as IPv4 or IPv6 per
+.IR pool_addr_is_v4mapped (),
+SENT and RECV in megabytes and RTT in microseconds from the session's
+telemetry. When
+.I /dev/pool
+cannot be opened it prints
+.B POOL module: NOT LOADED
+and the hint
+.BR "Run: insmod pool.ko" ,
+then returns — a status command that needs the device it is reporting on would
+be useless on the one host that most needs it.
+.IP
+The table's PEER column is a cosmetic wart: the header is printed with
+.IR "%-16s" ,
+the rows with
+.IR "%-40s" ,
+so a populated table's columns do not line up under their headings. The values
+are right; only the alignment is.
+.IP
+The second is
+.B === Migration Configuration ===
+and prints the
+.B SERVICE MODE DEST PORT
+heading, then echoes every line of
+.I /etc/pool/migrate.conf
+that does not begin with `#' and is not a bare newline. The blank test is
+therefore only as wide as one character: a line that
+.I begins
+with something other than
+.I \en
+is echoed even when it is nothing but that, so a file of trailing spaces still
+prints its own spaces under the heading. With no file it prints
+.B "No migration config found (%s)"
+naming the path, plus
+.B "Create with: pool_migrate enable <service>"
+— a hint at a command
+.B main()
+does not accept (see below).
+.TP
+.BI test " ip port"
+Prove a path end to end, then forget it.
+.I ip
+is resolved with
+.IR getaddrinfo ()
+and may be an IPv4 address, an IPv6 address or a hostname; the port goes
+straight to
+.IR atoi ()
+with no validation, so a non-numeric argument is port 0 and an out-of-range one
+is truncated to 16 bits.
+.I /dev/pool
+is opened first, so a module that is not loaded answers
+.B "FAIL: Cannot open /dev/pool (module not loaded?)"
+rather than hanging on a connect.
+.I getaddrinfo
+comes second, so an unresolvable
+.I ip
+answers
+.B "FAIL: Cannot resolve"
+with the name in quotes — after the device has been opened and closed again,
+and before
+.B "Testing POOL connectivity to"
+is printed, so a failed test says which of the two it failed on. Note also that
+.I test
+does
+.I not
+reject the port the way
+.BR poolctl (8)
+and
+.BR pool_test (8)
+do: it reports neither.
+Then
+.BR "Testing POOL connectivity to " ip :port ...
+and
+.B POOL_IOC_CONNECT
+either fails
+.RB ( FAIL: " " POOL " " handshake " " failed " (%s)"
+with
+.IR strerror ())
+or succeeds and prints
+.B "OK: POOL session"
+.I n
+established, followed by a fixed summary of the suite —
+.B "Handshake: X25519 ECDH + puzzle proof-of-work"
+(the module's proof-of-work puzzle, not an application one),
+.B "Encryption: ChaCha20-Poly1305"
+and
+.B "Authentication: HMAC-SHA256"
+— printed unconditionally once
+.I POOL_IOC_CONNECT
+succeeds, not read from the negotiated result. It then closes the session it
+just opened
+.RB ( POOL_IOC_CLOSE_SESS )
+with
+.B "Test session closed."
+.PP
+The session is closed on purpose:
+.B test
+measures whether a handshake completes, not whether a transfer will. Leave the
+transfer to
+.BR pool_test (8).
+.SH MIGRATION STRATEGY
+.B pool_migrate
+prints the intended order of operations when it is given no command
+.RI ( usage ()),
+and it is worth restating here because the order is the whole point:
+.TP
+1
+Load the POOL module on all nodes:
+.BR insmod " " pool.ko .
+.TP
+2
+Start POOL listeners:
+.BR poolctl (8) " " listen " " 9253 .
+.TP
+3
+Test connectivity:
+.B pool_migrate test
+.IR ip " " 9253 .
+.TP
+4
+Bridge TCP services:
+.BR pool_bridge (8) " " tcp2pool " " 8080
+.IR ip .
+.TP
+5
+Deploy the shim for applications:
+.BR LD_PRELOAD=libpool_shim.so " " app .
+.TP
+6
+Verify with
+.BR pool_migrate " " status .
+.TP
+7
+Cut over: remove the bridge and run the applications with the shim
+permanently.
+.PP
+Steps 1 to 3 are what this tool covers; step 4 is
+.BR pool_bridge (8)
+and step 5 is the shim. A node that reaches step 3 and fails there has a
+transport problem, not an application one, and should not be bridged yet.
+.SH CONFIGURATION
+.TP
+.I /etc/pool/migrate.conf
+Read by
+.B status
+and echoed verbatim, blank lines and `#' comments apart. Nothing writes it and
+nothing parses it beyond echoing it, so it is an operator's record of the
+decisions taken for this node rather than a live configuration: the columns
+under the
+.B SERVICE MODE DEST PORT
+heading are the operator's, not the tool's.
+.I pool_migrate
+exits 0 whether or not the file exists.
+.PP
+The Windows build reads
+.I C:\ProgramData\POOL\migrate.conf
+instead
+.RB ( MIGRATE_CONF ,
+.IR bridge/pool_migrate.c );
+the path is chosen at compile time and there is no override.
+.PP
+The directory is created by
+.BR install.sh ,
+.B debian/rules
+and
+.B macos/Makefile
+at 0755 — an operator edits it, nothing in it is secret, and no daemon writes
+to it.
+.SH WHAT IS NOT IMPLEMENTED
+The source's own header comment and
+.B status
+both advertise
+.B pool_migrate enable
+.I service
+and
+.B pool_migrate disable
+.IR service ,
+and
+.B main()
+accepts neither: any command other than
+.B status
+and
+.B test
+falls through to
+.BR usage ().
+So
+.B "Create with: pool_migrate enable <service>"
+is a hint at a command that prints the usage text, and
+.I /etc/pool/migrate.conf
+is written by hand. Worth knowing before the hint sends you looking for
+.BR enable .
+.SH EXIT STATUS
+.TP
+.B 0
+.B status
+or
+.B test
+ran. Note that
+.B test
+reports a failed handshake or an unresolvable host on stdout and still exits
+zero, so a script that needs the verdict has to read the output rather than the
+status.
+.TP
+.B 1
+No command, an unknown command, or
+.B test
+with fewer than four arguments
+.RI ( "pool_migrate test "
+.IR ip ,
+which
+.B main()
+rejects before
+.IR cmd_test ()
+is reached).
+All of those print
+.BR usage ().
+.SH SELF\-CHECK
+.B pool_migrate
+does
+.I not
+call
+.I pool_integrity_selfcheck
+.RI ( common/pool_integrity.h ),
+although
+.BR install.sh ,
+.B debian/rules
+and
+.B macos/Makefile
+all pin its binary with a
+.I .sha256
+sidecar written by
+.BR scripts/stamp-pin.sh .
+It is one of seven installed tools that get pinned; the other five
+.RB ( poolctl ,
+.BR poold ,
+.BR pool_bridge ,
+.B pool_vault
+and
+.BR pool_relay )
+read theirs at startup and refuse to run on a mismatch.
+.I pool_migrate
+and
+.BR pool_test (8)
+do not, so a drifted pin on either is reported by
+.BR "stamp-pin.sh --check" ,
+not by the tool.
+.SH FILES
+.TP
+.I /dev/pool
+POOL kernel module device. Both commands need it;
+.B status
+degrades to
+.B "POOL module: NOT LOADED"
+without it.
+.TP
+.I /etc/pool/migrate.conf
+The migration record
+.B status
+echoes.
+.IR install.sh ,
+.B debian/rules
+and
+.B macos/Makefile
+create the
+.I /etc/pool
+directory but not this file; it is written by hand, and
+.B status
+tolerates its absence.
+.TP
+.I /proc/pool/sessions
+What
+.B status
+reports the session table from, via
+.IR POOL_IOC_SESSIONS .
+.PP
+The other six
+.I /proc/pool
+entries — status, journal, integrity, attestation and tpm_pcr among them —
+are the operator-facing view of the same module. All seven are 0444 and are
+documented in
+.BR poolctl (8);
+none of them pins the module, so an open there does not keep a
+.B pool_migrate
+run alive and a
+.B status
+after an unload reads what the module last wrote.
+.SH SEE ALSO
+.BR poolctl (8),
+.BR pool_bridge (8),
+.BR pool_test (8),
+.BR poold (8)
+.SH AUTHORS
+POOL Protocol Team
+

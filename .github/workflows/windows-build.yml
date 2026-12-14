@@ -18,6 +18,12 @@ on:
       - 'tools/pool_exporter.py'
       - 'linux/packaging/dkms.conf'
       - 'scripts/generate-sbom.py'
+      # The pin script the cross-compile step below runs --check over all seven
+      # MinGW-built .exe. The step gained that --check without the script ever
+      # being added to either filter, so an edit to the script alone could not
+      # re-run the job that now depends on it -- the same omission
+      # kernel-build.yml and macos-build.yml made of their own pin scripts.
+      - 'scripts/stamp-pin.sh'
       - '.github/workflows/windows-build.yml'
   pull_request:
     branches: [master]
@@ -34,6 +40,7 @@ on:
       - 'tools/pool_exporter.py'
       - 'linux/packaging/dkms.conf'
       - 'scripts/generate-sbom.py'
+      - 'scripts/stamp-pin.sh'
       - '.github/workflows/windows-build.yml'
   workflow_dispatch:
 

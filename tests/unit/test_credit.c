@@ -35,6 +35,52 @@ static void test_start(void)
     CHECK(pool_credit_tx_raise(&tx[0], 1, 100) == 0, "lower limits are ignored");
     CHECK(tx[0].max_bytes == 65535, "limits never fall");
     CHECK(pool_credit_tx_raise(&tx[0], 3, 70000) == 1 && pool_credit_tx_fits(&tx[0], 65535), "raised");
+
+    /* tx_fits and rx_take are one rule written twice (see pool_credit.h), so
+     * they must answer alike for any state. tx[0] has drifted by now, so each
+     * case builds a fresh pair whose byte and message totals and limits match
+     * -- only then does "the same answer" mean anything. */
+    {
+        struct pool_credit_tx st;
+        struct pool_credit_rx peer;
+
+        /* 14.2: one maximum-size message fits, and the receiver counts it. */
+        memset(&st, 0, sizeof(st));
+        st.max_msgs = 1; st.max_bytes = 65535;
+        memset(&peer, 0, sizeof(peer));
+        peer.max_msgs = 1; peer.max_bytes = 65535;
+        CHECK(pool_credit_tx_fits(&st, 65535), "14.2: one maximum message fits");
+        CHECK(pool_credit_rx_take(&peer, 65535) == 0, "14.2: the receiver counts the same message");
+
+        /* Now past the message limit: both refuse. */
+        pool_credit_tx_charge(&st, 65535);
+        CHECK(pool_credit_rx_take(&peer, 65535) < 0, "the receiver refuses the second one");
+        CHECK(!pool_credit_tx_fits(&st, 1), "and so does the sender");
+
+        /* Refuse on BYTES alone, the message limit out of the way:
+         * 65534 + 2 > 65535 (14.1), so neither side may accept it. */
+        memset(&st, 0, sizeof(st));
+        st.max_msgs = 4; st.max_bytes = 65535;
+        memset(&peer, 0, sizeof(peer));
+        peer.max_msgs = 4; peer.max_bytes = 65535;
+        pool_credit_tx_charge(&st, 65534);
+        CHECK(pool_credit_rx_take(&peer, 65534) == 0, "65534 bytes are within the grant");
+        CHECK(!pool_credit_tx_fits(&st, 2), "one byte over the byte grant does not fit");
+        CHECK(pool_credit_rx_take(&peer, 2) < 0, "and the receiver refuses it, on bytes alone");
+
+        /* A total past its own limit underflows the subtraction below, and
+         * only the `total <= max` term refuses it. Unreachable through
+         * fits/charge/raise, but it is what keeps the two sides in agreement
+         * if a total ever did pass its limit. */
+        memset(&st, 0, sizeof(st));
+        st.max_msgs = 1; st.max_bytes = 65535;
+        st.sent_bytes = 70000;
+        CHECK(!pool_credit_tx_fits(&st, 1), "a sender past its own limit is refused");
+        memset(&peer, 0, sizeof(peer));
+        peer.max_msgs = 1; peer.max_bytes = 65535;
+        peer.got_bytes = 70000;
+        CHECK(pool_credit_rx_take(&peer, 1) < 0, "a receiver past its own is refused");
+    }
 }
 
 static void test_receiver(void)

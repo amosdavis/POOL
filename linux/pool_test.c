@@ -58,6 +58,56 @@ static double now_sec(void)
     return tv.tv_sec + tv.tv_usec / 1000000.0;
 }
 
+/* ---- Port arguments ----
+ *
+ * Every port this tool takes is a uint16_t handed straight to an ioctl. atoi()
+ * bounds nothing and reports nothing: "70000" wrapped to 4464, "abc" and "-1"
+ * both became 0, and none of them said so. poold has the same hole and prints
+ * the value it ended up with at startup, so there the report was honest; here
+ * the argument is consumed once and never shown again, so a silent truncation
+ * leaves the operator staring at a listener on a port they did not name.
+ *
+ * Out of range is therefore an error rather than a clamp. A clamp would be
+ * wrong in the direction that matters: `pool_test server 70000` would come up
+ * on 4464 and look healthy while the client dialled 70000 and got refused.
+ *
+ * An empty argument is rejected too. strtoul("") consumes nothing, so endptr
+ * comes back pointing at the start of the string and *end alone cannot tell it
+ * apart from a value. Requiring one digit first closes that, and keeps
+ * `pool_test server ""` an error rather than a listener on 9253 — which is the
+ * default, and a coincidence nobody should rely on.
+ *
+ * Returns 0 and stores the port, or -1 with the complaint already on stderr.
+ * The caller names the argument, because this helper does not know whether
+ * port 0 is a typo.
+ */
+static int port_from_arg(const char *s, const char *what, uint16_t *out)
+{
+    char *end;
+    unsigned long v;
+
+    if (!*s) {
+        fprintf(stderr, "%s is empty; expected a port 0..65535\n", what);
+        return -1;
+    }
+    errno = 0;
+    v = strtoul(s, &end, 10);
+    if (end == s) {
+        fprintf(stderr, "%s must be a port 0..65535, not \"%s\"\n", what, s);
+        return -1;
+    }
+    if (*end != '\0') {
+        fprintf(stderr, "%s has trailing junk: \"%s\"\n", what, s);
+        return -1;
+    }
+    if (errno == ERANGE || v > 65535UL) {
+        fprintf(stderr, "%s must be 0..65535, not \"%s\"\n", what, s);
+        return -1;
+    }
+    *out = (uint16_t)v;
+    return 0;
+}
+
 /* ---- Server mode: receive and acknowledge ---- */
 
 static void cmd_server(int argc, char **argv)
@@ -73,8 +123,8 @@ static void cmd_server(int argc, char **argv)
     int timeout_count = 0;
     uint32_t sess_idx = 0;
 
-    if (argc > 2)
-        port = (uint16_t)atoi(argv[2]);
+    if (argc > 2 && port_from_arg(argv[2], "server port", &port) < 0)
+        return;
 
     if (pool_dev_ioctl(pool_fd, POOL_IOC_LISTEN, &port) < 0) {
         perror("POOL_IOC_LISTEN");
@@ -90,7 +140,18 @@ static void cmd_server(int argc, char **argv)
         memset(&slist, 0, sizeof(slist));
         slist.max_sessions = POOL_MAX_SESSIONS;
         slist.info_ptr = (uint64_t)(uintptr_t)sinfo;
-        pool_dev_ioctl(pool_fd, POOL_IOC_SESSIONS, &slist);
+        /* T4: the return was dropped, and dropping it here is the one place it
+         * costs a hang. A failed call leaves slist at the memset above, so
+         * count reads 0, the loop below finds nothing, and the only exit from
+         * `while (1)` is the 60 consecutive ETIMEDOUTs on RECV — which are
+         * never reached, because nothing is ever received without a session.
+         * `pool_test server` is the receive-side peer the BDD suite runs, so
+         * a module that will not answer made a CI step hang where it should
+         * have failed. poolctl.c's cmd_sessions checks the same ioctl. */
+        if (pool_dev_ioctl(pool_fd, POOL_IOC_SESSIONS, &slist) < 0) {
+            perror("POOL_IOC_SESSIONS");
+            return;
+        }
         for (k = 0; k < slist.count && k < POOL_MAX_SESSIONS; k++) {
             if (sinfo[k].state == POOL_STATE_ESTABLISHED) {
                 sess_idx = sinfo[k].index;
@@ -135,6 +196,25 @@ static void cmd_server(int argc, char **argv)
         }
 
         timeout_count = 0;
+
+        /* T3: rreq.len is "in: buffer size, out: bytes received", and the
+         * module's contract is that an oversized message is still received
+         * with the size it NEEDS reported back — pool_data_recv overwrites
+         * *len with the queued entry's length whenever the buffer is too
+         * small. Today that cannot happen here: CHUNK_SIZE is POOL_MAX_PAYLOAD
+         * and the module kvmallocs POOL_MAX_PAYLOAD, so an out-length is
+         * bounded by the other side's constant rather than by anything local.
+         * Raise POOL_MAX_PAYLOAD past the module's own chunk buffer and the
+         * returned length would exceed buf, and `total` would start charging
+         * bytes this buffer never held. Bound it here instead of trusting
+         * which side of the ioctl owns the number. */
+        if (rreq.len > CHUNK_SIZE) {
+            fprintf(stderr,
+                    "POOL_IOC_RECV reported %u bytes into a %u-byte buffer\n",
+                    rreq.len, (unsigned)CHUNK_SIZE);
+            break;
+        }
+
         total += rreq.len;
 
         if (total % (10 * 1024 * 1024) < CHUNK_SIZE) {
@@ -179,6 +259,20 @@ static void cmd_client(int argc, char **argv)
         fprintf(stderr, "Usage: pool_test client <ip|host> <port> [mb]\n");
         return;
     }
+    if (argc > 4) {
+        /* MISC-08: atoi() bounds nothing. "-1" wrapped to 0xFFFFFFFF and made
+         * the send loop chew through 4 PiB; "0" left total_bytes at zero, so
+         * the loop never ran and the report it printed read "0.0 MB, nan
+         * Mbps". Anything outside 1..4096 is a mistake, not a run — and it is
+         * caught before resolving the host, so a bad argument costs nothing. */
+        int mb_arg = atoi(argv[4]);
+
+        if (mb_arg < 1 || mb_arg > 4096) {
+            fprintf(stderr, "mb must be 1..4096, not %s\n", argv[4]);
+            return;
+        }
+        mb = (uint32_t)mb_arg;
+    }
 
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
@@ -187,9 +281,14 @@ static void cmd_client(int argc, char **argv)
         fprintf(stderr, "Cannot resolve: %s\n", argv[2]);
         return;
     }
-    port = (uint16_t)atoi(argv[3]);
-    if (argc > 4)
-        mb = (uint32_t)atoi(argv[4]);
+    /* Not hoisted above the resolution the way cmd_connect's is: this branch
+     * has to release `res` first, and pool_test's cmd_client had one
+     * freeaddrinfo() on the success path that a second one would have had to
+     * share. Kept beside the assignment it guards. */
+    if (port_from_arg(argv[3], "port", &port) < 0) {
+        freeaddrinfo(res);
+        return;
+    }
 
     total_bytes = (uint64_t)mb * 1024 * 1024;
 
@@ -283,14 +382,21 @@ static void cmd_client(int argc, char **argv)
 
 static void cmd_bench(int argc, char **argv)
 {
-    /* MISC-08: argv[2] and argv[3] are the peer IP and port. Reading them on
-     * a bare `pool_test bench` walked off the end of argv. */
-    char *bench_argv[] = { argv[0], "client", argv[2], argv[3], "500", NULL };
+    char *bench_argv[] = { argv[0], "client", NULL, NULL, "500", NULL };
 
+    /* MISC-08: argv[2] and argv[3] are the peer IP and port. Reading them on
+     * a bare `pool_test bench` walked off the end of argv.
+     *
+     * The check comes first now: initialising the array in the declaration
+     * ran it — and read argv[2]/argv[3] — before argc was tested, so the
+     * guard below never got the chance to protect the read. The array starts
+     * with NULL placeholders and is filled in afterwards. */
     if (argc < 4) {
         fprintf(stderr, "Usage: pool_test bench <ip> <port>\n");
         return;
     }
+    bench_argv[2] = argv[2];
+    bench_argv[3] = argv[3];
 
     cmd_client(5, bench_argv);
 }

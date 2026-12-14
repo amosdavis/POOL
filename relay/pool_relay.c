@@ -64,12 +64,32 @@
 
 /* A peer's data_len is a uint16_t, so a queued message can be up to
  * POOL_MAX_PAYLOAD (65535) bytes. pool_data_recv() leaves an oversized entry at
- * the head of the RX queue and reports -EMSGSIZE, so a forward buffer bounded
- * by RELAY_BUF_SIZE would wedge that peer's channel permanently: the header
- * read below could never fit either. RELAY_DRAIN_BUF is the size the drain
- * re-issues the receive into — big enough for any message the module can queue,
- * which is what lets the queue advance. */
+ * the head of the RX queue and reports -EMSGSIZE, so a receive bounded by
+ * RELAY_BUF_SIZE — or by sizeof(struct relay_msg), which is the header alone —
+ * would wedge that peer's channel permanently. RELAY_DRAIN_BUF_SIZE is the size
+ * every POOL_IOC_RECV in the receive loop is issued into: big enough for any
+ * message the module can queue, header included. That is what lets the queue
+ * advance, and it leaves the header to be reinterpreted from the front of the
+ * same buffer rather than read twice. */
 #define RELAY_DRAIN_BUF_SIZE POOL_MAX_PAYLOAD
+
+/*
+ * Enrollment retries. POOL_IOC_SEND's wait for credit is bounded the same way
+ * POOL_IOC_RECV's is (POOL_RECV_TIMEOUT_MS), so RELAY_ENROLL_TRIES attempts are
+ * RELAY_ENROLL_TRIES waits and not one — but only if something happens between
+ * them, which is what RELAY_ENROLL_RETRY_US is for.
+ *
+ * Three, not six, and the count is the suite's and not this file's:
+ * tests/steps/relay_steps.go's iEnrollWithAPeerRelayAt runs the command under
+ * RunCommandWithTimeout(10 * time.Second). Six attempts against a peer that
+ * never credits cost six waits plus three seconds of sleeps — up to 33 s — and
+ * the step then fails on the harness's own timeout, reporting nothing about the
+ * enrollment. Three costs at most 3 x 5 s + 1 s, one full wait still fits
+ * inside 10 s, a peer that credits on the second attempt still succeeds, and a
+ * peer that never credits reports a real failure instead of being killed.
+ */
+#define RELAY_ENROLL_TRIES     3
+#define RELAY_ENROLL_RETRY_US  500000  /* 0.5 s between attempts */
 
 /* ---- Relay peer entry ---- */
 
@@ -78,8 +98,14 @@ struct relay_peer {
     uint8_t  addr_family;            /* AF_INET or AF_INET6 */
     uint16_t port;
     int      session_idx;            /* POOL session to this peer */
-    uint64_t bytes_relayed_for;      /* bytes we relayed for them */
-    uint64_t bytes_they_relayed;     /* bytes they relayed for us */
+    /* Both are incremented by the same amount on every forward, and
+     * cmd_status() prints them as RELAYED(MB) / CONSUMED(MB). Neither is a
+     * second direction: bytes_relayed_for is what this relay forwarded for
+     * this peer, and bytes_they_relayed is the same forwards counted against
+     * the peer — which is why the generosity score, derived from the
+     * whole-state pair below, never reads them. */
+    uint64_t bytes_relayed_for;
+    uint64_t bytes_they_relayed;
     double   generosity_score;       /* contributed/consumed ratio */
     uint64_t last_seen;              /* time_t */
     int      active;
@@ -91,8 +117,13 @@ struct relay_state {
     /* Identity */
     uint8_t my_addr[16];
 
-    /* Stats */
-    uint64_t total_bytes_relayed;    /* total bytes relayed for others */
+    /* Stats. Both counters are the bytes actually forwarded out of this relay,
+     * counted on each side: total_bytes_relayed is what we forwarded for
+     * others, total_bytes_consumed is what others forwarded into us. The ratio
+     * of the two is the generosity score. Neither includes a message header —
+     * charging the 40 bytes per message made the score track the message count
+     * rather than the traffic. */
+    uint64_t total_bytes_relayed;
     uint64_t total_bytes_consumed;   /* total bytes others relayed for us */
     uint64_t total_sessions_relayed;
     uint64_t uptime_start;
@@ -229,6 +260,7 @@ static void load_state(void)
 {
     struct relay_state_hdr hdr;
     uint8_t digest[32];
+    int got_hdr;
     FILE *f;
 
     if ((f = fopen(RELAY_STATE_FILE, "rb")) == NULL) {
@@ -236,7 +268,26 @@ static void load_state(void)
         return;
     }
 
-    if (fread(&hdr, sizeof(hdr), 1, f) == 1 &&
+    /*
+     * Whether the header was actually read.
+     *
+     * `hdr` is an uninitialised local and the `else if` below is reached on the
+     * FIRST short-circuit failure, so without this an empty or unreadable state
+     * file picks one of the two operator messages out of whatever was on the
+     * stack — and a clean build would say so with -Wmaybe-uninitialized.
+     *
+     * The first-failure branch is also the reason the state_len check comes
+     * after the version check. The two disagreeing is the normal case when this
+     * struct changes: a file written by an older build carries its own magic and
+     * its own version with a state_len this build has never seen, and it is the
+     * version branch that can say anything useful. Putting the length first made
+     * every such file print "is a v2 state file — starting fresh (expected v2)",
+     * which is what the on-disk file at 2026-12-13 22:26 said and read as a
+     * self-contradiction.
+     */
+    got_hdr = (fread(&hdr, sizeof(hdr), 1, f) == 1);
+
+    if (got_hdr &&
         hdr.magic == RELAY_STATE_MAGIC &&
         hdr.version == RELAY_STATE_VERSION &&
         hdr.state_len == (uint32_t)sizeof(state) &&
@@ -248,10 +299,10 @@ static void load_state(void)
         }
         fprintf(stderr, "Relay: %s does not match its own digest — "
                         "discarding it (RT-U05)\n", RELAY_STATE_FILE);
-    } else if (hdr.magic == RELAY_STATE_MAGIC) {
-        fprintf(stderr, "Relay: %s is a v%u state file — starting fresh "
-                        "(expected v%u)\n", RELAY_STATE_FILE,
-                hdr.version, RELAY_STATE_VERSION);
+    } else if (got_hdr && hdr.magic == RELAY_STATE_MAGIC) {
+        fprintf(stderr, "Relay: %s holds a state of %u bytes, this build "
+                        "expects %zu — starting fresh\n",
+                RELAY_STATE_FILE, hdr.state_len, sizeof(state));
     } else {
         fprintf(stderr, "Relay: %s has no POOL relay header — "
                         "starting fresh\n", RELAY_STATE_FILE);
@@ -264,13 +315,61 @@ static void load_state(void)
 static struct relay_peer *find_peer(const uint8_t addr[16])
 {
     int i;
-    /* Caller must hold state_lock */
+    /* Caller must hold state_lock. peer_count is the high-water mark and never
+     * falls, so the walk is bounded by it and not by how many slots are live. */
     for (i = 0; i < state.peer_count; i++) {
         if (memcmp(state.peers[i].peer_addr, addr, 16) == 0 &&
             state.peers[i].active)
             return &state.peers[i];
     }
     return NULL;
+}
+
+/*
+ * Retire the peers whose sessions are no longer established.
+ *
+ * Nothing else in the daemon ever clears `active`, so a peer entry outlives its
+ * session forever: the score exchange keeps sending to its (now recycled)
+ * session_idx every 30 s, find_peer() keeps walking its slot on every FORWARD,
+ * and add_peer() keeps preferring the free slots that a retired peer would have
+ * handed back. Worse, the module's session table is POOL_MAX_SESSIONS (64) deep
+ * and slots are reused by index, so a session index one peer held can be handed
+ * to a different peer by the next connect — and a peer entry still holding that
+ * index is then subscribed, scored and forwarded to over the wrong session.
+ *
+ * Retiring by index is the weaker half of that and the one that needs no
+ * bookkeeping. The stronger half is that nothing here caches an index any more:
+ * relay_forward() looks the destination up by address on every message.
+ *
+ * peer_count is deliberately left alone. It is the high-water mark, and
+ * lowering it needs a compaction that keeps add_peer()'s fill order — which
+ * moves the byte offsets tests/steps/relay_steps.go reads out of the state file
+ * (relayStateRelayedOffset / relayStateConsumedOffset). cmd_status()'s
+ * "Active peers" therefore overstates the live count once a peer has retired;
+ * that is the visible cost of this function.
+ *
+ * Caller must hold state_lock.
+ */
+static void retire_peers(const struct pool_session_info *infos, uint32_t n)
+{
+    uint32_t i, j;
+
+    for (i = 0; i < RELAY_MAX_PEERS; i++) {
+        struct relay_peer *p = &state.peers[i];
+        int held = 0;
+
+        if (!p->active)
+            continue;
+        for (j = 0; j < n; j++) {
+            if (infos[j].index == (uint32_t)p->session_idx &&
+                infos[j].state == POOL_STATE_ESTABLISHED) {
+                held = 1;
+                break;
+            }
+        }
+        if (!held)
+            p->active = 0;
+    }
 }
 
 static struct relay_peer *add_peer(const uint8_t addr[16], uint8_t af,
@@ -291,6 +390,26 @@ static struct relay_peer *add_peer(const uint8_t addr[16], uint8_t af,
             return &state.peers[i];
         }
     }
+    /*
+     * All RELAY_MAX_PEERS slots are live, so the peer is not added.
+     *
+     * cmd_start()'s session pass calls this once per established session and
+     * the session table is POOL_MAX_SESSIONS (64) deep, so on the normal path
+     * the 128 slots are never exhausted and this is unreachable. The enroll
+     * path reaches it: cmd_enroll() calls add_peer() once per `pool_relay
+     * enroll` with no bound on how many times an operator runs it, and each
+     * call takes a slot that retire_peers() only frees when the session dies.
+     * A silent NULL here is what made an unenroll-able peer look enrolled.
+     *
+     * It cannot be folded into cmd_enroll()'s check: add_peer() is also called
+     * from the session pass, whose return value is already discarded, and from
+     * the RELAY_MSG_ENROLL branch, where a peer table that is full is the
+     * normal outcome rather than a failure. Saying it once, here, reaches both
+     * callers; cmd_enroll() turns the NULL it gets back into a refusal.
+     */
+    fprintf(stderr, "Relay: the peer table is full (%d of %d peers) — this "
+                    "peer is not added\n",
+            state.peer_count, RELAY_MAX_PEERS);
     return NULL;
 }
 
@@ -308,11 +427,204 @@ static int relay_subscribe(uint32_t session_idx)
     return pool_dev_ioctl(pool_fd, POOL_IOC_CHANNEL, &creq);
 }
 
+/*
+ * Print a session's peer address in the form the rest of the daemon uses.
+ *
+ * The v4-mapped spelling was written out three times — once per "New relay
+ * peer", once per "Enrollment request", once in cmd_status() — and a copy that
+ * got AF_INET and AF_INET6 the wrong way round prints a plausible wrong
+ * address rather than failing to compile. One copy, one chance.
+ *
+ * The inet_ntop() results are checked rather than discarded. The old copies
+ * left their buffer uninitialised on failure and the printf read whatever was
+ * on the stack — again a plausible wrong address rather than a compile error.
+ * inet_ntop() only fails on a bad family, a bad address or a buffer too small,
+ * and this buffer is INET6_ADDRSTRLEN, the largest either call can write, so
+ * the check is about not trusting an uninitialised string rather than about a
+ * failure anyone will see.
+ */
+static const char *relay_peer_str(const uint8_t addr[16])
+{
+    static char buf[INET6_ADDRSTRLEN];
+
+    if (pool_addr_is_v4mapped(addr)) {
+        uint32_t ip4 = pool_mapped_to_ipv4(addr);
+        uint32_t nip = htonl(ip4);
+        if (inet_ntop(AF_INET, &nip, buf, sizeof(buf)) == NULL)
+            snprintf(buf, sizeof(buf), "%08x", ip4);
+    } else if (inet_ntop(AF_INET6, addr, buf, sizeof(buf)) == NULL) {
+        buf[0] = '\0';
+    }
+    return buf;
+}
+
+/*
+ * The drain buffer, allocated once for the life of the loop rather than per
+ * message.
+ *
+ * It has to be big enough for any message the module can queue —
+ * RELAY_DRAIN_BUF_SIZE — and its size is not known until the receive that
+ * fills it has returned, so it cannot be sized from what came in. One 64 KiB
+ * allocation for the relay's lifetime, freed on every exit.
+ *
+ * A function rather than a declaration in cmd_start() so that reporting the
+ * failure lives in one place: cmd_start()'s own `if (!drain_buf) return 1;`
+ * and its `free(drain_buf)` on the POOL_IOC_LISTEN failure path are then both
+ * plain, and neither has to re-derive what the allocator already said.
+ */
+static uint8_t *relay_alloc_drain(void)
+{
+    uint8_t *buf = malloc(RELAY_DRAIN_BUF_SIZE);
+
+    if (!buf)
+        fprintf(stderr, "Relay: cannot allocate a %d-byte drain buffer: %s\n",
+                RELAY_DRAIN_BUF_SIZE, strerror(ENOMEM));
+    return buf;
+}
+
+/*
+ * Deliver one whole message body to a session on RELAY_CHANNEL.
+ *
+ * `payload` is the body only — the bytes past the header — and `fwd_len` is
+ * bounded by the caller against both the body's own length and RELAY_BUF_SIZE.
+ * On the Linux path pool_dev_ioctl() is ioctl(2) and the driver reads `data_ptr`
+ * when it gets to the message; on Windows POOL_IOC_SEND memcpy's out of
+ * `data_ptr` inside the call. One shape has to serve both, so the body is
+ * copied into the forward buffer rather than pointed at, and that is not
+ * redundancy.
+ *
+ * Returns 0, or the errno of the failed send. The caller decides what a failed
+ * send means for the ledger: a forward that never reached its destination is
+ * not relayed, so it must not be counted. `fwd_len == 0` is rejected before
+ * the ioctl — POOL_IOC_SEND answers it -EINVAL (linux/pool_main.c) and the
+ * message has nothing to deliver anyway.
+ */
+static int relay_send(uint32_t dest_session, const void *payload,
+                      uint32_t fwd_len)
+{
+    struct pool_send_req sreq;
+
+    if (fwd_len == 0)
+        return 0;
+
+    memset(&sreq, 0, sizeof(sreq));
+    sreq.session_idx = dest_session;
+    sreq.channel = RELAY_CHANNEL;
+    sreq.len = fwd_len;
+    sreq.data_ptr = (uint64_t)(uintptr_t)payload;
+    if (pool_dev_ioctl(pool_fd, POOL_IOC_SEND, &sreq) < 0)
+        return errno;
+    return 0;
+}
+
+/*
+ * Forward one message that has already been taken off its source peer's RX
+ * queue: bound the body, find the destination, send, and credit what actually
+ * went.
+ *
+ * `raw` holds the whole message, `got` how much of it the module delivered,
+ * `msg` the header at its front, and `fwd_buf` the caller's forward buffer.
+ * Returns the number of bytes credited, which is zero for a forward that
+ * carried nothing.
+ */
+static uint32_t relay_forward_msg(const uint8_t *raw, uint32_t got,
+                                  const struct relay_msg *msg,
+                                  const uint8_t src_addr[16],
+                                  uint32_t src_session, uint8_t *fwd_buf,
+                                  uint32_t fwd_buf_len)
+{
+    const uint8_t *payload;
+    uint32_t payload_len, fwd_len;
+    struct relay_peer *dest;
+    int dest_session, r;
+
+    /* The body is what is forwarded. msg.data_len is the peer's own word for it
+     * and is untrusted: the module delivered `got` bytes in total, so a header
+     * claiming more than that would forward past the end of the entry, and one
+     * claiming less would forward less than the peer sent. The second bound is
+     * the forward buffer's, and it is the one that keeps a 65535-byte message
+     * off a 4096-byte buffer instead of being presented as a whole. */
+    payload = raw + sizeof(*msg);
+    payload_len = got - (uint32_t)sizeof(*msg);
+    fwd_len = (uint32_t)msg->data_len;
+    if (fwd_len > payload_len)
+        fwd_len = payload_len;
+    if (fwd_len > fwd_buf_len)
+        fwd_len = fwd_buf_len;
+
+    pthread_mutex_lock(&state_lock);
+    dest = find_peer((const uint8_t *)msg->dest_addr);
+    dest_session = (dest && dest->session_idx >= 0) ? dest->session_idx : -1;
+    pthread_mutex_unlock(&state_lock);
+
+    if (dest_session < 0) {
+        /* No peered destination for this message. Consume and drop rather than
+         * skip: a skipped message stays at the head of the source peer's RX
+         * queue, and the loop then re-reads the same header every 100 ms for
+         * the life of the session — the wedge, one level down. */
+        fprintf(stderr, "Relay: no peered destination for session %u's "
+                        "%u-byte message — dropped\n",
+                src_session, msg->data_len);
+        return 0;
+    }
+
+    /* A forward that carries nothing is consumed and not credited. The ledger
+     * counts bytes, and charging the 40-byte header per message made the
+     * generosity score grow with the message count rather than with the
+     * traffic. This sits ahead of the send so a zero-length POOL_IOC_SEND never
+     * goes out at all: the module answers that -EINVAL (linux/pool_main.c),
+     * and all the old ordering bought was an ioctl whose errno was dropped. */
+    if (fwd_len == 0)
+        return 0;
+
+    memcpy(fwd_buf, payload, fwd_len);
+
+    /* Spec 14.1: the destination may grant no credit in time. Not relayed, so
+     * not counted either — the message is gone either way (the queue advanced
+     * when it was received), and replaying it behind a destination that may
+     * never come back would wedge the source's channel instead. */
+    r = relay_send((uint32_t)dest_session, fwd_buf, fwd_len);
+    if (r) {
+        fprintf(stderr, "Relay: forward to session %d failed: %s\n",
+                dest_session, strerror(r));
+        return 0;
+    }
+
+    /* Credit the bytes actually forwarded: both sides of the ledger, or
+     * update_score() only ever takes the "pure contributor" branch and every
+     * relay reports 10.00 (RT-U05). */
+    pthread_mutex_lock(&state_lock);
+    state.total_bytes_relayed += fwd_len;
+    /* The consumed side of the ledger too. Without it update_score() only ever
+     * takes the "pure contributor" branch and every relay reports 10.00, which
+     * makes the score meaningless (RT-U05). */
+    state.total_bytes_consumed += fwd_len;
+    {
+        struct relay_peer *src = find_peer(src_addr);
+        if (src) {
+            src->bytes_relayed_for += fwd_len;
+            src->bytes_they_relayed += fwd_len;
+        }
+    }
+    pthread_mutex_unlock(&state_lock);
+    return fwd_len;
+}
+
 static int cmd_start(void)
 {
     uint16_t port = RELAY_PORT;
     struct pool_session_list list;
     struct pool_session_info infos[POOL_MAX_SESSIONS];
+    /*
+     * The drain buffer, for the life of the loop rather than the life of one
+     * iteration. It has to be big enough for any message the module can queue
+     * — RELAY_DRAIN_BUF_SIZE — and its size is not known until the receive
+     * that fills it has returned, so it cannot be sized from what came in.
+     * One 64 KiB allocation for the relay's lifetime, freed on every exit.
+     * relay_alloc_drain() says so on failure rather than each caller.
+     */
+    uint8_t *drain_buf = relay_alloc_drain();
+    uint32_t got_len;
 
     load_state();
     state.uptime_start = time(NULL);
@@ -324,10 +636,25 @@ static int cmd_start(void)
     printf("  • Score is signed by your node key (unforgeable)\n");
     printf("  • Built-in POOL telemetry provides network visibility\n\n");
 
+    if (!drain_buf)
+        return 1;
+
     if (pool_dev_ioctl(pool_fd, POOL_IOC_LISTEN, &port) < 0) {
         perror("Cannot start relay listener");
+        free(drain_buf);
         return 1;
     }
+
+    /*
+     * The forward buffer, for the life of the loop rather than per message.
+     *
+     * The forward is clamped to RELAY_BUF_SIZE inside relay_forward_msg(), so a
+     * drain buffer holding 65535 bytes forwards at most 4096 and says so
+     * instead of presenting a truncated message as the whole one. The clamped
+     * length is what the ledger is credited, so nothing here can overstate the
+     * traffic this relay carried.
+     */
+    uint8_t fwd_buf[RELAY_BUF_SIZE];
 
     printf("Relay listening on POOL port %d\n", port);
     printf("Current generosity score: %.2f\n", state.my_generosity_score);
@@ -343,167 +670,153 @@ static int cmd_start(void)
         list.info_ptr = (uint64_t)(uintptr_t)infos;
         pool_dev_ioctl(pool_fd, POOL_IOC_SESSIONS, &list);
 
-        for (i = 0; i < list.count; i++) {
-            struct relay_msg msg;
-            struct pool_recv_req rreq;
+        /* infos[] is sized by POOL_MAX_SESSIONS; bound the count independently so
+         * a bogus list.count cannot walk off the end of the array (the same
+         * clamp vault/pool_vault.c applies). It goes before the printed count so
+         * the number on screen and the rows below it cannot disagree. */
+        if (list.count > POOL_MAX_SESSIONS)
+            list.count = POOL_MAX_SESSIONS;
 
+        /* Retire the peers whose sessions are gone, then take stock of who is
+         * here, both under one lock: a peer entry retired between the two
+         * would be re-added by the second pass, and one added between them
+         * would be retired by a stale session list. */
+        pthread_mutex_lock(&state_lock);
+        retire_peers(infos, list.count);
+        for (i = 0; i < list.count; i++) {
             if (infos[i].state != POOL_STATE_ESTABLISHED)
                 continue;
-
-            /* Check if this is a known peer */
-            pthread_mutex_lock(&state_lock);
             if (!find_peer(infos[i].peer_addr)) {
-                char addr_str[INET6_ADDRSTRLEN];
-                if (pool_addr_is_v4mapped(infos[i].peer_addr)) {
-                    uint32_t ip4 = pool_mapped_to_ipv4(infos[i].peer_addr);
-                    uint32_t nip = htonl(ip4);
-                    inet_ntop(AF_INET, &nip, addr_str, sizeof(addr_str));
-                } else {
-                    inet_ntop(AF_INET6, infos[i].peer_addr,
-                              addr_str, sizeof(addr_str));
-                }
                 printf("New relay peer: %s (session %u)\n",
-                       addr_str, infos[i].index);
+                       relay_peer_str(infos[i].peer_addr), infos[i].index);
                 add_peer(infos[i].peer_addr, infos[i].addr_family,
                          infos[i].peer_port, infos[i].index);
             }
-            pthread_mutex_unlock(&state_lock);
+        }
+        pthread_mutex_unlock(&state_lock);
+
+        for (i = 0; i < list.count; i++) {
+            struct relay_msg msg;
+            struct pool_recv_req rreq;
+            int got;
+
+            if (infos[i].state != POOL_STATE_ESTABLISHED)
+                continue;
 
             /* Spec 14.3: credit for this peer's relay messages */
             if (relay_subscribe(infos[i].index) < 0)
                 continue;
 
-            /* Try to receive relay messages on channel 2 */
+            /*
+             * One receive, sized for the largest message the module can queue.
+             *
+             * It used to be two: a receive of sizeof(msg) for the header, then
+             * a second receive of RELAY_DRAIN_BUF_SIZE for the body — which
+             * the second branch only ever reached for a message that had
+             * already fitted in the first, i.e. for data_len == 0. So a peer
+             * whose first message carried a body was answered -EMSGSIZE by the
+             * header read (pool_data_recv() leaves an oversized entry at the
+             * head of the queue and reports the size it needs), the loop
+             * `continue`d, and the next iteration read the same header and got
+             * the same answer: every FORWARD with data_len > 0 wedged its own
+             * channel for the life of the session, and the drain buffer that
+             * existed to fix it was never reached.
+             *
+             * Receiving the whole message once into drain_buf takes the header
+             * and the body off the queue together; the header is then
+             * reinterpreted from the front of the same buffer.
+             */
             memset(&rreq, 0, sizeof(rreq));
             rreq.session_idx = infos[i].index;
             rreq.channel = RELAY_CHANNEL;
-            rreq.len = sizeof(msg);
-            rreq.data_ptr = (uint64_t)(uintptr_t)&msg;
+            rreq.len = RELAY_DRAIN_BUF_SIZE;
+            rreq.data_ptr = (uint64_t)(uintptr_t)drain_buf;
+            got = pool_dev_ioctl(pool_fd, POOL_IOC_RECV, &rreq);
 
-            if (pool_dev_ioctl(pool_fd, POOL_IOC_RECV, &rreq) < 0)
+            /*
+             * EMSGSIZE is kept deliberately, and it is no longer the drain's
+             * entry point. A receive sized to RELAY_DRAIN_BUF_SIZE cannot
+             * report it — that is the largest message the module queues — so
+             * the branch below is a guard rather than a path. It stays because
+             * the buffer it guards is not the only thing that could size the
+             * receive wrongly, and because a transport that reported more than
+             * the buffer holds would otherwise run past drain_buf on the very
+             * next read. The clamp is the load-bearing line, not the message.
+             */
+            if (got < 0) {
+                if (errno == EMSGSIZE)
+                    fprintf(stderr, "Relay: session %u has a message larger "
+                                    "than the %d-byte drain buffer — dropped\n",
+                            infos[i].index, RELAY_DRAIN_BUF_SIZE);
                 continue;
+            }
+
+            /* `got` is an int out of an ioctl. RELAY_DRAIN_BUF_SIZE is the
+             * largest value the module can produce, and a transport that
+             * reported more would run past drain_buf on the next read, so it is
+             * bounded into got_len before anything indexes the buffer by it.
+             * got_len is also what the forward is bounded against: the
+             * peer's own data_len is never trusted as a length. */
+            got_len = (uint32_t)got;
+            if (got_len > RELAY_DRAIN_BUF_SIZE)
+                got_len = RELAY_DRAIN_BUF_SIZE;
+
+            /* At least a header, or there is nothing to dispatch on. Such a
+             * message is consumed and dropped rather than left at the head of
+             * the queue. */
+            if (got_len < sizeof(msg)) {
+                fprintf(stderr, "Relay: a %u-byte message on session %u is "
+                                "shorter than the %u-byte header — dropped\n",
+                        got_len, infos[i].index, (uint32_t)sizeof(msg));
+                continue;
+            }
+
+            /*
+             * Reinterpreted rather than copied twice: struct relay_msg is
+             * packed, so its 40 bytes carry no alignment requirement and
+             * reading the fields through a relay_msg* is a plain load at each
+             * offset. Every field in it is the peer's to set, so none of them
+             * is used as a length without first being bounded against got_len,
+             * and none of them is used as a count.
+             */
+            memcpy(&msg, drain_buf, sizeof(msg));
 
             if (msg.type == RELAY_MSG_FORWARD) {
-                /* Forward data to another peer */
-                pthread_mutex_lock(&state_lock);
-                struct relay_peer *dest = find_peer((const uint8_t *)msg.dest_addr);
-                int dest_session = (dest && dest->session_idx >= 0) ?
-                                   dest->session_idx : -1;
-                pthread_mutex_unlock(&state_lock);
-
-                if (dest_session >= 0) {
-                    struct pool_send_req sreq;
-                    char fwd_buf[RELAY_BUF_SIZE];
-                    char *drain_buf;
-                    uint32_t got_len;
-                    int got, heap;
-
-                    /* The queue advances only when the receive buffer is at
-                     * least as large as the queued message, so always receive
-                     * into a buffer big enough for any message the module can
-                     * queue and forward the head of it. An oversized message
-                     * is dropped explicitly — with a message to stderr —
-                     * instead of being left at the head of the queue forever,
-                     * which used to wedge that peer's channel silently.
-                     * Only a message that cannot fit the forward buffer costs
-                     * the heap; ordinary traffic stays on the stack. */
-                    heap = msg.data_len > (uint32_t)sizeof(fwd_buf);
-                    drain_buf = heap ? malloc(RELAY_DRAIN_BUF_SIZE) : fwd_buf;
-                    if (!drain_buf) {
-                        fprintf(stderr, "Relay: cannot allocate a %d-byte "
-                                        "drain buffer: %s\n",
-                                RELAY_DRAIN_BUF_SIZE, strerror(ENOMEM));
-                        continue;
-                    }
-
-                    memset(&rreq, 0, sizeof(rreq));
-                    rreq.session_idx = infos[i].index;
-                    rreq.channel = RELAY_CHANNEL;
-                    rreq.len = RELAY_DRAIN_BUF_SIZE;
-                    rreq.data_ptr = (uint64_t)(uintptr_t)drain_buf;
-                    got = pool_dev_ioctl(pool_fd, POOL_IOC_RECV, &rreq);
-                    got_len = (uint32_t)rreq.len;
-                    if (got < 0) {
-                        if (heap)
-                            free(drain_buf);
-                        if (errno == EMSGSIZE)
-                            fprintf(stderr, "Relay: dropping a %u-byte "
-                                            "message on session %u\n",
-                                    msg.data_len, infos[i].index);
-                        continue;
-                    }
-                    if (got_len > (uint32_t)sizeof(fwd_buf))
-                        got_len = (uint32_t)sizeof(fwd_buf);
-
-                    /* Forward to destination. The forward is a copy of the
-                     * head of the message, so it is credited as relayed even
-                     * when the peer sent more than we could carry. */
-                    memset(&sreq, 0, sizeof(sreq));
-                    sreq.session_idx = dest_session;
-                    sreq.channel = RELAY_CHANNEL;
-                    sreq.len = got_len;
-                    sreq.data_ptr = (uint64_t)(uintptr_t)drain_buf;
-                    if (pool_dev_ioctl(pool_fd, POOL_IOC_SEND, &sreq) < 0) {
-                        /* Spec 14.1: the destination gave no credit in
-                         * time. Not relayed, so not counted either. */
-                        fprintf(stderr, "Relay: forward to session %d failed: %s\n",
-                                dest_session, strerror(errno));
-                        continue;
-                    }
-
-                    pthread_mutex_lock(&state_lock);
-                    state.total_bytes_relayed += got_len;
-
-                    /* Credit the source peer for relaying, and this relay for
-                     * consuming it. Without the consumed side of the ledger
-                     * update_score() only ever takes the "pure contributor"
-                     * branch and every relay reports a constant 10.00, which
-                     * makes the score meaningless (RT-U05). */
-                    {
-                        struct relay_peer *src = find_peer(infos[i].peer_addr);
-                        state.total_bytes_consumed += got_len;
-                        if (src) {
-                            src->bytes_relayed_for += got_len;
-                            src->bytes_they_relayed += got_len;
-                        }
-                    }
-                    pthread_mutex_unlock(&state_lock);
-
-                    if (heap)
-                        free(drain_buf);
-                }
+                /* Forward to another peer, through the clamped fwd_buf */
+                relay_forward_msg(drain_buf, got_len, &msg,
+                                  infos[i].peer_addr, infos[i].index,
+                                  fwd_buf, (uint32_t)sizeof(fwd_buf));
             } else if (msg.type == RELAY_MSG_SCORE) {
                 /* Peer sharing their score */
                 pthread_mutex_lock(&state_lock);
-                struct relay_peer *p = find_peer(infos[i].peer_addr);
-                if (p) {
-                    if (msg.bytes_consumed > 0)
-                        p->generosity_score =
-                            (double)msg.bytes_contributed / msg.bytes_consumed;
-                    else
-                        p->generosity_score = 10.0;
-                    p->last_seen = time(NULL);
+                {
+                    struct relay_peer *p = find_peer(infos[i].peer_addr);
+                    if (p) {
+                        if (msg.bytes_consumed > 0)
+                            p->generosity_score =
+                                (double)msg.bytes_contributed / msg.bytes_consumed;
+                        else
+                            p->generosity_score = 10.0;
+                        p->last_seen = time(NULL);
+                    }
                 }
                 pthread_mutex_unlock(&state_lock);
             } else if (msg.type == RELAY_MSG_ENROLL) {
-                char addr_str[INET6_ADDRSTRLEN];
-                if (pool_addr_is_v4mapped(infos[i].peer_addr)) {
-                    uint32_t ip4 = pool_mapped_to_ipv4(infos[i].peer_addr);
-                    uint32_t nip = htonl(ip4);
-                    inet_ntop(AF_INET, &nip, addr_str, sizeof(addr_str));
-                } else {
-                    inet_ntop(AF_INET6, infos[i].peer_addr,
-                              addr_str, sizeof(addr_str));
-                }
-                printf("Enrollment request from %s\n", addr_str);
+                struct relay_msg ack;
+                struct pool_send_req sreq;
+
+                printf("Enrollment request from %s\n",
+                       relay_peer_str(infos[i].peer_addr));
                 pthread_mutex_lock(&state_lock);
                 add_peer(infos[i].peer_addr, infos[i].addr_family,
                          infos[i].peer_port, infos[i].index);
                 pthread_mutex_unlock(&state_lock);
 
-                /* Send ACK with our score */
-                struct relay_msg ack;
-                struct pool_send_req sreq;
+                /* Send ACK with our score. The counters are read here rather
+                 * than under state_lock because this is the only writer, and
+                 * the send is an ioctl that must not run with the lock held —
+                 * the score exchange below does exactly that, and a peer that
+                 * cannot answer would hold the ledger. */
                 memset(&ack, 0, sizeof(ack));
                 ack.type = RELAY_MSG_ACK;
                 ack.bytes_contributed = state.total_bytes_relayed;
@@ -557,6 +870,7 @@ static int cmd_start(void)
     }
 
     save_state();
+    free(drain_buf);
     pool_dev_ioctl(pool_fd, POOL_IOC_STOP);
     printf("\nRelay stopped. Session stats saved.\n");
     return 0;
@@ -593,17 +907,11 @@ static int cmd_status(void)
                "PEER", "PORT", "RELAYED(MB)", "CONSUMED(MB)", "SCORE");
         for (i = 0; i < state.peer_count; i++) {
             if (!state.peers[i].active) continue;
-            char addr_str[INET6_ADDRSTRLEN];
-            if (pool_addr_is_v4mapped(state.peers[i].peer_addr)) {
-                uint32_t ip4 = pool_mapped_to_ipv4(state.peers[i].peer_addr);
-                uint32_t nip = htonl(ip4);
-                inet_ntop(AF_INET, &nip, addr_str, sizeof(addr_str));
-            } else {
-                inet_ntop(AF_INET6, state.peers[i].peer_addr,
-                          addr_str, sizeof(addr_str));
-            }
+            /* Same spelling as the "New relay peer" and "Enrollment request"
+             * lines, from the one function that owns it. */
             printf("%-40s %-8u %-12.1f %-12.1f %-8.2f\n",
-                   addr_str, state.peers[i].port,
+                   relay_peer_str(state.peers[i].peer_addr),
+                   state.peers[i].port,
                    (double)state.peers[i].bytes_relayed_for / (1024*1024),
                    (double)state.peers[i].bytes_they_relayed / (1024*1024),
                    state.peers[i].generosity_score);
@@ -672,22 +980,45 @@ static int cmd_enroll(const char *peer_str)
     sreq.channel = RELAY_CHANNEL;
     sreq.len = sizeof(msg);
     sreq.data_ptr = (uint64_t)(uintptr_t)&msg;
-    /* Spec 14.1: the send waits for the relay to subscribe RELAY_CHANNEL
-     * on this session; a relay busy with other sessions may take longer
-     * than one wait, so wait up to 6 times */
-    for (tries = 0; tries < 6; tries++) {
+    /* Spec 14.1: the send waits for the relay to subscribe RELAY_CHANNEL on
+     * this session, and a relay busy with other sessions may take longer than
+     * one wait. The wait is bounded the same way POOL_IOC_RECV's is
+     * (POOL_RECV_TIMEOUT_MS), so RELAY_ENROLL_TRIES attempts are
+     * RELAY_ENROLL_TRIES waits — but only with RELAY_ENROLL_RETRY_US between
+     * them. The retry that was here before had no interval and no re-check, so
+     * in the ETIMEDOUT case it was six attempts at the same instant, and the
+     * comment described a wait the loop did not make. */
+    for (tries = 0; tries < RELAY_ENROLL_TRIES; tries++) {
         sent = pool_dev_ioctl(pool_fd, POOL_IOC_SEND, &sreq);
         if (sent >= 0 || errno != ETIMEDOUT)
             break;
+        usleep(RELAY_ENROLL_RETRY_US);
     }
     if (sent < 0) {
+        int err = errno;
+        uint32_t idx = (uint32_t)ret;
+
+        /* POOL_IOC_CONNECT made this session, so every failure after it closes
+         * it — the subscribe failure above already did. A relay that enrolls
+         * repeatedly against a busy peer otherwise burns a slot each time, and
+         * the module's table is POOL_MAX_SESSIONS (64) deep: the same 64 slots
+         * whose exhaustion cost the bridge three CI runs to find. */
         fprintf(stderr, "Cannot send the enrollment to relay %s: %s\n",
-                peer_str, strerror(errno));
+                peer_str, strerror(err));
+        pool_dev_ioctl(pool_fd, POOL_IOC_CLOSE_SESS, &idx);
         return 1;
     }
 
     pthread_mutex_lock(&state_lock);
-    add_peer(creq.peer_addr, creq.addr_family, RELAY_PORT, ret);
+    if (!add_peer(creq.peer_addr, creq.addr_family, RELAY_PORT, ret)) {
+        /* add_peer() says why on stderr. Without this the enrollment still
+         * printed "Enrolled with relay %s", saved a state file with no peer in
+         * it, and returned 0 — a success the peer table does not show. */
+        pthread_mutex_unlock(&state_lock);
+        fprintf(stderr, "Enrolled with relay %s, but the peer table is full\n",
+                peer_str);
+        return 1;
+    }
     pthread_mutex_unlock(&state_lock);
     save_state();
 

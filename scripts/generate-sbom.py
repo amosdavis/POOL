@@ -99,6 +99,65 @@ def make_component(
     return comp
 
 
+def _manifest_records(
+    data: object,
+    source: str,
+    key: str,
+    required: tuple[str, ...],
+) -> list[dict]:
+    """Records from a sidecar JSON manifest, validated where they are read.
+
+    Both Windows manifests are written by an earlier CI step and consumed here
+    as bare dicts. `data.get(key, [])` tolerates a missing array and
+    `rec["name"]` tolerates nothing at all, so a manifest with a typo'd or
+    missing key used to surface as a KeyError inside build_bom's dedup
+    (`dedup[c["bom-ref"]]`) or its sort key (`c["type"], c["name"].lower()`) —
+    a traceback pointing at *this* file for a defect in the JSON, with no
+    mention of which manifest, array or element was at fault. Validate at load
+    and name all three.
+
+    `required` is deliberately the minimum each consumer actually reads;
+    version, purl and hashes stay optional exactly as before, so a manifest
+    that omits them still produces the same SBOM. A missing array is still
+    treated as empty rather than as an error, for the same reason.
+
+    This is diagnosability, not a security fix: subprocess.run is called with
+    list arguments everywhere in this file and every path it touches is either
+    repo-relative or read back out of a manifest this script wrote itself, so
+    there is no injection or traversal surface for a manifest to open.
+    """
+    if not isinstance(data, dict):
+        raise RuntimeError(
+            f"{source}: expected a JSON object at the top level, "
+            f"got {type(data).__name__}"
+        )
+    records = data.get(key, [])
+    if not isinstance(records, list):
+        raise RuntimeError(
+            f"{source}: {key!r} must be a list, got {type(records).__name__}"
+        )
+    out: list[dict] = []
+    for i, rec in enumerate(records):
+        if not isinstance(rec, dict):
+            raise RuntimeError(f"{source}: {key}[{i}] is not a JSON object")
+        for field in required:
+            value = rec.get(field)
+            if value is None or value == "":
+                named = ""
+                if isinstance(rec.get("name"), str) and rec["name"]:
+                    named = f" (component {rec['name']!r})"
+                raise RuntimeError(
+                    f"{source}: {key}[{i}] is missing required key {field!r}{named}"
+                )
+            if not isinstance(value, str):
+                raise RuntimeError(
+                    f"{source}: {key}[{i}].{field} must be a string, "
+                    f"got {type(value).__name__}"
+                )
+        out.append(rec)
+    return out
+
+
 def build_bom(
     platform_name: str,
     version: str,
@@ -564,18 +623,28 @@ def collect_windows(version: str, require_bundled_libs: bool = False) -> dict:
     mingw_count = 0
     if mingw_path.is_file():
         mingw_data = json.loads(mingw_path.read_text(encoding="utf-8-sig"))
-        mingw_comps = mingw_data.get("components", [])
+        mingw_comps = _manifest_records(
+            mingw_data, str(mingw_path), "components", ("type", "name", "bom-ref")
+        )
         components.extend(mingw_comps)
         mingw_count = len(mingw_comps)
         if "dpkg_verified_packages" in mingw_data:
-            extra_props.append(("pool:mingw-dpkg-verified-packages", str(mingw_data["dpkg_verified_packages"])))
+            dpkg_count = mingw_data["dpkg_verified_packages"]
+            if not isinstance(dpkg_count, int) or isinstance(dpkg_count, bool):
+                raise RuntimeError(
+                    f"{mingw_path}: 'dpkg_verified_packages' must be an integer, "
+                    f"got {type(dpkg_count).__name__}"
+                )
+            extra_props.append(("pool:mingw-dpkg-verified-packages", str(dpkg_count)))
 
     wdk_path = Path("windows/driver/wdk-libs.json")
     wdk_nuget_count = 0
     wdk_lib_count = 0
     if wdk_path.is_file():
         wdk_data = json.loads(wdk_path.read_text(encoding="utf-8-sig"))
-        for pkg in wdk_data.get("nuget_packages", []):
+        for pkg in _manifest_records(
+            wdk_data, str(wdk_path), "nuget_packages", ("name", "version", "sha256")
+        ):
             wdk_nuget_count += 1
             components.append(
                 make_component(
@@ -588,7 +657,9 @@ def collect_windows(version: str, require_bundled_libs: bool = False) -> dict:
                     bom_ref=f"nuget:{pkg['name']}@{pkg['version']}",
                 )
             )
-        for lib in wdk_data.get("static_libs", []):
+        for lib in _manifest_records(
+            wdk_data, str(wdk_path), "static_libs", ("name", "sha256", "path")
+        ):
             wdk_lib_count += 1
             components.append(
                 make_component(

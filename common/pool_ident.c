@@ -79,6 +79,19 @@ int pool_is_zero(const uint8_t *p, size_t n)
     return d == 0;
 }
 
+/* At least `bits` leading zero bits in one 32-byte digest.
+ *
+ * The guard is `bits > 256`, and 256 is the largest value that stays inside
+ * `h`: at bits == 256 the whole-byte loop runs to h[31] and the partial-byte
+ * read below is skipped, because bits % 8 is then 0. The partial read is the
+ * only one that can overshoot -- it indexes h[bits / 8] and needs
+ * bits / 8 == 32 together with a remainder, i.e. bits 257..263 -- and the
+ * guard rejects every one of those. So no accepted value reaches h[32].
+ *
+ * Tighter in practice: the only caller is pool_ident_sec_ok(), which passes
+ * 16u * sec for sec <= POOL_ADDR_SEC_MAX, i.e. at most 48 bits. The 256 bound
+ * is the digest's own size, not a grinding limit, and is kept that way so this
+ * stays a check on a digest rather than on one caller's sec values. */
 static int leading_zero_bits_ok(const uint8_t h[32], unsigned int bits)
 {
     unsigned int i;

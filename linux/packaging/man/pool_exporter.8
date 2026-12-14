@@ -1,0 +1,383 @@
+.TH POOL_EXPORTER 8 "2025" "POOL Protocol" "System Administration"
+.SH NAME
+pool_exporter \- Prometheus exporter for POOL protocol metrics
+.SH SYNOPSIS
+.B pool_exporter
+.RB [ \-\-port
+.IR N ]
+.RB [ \-\-address
+.IR ADDR ]
+.RB [ \-\-interval
+.IR N ]
+.br
+.B pool_exporter
+.B \-\-self\-test
+.SH DESCRIPTION
+.B pool_exporter
+reads the POOL kernel module's procfs interface and serves it in the Prometheus
+text exposition format, so a node's sessions and telemetry reach an existing
+Prometheus with no instrumentation on either side.
+.PP
+It reads two files and nothing else:
+.I /proc/pool/sessions
+for the session table and
+.I /proc/pool/telemetry
+for per-session latency, loss, throughput, MTU and uptime. Each column layout is
+learned in one place
+.RI ( SESSION_COLUMNS
+and
+.I TELEMETRY_COLUMNS
+in tools/pool_exporter.py), and both are pinned to
+.I linux/pool_sysinfo.c
+by
+.BR \-\-self\-test .
+.PP
+It is a Python 3 script over the standard library only
+.RB ( argparse ,
+http.server,
+threading,
+time): no pip install, no dependency beyond
+.IR python3 .
+It installs to
+.I /usr/sbin/pool_exporter
+.RI ( debian/rules
+and
+.I linux/packaging/install.sh
+both use that path) and
+.B pool-exporter.service
+ExecStarts exactly that path under
+.IR python3 .
+.SH OPTIONS
+.TP
+.BI \-\-port " N"
+HTTP port to serve on. Default 9254.
+.PP
+Note the collision: 9254 is also
+.I RELAY_PORT
+.RI ( relay/pool_relay.c ),
+the port POOL relays talk to each other on. The two are unrelated — one is a TCP
+port for this exporter's HTTP endpoint, the other a POOL port carried in a POOL
+header — but on one host running both a relay and the exporter they do have to
+be told apart, because
+.BR pool_relay (8)
+takes 9254 for POOL and the exporter takes 9254 for HTTP.
+.TP
+.BI \-\-address " ADDR"
+Address to bind. Default
+.BR 127.0.0.1 ,
+i.e. this node only.
+.PP
+Loopback is the default on purpose. The endpoint has no authentication, and
+.B /metrics
+carries peer addresses, byte and packet counters, session states, MTU and RTT,
+so binding the empty string (every interface) hands all of it to anyone who can
+route to :9254. A scrape normally happens on the node itself. An operator who
+wants a remote Prometheus opts in explicitly with
+.B \-\-address\ ::
+or
+.BR \-\-address\ 0.0.0.0 .
+.TP
+.BI \-\-interval " N"
+Collection interval in seconds. Default 5.
+.PP
+Collection happens on a background daemon thread. One collection runs before the
+HTTP server starts, so the first scrape is never empty, and then one every
+.I N
+seconds. A scrape therefore reports whatever the last collection saw, at most
+.I N
+seconds stale: the exporter does not read procfs per request.
+.TP
+.B \-\-self\-test
+Run the format self-test and exit. See
+.BR SELF\-TEST .
+.PP
+There are no positional arguments, and every option is optional. The defaults
+above are what
+.B pool-exporter.service
+passes explicitly
+.RI ( \-\-address\ 127.0.0.1\ \-\-port\ 9254 ).
+.SH ENDPOINTS
+.TP
+.B /metrics
+The exposition: 200 with
+.IR Content\-Type:\ text/plain;\ version=0.0.4 .
+.TP
+.BR /health " " —
+200 with body
+.BR OK .
+For a liveness check. It does not touch the module, so a node whose module is
+loaded but has no sessions still answers OK, which is the right answer to "is
+this process alive".
+.TP
+Anything else
+404 with an empty body.
+.PP
+Per-request logging is suppressed
+.RI ( MetricsHandler.log_message ),
+so the unit's journal carries the exporter's own output and not one line per
+scrape.
+.PP
+Note that the endpoint is matched with a plain equality on the path, not a
+prefix:
+.I /metrics?anything
+is the 404, not the exposition.
+.SH METRICS
+Node-level series, all emitted on every scrape regardless of what the module
+reports:
+.TP
+.B pool_active_sessions
+Gauge. The number of sessions in
+.I /proc/pool/sessions
+whose state is
+.BR ESTABLISHED .
+.TP
+.B pool_packets_sent_total
+Counter. Packets sent, summed over every session in the table.
+.TP
+.B pool_bytes_sent_total
+Counter. Bytes sent, summed over every session in the table.
+.TP
+.B pool_bytes_recv_total
+Counter. Bytes received, summed over every session in the table.
+.TP
+.B pool_telemetry_sessions
+Gauge. The number of sessions that have a telemetry row.
+.PP
+Per-session series.
+.I pool_session_rtt_microseconds
+carries
+.B idx, peer
+and
+.B state
+labels; every other per-session series is keyed by
+.B idx
+alone:
+.TP
+.B pool_session_rekeys
+Counter. Packets since this session's last rekey.
+.TP
+.B pool_session_packets_sent
+Counter. Sent packets for this session.
+.TP
+.B pool_session_rtt_microseconds
+Gauge. Session RTT in microseconds.
+.TP
+.B pool_session_rtt_us
+Gauge. The same measurement in the telemetry-row form, labelled by
+.B idx
+only.
+.TP
+.B pool_session_jitter_us
+Gauge. Session jitter in microseconds.
+.TP
+.B pool_session_loss_ppm
+Gauge. Session packet loss in parts-per-million.
+.TP
+.B pool_session_throughput_mbps
+Gauge. Session throughput in Mbps.
+.TP
+.B pool_session_mtu
+Gauge. The session's current MTU.
+.TP
+.B pool_session_uptime_s
+Gauge. Session uptime in seconds.
+.PP
+.B pool_session_rtt_microseconds
+is emitted only for sessions that have a telemetry row. The kernel publishes
+telemetry for
+.B ESTABLISHED
+sessions alone, so a session mid-handshake or closing has no RTT to report and
+exports nothing rather than a misleading zero. Sessions are joined to telemetry
+by their
+.IR idx ,
+never by position: the two files list different sets of sessions
+.RI ( /proc/pool/sessions
+lists every active slot,
+.I /proc/pool/telemetry
+only established ones) and a positional join would label one session's RTT as
+another's.
+.SH WHAT IS NOT EXPORTED
+There is no
+.B pool_packets_recv_total
+and no
+.B pool_session_packets_recv
+series, and neither should be reintroduced. The kernel counts them, but nothing
+on the path this exporter reads does:
+.I /proc/pool/sessions
+.RI ( pool_proc_sessions_show()
+in
+.I linux/pool_sysinfo.c)
+exposes
+.I PKTS_SENT
+with no receive counterpart,
+.I SENT
+and
+.I RECV
+both being
+.I bytes
+in their own direction, and the DTO the printer reads
+.RI ( struct pool_session_dto )
+.RI ( linux/pool_internal.h )
+carries
+.I packets_sent
+and not
+.IR packets_recv .
+So the exporter sees eight columns, seven of them session-level, and a
+"packets received" series would have nothing to be computed from.
+.PP
+That is a procfs limitation, not a missing counter.
+.I struct pool_session
+.RI ( linux/pool_internal.h )
+does carry
+.IR packets_recv ,
+.I pool_net_recv_packet()
+.RI ( linux/pool_net.c )
+increments it per packet, and the
+.I struct pool_session_info
+in
+.I linux/pool.h
+copies it out at
+.IR linux/pool_main.c ,
+so a caller that goes through the ioctl rather than procfs already has the
+number, and
+.I pool_telemetry.c
+uses it as the denominator of the loss rate
+.RB ( packets_lost " / (" packets_recv " + " packets_lost ")" ).
+Reintroducing the series means
+adding a ninth column to
+.I /proc/pool/sessions
+and a matching field to
+.IR pool_session_dto ,
+and then teaching
+.BR \-\-self\-test 's
+fixture the new arity.
+.PP
+.B \-\-self\-test
+asserts the name is absent from both the parsed rows and the rendered
+exposition, so the mistake fails in CI rather than quietly returning.
+.SH DATA SOURCE AND FAILURE MODES
+Both procfs files are mode 0444, so reading them needs no privileges at all —
+which is why
+.B pool-exporter.service
+runs as
+.BR nobody .
+.PP
+A missing or unreadable file is not an error:
+.I parse_sessions()
+and
+.I parse_telemetry()
+return an empty list and the exporter serves a zeroed exposition. That is the
+right behaviour on a node whose module is not loaded yet — the unit
+.BR Wants " pool-module.service"
+and can come up before the module has finished, and a scrape that failed
+outright would read as an exporter outage rather than an idle node.
+.PP
+A row whose field count does not match the expected arity is skipped with a
+warning on stderr naming the line, the count it had and the columns expected; a
+row with a non-numeric field in a numeric column is skipped the same way. The
+warning is the point: a kernel that gained or dropped a column would otherwise
+export a metric labelled with the wrong column and nothing would say so. The
+message names both files to edit together —
+.I SESSION_COLUMNS
+/
+.I TELEMETRY_COLUMNS
+and
+.IR linux/pool_sysinfo.c .
+.SH SELF\-TEST
+.B \-\-self\-test
+pins the parsers and the rendered exposition to the exact text the kernel
+prints, using fixtures in the file that match
+.I pool_proc_sessions_show()
+and
+.I pool_proc_telemetry_show()
+line for line. It asserts that the header row is skipped, that a bad-arity row
+is skipped rather than mislabelled, that empty input is valid, that the RTT
+series carries a real value for an established session and is absent for the
+others, that the byte totals sum correctly, and that the
+.I packets_recv
+name is gone for good.
+.PP
+It needs no
+.IR /proc ,
+so it runs on any platform: CI's Windows and macOS jobs run it too, which is
+what catches exporter/kernel format drift on a host with no kernel module to
+compare against. It prints
+.B SELF\-TEST PASS
+and exits 0; a failed assertion is a traceback and a non-zero exit.
+.SH PINNING
+This is the one installed POOL tool with no
+.I .sha256
+sidecar, deliberately.
+.I pool_integrity_selfcheck
+.RI ( common/pool_integrity.h )
+hashes the running
+.I executable
+.RI ( /proc/self/exe
+on Linux) and compares it to the sidecar beside it, and for a Python script the
+running executable is
+.IR python3 ,
+not this file — a digest of the script would be checked by nobody. Both
+.I install.sh
+and
+.I debian/rules
+install the script and leave it out of the pin list, and say so in a comment.
+.SH FILES
+.TP
+.I /usr/sbin/pool_exporter
+The script
+.RI ( tools/pool_exporter.py
+in the source tree), installed mode 0755.
+.TP
+.I /proc/pool/sessions
+The session table: eight columns
+.IR IDX ", " PEER ", " PORT ", " STATE ", " SENT ", " RECV ", " PKTS_SENT " " REKEYS ,
+one row per active slot, with
+.I SENT
+and
+.I RECV
+in bytes. Read by this exporter.
+.TP
+.I /proc/pool/telemetry
+Per-established-session telemetry: seven columns
+.IR IDX ", " "RTT(us), " JITTER(us) ", " "LOSS(ppm), " THRU(Mbps) ", " MTU " " UPTIME(s).
+Read by this exporter.
+.TP
+.IR /proc/pool/status ", " journal ", " integrity ", " attestation ", " and ", " tpm_pcr
+The five procfs entries this exporter does
+.IR not .
+They are the operator-facing view of the same module and worth watching
+alongside it; all seven are documented in
+.BR poolctl (8).
+.PP
+None of the seven pins the module, and the exporter holds none of them open:
+each scrape opens the file, reads it and closes it. An exporter that is
+running tells you nothing about whether the module is loaded — a node with no
+module answers
+.B pool_active_sessions 0
+rather than failing the scrape, which is the behaviour
+.B DATA SOURCE AND FAILURE MODES
+describes.
+.SH NOTES
+.B pool-exporter.service
+sets
+.B User=nobody
+and
+.B Group=nogroup
+with
+.B ProtectSystem=strict ,
+.BR ProtectHome=yes ,
+.B ReadOnlyPaths=/proc/pool
+and
+.BR NoNewPrivileges=yes .
+The
+.B Group=
+value is what the unit says even though its comment explains only the
+.BR User= ;
+it is a wart in the unit rather than a requirement, and the exporter needs
+neither group to read 0444 procfs files.
+.SH SEE ALSO
+.BR poolctl (8),
+.BR poold (8),
+.BR pool_relay (8)
+.SH AUTHORS
+POOL Protocol Team

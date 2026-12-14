@@ -14,6 +14,15 @@ on:
       - 'macos/**'
       - 'docs/architecture/**'
       - 'scripts/check-architecture.sh'
+      # Both scripts the job runs. check-model-consistency.sh is the
+      # tie-breaker for the duplication the linter above carries (model.toml's
+      # tables are hand-copied into it), and stamp-pin.sh is what every
+      # `make -C <dir>` in this job now depends on: the Makefiles' stamp lines
+      # no longer swallow a drifted sidecar, so a change to the script can fail
+      # this job. Neither was in either filter list, which is how an edit to the
+      # tie-breaker alone never re-ran the job that runs it.
+      - 'scripts/check-model-consistency.sh'
+      - 'scripts/stamp-pin.sh'
   pull_request:
     branches: [master]
     paths:
@@ -27,6 +36,8 @@ on:
       - 'macos/**'
       - 'docs/architecture/**'
       - 'scripts/check-architecture.sh'
+      - 'scripts/check-model-consistency.sh'
+      - 'scripts/stamp-pin.sh'
 
 jobs:
   build-kernel-module:
@@ -78,17 +89,94 @@ jobs:
       - name: Build userspace tools
         run: make -C linux tools
 
+      # The pin check runs here, not only as one step after every build below,
+      # for the reason windows-build.yml:69-72 states for its own loop: with
+      # `make -C bridge` first, a drifted or missing sidecar in linux/ would be
+      # reported alongside any drift in bridge/, shim/, relay/ and vault/, and
+      # the first failure to appear would not be the one that caused it. Each
+      # directory's `tools` / `all` target ends in a `stamp` target
+      # (linux/Makefile:65, bridge/Makefile:42, shim/Makefile:35,
+      # relay/Makefile:37, vault/Makefile:36), so these five sidecars exist
+      # here; the last check below re-runs all eight. The explicit test -s lines
+      # are windows-build.yml's form, not this file's: they name the file that
+      # is missing instead of letting stamp-pin.sh report eight at once.
+      - name: Verify the pin sidecars (linux)
+        run: |
+          set -euo pipefail
+          for bin in poolctl pool_test poold; do
+            test -s "linux/${bin}"
+            test -s "linux/${bin}.sha256"
+          done
+          sh scripts/stamp-pin.sh --check linux/poolctl linux/pool_test linux/poold
+
       - name: Build bridge
         run: make -C bridge
+
+      - name: Verify the pin sidecars (bridge)
+        run: |
+          set -euo pipefail
+          for bin in pool_bridge pool_migrate; do
+            test -s "bridge/${bin}"
+            test -s "bridge/${bin}.sha256"
+          done
+          sh scripts/stamp-pin.sh --check bridge/pool_bridge bridge/pool_migrate
 
       - name: Build shim
         run: make -C shim
 
+      - name: Verify the pin sidecars (shim)
+        run: |
+          set -euo pipefail
+          test -s shim/libpool_shim.so
+          test -s shim/libpool_shim.so.sha256
+          sh scripts/stamp-pin.sh --check shim/libpool_shim.so
+
       - name: Build relay
         run: make -C relay
 
+      - name: Verify the pin sidecars (relay)
+        run: |
+          set -euo pipefail
+          test -s relay/pool_relay
+          test -s relay/pool_relay.sha256
+          sh scripts/stamp-pin.sh --check relay/pool_relay
+
       - name: Build vault
         run: make -C vault
+
+      - name: Verify the pin sidecars (vault)
+        run: |
+          set -euo pipefail
+          test -s vault/pool_vault
+          test -s vault/pool_vault.sha256
+          sh scripts/stamp-pin.sh --check vault/pool_vault
+
+      # RT-U01's refusal branch has to be live in the artefact this job
+      # publishes, and each Makefile above now stamps what it builds -- so this
+      # is the check that it did. It compares each sidecar against the binary
+      # rather than trusting the build, which is what a `-`-prefixed stamp line
+      # could not say: that form swallowed stamp-pin.sh's exit 1 (drift, or a
+      # missing sidecar) along with its exit 2, so `make` on a drifted tree
+      # printed the drift message and still exited 0.
+      #
+      # This is the per-directory check above re-run over all eight, and it is
+      # the one the Upload artifacts step below depends on: every .sha256 it
+      # names has to exist for the paths list to resolve, so a sidecar this
+      # step did not confirm would fail the upload rather than the build.
+      #
+      # `sh` and not `bash`: stamp-pin.sh depends on nothing beyond sh, awk and
+      # a SHA-256 tool, and every other job in the tree calls it that way.
+      - name: Verify the pin sidecars (all eight)
+        run: |
+          sh scripts/stamp-pin.sh --check \
+            linux/poolctl \
+            linux/pool_test \
+            linux/poold \
+            bridge/pool_bridge \
+            bridge/pool_migrate \
+            shim/libpool_shim.so \
+            relay/pool_relay \
+            vault/pool_vault
 
       - name: Upload artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -97,10 +185,18 @@ jobs:
           path: |
             linux/pool.ko
             linux/poolctl
+            linux/poolctl.sha256
             linux/poold
+            linux/poold.sha256
             linux/pool_test
+            linux/pool_test.sha256
             bridge/pool_bridge
+            bridge/pool_bridge.sha256
             bridge/pool_migrate
+            bridge/pool_migrate.sha256
             shim/libpool_shim.so
+            shim/libpool_shim.so.sha256
             relay/pool_relay
+            relay/pool_relay.sha256
             vault/pool_vault
+            vault/pool_vault.sha256

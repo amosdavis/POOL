@@ -12,6 +12,47 @@ CFLAGS ?= -O2 -g
 # stricter statement of what these tests need.
 CFLAGS += -std=c99 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -Wno-unused-function -I../../common
 
+# The link flags this build wants. Seven binaries here are gated on -Werror
+# above, and CI's gate is `make -C tests/unit check`, yet none of them carried a
+# link flag at all: every one of them was linked without -z relro or -z now
+# while the shipped binaries got them from dpkg-buildflags. They are test
+# artefacts rather than shipped ones, so this is a consistency measure rather
+# than a security fix -- but a gate that compiles under -Werror and links under
+# no hardening at all is the kind of asymmetry that reads as an oversight, and
+# `?=` keeps it overridable.
+#
+# The two -std=gnu11 targets carry the same flags: on a toolchain whose default
+# is gnu17 (gcc >= 15, clang >= 16) -z relro and PIE are already the default, so
+# the flags are redundant there and load-bearing on an older one.
+#
+# Probed rather than assumed, because GNU ld's -z is not universal: MinGW-w64's
+# ld does not implement it at all and fails outright with
+# "unrecognized option '-z'", which killed the link of all seven binaries below
+# and so killed CI's `make -C tests/unit check` on any mingw host. That is a
+# regression the hardening flags themselves introduced -- a gate that had run
+# before, made unrunnable by a flag added for tidiness.
+#
+# The probe has to actually LINK, not merely compile: -Wl,-z,relro is accepted
+# by the compiler driver and rejected by ld, so a -fsyntax-only or -c probe
+# reports "supported" and the link still fails. It writes a real object beside
+# it rather than reading /dev/null, because mingw's gcc does not take /dev/null
+# as an input file ("no input files"), and it redirects stdin from /dev/null so
+# the `echo`-free form is what runs on both hosts. The `$(CC)` here is the
+# unexpanded variable, resolved by the shell make runs -- which is the same CC
+# the rules below use, so the probe and the build can never disagree.
+POOL_HAVE_LD_Z := $(shell $(CC) -Wl,-z,relro -Wl,-z,now \
+    -x c - -o $(dir $(lastword $(MAKEFILE_LIST))).ldzprobe </dev/null \
+    >/dev/null 2>&1 && echo yes || echo no)
+ifeq ($(POOL_HAVE_LD_Z),yes)
+LDFLAGS ?= -Wl,-z,relro -Wl,-z,now
+else
+# No -z on this linker. PIE and RELRO are the default on gcc >= 15 anyway, so
+# what is lost is the explicitness rather than the protection; -Werror above
+# still makes this a real gate, and a caller can still set LDFLAGS=... to force
+# a set this host does accept.
+LDFLAGS ?=
+endif
+
 COMMON := ../../common/pool_ed25519.c ../../common/pool_ident.c ../../common/pool_hs2.c
 
 # -std=c99 asks glibc for strict C99, which drops the POSIX declarations
@@ -38,17 +79,17 @@ HOOKS := platform_hooks.c
 .PHONY: check clean kstub-syntax
 
 test_credit: test_credit.c ../../common/pool_credit.c ../../common/pool_credit.h
-	$(CC) $(CFLAGS) -o $@ test_credit.c ../../common/pool_credit.c
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ test_credit.c ../../common/pool_credit.c
 
 test_v2_identity: test_v2_identity.c $(COMMON) $(HOOKS) ../vectors/hs2_vectors.h
-	$(CC) $(CFLAGS) -o $@ test_v2_identity.c $(HOOKS) $(COMMON)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ test_v2_identity.c $(HOOKS) $(COMMON)
 
 # N02's anti-replay window. Self-contained: the window is three fields wide and
 # both engines (linux/pool_net.c and windows/driver/pool_km_session.c) keep it
 # in-module, so the test carries its own reference model and asserts on the
 # bitmap semantics rather than on the string "window".
 test_replay: test_replay.c
-	$(CC) $(CFLAGS) -o $@ test_replay.c
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ test_replay.c
 
 # The interception port list's parse (windows/driver/pool_wfp_ports.h), which
 # pool.sys runs from DriverEntry. It cannot be tested by loading the driver --
@@ -63,12 +104,12 @@ test_replay: test_replay.c
 # lets the same file run here, in CI with cc, and under MSVC on a Windows box.
 test_wfp_ports: test_wfp_ports.c ../../windows/driver/pool_wfp_ports.h \
                 ../../windows/pool_win_ipc.h
-	$(CC) $(CFLAGS) -o $@ test_wfp_ports.c
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ test_wfp_ports.c
 
 test_wfp_anyport: test_wfp_anyport.c ../../windows/driver/pool_wfp_verdict.h \
                   ../../common/pool_hs2.h ../../common/pool_proto.h \
                   ../../common/pool_ident.h
-	$(CC) $(CFLAGS) -o $@ test_wfp_anyport.c
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ test_wfp_anyport.c
 
 # Behavioural test for linux/pool_mlkem.c, POOL's FIPS 203 ML-KEM-768.
 #
@@ -101,7 +142,7 @@ PQC_FLAGS := -std=gnu11 -Wall -Wextra -Werror \
 	     -include kstub.h -I../../linux -Ikstub -I../../common
 
 test_pqc: test_pqc.c ../../linux/pool_mlkem.c mlkem768_golden.h
-	$(CC) $(CFLAGS) $(PQC_FLAGS) -o $@ test_pqc.c
+	$(CC) $(CFLAGS) $(PQC_FLAGS) $(LDFLAGS) -o $@ test_pqc.c
 
 # The takeover path's per-connection verdict (RT-T01/RT-T02, spec
 # RUNTIME_INTEGRITY.md section 2.7). pool_tko_verdict() is `static` in a kernel
@@ -123,7 +164,7 @@ TKO_FLAGS := -std=gnu11 -Wall -Wextra -Werror \
 	     -include kstub.h -I../../linux -Ikstub -I../../common
 
 test_tko_verdict: test_tko_verdict.c ../../linux/pool_takeover.c kstub.h
-	$(CC) $(CFLAGS) $(TKO_FLAGS) -o $@ test_tko_verdict.c
+	$(CC) $(CFLAGS) $(TKO_FLAGS) $(LDFLAGS) -o $@ test_tko_verdict.c
 
 check: test_v2_identity test_credit test_replay test_pqc test_wfp_ports \
        test_wfp_anyport test_tko_verdict
