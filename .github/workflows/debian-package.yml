@@ -41,9 +41,11 @@ permissions:
   # --verify, `sudo apt-get install ./dist/*.deb`, dkms build, all running
   # repo-supplied code) needs no write at all. The write permissions move onto
   # the build-deb job behind the same gate as the steps that use them.
+  # (id-token is the exception: its scope list is write-only -- a top level
+  # `id-token: read` is an evaluation error that killed every trigger of
+  # this workflow, which is why the two 0s failures carry no jobs at all.)
   contents: read
   pages: read
-  id-token: read
 
 jobs:
   build-deb:
