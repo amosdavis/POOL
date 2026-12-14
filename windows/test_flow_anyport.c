@@ -586,6 +586,143 @@ static DWORD WINAPI client_connect_thread_fn(LPVOID param)
     return 0;
 }
 
+/* ---- KEVENT manual/auto-reset (4d8118c) ----
+ *
+ * The regression is the pair `SynchronizationEvent` / `NotificationEvent`
+ * itself. pool_km_um.h maps them to ntdef.h's meanings,
+ *
+ *     #define NotificationEvent    0   (auto-reset)
+ *     #define SynchronizationEvent 1   (manual-reset)
+ *
+ * and 4d8118c had them the other way round. The one that bites is f->inj_gate
+ * (pool_km_flow.c:1648, SynchronizationEvent + TRUE), the gate flow_gate_-
+ * enter/flow_gate_leave hand the injector through one io call at a time.
+ *
+ * NOTE WHAT THIS BLOCK CAN AND CANNOT CATCH, because the obvious test is the
+ * wrong one. pool_um_wait clears a NON-manual event on the wake that
+ * satisfied it -- `if (ok && !ev->manual) ev->signaled = 0;` -- and the first
+ * cut of this block tried to reproduce the header's deadlock by driving the
+ * gate. That cannot fire: every gate use is a MATCHED pair (all three sites,
+ * pool_km_flow.c:268/271, 310/329, 335/329/338), and a matched enter/leave is
+ * a strict mutex under either mapping. The re-inverted build passed 91/91 for
+ * exactly that reason. So the discriminating checks below are the mapping
+ * itself and the latching behaviour its clear-on-wake produces, asserted on a
+ * raw KEVENT; `struct _POOL_KM_FLOW` is private to pool_km_flow.c, so f->
+ * inj_gate was never reachable from here in any case.
+ *
+ * Every wait is BOUNDED. flow_gate_enter waits INFINITE (NULL), and a
+ * re-inverted mapping would park this block there instead of failing it -- a
+ * hang is a worse test than a reported failure. */
+
+#define TFA_GATE_PAIRS   2u     /* gate_enter/leave pairs per worker below */
+#define TFA_WAIT_MS      2000   /* bounded wait for every check in this block */
+
+/* One injector: wait for the gate, count the pair, hand it on. Its own counter
+ * and its own index, so the two workers never write the same field; volatile
+ * + Interlocked like every other cross-thread counter in this file. */
+struct tfa_gate_run {
+    KEVENT *ev;
+    volatile LONG passes;
+};
+
+static void tfa_gate_worker(void *ctx)
+{
+    struct tfa_gate_run *r = (struct tfa_gate_run *)ctx;
+    unsigned i;
+
+    for (i = 0; i < TFA_GATE_PAIRS; i++) {
+        (void)KeWaitForSingleObject(r->ev, Executive, KernelMode, FALSE, NULL);
+        InterlockedIncrement(&r->passes);
+        KeSetEvent(r->ev, IO_NO_INCREMENT, FALSE);
+    }
+}
+
+static void test_kevent_reset_kind(void)
+{
+    KEVENT sync, notif;
+    LARGE_INTEGER wait_ms;
+
+    /* 1. The mapping itself. These two ARE the regression, stated literally:
+     * an inversion fails both and names the constant that was expected. */
+    KeInitializeEvent(&sync, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&notif, NotificationEvent, FALSE);
+    CHECK(sync.manual == 1,
+          "KeInitializeEvent(SynchronizationEvent) is MANUAL-reset (ntdef.h)");
+    CHECK(notif.manual == 0,
+          "KeInitializeEvent(NotificationEvent) is AUTO-reset (ntdef.h)");
+
+    /* 2. What that mapping makes of a latched event. pool_um_wait's clear-on-
+     * wake means a manual-reset event stays latched until someone clears it,
+     * and an auto-reset one is consumed by the first wait that finds it --
+     * which is the whole difference between the two kinds, and what inj_gate's
+     * "meant to stay latched" rests on. Bounded, so an inversion reports here
+     * rather than hanging on the INFINITE wait flow_gate_enter uses. */
+    wait_ms.QuadPart = -(LONGLONG)(TFA_WAIT_MS * 10000);   /* 100 ns units */
+    KeInitializeEvent(&sync, SynchronizationEvent, TRUE);
+    KeInitializeEvent(&notif, NotificationEvent, TRUE);
+    CHECK(KeWaitForSingleObject(&sync, Executive, KernelMode, FALSE,
+                                &wait_ms) == STATUS_SUCCESS &&
+          KeWaitForSingleObject(&sync, Executive, KernelMode, FALSE,
+                                &wait_ms) == STATUS_SUCCESS,
+          "a latched MANUAL-reset event stays latched across two waits "
+          "(SynchronizationEvent)");
+    CHECK(KeWaitForSingleObject(&notif, Executive, KernelMode, FALSE,
+                                &wait_ms) == STATUS_SUCCESS &&
+          KeWaitForSingleObject(&notif, Executive, KernelMode, FALSE,
+                                &wait_ms) == POOL_UM_STATUS_TIMEOUT,
+          "a latched AUTO-reset event is consumed by the first wait "
+          "(NotificationEvent)");
+
+    /* 3. The one thing the two kinds agree on: KeClearEvent clears either,
+     * unconditionally. Non-discriminating, but the block would be lopsided
+     * without it -- a shim that cleared only one kind would still pass 1 and 2. */
+    KeClearEvent(&sync);
+    CHECK(sync.signaled == 0, "KeClearEvent clears a manual-reset event");
+    KeClearEvent(&notif);
+    CHECK(notif.signaled == 0, "KeClearEvent clears an auto-reset event");
+
+    /* 4. What inj_gate is FOR: the gate really passes threads one at a time and
+     * loses no wakeups, so both workers complete every pair. Non-discriminating
+     * under the shim (a matched enter/leave serialises under either mapping --
+     * see the note above), and kept because it is the property the gate exists
+     * for, and it fails if pool_um_wait ever stops re-checking under its lock. */
+    {
+        struct tfa_gate_run r0, r1;
+        PKTHREAD t0 = NULL, t1 = NULL;
+        int ok = 1;
+
+        KeInitializeEvent(&sync, SynchronizationEvent, TRUE);
+        r0.ev = r1.ev = &sync;
+        r0.passes = r1.passes = 0;
+
+        if (pool_km_spawn_thread(tfa_gate_worker, &r0, &t0) != 0)
+            ok = 0;
+        else if (pool_km_spawn_thread(tfa_gate_worker, &r1, &t1) != 0)
+            ok = 0;
+        else {
+            ULONGLONG dl = GetTickCount64() + 20000;   /* 20 s ceiling */
+            while (GetTickCount64() < dl &&
+                   ((unsigned)(r0.passes + r1.passes) < (2u * TFA_GATE_PAIRS)))
+                Sleep(5);
+            ok = ((unsigned)r0.passes == TFA_GATE_PAIRS &&
+                  (unsigned)r1.passes == TFA_GATE_PAIRS);
+        }
+
+        CHECK(ok,
+              "a SynchronizationEvent gate passes both injector threads all the "
+              "way through (inj_gate: no lost wakeup)");
+
+        if (t0) {
+            (void)KeWaitForSingleObject(t0, Executive, KernelMode, FALSE, NULL);
+            ObDereferenceObject(t0);
+        }
+        if (t1) {
+            (void)KeWaitForSingleObject(t1, Executive, KernelMode, FALSE, NULL);
+            ObDereferenceObject(t1);
+        }
+    }
+}
+
 /* ---- Plain TCP test server ---- */
 
 struct plain_srv_cfg {
@@ -1059,6 +1196,11 @@ int main(void)
               "T10 subsequent bytes permitted directly");
         pipe_destroy(p);
     }
+
+    /* 13. KEVENT manual/auto-reset (4d8118c's regression). Last: it needs no
+     * listener, no session and no port, and every check in it drives a raw
+     * KEVENT rather than flow state. */
+    test_kevent_reset_kind();
 
     /* 11. Outbound ANY-PORT (cached_pool=1) -> delayed app write (>10ms) upgrades cleanly */
     {
