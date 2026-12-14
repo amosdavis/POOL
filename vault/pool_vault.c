@@ -222,17 +222,24 @@ static int vault_mkdir_parents(const char *fullpath)
         return -1;
     memcpy(tmp, fullpath, n + 1);
 
-    /* Walk to each '/' and create what precedes it. The final component is the
-     * file open() is about to make, so stop before it. */
-    for (i = 0; i < n; i++) {
-        if (tmp[i] != '/')
+    /* Walk to each separator and create what precedes it, skipping the root
+     * prefix (i == 0 or Windows drive root). The final component is the file
+     * open() is about to make, so stop before it. */
+    for (i = 1; i < n; i++) {
+        char orig = tmp[i];
+        if (!VAULT_IS_SEP(orig) || VAULT_IS_SEP(tmp[i - 1]))
             continue;
+#ifdef _WIN32
+        if (i == 2 && tmp[1] == ':')
+            continue;
+#endif
         tmp[i] = '\0';
         if (pool_mkdir(tmp, 0755) < 0 && errno != EEXIST) {
             saved_errno = errno;
+            tmp[i] = orig;
             break;
         }
-        tmp[i] = '/';
+        tmp[i] = orig;
     }
     if (saved_errno) {
         errno = saved_errno;
