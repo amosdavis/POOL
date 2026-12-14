@@ -37,12 +37,20 @@ $SysDst = Join-Path $env:SystemRoot 'System32\drivers\pool.sys'
 # a permanent widening of the machine's root of trust plus another certlm.msc
 # entry to explain later.
 #
-# Three outcomes, and 'unknown' is the expected answer on most machines rather
-# than the exception: Confirm-SecureBootUEFI is present on PS 5.1 and 7.x but
-# THROWS SetPrivilegeFailed when the shell is not elevated, and its registry
+# Three outcomes, and 'unknown' is the answer on any host whose firmware never
+# wrote the SecureBoot state key. Confirm-SecureBootUEFI is present on PS 5.1
+# and 7.x but THROWS when the shell is not elevated, and its registry
 # counterpart UEFISecureBootEnabled is simply ABSENT on firmware that never
 # wrote it -- absent, not zero, so reading it as 0 would report 'off' on a
 # Secure-Booted host.
+#
+# The thrown class is not stable across PS versions: PS 7.6.11 throws
+# UnauthorizedAccessException, not the documented SetPrivilegeFailed, which is
+# why the catch below is deliberately class-agnostic rather than naming one.
+# Either way the registry fallback answers -- which is exactly what happened on
+# the host this was written on (PS 7.6.11, UEFI firmware, non-elevated): the
+# cmdlet threw UnauthorizedAccessException, UEFISecureBootEnabled=0 was present,
+# so the answer was 'off' -- reached through the fallback, not the cmdlet.
 #
 # Unknown therefore proceeds with the import, and that is deliberate: refusing
 # would break the lab hosts the driver was ever loaded on (README, "Enabling the
@@ -54,7 +62,9 @@ function Get-PoolSecureBoot {
             $sb = Confirm-SecureBootUEFI
             if ($null -ne $sb) { return $(if ($sb) { 'on' } else { 'off' }) }
         } catch {
-            # SetPrivilegeFailed (not elevated) or NotUefiScsiLib: fall through.
+            # Any class: UnauthorizedAccessException / SetPrivilegeFailed when not
+            # elevated, NotUefiScsiLib on a BIOS host. Deliberately not filtered --
+            # the registry fallback below is the answer either way.
         }
     }
     $state = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State' `
