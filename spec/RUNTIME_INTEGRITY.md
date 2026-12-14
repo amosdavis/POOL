@@ -1385,6 +1385,7 @@ This matrix maps each failure mode to the tenets that mitigate it.
 | RT-U03 Shim interception | | | | | | | | ✓ |
 | RT-U04 Vault path bypass | | ✓ | | | | ✓ | | ✓ |
 | RT-U05 Relay score manipulation | | | | ✓ | | | ✓ | ✓ |
+| RT-X01 Architecture drift | | | | | | ✓ | | ✓ |
 | RT-K01 Driver unload order | | | | | | | | ✓ |
 | RT-K02 WFP callout bypass | | ✓ | | | | | | ✓ |
 | RT-K03 IRQL / non-paged pool | | | | | | | | ✓ |
@@ -1404,8 +1405,8 @@ This matrix maps each failure mode to the tenets that mitigate it.
 Every failure mode is covered by T8 (Assume Compromise). No failure mode
 should have fewer than two tenet mitigations; the exceptions are structural
 and are recorded rather than papered over — RT-U01, RT-U03, RT-K01, RT-K03
-and RT-K09 have exactly one tenet mark, matching the single mitigation their
-§2 entries describe.
+and RT-K04 have exactly one tenet mark, and each of those
+§2 entries carries exactly one mitigation bullet for it to name.
 
 The `RT-T*` rows deserve a word, because two of their marks are marks about
 the *detection* rather than the prevention. RT-T01's T2 is the tenet that
