@@ -1621,8 +1621,13 @@ void pool_km_wfp_cleanup(void)
 
     wfp_sweep(TRUE, "driver stopping");
     {
+        /* Declared here, not in the loop below: the count-walk after
+         * it takes the same lock. It was inside the loop body, where that
+         * walk cannot see it -- error C2065, which this file's only build
+         * (build-driver.ps1) is the first thing to have ever reported. */
+        KIRQL irql;
+
         for (i = 0; i < 250; i++) {     /* flow deletes, injections: <= 5 s */
-            KIRQL irql;
             BOOLEAN empty;
 
             KeAcquireSpinLock(&g_wfp.list_lock, &irql);
