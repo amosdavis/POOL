@@ -171,6 +171,11 @@ jobs:
           WIN_CODESIGN_PFX_BASE64: ${{ secrets.WIN_CODESIGN_PFX_BASE64 }}
           WIN_CODESIGN_PFX_PASSWORD: ${{ secrets.WIN_CODESIGN_PFX_PASSWORD }}
         shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & '.\windows\driver\build-driver.ps1' -Version $env:VERSION
+          if ($LASTEXITCODE -ne 0) { throw "build-driver.ps1 exited with code $LASTEXITCODE" }
+
       # pool-test.cer is NOT tracked by git: the path holds a 4-byte "stub"
       # placeholder, and build-driver.ps1 overwrites it with the certificate it
       # just signed pool.sys with -- the signer cert from Get-AuthenticodeSignature
