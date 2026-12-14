@@ -20,6 +20,42 @@ CFLAGS ?= -Wall -Wextra -O2 -fstack-protector-strong -Wformat -Wformat-security 
 # load-bearing and therefore reach make as a *command-line* override from
 # debian/rules rather than as a `?=` default. See debian/rules.
 LDFLAGS ?=
+# Windows link libraries for the userspace tools above. poolctl.c reaches its
+# sockets and its RNG through common/pool_win_compat.h, which on Windows is
+# winsock2 + CNG, so `make -C linux tools` on a mingw host failed to LINK with
+# seven undefined references (BCryptGenRandom, inet_ntop, htonl, WSAStartup,
+# getaddrinfo, freeaddrinfo, ntohl) -- the same defect bridge/relay/vault
+# carried until this audit fixed it there, and the fourth copy of it in the
+# tree. It was not new here: origin/master fails identically.
+#
+# The probe asks $(CC) -dumpmachine rather than testing `ifeq ($(OS),Windows_NT)`
+# because msys make leaves OS empty, so that test never fires on the host these
+# builds are actually run on and the guard would be dead code -- see
+# bridge/Makefile for the long form of the argument. findstring rather than a
+# shell `case` inside $(shell): make's parser swallows a nested `case ... esac`.
+#
+# Only the `tools` target needs this. The kernel module is built by kbuild under
+# Linux or not at all, and windows/Makefile brings its own COMMON_LIBS.
+POOL_CC_TARGET := $(shell $(CC) -dumpmachine 2>/dev/null)
+ifeq ($(filter Windows_NT,$(OS)),Windows_NT)
+POOL_WIN_LINK := 1
+else ifneq ($(findstring mingw,$(POOL_CC_TARGET)),)
+POOL_WIN_LINK := 1
+else ifneq ($(findstring windows,$(POOL_CC_TARGET)),)
+POOL_WIN_LINK := 1
+else ifneq ($(findstring cygwin,$(POOL_CC_TARGET)),)
+POOL_WIN_LINK := 1
+endif
+ifdef POOL_WIN_LINK
+LDFLAGS += -lbcrypt -lws2_32
+endif
+# $(LDFLAGS) belongs at the END of the link line, after the sources: GNU ld
+# resolves left to right, so a library named before the object that references it
+# contributes nothing and every symbol comes back undefined. bridge/relay/vault
+# already spell their rules this way ($(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)) and
+# that is why their identical guard works; this Makefile put $(LDFLAGS) before -o
+# and the guard, correct though it was, still failed to link.
+
 # Escape hatch: POOL_WERROR=0 downgrades the -Werror gate to a warning so a
 # downstream tree can build over warnings it does not control.
 #
@@ -69,13 +105,13 @@ tools: poolctl pool_test poold stamp
 IDENT_SRC := ../common/pool_ed25519.c ../common/pool_ident.c
 
 poolctl: poolctl.c pool.h $(IDENT_SRC) ../common/pool_ident.h ../common/pool_ed25519.h
-	$(CC) $(CFLAGS) $(TOOLS_WERROR) $(LDFLAGS) -o $@ $^
+	$(CC) $(CFLAGS) $(TOOLS_WERROR) -o $@ $^ $(LDFLAGS)
 
 pool_test: pool_test.c pool.h
-	$(CC) $(CFLAGS) $(TOOLS_WERROR) $(LDFLAGS) -o $@ $<
+	$(CC) $(CFLAGS) $(TOOLS_WERROR) -o $@ $< $(LDFLAGS)
 
 poold: poold.c pool.h
-	$(CC) $(CFLAGS) $(TOOLS_WERROR) $(LDFLAGS) -o $@ $<
+	$(CC) $(CFLAGS) $(TOOLS_WERROR) -o $@ $< $(LDFLAGS)
 
 # Pin the build-tree binaries too, not just the installed ones. See
 # bridge/Makefile for the full reasoning; the short version is that the digest

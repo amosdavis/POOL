@@ -109,7 +109,25 @@ typedef struct _POOL_UM_THREAD {
 static __inline void pool_um_event_init(KEVENT *ev, int type, BOOLEAN state)
 {
     ev->kind = POOL_UM_OBJ_EVENT;
-    ev->manual = (type == NotificationEvent);
+    /*
+     * The kernel's mapping is the other way round from what this used to say,
+     * and it was the wrong way round: a NotificationEvent is AUTO-reset, a
+     * SynchronizationEvent MANUAL-reset (ntdef.h's two event types). `manual`
+     * is read at pool_um_wait's `if (ok && !ev->manual) ev->signaled = 0;`,
+     * i.e. "clear it when a waiter wakes", so an inverted flag gives every
+     * manual-reset event auto-reset behaviour and every auto-reset event
+     * manual-reset behaviour.
+     *
+     * The one that bites is f->inj_gate (pool_km_flow.c), created
+     * SynchronizationEvent and initialised TRUE: it is a one-at-a-time gate
+     * for the injector, meant to stay latched until flow_gate_leave re-sets
+     * it. Auto-reset instead cleared it on the first wake, so two threads
+     * each needing the gate open at the same time could both find it shut and
+     * wait for a third KeSetEvent that only one of them would ever send -- a
+     * deadlock in pool_service.exe that pool.sys, which runs the real
+     * SynchronizationEvent, never has.
+     */
+    ev->manual = (type == SynchronizationEvent);
     ev->signaled = state ? 1 : 0;
     InitializeSRWLock(&ev->lock);
     InitializeConditionVariable(&ev->cv);

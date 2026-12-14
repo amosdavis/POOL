@@ -32,6 +32,66 @@ $SysSrc = Join-Path $PSScriptRoot 'pool.sys'
 $CerSrc = Join-Path $PSScriptRoot 'pool-test.cer'
 $SysDst = Join-Path $env:SystemRoot 'System32\drivers\pool.sys'
 
+# Test signing needs Secure Boot OFF, so on a Secure-Booted host the test
+# certificate can never be what lets pool.sys load -- importing it is pure cost,
+# a permanent widening of the machine's root of trust plus another certlm.msc
+# entry to explain later.
+#
+# Three outcomes, and 'unknown' is the expected answer on most machines rather
+# than the exception: Confirm-SecureBootUEFI is present on PS 5.1 and 7.x but
+# THROWS SetPrivilegeFailed when the shell is not elevated, and its registry
+# counterpart UEFISecureBootEnabled is simply ABSENT on firmware that never
+# wrote it -- absent, not zero, so reading it as 0 would report 'off' on a
+# Secure-Booted host.
+#
+# Unknown therefore proceeds with the import, and that is deliberate: refusing
+# would break the lab hosts the driver was ever loaded on (README, "Enabling the
+# Kernel Driver"), and a wasted certificate is a smaller cost than a driver that
+# will not load for want of a guess.
+function Get-PoolSecureBoot {
+    if (Get-Command Confirm-SecureBootUEFI -ErrorAction SilentlyContinue) {
+        try {
+            $sb = Confirm-SecureBootUEFI
+            if ($null -ne $sb) { return $(if ($sb) { 'on' } else { 'off' }) }
+        } catch {
+            # SetPrivilegeFailed (not elevated) or NotUefiScsiLib: fall through.
+        }
+    }
+    $state = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State' `
+                              -Name 'UEFISecureBootEnabled' -ErrorAction SilentlyContinue
+    if ($null -eq $state -or $null -eq $state.UEFISecureBootEnabled) { return 'unknown' }
+    return $(if ($state.UEFISecureBootEnabled -ne 0) { 'on' } else { 'off' })
+}
+
+function Get-PoolCertThumbprint([string]$Path) {
+    # $null for a placeholder stub, a missing file, or anything unparseable.
+    # The caller passes that straight to Remove-PoolTestCerts, where $null
+    # matches nothing and so prunes the whole store -- which is the honest
+    # outcome for a certificate that cannot be identified.
+    if (-not (Test-Path $Path)) { return $null }
+    if ((Get-Item $Path).Length -le 32) { return $null }
+    try {
+        return (New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 $Path).Thumbprint
+    } catch {
+        return $null
+    }
+}
+
+# Matched by THUMBPRINT, never by subject. build-driver.ps1's subject is a
+# constant -- 'CN=POOL Protocol Kernel Driver (Test Signing)' -- while the
+# certificate under it is freshly minted on every CI run, so a subject match
+# would prune whichever release's certificate happened to be installed and keep
+# the other eleven. $null keeps nothing, which is what the uninstall path wants.
+function Remove-PoolTestCerts([string]$KeepThumbprint) {
+    foreach ($store in @('Cert:\LocalMachine\Root', 'Cert:\LocalMachine\TrustedPublisher')) {
+        foreach ($cert in @(Get-ChildItem $store -ErrorAction SilentlyContinue)) {
+            if ($cert.Thumbprint -eq $KeepThumbprint) { continue }
+            Remove-Item -Path $cert.PSPath -Force -ErrorAction SilentlyContinue
+            Write-Host "Removed a stale POOL test certificate ($($cert.Thumbprint)) from $store."
+        }
+    }
+}
+
 function Import-PoolTestCert([string]$Path) {
     if (-not (Test-Path $Path)) { return }
     # Repo placeholder is a 4-byte 'stub'; only import an actual DER/X.509 certificate.
@@ -39,13 +99,40 @@ function Import-PoolTestCert([string]$Path) {
         Write-Warning "Skipping test certificate import ($Path is a placeholder stub)."
         return
     }
+    # A Secure-Booted host will not load a test-signed driver at all: the kernel
+    # wants a Microsoft countersignature whatever the root store says. So the
+    # import is not merely redundant here, it is the entire cost of a wider root
+    # of trust bought for nothing. That makes it a fact rather than a policy
+    # default, which is why -InstallTestCert cannot argue with it: on a Secure-
+    # Booted host the driver does not load either way.
+    $secureBoot = Get-PoolSecureBoot
+    if ($secureBoot -eq 'on') {
+        Write-Warning 'Secure Boot is on, so pool.sys needs a Microsoft countersignature;'
+        Write-Warning "not importing $Path into the root of trust. Turn Secure Boot off,"
+        Write-Host   'or countersign pool.sys through Partner Center, instead.'
+        return
+    }
+    if ($secureBoot -eq 'unknown') {
+        Write-Host 'Secure Boot state unknown on this host; importing the test'
+        Write-Host 'certificate, because refusing would strand the lab hosts.'
+    }
+    $thumb = Get-PoolCertThumbprint $Path
     try {
         Import-Certificate -FilePath $Path -CertStoreLocation 'Cert:\LocalMachine\Root' | Out-Null
         Import-Certificate -FilePath $Path -CertStoreLocation 'Cert:\LocalMachine\TrustedPublisher' | Out-Null
         Write-Host "Imported $Path into LocalMachine\Root and TrustedPublisher."
     } catch {
         Write-Warning "Could not import test certificate ${Path}: $($_.Exception.Message)"
+        return
     }
+    # Every CI run mints a new certificate under one constant subject and
+    # discards its private key, so each install would otherwise leave the last
+    # release's certificate in the root store forever. This is a no-op in the
+    # common case, where the certificate just imported is the only one there is.
+    # $thumb may be $null for an unparseable file, which then prunes everything
+    # -- including what was just imported -- and that is the honest outcome of
+    # not being able to identify it.
+    Remove-PoolTestCerts $thumb
 }
 
 function Register-PoolDriverService {
@@ -122,6 +209,11 @@ if ($Uninstall) {
     if (Test-Path $SysDst) {
         Remove-Item -Path $SysDst -Force -ErrorAction SilentlyContinue
     }
+    # Undo the import whatever installed it -- the MSI's -TrustAndStartOnly path
+    # included. $null keeps nothing, because nothing here is about to be trusted
+    # again, and the thumbprint of the certificate that was imported is the one
+    # about to go away with $CerSrc anyway.
+    Remove-PoolTestCerts (Get-PoolCertThumbprint $CerSrc)
     Write-Host 'POOLDriver uninstalled.'
     exit 0
 }

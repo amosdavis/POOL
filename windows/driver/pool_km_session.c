@@ -1668,8 +1668,15 @@ static int32_t pool_km_hs_install(POOL_KM_SESSION *sess, int32_t sess_idx,
     memcpy(sess->crypto.remote_pubkey, remote_pub, POOL_KEY_SIZE);
     memcpy(sess->crypto.shared_secret, k->master, POOL_KEY_SIZE);
 
-    if (pool_km_derive_keys(&sess->crypto) != 0)
+    if (pool_km_derive_keys(&sess->crypto) != 0) {
+        /* RT-C04: shared_secret was copied in above and derive_keys has
+         * already written session_key and hmac_key, so all three are live
+         * secrets by now. The two sibling failure paths below each wipe;
+         * this one did not, which made it the single gap in the "every
+         * secret is wiped on every exit path" claim. */
+        RtlSecureZeroMemory(&sess->crypto, sizeof(sess->crypto));
         return POOL_WIN_ERR_GENERIC;
+    }
     /* T2: derive_keys picked the random sequence start; the shadow
      * counter starts there too (rekeys keep the counter) */
     sess->shadow_local_seq = sess->crypto.local_seq;
