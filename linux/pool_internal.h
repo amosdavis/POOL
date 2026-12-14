@@ -239,6 +239,7 @@ struct pool_session {
      * credit_wait. */
     struct pool_credit_state *credit;
     wait_queue_head_t credit_wait;
+    uint8_t  freeing;          /* 1 while close/reclaim owns teardown */
 };
 
 /* ---- v2 handshake responder tables ---- */

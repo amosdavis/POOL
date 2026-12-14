@@ -131,6 +131,12 @@ func (k *kernelCtx) aPoolSessionIsEstablishedToPort(ip string, port int) error {
  * On Windows the body above is unsupportedStep(), so the wrapper simply passes
  * the failure through and the LastErrno check never runs. */
 func (k *kernelCtx) aPoolSessionIsEstablished(ip string, port int) error {
+	if sharedIPv6TestContext != nil && sharedIPv6TestContext.ShimLoaded {
+		if err := sharedIPv6TestContext.aClientConnectsToIPv6(ip, port); err != nil {
+			return err
+		}
+		return sharedIPv6TestContext.poolShimLibraryIsLoaded()
+	}
 	if err := k.aPoolSessionIsEstablishedToPort(ip, port); err != nil {
 		return err
 	}

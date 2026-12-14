@@ -112,6 +112,13 @@ int pool_data_send(struct pool_session *sess, uint8_t channel,
         return ret;
     }
 
+    /* Spec 14.1: the whole message is charged before its first packet goes out
+     * (single-packet or fragmented), waiting when the peer has no credit. */
+    ret = pool_credit_charge(sess, channel, len,
+                             (flags & POOL_SEND_NONBLOCK) != 0);
+    if (ret)
+        return ret;
+
     if (len <= pool_data_mtu(sess)) {
         /* Single packet */
         ret = pool_net_send_packet(sess, POOL_PKT_DATA,
@@ -156,19 +163,6 @@ int pool_data_send_fragmented(struct pool_session *sess, uint8_t channel,
 
         if (chunk > (uint32_t)cap)
             chunk = (uint32_t)cap;
-
-        /* Spec 14.1: the whole message is charged before its first packet
-         * goes out, and the sender waits when the peer has no credit left.
-         * The fragmented path used to send every fragment uncharged, so a
-         * message larger than the MTU never waited for credit and the
-         * receiver's credit-overrun fatal (which answers -ECONNRESET) fired
-         * on it. */
-        if (offset == 0) {
-            ret = pool_credit_charge(sess, channel, len,
-                                     (flags & POOL_SEND_NONBLOCK) != 0);
-            if (ret)
-                return ret;
-        }
 
         if (offset + chunk >= len)
             flags |= POOL_FLAG_LAST_FRAG;
@@ -397,6 +391,8 @@ int pool_data_recv(struct pool_session *sess, uint8_t channel,
             return -ENOTCONN;
         if (sess->state == POOL_STATE_CLOSING)
             return -ECONNRESET;
+        if (timeout_ms <= 0)
+            return -EAGAIN;
 
         {
             long rem = (long)(deadline - jiffies);

@@ -92,6 +92,8 @@ void pool_session_cleanup(void)
  *
  * Returns the session, or NULL when no slot was reclaimable.
  */
+static void pool_session_stop_rx(struct pool_session *sess);
+
 static struct pool_session *pool_session_reclaim(void)
 {
     int i;
@@ -99,18 +101,23 @@ static struct pool_session *pool_session_reclaim(void)
     for (i = 0; i < POOL_MAX_SESSIONS; i++) {
         struct pool_session *sess = &pool.sessions[i];
 
-        if (!sess->active)
+        if (!mutex_trylock(&sess->lock))
             continue;
-        if (sess->state != POOL_STATE_CLOSING)
+        if (!sess->active || sess->state != POOL_STATE_CLOSING ||
+            !sess->rx_thread || sess->freeing) {
+            mutex_unlock(&sess->lock);
             continue;
-        /* A session with no rx thread is not one whose thread exited; it
-         * never started, or is mid-handshake. Leave it alone. */
-        if (!sess->rx_thread)
-            continue;
+        }
+        sess->freeing = 1;
+        mutex_unlock(&sess->lock);
 
-        /* pool_session_free() shuts the socket and stops the thread; both
-         * are safe on a session that already ended. */
+        /* Stop RX before freeing under sess->lock so concurrent close paths
+         * cannot invoke kthread_stop() twice on the same rx_thread. */
+        pool_session_stop_rx(sess);
+
+        mutex_lock(&sess->lock);
         pool_session_free(sess);
+        mutex_unlock(&sess->lock);
         return sess;
     }
     return NULL;
@@ -211,11 +218,7 @@ void pool_session_free(struct pool_session *sess)
      * call pool_session_stop_rx before taking sess->lock, so rx_thread is
      * NULL here and this never stops the receiver under a held lock. Kept
      * as a backstop for any future caller that frees directly. */
-    if (sess->rx_thread) {
-        kthread_stop(sess->rx_thread);
-        put_task_struct(sess->rx_thread);
-        sess->rx_thread = NULL;
-    }
+    pool_session_stop_rx(sess);
 
     if (sess->sock) {
         sock_release(sess->sock);
@@ -275,6 +278,7 @@ void pool_session_free(struct pool_session *sess)
     sess->takeover = NULL;
     sess->peer_closed = 0;
     sess->peer_sess_idx = -1;
+    sess->freeing = 0;
     sess->active = 0;
     sess->state = POOL_STATE_IDLE;
     wake_up_interruptible(&sess->rx_wait);
@@ -1369,8 +1373,10 @@ static int pool_hs_install(struct pool_session *sess, struct socket *sock,
      * takeover socket to pool_takeover and returns, which is correct because
      * an application sets that timeout and expects its own reads to honour it.
      */
-    pool_net_set_sock_rcvtimeo(sock,
-                               (POOL_FRAG_TIMEOUT_MS + 999) / 1000);
+    /* Wake every 1 s on idle sockets so fragment expiry (POOL_FRAG_TIMEOUT_MS,
+     * 5 s) and MTU probe timeout (2 s) fire promptly instead of having their
+     * 5 s socket wait reset by periodic heartbeats or probes. */
+    pool_net_set_sock_rcvtimeo(sock, 1);
     {
         struct task_struct *rx_task;
 
@@ -2316,34 +2322,38 @@ out:
  * this finds the accepted side by the same pointer that relays its data.
  * sess_idx is taken first because pool_session_free clears the link.
  */
-static void pool_session_close_peer(int sess_idx)
+static void pool_session_close_peer(int peer_idx,
+                                    const uint8_t sid[POOL_SESSION_ID_SIZE])
 {
     struct pool_session *peer;
-    int peer_idx = pool.sessions[sess_idx].peer_sess_idx;
+    bool same;
 
     if (peer_idx < 0 || peer_idx >= POOL_MAX_SESSIONS)
         return;
     peer = &pool.sessions[peer_idx];
-    if (peer->peer_sess_idx != sess_idx)
-        return;   /* the link is not symmetric any more; leave it alone */
+    mutex_lock(&peer->lock);
+    same = peer->active &&
+           memcmp(peer->session_id, sid, POOL_SESSION_ID_SIZE) == 0;
+    mutex_unlock(&peer->lock);
+    if (!same)
+        return;
 
     pool_session_close(peer);
 }
 
-/* SESS-03: the receiver thread takes sess->lock on its way out, so it has
- * to be stopped before the caller holds that lock, or kthread_stop waits
- * for a lock the caller is not going to release. pool_session_free also
- * shuts the socket down first, which unblocks a pending kernel_recvmsg. */
+/* SESS-03: claim rx_thread atomically so concurrent close/reclaim callers
+ * never invoke kthread_stop() twice on the same kthread. */
 static void pool_session_stop_rx(struct pool_session *sess)
 {
-    if (!sess->rx_thread)
+    struct task_struct *rx = xchg(&sess->rx_thread, NULL);
+
+    if (!rx)
         return;
 
     if (sess->sock)
         kernel_sock_shutdown(sess->sock, SHUT_RDWR);
-    kthread_stop(sess->rx_thread);
-    put_task_struct(sess->rx_thread);
-    sess->rx_thread = NULL;
+    kthread_stop(rx);
+    put_task_struct(rx);
 }
 
 /*
@@ -2372,13 +2382,15 @@ static void pool_session_stop_rx(struct pool_session *sess)
  */
 void pool_session_close(struct pool_session *sess)
 {
-    int sess_idx = sess - pool.sessions;
+    int peer_idx = -1;
+    uint8_t sid[POOL_SESSION_ID_SIZE];
     uint8_t established;
 
-    if (!sess->active)
-        return;
-
     mutex_lock(&sess->lock);
+    if (!sess->active || sess->freeing) {
+        mutex_unlock(&sess->lock);
+        return;
+    }
     if (sess->takeover) {
         /* An application's socket reads this slot: the session ends now,
          * the slot stays the application's until it closes the socket
@@ -2397,6 +2409,9 @@ void pool_session_close(struct pool_session *sess)
         pool_takeover_wake(sess);
         return;
     }
+    sess->freeing = 1;
+    peer_idx = sess->peer_sess_idx;
+    memcpy(sid, sess->session_id, POOL_SESSION_ID_SIZE);
     mutex_unlock(&sess->lock);
 
     pool_session_stop_rx(sess);
@@ -2413,7 +2428,7 @@ void pool_session_close(struct pool_session *sess)
     mutex_lock(&sess->lock);
     pool_session_free(sess);
     mutex_unlock(&sess->lock);
-    pool_session_close_peer(sess_idx);
+    pool_session_close_peer(peer_idx, sid);
 }
 
 /* The application closed the socket that carried the session */
@@ -2423,7 +2438,9 @@ void pool_session_close_takeover(struct pool_session *sess, struct pool_tko *t)
     uint8_t established;
 
     mutex_lock(&sess->lock);
-    free_it = sess->active && sess->takeover == t;
+    free_it = sess->active && sess->takeover == t && !sess->freeing;
+    if (free_it)
+        sess->freeing = 1;
     established = free_it && sess->state == POOL_STATE_ESTABLISHED;
     mutex_unlock(&sess->lock);
 

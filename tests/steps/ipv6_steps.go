@@ -34,7 +34,8 @@ type IPv6TestContext struct {
 	// SetupAddr records the address an `an address "X"` step named, so a later
 	// helper assertion has something to run against when no connect step
 	// populated PeerAddr.
-	SetupAddr string
+	SetupAddr  string
+	ShimLoaded bool
 
 	// pool is the shim context `writev`/`readv` record their scatter-gather
 	// payload on. `all data is transmitted over POOL` reads that record, so
@@ -567,6 +568,7 @@ func InitializeIPv6Scenario(ctx *godog.ScenarioContext) {
 	 * which runs for every scenario whichever step body ends up handling it.
 	 */
 	ctx.Before(func(c context.Context, sc *godog.Scenario) (context.Context, error) {
+		tc.ShimLoaded = false
 		if tc.SetupAddr == "" {
 			tc.SetupAddr = ipv6SessionPeerFromScenario(sc)
 		}
@@ -1074,6 +1076,7 @@ poolShimLibraryIsLoaded asserts the shim exists and is the code that claims
 	dlfcn.h) the source is the evidence, and the failure says which.
 */
 func (ctx *IPv6TestContext) poolShimLibraryIsLoaded() error {
+	ctx.ShimLoaded = true
 	if p := shimLibPath(); p != "" {
 		if fileExists(p) {
 			return nil

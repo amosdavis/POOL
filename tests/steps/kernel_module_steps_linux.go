@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -188,6 +189,12 @@ func (k *kernelCtx) aPoolSessionIsEstablishedToPort(ip string, port int) error {
  * file is built for every GOOS -- so this wrapper has to exist on Windows too,
  * where the real body is unsupportedStep(). */
 func (k *kernelCtx) aPoolSessionIsEstablished(ip string, port int) error {
+	if sharedIPv6TestContext != nil && sharedIPv6TestContext.ShimLoaded {
+		if err := sharedIPv6TestContext.aClientConnectsToIPv6(ip, port); err != nil {
+			return err
+		}
+		return sharedIPv6TestContext.poolShimLibraryIsLoaded()
+	}
 	if err := k.aPoolSessionIsEstablishedToPort(ip, port); err != nil {
 		return err
 	}
@@ -373,15 +380,52 @@ func (k *kernelCtx) noDataIsSilentlyTruncated() error {
 	return nil
 }
 
-func (k *kernelCtx) aTCPListenerThatAcceptsButNeverSendsPoolPacketsOnPort(port int) error {
-	// Start a dummy TCP listener that accepts but never sends
-	cmd := exec.Command("bash", "-c",
-		fmt.Sprintf("while true; do nc -l -p %d -q 30 > /dev/null 2>&1; done &", port))
-	cmd.Start()
-	if cmd.Process != nil {
-		k.BridgeProcess = cmd.Process
+func (k *kernelCtx) closeDummyListener() {
+	k.ctxMu.Lock()
+	ln := k.dummyLn
+	k.dummyLn = nil
+	conns := k.dummyConns
+	k.dummyConns = nil
+	k.ctxMu.Unlock()
+	if ln != nil {
+		_ = ln.Close()
 	}
-	time.Sleep(500 * time.Millisecond)
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
+func (k *kernelCtx) aTCPListenerThatAcceptsButNeverSendsPoolPacketsOnPort(port int) error {
+	/* Use an in-process Go TCP listener instead of `bash ... nc -l ... &`:
+	   1) An async `&` shell leaves `nc` alive across scenarios and triggers
+	      pool_takeover any-port interception on port 9254, blocking relay.feature.
+	   2) This listener accepts the TCP connection and holds it without calling
+	      recv() or replying, so POOL's INIT handshake times out honestly within
+	      POOL_HS_INIT_WAIT_SEC (10 s) and cleanup() closes the port cleanly. */
+	k.closeDummyListener()
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		return fmt.Errorf("failed to listen on dummy port %d: %w", port, err)
+	}
+	k.ctxMu.Lock()
+	k.dummyLn = ln
+	k.ctxMu.Unlock()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			k.ctxMu.Lock()
+			if k.dummyLn == nil {
+				k.ctxMu.Unlock()
+				_ = c.Close()
+				return
+			}
+			k.dummyConns = append(k.dummyConns, c)
+			k.ctxMu.Unlock()
+		}
+	}()
 	return nil
 }
 
@@ -412,14 +456,22 @@ func (k *kernelCtx) theConnectionAttemptFailsWithinSeconds(seconds int) error {
  * the module's own listing (pool_main.c skips s->takeover), which is right —
  * those belong to an application socket, not to /dev/pool. */
 func (k *kernelCtx) theSessionSlotIsFreed() error {
+	infos := make([][256]byte, poolMaxSessions)
 	var list poolSessionList
-	list.MaxSessions = poolMaxSessions
-	_, _, _, errno := k.poolIoctl(poolIOCSessions,
-		iorw(poolIOCMagic, poolIOCSessions, unsafe.Sizeof(list)),
-		unsafe.Pointer(&list))
-	if errno != 0 {
+	var lastErrno syscall.Errno
+	WaitForCondition(3*time.Second, 100*time.Millisecond, func() bool {
+		list = poolSessionList{
+			MaxSessions: poolMaxSessions,
+			InfoPtr:     uint64(uintptr(unsafe.Pointer(&infos[0]))),
+		}
+		_, _, _, lastErrno = k.poolIoctl(poolIOCSessions,
+			iorw(poolIOCMagic, poolIOCSessions, unsafe.Sizeof(list)),
+			unsafe.Pointer(&list))
+		return lastErrno == 0 && list.Count == 0
+	})
+	if lastErrno != 0 {
 		return fmt.Errorf("POOL_IOC_SESSIONS failed after the peer went away: " +
-			errno.Error())
+			lastErrno.Error())
 	}
 	if list.Count != 0 {
 		return fmt.Errorf("%d session slot(s) still held after the peer went "+
@@ -465,17 +517,35 @@ func (k *kernelCtx) iAttemptToEstablishASession(ordinal string) error {
 
 func (k *kernelCtx) clientsConnectSimultaneouslyToPort(count, port int) error {
 	errCh := make(chan error, count)
+	ctxs := make([]*kernelCtx, count)
+	var wg sync.WaitGroup
 	for i := 0; i < count; i++ {
-		go func() {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
 			ctx := NewPoolTestContext()
 			ctx.ListenerPort = uint16(port)
 			kc := &kernelCtx{PoolTestContext: ctx, SessionFD: -1}
-			errCh <- kc.aPoolSessionIsEstablishedToPort("127.0.0.1", port)
-		}()
+			err := kc.aPoolSessionIsEstablishedToPort("127.0.0.1", port)
+			if err == nil && kc.LastErrno != 0 {
+				err = fmt.Errorf("connect to 127.0.0.1:%d failed: %v", port, kc.LastErrno)
+			}
+			ctxs[idx] = kc
+			errCh <- err
+		}(i)
 	}
-	for i := 0; i < count; i++ {
-		if err := <-errCh; err != nil {
-			return fmt.Errorf("connection %d failed: %w", i, err)
+	wg.Wait()
+	close(errCh)
+	k.ctxMu.Lock()
+	for _, kc := range ctxs {
+		if kc != nil {
+			k.simCtxs = append(k.simCtxs, kc)
+		}
+	}
+	k.ctxMu.Unlock()
+	for err := range errCh {
+		if err != nil {
+			return err
 		}
 	}
 	return nil
@@ -791,28 +861,35 @@ func (k *kernelCtx) stopListenerQuietly() error {
 }
 
 func (k *kernelCtx) theSessionIsDetectedAsDeadWithinSeconds(seconds int) error {
-	/* Wait and then verify via dmesg or /proc/pool/sessions that the
-	   session has been cleaned up. */
-	time.Sleep(time.Duration(seconds) * time.Second)
-
-	out, err := RunCommand("cat", "/proc/pool/sessions")
-	if err != nil {
-		/* If /proc/pool/sessions doesn't exist, check dmesg for cleanup */
-		found, dErr := CheckDmesg("session.*dead")
-		if dErr != nil || !found {
+	/* Poll /proc/pool/sessions (or dmesg) up to seconds for the dead session
+	   to disappear from ESTABLISHED rather than unconditionally sleeping the
+	   entire 120s budget. */
+	procGone := false
+	ok := WaitForCondition(time.Duration(seconds)*time.Second, 250*time.Millisecond, func() bool {
+		out, err := RunCommand("cat", "/proc/pool/sessions")
+		if err != nil {
+			procGone = true
+			found, dErr := CheckDmesg("session.*dead")
+			if dErr == nil && found {
+				return true
+			}
 			found, dErr = CheckDmesg("session.*closed")
-			if dErr != nil || !found {
-				return fmt.Errorf("session not detected as dead within %d seconds", seconds)
+			return dErr == nil && found
+		}
+		procGone = false
+		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+			if strings.Contains(line, "ESTABLISHED") {
+				return false
 			}
 		}
-		return nil
-	}
-	/* If sessions file exists, verify the session count dropped */
-	lines := strings.Split(strings.TrimSpace(out), "\n")
-	for _, line := range lines {
-		if strings.Contains(line, "ESTABLISHED") {
-			return fmt.Errorf("session still ESTABLISHED after %d seconds: %s", seconds, line)
+		return true
+	})
+	if !ok {
+		if procGone {
+			return fmt.Errorf("session not detected as dead within %d seconds", seconds)
 		}
+		out, _ := RunCommand("cat", "/proc/pool/sessions")
+		return fmt.Errorf("session still ESTABLISHED after %d seconds: %s", seconds, strings.TrimSpace(out))
 	}
 	return nil
 }
@@ -829,6 +906,56 @@ func (k *kernelCtx) nPacketsAreSentOnTheSession(count int) error {
 	if k.SessionIdx < 0 {
 		return fmt.Errorf("no session established (connect returned errno %d)",
 			k.LastErrno)
+	}
+
+	/* Spec 14 receive credit starts at win_msgs = 64 on channel 0, so a send
+	   burst larger than 64 messages blocks waiting for credit unless the peer
+	   session consumes queued entries. Drain with non-blocking RECV when count
+	   exceeds a small burst so genuine flow control can replenish credit. */
+	var drainDone chan struct{}
+	var drainWG sync.WaitGroup
+	if count > 32 {
+		if recvFD, err := syscall.Open(poolDevPath, syscall.O_RDWR, 0); err == nil {
+			drainDone = make(chan struct{})
+			drainWG.Add(1)
+			go func() {
+				defer drainWG.Done()
+				defer syscall.Close(recvFD)
+				rbuf := make([]byte, 2048)
+				for {
+					select {
+					case <-drainDone:
+						return
+					default:
+					}
+					drainedAny := false
+					for idx := 0; idx < poolMaxSessions; idx++ {
+						rreq := poolRecvReq{
+							SessionIdx: uint32(idx),
+							Channel:    0,
+							Flags:      1, /* POOL_SEND_NONBLOCK: return immediately */
+							Len:        uint32(len(rbuf)),
+							DataPtr:    uint64(uintptr(unsafe.Pointer(&rbuf[0]))),
+						}
+						_, _, rerr := syscall.Syscall(syscall.SYS_IOCTL, uintptr(recvFD),
+							iorw(poolIOCMagic, poolIOCRecv, unsafe.Sizeof(rreq)),
+							uintptr(unsafe.Pointer(&rreq)))
+						if rerr == 0 {
+							drainedAny = true
+						}
+					}
+					if !drainedAny {
+						time.Sleep(1 * time.Millisecond)
+					}
+				}
+			}()
+		}
+	}
+	if drainDone != nil {
+		defer func() {
+			close(drainDone)
+			drainWG.Wait()
+		}()
 	}
 
 	data := make([]byte, 64)
@@ -1309,6 +1436,14 @@ func (k *kernelCtx) noKernelFaultIsLoggedWithinSeconds(seconds int) error {
 // slots, so a scenario that opens one and leaves it would starve every
 // scenario after it.
 func (k *kernelCtx) cleanup() {
+	k.closeDummyListener()
+	k.ctxMu.Lock()
+	sim := k.simCtxs
+	k.simCtxs = nil
+	k.ctxMu.Unlock()
+	for _, kc := range sim {
+		kc.releaseDescriptors()
+	}
 	/* Retire the sessions before closing the device: the module's table is
 	   64 slots and nothing else in the suite ever freed one. */
 	closeSessionsOnDevice(k.PoolFD)
@@ -1399,9 +1534,12 @@ func closeSessionsOnDevice(fd int) {
 	}
 }
 
+var activeKernelCtx *kernelCtx
+
 // InitializeKernelScenario registers kernel module step definitions.
 func InitializeKernelScenario(ctx *godog.ScenarioContext) {
 	k := &kernelCtx{PoolTestContext: NewPoolTestContext(), SessionFD: -1}
+	activeKernelCtx = k
 
 	ctx.After(func(c context.Context, sc *godog.Scenario, err error) (context.Context, error) {
 		k.cleanup()

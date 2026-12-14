@@ -91,14 +91,25 @@ func (s *syncBuffer) String() string {
 }
 
 func (b *bridgeCtx) aPoolBridgeIsRunningInTcp2poolMode(tcpPort int, poolIP string, poolPort int) error {
+	return b.startTcp2poolBridge(tcpPort, poolIP, poolPort, 0)
+}
+
+func (b *bridgeCtx) aPoolBridgeIsRunningInTcp2poolModeWithLimit(tcpPort int, poolIP string, poolPort int, limit int) error {
+	return b.startTcp2poolBridge(tcpPort, poolIP, poolPort, limit)
+}
+
+func (b *bridgeCtx) startTcp2poolBridge(tcpPort int, poolIP string, poolPort int, limit int) error {
 	bin := repoExe("bridge/pool_bridge")
 	if _, err := os.Stat(bin); err != nil {
 		return fmt.Errorf("pool_bridge is not built: %s not found "+
 			"(run `make -C bridge`, or `make -C bridge OS=Windows_NT` on a "+
 			"mingw toolchain, which needs -lws2_32 to link): %w", bin, err)
 	}
-	b.bridgeCmd = exec.Command(bin, "tcp2pool",
-		fmt.Sprintf("%d", tcpPort), poolIP, fmt.Sprintf("%d", poolPort))
+	args := []string{"tcp2pool", fmt.Sprintf("%d", tcpPort), poolIP, fmt.Sprintf("%d", poolPort)}
+	if limit > 0 {
+		args = append(args, "--max-bridges", fmt.Sprintf("%d", limit))
+	}
+	b.bridgeCmd = exec.Command(bin, args...)
 	b.bridgeCmd.Dir = bridgeDir()
 	b.bridgeListenPort = tcpPort
 	b.resetBridgeLog()
@@ -402,20 +413,29 @@ func (b *bridgeCtx) poolSessionsAreEstablishedSimultaneously(count int) error {
  * continued at :482 before ever starting a thread. */
 func (b *bridgeCtx) exactlyBridgeThreadsAreCreated(count int) error {
 	/* Verify by inspecting /proc/<pid>/task count if bridge is still running.
-	   Each bridge connection creates one bidirectional thread, plus the main
-	   thread and the listener thread. */
+	   Each bridge connection creates two bidirectional threads, plus the main
+	   poll/control thread. Poll briefly because pool2tcp scans POOL_IOC_SESSIONS
+	   every 100ms. */
 	if b.BridgeProcess == nil {
 		return fmt.Errorf("no bridge process running")
 	}
 	taskDir := fmt.Sprintf("/proc/%d/task", b.BridgeProcess.Pid)
-	entries, err := os.ReadDir(taskDir)
-	if err != nil {
-		return fmt.Errorf("cannot read %s: %w", taskDir, err)
-	}
-	/* 1 control thread (main, which is the accept loop) plus two per
-	   connection: bidir_thread and the pool_to_tcp_thread it spawns. */
-	threadCount := len(entries)
 	minExpected := count*2 + 1
+	threadCount := 0
+	var lastErr error
+	WaitForCondition(3*time.Second, 50*time.Millisecond, func() bool {
+		entries, err := os.ReadDir(taskDir)
+		if err != nil {
+			lastErr = err
+			return false
+		}
+		lastErr = nil
+		threadCount = len(entries)
+		return threadCount >= minExpected
+	})
+	if lastErr != nil {
+		return fmt.Errorf("cannot read %s: %w", taskDir, lastErr)
+	}
 	if threadCount < minExpected {
 		return fmt.Errorf("expected at least %d threads (%d workers x2 + 1 control), found %d",
 			minExpected, count, threadCount)
@@ -712,33 +732,29 @@ func (b *bridgeCtx) cleanup() {
 		c.Close()
 	}
 	b.tcpClients = nil
-	/* The sink goes last, after the bridge: closing the listener first would
-	   make the bridge's in-flight connect() fail and it would tear its
-	   threads down before stopBridge could reap them. */
+	b.mu.Unlock()
+	if b.overflowConn != nil {
+		b.overflowConn.Close()
+		b.overflowConn = nil
+	}
+	/* Stop the bridge before closing sinkConns or sessionCtxs so the bridge
+	   exits cleanly before its peer sockets and session slots disappear. */
+	b.stopBridge()
+	b.mu.Lock()
 	for _, c := range b.sinkConns {
 		c.Close()
 	}
 	b.sinkConns = nil
 	sink := b.sinkLn
 	b.sinkLn = nil
-	b.mu.Unlock()
-	if sink != nil {
-		sink.Close()
-	}
-	if b.overflowConn != nil {
-		b.overflowConn.Close()
-		b.overflowConn = nil
-	}
-	/* The sessions go after the bridge: they are what the module still reports
-	   as established, and closing them first would take the sessions out
-	   from under a bridge that is being torn down. */
-	b.mu.Lock()
 	for _, kc := range b.sessionCtxs {
 		kc.releaseDescriptors()
 	}
 	b.sessionCtxs = nil
 	b.mu.Unlock()
-	b.stopBridge()
+	if sink != nil {
+		sink.Close()
+	}
 }
 
 /* stopBridge terminates the bridge and reaps it, waiting no longer than
@@ -783,6 +799,7 @@ func InitializeBridgeScenario(ctx *godog.ScenarioContext) {
 	})
 
 	ctx.Step(`^a pool_bridge is running in tcp2pool mode on TCP port (\d+) to POOL "([^"]*)" port (\d+)$`, b.aPoolBridgeIsRunningInTcp2poolMode)
+	ctx.Step(`^a pool_bridge is running in tcp2pool mode on TCP port (\d+) to POOL "([^"]*)" port (\d+) with connection limit (\d+)$`, b.aPoolBridgeIsRunningInTcp2poolModeWithLimit)
 	ctx.Step(`^a pool_bridge is running in pool2tcp mode on POOL port (\d+) to TCP "([^"]*)" port (\d+)$`, b.aPoolBridgeIsRunningInPool2tcpMode)
 	ctx.Step(`^a pool_bridge is running in pool2tcp mode on POOL port (\d+) to a TCP sink$`, b.poolBridgeWithTCPSink)
 	ctx.Step(`^(\d+) TCP clients are connected through the bridge$`, b.tcpClientsAreConnectedThroughTheBridge)

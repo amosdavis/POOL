@@ -168,10 +168,16 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         /* timeout_ms == 0 means "use the default", which keeps every existing
          * caller's behaviour identical — they all memset the struct. The clamp
          * matters because the field is uint16_t: a caller computing a deadline
-         * into a wider integer must be bounded rather than silently wrapped. */
-        timeout_ms = req.timeout_ms ? req.timeout_ms : POOL_RECV_TIMEOUT_MS;
-        if (timeout_ms > POOL_RECV_TIMEOUT_MAX_MS)
-            timeout_ms = POOL_RECV_TIMEOUT_MAX_MS;
+         * into a wider integer must be bounded rather than silently wrapped.
+         * O_NONBLOCK on /dev/pool or POOL_SEND_NONBLOCK in req.flags returns
+         * immediately with -EAGAIN if nothing is queued. */
+        if ((filp->f_flags & O_NONBLOCK) || (req.flags & POOL_SEND_NONBLOCK)) {
+            timeout_ms = 0;
+        } else {
+            timeout_ms = req.timeout_ms ? req.timeout_ms : POOL_RECV_TIMEOUT_MS;
+            if (timeout_ms > POOL_RECV_TIMEOUT_MAX_MS)
+                timeout_ms = POOL_RECV_TIMEOUT_MAX_MS;
+        }
         /* A message larger than the caller's buffer must still be received,
          * with the required size reported back: pool_data_recv overwrites
          * *len with the queued entry's length whenever the buffer is too

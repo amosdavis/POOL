@@ -56,6 +56,7 @@ static void bridge_tcp_nodelay(int fd)
 
 static volatile int running = 1;
 static uint8_t g_pool_version = POOL_VERSION;  /* POOL protocol version for outbound connections */
+static int g_max_bridges = MAX_BRIDGES;        /* configurable active bridge cap (1..MAX_BRIDGES) */
 
 struct bridge_conn {
     volatile int active;
@@ -225,7 +226,7 @@ static struct bridge_conn *alloc_bridge(void)
 {
     int i;
     pthread_mutex_lock(&bridge_lock);
-    for (i = 0; i < MAX_BRIDGES; i++) {
+    for (i = 0; i < g_max_bridges; i++) {
         if (!bridges[i].active) {
             memset(&bridges[i], 0, sizeof(bridges[i]));
             bridges[i].active = 1;
@@ -293,7 +294,7 @@ static int run_tcp_to_pool(uint16_t tcp_port,
         bc = alloc_bridge();
         if (!bc) {
             fprintf(stderr, "pool_bridge: connection limit reached (%d/%d)\n",
-                    MAX_BRIDGES, MAX_BRIDGES);
+                    g_max_bridges, g_max_bridges);
             tcp_close(client_fd);
             continue;
         }
@@ -428,7 +429,7 @@ static int run_pool_to_tcp(uint16_t pool_port,
             pthread_mutex_lock(&bridge_lock);
 
             /* Check if we already have a bridge for this session */
-            for (j = 0; j < MAX_BRIDGES; j++) {
+            for (j = 0; j < g_max_bridges; j++) {
                 if (bridges[j].active &&
                     bridges[j].session_idx == (int)infos[i].index) {
                     found = 1;
@@ -442,7 +443,7 @@ static int run_pool_to_tcp(uint16_t pool_port,
 
             /* Allocate a bridge slot while still holding the lock */
             bc = NULL;
-            for (j = 0; j < MAX_BRIDGES; j++) {
+            for (j = 0; j < g_max_bridges; j++) {
                 if (!bridges[j].active) {
                     memset(&bridges[j], 0, sizeof(bridges[j]));
                     bridges[j].active = 1;
@@ -454,7 +455,7 @@ static int run_pool_to_tcp(uint16_t pool_port,
 
             if (!bc) {
                 fprintf(stderr, "pool_bridge: connection limit reached (%d/%d)\n",
-                        MAX_BRIDGES, MAX_BRIDGES);
+                        g_max_bridges, g_max_bridges);
                 continue;
             }
 
@@ -551,7 +552,8 @@ static void usage(void)
         "  --pool-version N   POOL protocol version for outbound connections (default: 4)\n"
         "                     4 = v4 (X25519 + ChaCha20-Poly1305, Ed25519 node identity,\n"
         "                         receive credit)\n"
-        "  3 = v3 (X25519 + ML-KEM-768; the peer must hold a KEM key)\n\n"
+        "  3 = v3 (X25519 + ML-KEM-768; the peer must hold a KEM key)\n"
+        "  --max-bridges N    Maximum concurrent bridge connections (1..256, default: 256)\n\n"
         "Addresses can be IPv4 (10.4.4.101) or IPv6 (::1, [2001:db8::1])\n\n"
         "Examples:\n"
         "  pool_bridge tcp2pool 8080 10.4.4.101 9253\n"
@@ -662,6 +664,16 @@ int main(int argc, char **argv)
                         "pool_bridge: requesting POOL v3 (PQC: X25519 + "
                         "ML-KEM-768) for outbound connections; a module that "
                         "loaded no KEM key refuses the connect\n");
+            i++;
+        } else if (strcmp(argv[i], "--max-bridges") == 0) {
+            long m = atol(argv[i + 1]);
+            if (m < 1 || m > MAX_BRIDGES) {
+                fprintf(stderr, "pool_bridge: --max-bridges must be 1..%d\n",
+                        MAX_BRIDGES);
+                return 1;
+            }
+            g_max_bridges = (int)m;
+            i++;
         }
     }
 
@@ -669,7 +681,9 @@ int main(int argc, char **argv)
 
     if (strcmp(argv[1], "tcp2pool") == 0) {
         uint16_t tcp_port = (uint16_t)atoi(argv[2]);
-        uint16_t pool_port = (argc > 4) ? (uint16_t)atoi(argv[4]) : POOL_LISTEN_PORT;
+        uint16_t pool_port = (argc > 4 && argv[4][0] != '-')
+                                 ? (uint16_t)atoi(argv[4])
+                                 : POOL_LISTEN_PORT;
         if (resolve_addr(argv[3], &dest_addr) < 0) return 1;
         return run_tcp_to_pool(tcp_port, &dest_addr, pool_port);
     }
