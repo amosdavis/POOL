@@ -55,34 +55,76 @@ void pool_telemetry_update_rtt(struct pool_session *sess, uint64_t rtt_ns)
 
 void pool_telemetry_record_send(struct pool_session *sess, uint32_t bytes)
 {
-    /* Simple throughput estimate: bytes/sec over last interval */
+    /*
+     * bps over the last interval, as windows/driver/pool_km_session.c's
+     * pool_km_telemetry_update() computes it.
+     *
+     * The multiply must come first: bytes_sent / elapsed_ns is zero for
+     * every session slower than one byte per nanosecond. That is the
+     * arithmetic the audit's first commit (731d8af) restored; this is the
+     * other half of it, the shape the Windows engine always had.
+     *
+     * A cumulative counter is the wrong thing to divide. bytes_sent passes
+     * ~0ULL / 8e9 -- 2.3 GB, not the 2.3 EB a previous comment here claimed
+     * -- at which the multiply wraps and the sample is wrong for the rest
+     * of the session's life; and below that, a cumulative average pins the
+     * field at the wire's 4.29 Gbps ceiling forever after any single send
+     * large enough to push it past the ceiling, so a session that sent
+     * 5 GB in its first second reports 4.29 Gbps every second for the rest
+     * of its life no matter what it does afterwards. Dividing a per-
+     * interval delta instead removes both: the delta is bounded by what
+     * the interval can carry, so the multiply cannot wrap, and the rate
+     * describes the interval rather than the session's whole history.
+     *
+     * The interval state is per session (tput_ns/tput_bytes) and advanced
+     * here, exactly as the Windows engine advances its own on each
+     * heartbeat sweep: the first sample is the session's own average since
+     * connect, every later sample is the rate since the previous one.
+     * tput_bytes is not part of the wire struct, so the HEARTBEAT payload
+     * does not grow.
+     *
+     * ~0ULL, not UINT64_MAX: this is a kernel translation unit and the
+     * kernel's headers declare no UINT64_MAX -- <stdint.h> is not in the
+     * kernel's include chain, so the identifier is simply undeclared.
+     * ~0ULL is the same constant written the way the kernel writes
+     * constants.
+     */
+    uint64_t now = ktime_get_ns();
+    uint64_t delta, elapsed, bps;
+
     sess->bytes_sent += bytes;
-    if (sess->connect_time) {
-        uint64_t elapsed_ns = ktime_get_ns() - sess->connect_time;
-        uint64_t bps;
-
-        if (elapsed_ns > 0) {
-            /*
-             * bps = bytes_sent * 8e9 / elapsed_ns. The multiply must come
-             * first: dividing first would truncate bytes_sent / elapsed_ns to
-             * zero for every session slower than one byte per nanosecond.
-             *
-             * The multiply wraps once the cumulative bytes_sent passes
-             * UINT64_MAX / 8e9 (~2.3 EB). Since bytes_sent never resets, the
-             * wrap would corrupt every later sample, not just one, so bound
-             * the counter instead: past that point the answer exceeds the
-             * 32-bit wire field's 4.29 Gbps ceiling anyway, so saturate.
-             */
-            const uint64_t max_bytes = UINT64_MAX / 8000000000ULL;
-
-            if (sess->bytes_sent > max_bytes)
-                bps = 0xFFFFFFFFULL;
-            else
-                bps = (sess->bytes_sent * 8000000000ULL) / elapsed_ns;
-            sess->telemetry.throughput_bps = (uint32_t)(bps > 0xFFFFFFFFULL ?
-                                             0xFFFFFFFFU : bps);
-        }
+    if (!sess->connect_time)
+        return;                     /* not established: no sample yet */
+    if (!sess->tput_ns) {
+        sess->tput_ns = sess->connect_time;
+        sess->tput_bytes = 0;
     }
+    /* Sample at heartbeat scale, not on every send: a burst of sends inside
+     * one interval accumulates into that interval's sample instead of each
+     * send reporting a rate over the time since the previous one. Same 1 s
+     * gate windows/driver/pool_km_session.c applies before its sweep
+     * advances the interval. Strict <: a send exactly one interval old is
+     * one that owes a sample. */
+    if (now < sess->tput_ns + 1000000000ULL)
+        return;
+    elapsed = now - sess->tput_ns;
+    delta = sess->bytes_sent - sess->tput_bytes;
+    /*
+     * Bound the multiply as the cumulative form's ceiling did, and as
+     * windows/driver/pool_km_session.c bounds its own: delta past ~0ULL/8e9
+     * -- 2.3 GB -- would wrap. The gate above guarantees elapsed >= 1 s, so
+     * delta past 2.3 GB in one interval is a rate past 18.4 Gbps, past the
+     * 32-bit field's ceiling whatever the elapsed is; saturating is the
+     * exact answer, not an approximation of it.
+     */
+    if (delta > ~0ULL / 8000000000ULL)
+        bps = 0xFFFFFFFFULL;
+    else
+        bps = (delta * 8000000000ULL) / elapsed;
+    sess->telemetry.throughput_bps = (uint32_t)(bps > 0xFFFFFFFFULL ?
+                                     0xFFFFFFFFU : bps);
+    sess->tput_ns = now;
+    sess->tput_bytes = sess->bytes_sent;
 }
 
 void pool_telemetry_record_recv(struct pool_session *sess, uint32_t bytes)
@@ -106,7 +148,7 @@ void pool_telemetry_record_recv(struct pool_session *sess, uint32_t bytes)
          * packets_lost is fed by the gap accounting in
          * pool_net_recv_packet() and a gap can overshoot the true loss.
          */
-        const uint64_t max_lost = UINT64_MAX / 1000000ULL;
+        const uint64_t max_lost = ~0ULL / 1000000ULL;
         uint64_t ppm;
 
         if (sess->packets_lost >= max_lost ||

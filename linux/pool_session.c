@@ -288,6 +288,8 @@ void pool_session_free(struct pool_session *sess)
     sess->packets_recv = 0;
     sess->expected_remote_seq = 0;
     sess->packets_lost = 0;
+    sess->tput_ns = 0;
+    sess->tput_bytes = 0;
     /* N02/L1-02: the slot goes back with an empty anti-replay window */
     memset(&sess->rx_replay, 0, sizeof(sess->rx_replay));
     memset(&sess->telemetry, 0, sizeof(sess->telemetry));
@@ -1328,6 +1330,10 @@ static int pool_hs_install(struct pool_session *sess, struct socket *sock,
     sess->state = st;
     sess->connect_time = ktime_get_ns();
     sess->last_heartbeat = sess->connect_time;
+    /* The throughput interval starts with the session, as on Windows:
+     * pool_telemetry_record_send() divides the delta since here. */
+    sess->tput_ns = sess->connect_time;
+    sess->tput_bytes = 0;
     /*
      * Spec 6.1: MTU starts at POOL_DEFAULT_MTU on establishment, before
      * anything is sent. pool_mtu_init_session is also called from

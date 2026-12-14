@@ -166,8 +166,34 @@ TKO_FLAGS := -std=gnu11 -Wall -Wextra -Werror \
 test_tko_verdict: test_tko_verdict.c ../../linux/pool_takeover.c kstub.h
 	$(CC) $(CFLAGS) $(TKO_FLAGS) $(LDFLAGS) -o $@ test_tko_verdict.c
 
+# The per-session telemetry arithmetic: pool_telemetry_update_rtt(),
+# pool_telemetry_record_send() and pool_telemetry_record_recv(). Same
+# arrangement as test_tko_verdict.c -- linux/pool_telemetry.c is INCLUDEd, not
+# linked, so the helpers under test are the real ones rather than a second copy
+# of them -- and the same reason: this is a kernel translation unit whose
+# symbols no stub provides.
+#
+# A separate flag variable rather than reusing TKO_FLAGS, on the reading of
+# that file's own comment: each test's suppressions belong to that test, so
+# a fourth test needing -Wno-something must not widen the set the first two
+# are gated on. These are TKO's flags today; TELEM_FLAGS is where a
+# telemetry-only suppression goes when one is found.
+#
+# -Wno-unused-parameter is load-bearing rather than cosmetic here.
+# pool_telemetry_record_recv()'s `bytes` argument is genuinely unused -- the
+# loss rate counts packets, not bytes -- and the stub build would otherwise
+# fail on it under -Werror. The argument is in the signature because the call
+# site (linux/pool_net.c:456) has a length to hand.
+TELEM_FLAGS := -std=gnu11 -Wall -Wextra -Werror \
+	       -Wno-unused-function -Wno-unused-parameter -Wno-comment \
+	       -Wno-array-bounds \
+	       -include kstub.h -I../../linux -Ikstub -I../../common
+
+test_telemetry: test_telemetry.c ../../linux/pool_telemetry.c kstub.h
+	$(CC) $(CFLAGS) $(TELEM_FLAGS) $(LDFLAGS) -o $@ test_telemetry.c
+
 check: test_v2_identity test_credit test_replay test_pqc test_wfp_ports \
-       test_wfp_anyport test_tko_verdict
+       test_wfp_anyport test_tko_verdict test_telemetry
 	./test_v2_identity
 	./test_credit
 	./test_replay
@@ -175,6 +201,7 @@ check: test_v2_identity test_credit test_replay test_pqc test_wfp_ports \
 	./test_wfp_ports
 	./test_wfp_anyport
 	./test_tko_verdict
+	./test_telemetry
 
 # Syntax-check the module's translation units against kstub.h, the approximated
 # kernel API in this directory, plus kstub/ as the include root its <linux/*.h>
@@ -223,4 +250,5 @@ clean:
 	      test_replay test_replay.exe test_pqc test_pqc.exe \
 	      test_wfp_ports test_wfp_ports.exe \
 	      test_wfp_anyport test_wfp_anyport.exe \
-	      test_tko_verdict test_tko_verdict.exe platform_hooks.o
+	      test_tko_verdict test_tko_verdict.exe \
+	      test_telemetry test_telemetry.exe platform_hooks.o

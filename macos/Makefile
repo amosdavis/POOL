@@ -48,7 +48,7 @@ POOL_HASH_GUARD  = command -v sha256sum >/dev/null 2>&1 \
 # Staged layout consumed by pkgbuild (--root), including the launchd job's
 # runtime directories and the --scripts directory holding postinstall.
 
-pkgstage: poold_darwin tools
+pkgstage: stamp tools
 	rm -rf $(PKG_STAGE)
 	install -d $(PKG_STAGE)/usr/local/sbin
 	install -m 755 poold_darwin $(PKG_STAGE)/usr/local/sbin/poold_darwin
@@ -77,6 +77,11 @@ pkgstage: poold_darwin tools
 # copy needs the digest of *itself*. macos-build.yml therefore re-runs the tool
 # over the staged tree (scripts/stamp-pin.sh is the same script either way);
 # this target is what makes `make pkgstage` on its own a pinned tree.
+#
+# `pkgstage` depends on `stamp` for the same reason: `make pkgstage` is the
+# default goal of this Makefile (this target is the first one above), so the
+# build job's bare `make -C macos` reaches it -- and macos-build.yml's
+# sidecar check then demands exactly what `make pkgstage` claims to produce.
 stamp: poold_darwin
 	$(POOL_STAMP_GUARD)
 	$(POOL_HASH_GUARD)
