@@ -17,7 +17,7 @@
            InstallerVersion="500"
            Compressed="yes">
 
-    <SummaryInformation Description="POOL Protected Orchestrated Overlay Link Windows Service and CLI Tools"
+    <SummaryInformation Description="POOL Protected Overlay Transport Windows Service and CLI Tools"
                         Comments="POOL Windows Package v$(var.Version)" />
 
     <MediaTemplate EmbedCab="yes" />
@@ -327,8 +327,8 @@
         <ComponentRef Id="PoolDriverPortsComponent" />
 
         <Feature Id="PoolDriverStartFeature"
-                 Title="Trust Test Certificate &amp; Start Kernel Driver"
-                 Description="Imports pool-test.cer into LocalMachine Root/TrustedPublisher and attempts to start POOLDriver immediately (non-fatal if Test Signing is off). Uncheck to register the driver without trusting the test certificate or starting it."
+                 Title="Trust Test Certificate &amp; Start POOLDriver"
+                 Description="Imports pool-test.cer into LocalMachine Root and TrustedPublisher, then starts POOLDriver. With Secure Boot on the import is skipped, since a test-signed driver needs a Microsoft countersignature there instead, and a driver that fails to start is not fatal: the POOLProtocol userspace service on \\.\pipe\pool_control stays available. Uncheck to register the driver without trusting the certificate or starting it."
                  Level="1"
                  AllowAdvertise="no" />
         <!-- No ComponentRef: this feature's whole action is the deferred
