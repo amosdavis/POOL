@@ -34,6 +34,13 @@ export LDFLAGS := $(POOL_HARDENING_LDFLAGS)
 #   * debian/pool-dkms.install's `usr/src/pool-2.0.6/` -- a third copy, now
 #     deleted along with debian/pool-tools.install, because override_dh_install
 #     is a no-op comment below and neither .install file was ever read.
+#     (The deletion took debian/pool-dkms.dkms with it, which is NOT one of the
+#     dead ones: dh_dkms installs <package>.dkms as the tree's dkms.conf and
+#     writes the dkms postinst/prerm autoscripts from it. Without that file
+#     dh_dkms emits nothing at all, silently -- the package ships a dkms.conf
+#     but no dkms trigger, so `dkms status` comes back empty and the verify
+#     step fails on the grep with no diagnostic. The file is restored and the
+#     guard below now fails the build if it goes missing again.)
 #
 # Nothing compared the first two. A 2.0.7 bump therefore produced a package
 # called pool-dkms_2.0.7-1 containing /usr/src/pool-2.0.7 whose own dkms.conf
@@ -71,6 +78,17 @@ ifneq ($(DKMS_VERSION),$(POOL_VERSION))
           module tree after POOL_VERSION while the tree's own dkms.conf claims \
           DKMS_VERSION, so one of the two is wrong and dkms finds out at \
           install time on the user's machine. Bump both, or neither.)
+endif
+# debian/pool-dkms.dkms is the dh_dkms trigger conf (see override_dh_dkms) and
+# carries its own PACKAGE_VERSION -- a third copy of the version, which is the
+# same class of drift as the two above. Missing file and wrong version fail
+# here, at parse time, before any build.
+DKMS_TRIGGER_CONF := debian/pool-dkms.dkms
+DKMS_TRIGGER_VERSION := $(shell sed -n 's/^PACKAGE_VERSION="\([^"]*\)".*/\1/p' $(DKMS_TRIGGER_CONF) 2>/dev/null)
+ifneq ($(DKMS_TRIGGER_VERSION),$(DKMS_VERSION))
+  $(error $(DKMS_TRIGGER_CONF) carries PACKAGE_VERSION="$(DKMS_TRIGGER_VERSION)"; \
+          it must equal dkms.conf's "$(DKMS_VERSION)" -- a missing file and a \
+          drifted version fail the same way, both before any build.)
 endif
 
 # Reproducible SBOM (S9): scripts/generate-sbom.py honours SOURCE_DATE_EPOCH for
@@ -197,6 +215,19 @@ override_dh_dkms:
 	# builds, and the tree's own dkms.conf claims DKMS_VERSION. The guard above
 	# has already proved the two equal, so this is a naming fix rather than a
 	# behaviour change -- it says which of the two the flag is asking for.
+	#
+	# debian/pool-dkms.dkms is load-bearing: dh_dkms installs it as the
+	# tree's dkms.conf and writes the dkms postinst/prerm autoscripts from it.
+	# Without the file dh_dkms emits NOTHING -- no error, no warning -- and the
+	# package ships a dkms.conf but no dkms trigger, so the dkms build never
+	# runs at install time and the workflow's `dkms status` grep fails with
+	# nothing to show for it. The audit deleted it as one of two supposedly
+	# dead .install-era files; this guard makes the next such deletion fail
+	# the build here rather than the verify step on the runner.
+	@test -f debian/pool-dkms.dkms || { \
+	  echo 'debian/pool-dkms.dkms is missing; dh_dkms needs it to wire the' >&2; \
+	  echo 'dkms trigger (see the note above override_dh_auto_install).' >&2; \
+	  exit 1; }
 	dh_dkms -p pool-dkms -V $(DKMS_VERSION)
 
 # Re-pin after dh_strip. This is not tidying up: dh_strip runs *after*
