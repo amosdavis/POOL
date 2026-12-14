@@ -274,19 +274,6 @@ static const char *vault_strip_leading_sep(const char *path)
     return path;
 }
 
-/* Drain remaining PUT payload bytes after rejecting an upload so the sender
- * can finish without blocking on flow-control credit. */
-static void vault_drain_payload(int session_idx, char *buf, size_t bufsz,
-                                uint32_t remaining)
-{
-    while (remaining > 0) {
-        uint32_t chunk = remaining > (uint32_t)bufsz ? (uint32_t)bufsz : remaining;
-        if (pool_recv(session_idx, buf, &chunk) < 0 || chunk == 0)
-            break;
-        remaining -= chunk;
-    }
-}
-
 /* SHA-256 a file for the ACK's content-hash field. Returns 0 on success. */
 static int vault_hash_file(const char *path, uint8_t out[32])
 {
@@ -388,13 +375,15 @@ static int pool_send(int session_idx, const void *data, uint32_t len)
     return ret;
 }
 
-static int pool_recv(int session_idx, void *buf, uint32_t *len)
+static int pool_recv_flags(int session_idx, void *buf, uint32_t *len,
+                           uint8_t flags)
 {
     struct pool_recv_req req;
     int ret;
     memset(&req, 0, sizeof(req));
     req.session_idx = session_idx;
     req.channel = 1;
+    req.flags = flags;
     req.len = *len;
     req.data_ptr = (uint64_t)(uintptr_t)buf;
     ret = pool_dev_ioctl(pool_fd, POOL_IOC_RECV, &req);
@@ -403,22 +392,29 @@ static int pool_recv(int session_idx, void *buf, uint32_t *len)
     return ret;
 }
 
+static int pool_recv(int session_idx, void *buf, uint32_t *len)
+{
+    return pool_recv_flags(session_idx, buf, len, 0);
+}
+
 /* Non-blocking receive for cmd_serve's session poll so one idle session
  * never blocks command dispatch across other active sessions for 5 s. */
 static int pool_recv_nb(int session_idx, void *buf, uint32_t *len)
 {
-    struct pool_recv_req req;
-    int ret;
-    memset(&req, 0, sizeof(req));
-    req.session_idx = session_idx;
-    req.channel = 1;
-    req.flags = POOL_SEND_NONBLOCK;
-    req.len = *len;
-    req.data_ptr = (uint64_t)(uintptr_t)buf;
-    ret = pool_dev_ioctl(pool_fd, POOL_IOC_RECV, &req);
-    if (ret >= 0)
-        *len = req.len;
-    return ret;
+    return pool_recv_flags(session_idx, buf, len, POOL_SEND_NONBLOCK);
+}
+
+/* Drain remaining PUT payload bytes after rejecting an upload so the sender
+ * can finish without blocking on flow-control credit. */
+static void vault_drain_payload(int session_idx, char *buf, size_t bufsz,
+                                uint32_t remaining)
+{
+    while (remaining > 0) {
+        uint32_t chunk = remaining > (uint32_t)bufsz ? (uint32_t)bufsz : remaining;
+        if (pool_recv(session_idx, buf, &chunk) < 0 || chunk == 0)
+            break;
+        remaining -= chunk;
+    }
 }
 
 /* ---- Push a file to a peer ---- */
