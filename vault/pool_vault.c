@@ -152,6 +152,8 @@ static int vault_path_is_safe(const char *path, uint16_t path_len)
 #define VAULT_CMD_ACK      0x06  /* acknowledgment */
 #define VAULT_CMD_ERR      0x07  /* error response */
 
+#define VAULT_ERR_PERM     0x01  /* permission denied on serve directory */
+
 /* Vault file entry (sent during LIST) */
 struct vault_entry {
     char     name[256];
@@ -261,6 +263,28 @@ static ssize_t vault_write_all(int fd, const char *buf, size_t len)
         off += (size_t)w;
     }
     return (ssize_t)len;
+}
+
+/* Strip leading virtual-root separators from CLI remote paths on the wire
+ * so server-side vault_path_is_safe still rejects hostile absolute paths. */
+static const char *vault_strip_leading_sep(const char *path)
+{
+    while (VAULT_IS_SEP(*path))
+        path++;
+    return path;
+}
+
+/* Drain remaining PUT payload bytes after rejecting an upload so the sender
+ * can finish without blocking on flow-control credit. */
+static void vault_drain_payload(int session_idx, char *buf, size_t bufsz,
+                                uint32_t remaining)
+{
+    while (remaining > 0) {
+        uint32_t chunk = remaining > (uint32_t)bufsz ? (uint32_t)bufsz : remaining;
+        if (pool_recv(session_idx, buf, &chunk) < 0 || chunk == 0)
+            break;
+        remaining -= chunk;
+    }
 }
 
 /* SHA-256 a file for the ACK's content-hash field. Returns 0 on success. */
@@ -379,6 +403,24 @@ static int pool_recv(int session_idx, void *buf, uint32_t *len)
     return ret;
 }
 
+/* Non-blocking receive for cmd_serve's session poll so one idle session
+ * never blocks command dispatch across other active sessions for 5 s. */
+static int pool_recv_nb(int session_idx, void *buf, uint32_t *len)
+{
+    struct pool_recv_req req;
+    int ret;
+    memset(&req, 0, sizeof(req));
+    req.session_idx = session_idx;
+    req.channel = 1;
+    req.flags = POOL_SEND_NONBLOCK;
+    req.len = *len;
+    req.data_ptr = (uint64_t)(uintptr_t)buf;
+    ret = pool_dev_ioctl(pool_fd, POOL_IOC_RECV, &req);
+    if (ret >= 0)
+        *len = req.len;
+    return ret;
+}
+
 /* ---- Push a file to a peer ---- */
 
 static int cmd_push(const char *peer_ip, const char *local_path,
@@ -410,20 +452,23 @@ static int cmd_push(const char *peer_ip, const char *local_path,
     if (session < 0) { close(fd); return 1; }
 
     /* Send PUT command */
-    memset(&msg, 0, sizeof(msg));
-    msg.cmd = VAULT_CMD_PUT;
-    msg.path_len = (uint16_t)strlen(remote_path);
-    msg.data_len = (uint32_t)st.st_size;
+    {
+        const char *wire_path = vault_strip_leading_sep(remote_path);
+        memset(&msg, 0, sizeof(msg));
+        msg.cmd = VAULT_CMD_PUT;
+        msg.path_len = (uint16_t)strlen(wire_path);
+        msg.data_len = (uint32_t)st.st_size;
 
-    /* Send header, then path. Both must land or the peer reads a command with
-     * no path and answers VAULT_CMD_ERR. */
-    if (pool_send(session, &msg, sizeof(msg)) < 0 ||
-        pool_send(session, remote_path, msg.path_len) < 0) {
-        fprintf(stderr, "Cannot send the push header: %s\n", strerror(errno));
-        close(fd);
-        idx = (uint32_t)session;
-        pool_dev_ioctl(pool_fd, POOL_IOC_CLOSE_SESS, &idx);
-        return 1;
+        /* Send header, then path. Both must land or the peer reads a command
+         * with no path and answers VAULT_CMD_ERR. */
+        if (pool_send(session, &msg, sizeof(msg)) < 0 ||
+            pool_send(session, wire_path, msg.path_len) < 0) {
+            fprintf(stderr, "Cannot send the push header: %s\n", strerror(errno));
+            close(fd);
+            idx = (uint32_t)session;
+            pool_dev_ioctl(pool_fd, POOL_IOC_CLOSE_SESS, &idx);
+            return 1;
+        }
     }
 
     /* Send file data */
@@ -459,8 +504,17 @@ static int cmd_push(const char *peer_ip, const char *local_path,
                 peer_ip, strerror(errno));
     } else if (msg.cmd == VAULT_CMD_ERR) {
         peer_refused = 1;
-        fprintf(stderr, "Vault: %s:%s refused the push: remote error\n",
-                peer_ip, remote_path);
+        if (msg.flags == VAULT_ERR_PERM) {
+            fprintf(stderr, "Vault: %s:%s refused the push: permission denied\n",
+                    peer_ip, remote_path);
+        } else {
+            fprintf(stderr, "Vault: %s:%s refused the push: remote error\n",
+                    peer_ip, remote_path);
+        }
+    } else if (msg.cmd != VAULT_CMD_ACK) {
+        peer_refused = 1;
+        fprintf(stderr, "Vault: %s:%s unexpected reply (cmd 0x%02x)\n",
+                peer_ip, remote_path, msg.cmd);
     }
 
     if (sent == (uint64_t)st.st_size && !peer_refused) {
@@ -494,16 +548,19 @@ static int cmd_pull(const char *peer_ip, const char *remote_path,
     if (session < 0) return 1;
 
     /* Send GET command */
-    memset(&msg, 0, sizeof(msg));
-    msg.cmd = VAULT_CMD_GET;
-    msg.path_len = (uint16_t)strlen(remote_path);
+    {
+        const char *wire_path = vault_strip_leading_sep(remote_path);
+        memset(&msg, 0, sizeof(msg));
+        msg.cmd = VAULT_CMD_GET;
+        msg.path_len = (uint16_t)strlen(wire_path);
 
-    if (pool_send(session, &msg, sizeof(msg)) < 0 ||
-        pool_send(session, remote_path, msg.path_len) < 0) {
-        fprintf(stderr, "Cannot send the pull request: %s\n", strerror(errno));
-        idx = (uint32_t)session;
-        pool_dev_ioctl(pool_fd, POOL_IOC_CLOSE_SESS, &idx);
-        return 1;
+        if (pool_send(session, &msg, sizeof(msg)) < 0 ||
+            pool_send(session, wire_path, msg.path_len) < 0) {
+            fprintf(stderr, "Cannot send the pull request: %s\n", strerror(errno));
+            idx = (uint32_t)session;
+            pool_dev_ioctl(pool_fd, POOL_IOC_CLOSE_SESS, &idx);
+            return 1;
+        }
     }
 
     /* Receive response header */
@@ -679,9 +736,12 @@ static int cmd_serve(const char *directory)
 
         /* Spec 14.3: a client can send its command only once this end
          * subscribes channel 1 on its session. Every session first, so a
-         * new client does not wait for the receives below. */
+         * new client does not wait for the receives below. Skip outbound
+         * client sessions (peer_port == port) so a local loopback server
+         * never drains a client's response queue. */
         for (i = 0; i < list.count; i++)
             sub_ok[i] = infos[i].state == POOL_STATE_ESTABLISHED &&
+                        infos[i].peer_port != port &&
                         pool_subscribe(infos[i].index) == 0;
 
         for (i = 0; i < list.count; i++) {
@@ -691,9 +751,9 @@ static int cmd_serve(const char *directory)
             if (infos[i].state != POOL_STATE_ESTABLISHED || !sub_ok[i])
                 continue;
 
-            /* Try to receive a command */
+            /* Try to receive a command without blocking other sessions */
             len = sizeof(msg);
-            if (pool_recv(infos[i].index, &msg, &len) < 0)
+            if (pool_recv_nb(infos[i].index, &msg, &len) < 0)
                 continue;
 
             /* Read path */
@@ -807,7 +867,9 @@ static int cmd_serve(const char *directory)
                 /* Receive a file */
                 char fullpath[VAULT_MAX_PATH];
                 struct pool_sha256_ctx hash_ctx;
-                int fd;
+                struct stat dir_st;
+                int fd = -1;
+                int open_err = 0;
                 uint32_t remaining = msg.data_len;
 
                 if (vault_fullpath(fullpath, sizeof(fullpath),
@@ -816,17 +878,37 @@ static int cmd_serve(const char *directory)
                     memset(&err_resp, 0, sizeof(err_resp));
                     err_resp.cmd = VAULT_CMD_ERR;
                     pool_send(infos[i].index, &err_resp, sizeof(err_resp));
+                    vault_drain_payload(infos[i].index, buf, sizeof(buf),
+                                        remaining);
                     continue;
                 }
 
-                fd = open(fullpath, O_WRONLY | O_CREAT | O_TRUNC | POOL_OPEN_BINARY, 0644);
-                if (fd < 0 && errno == ENOENT && vault_mkdir_parents(fullpath) == 0)
+                if (stat(directory, &dir_st) < 0) {
+                    open_err = errno;
+                } else if ((dir_st.st_mode & 0222) == 0) {
+                    /* Refuse writes to a read-only serve directory even if the
+                     * daemon runs with elevated privileges (e.g. CAP_DAC_OVERRIDE). */
+                    open_err = EACCES;
+                } else {
                     fd = open(fullpath, O_WRONLY | O_CREAT | O_TRUNC | POOL_OPEN_BINARY, 0644);
+                    if (fd < 0 && errno == ENOENT && vault_mkdir_parents(fullpath) == 0)
+                        fd = open(fullpath, O_WRONLY | O_CREAT | O_TRUNC | POOL_OPEN_BINARY, 0644);
+                    if (fd < 0)
+                        open_err = errno;
+                }
                 if (fd < 0) {
                     struct vault_msg resp;
                     memset(&resp, 0, sizeof(resp));
                     resp.cmd = VAULT_CMD_ERR;
+                    if (open_err == EACCES || open_err == EPERM
+#ifdef EROFS
+                        || open_err == EROFS
+#endif
+                    )
+                        resp.flags = VAULT_ERR_PERM;
                     pool_send(infos[i].index, &resp, sizeof(resp));
+                    vault_drain_payload(infos[i].index, buf, sizeof(buf),
+                                        remaining);
                     continue;
                 }
 
@@ -854,14 +936,24 @@ static int cmd_serve(const char *directory)
                 {
                     uint8_t got[32];
                     char hex[65];
+                    struct vault_msg resp;
 
                     pool_sha256_final(&hash_ctx, got);
                     pool_integrity_hex(got, hex);
-                    if (remaining == 0)
+                    memset(&resp, 0, sizeof(resp));
+                    if (remaining == 0) {
                         printf("  ✓ Received (encrypted, sha256 %s)\n", hex);
-                    else
+                        resp.cmd = VAULT_CMD_ACK;
+                        resp.data_len = msg.data_len;
+                        memcpy(resp.sha256, got, sizeof(got));
+                    } else {
                         printf("  ✗ Received only %u of %u bytes\n",
                                msg.data_len - remaining, msg.data_len);
+                        resp.cmd = VAULT_CMD_ERR;
+                    }
+                    if (pool_send(infos[i].index, &resp, sizeof(resp)) < 0)
+                        fprintf(stderr, "Vault: ACK to session %u failed: %s\n",
+                                infos[i].index, strerror(errno));
                 }
             }
         }

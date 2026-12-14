@@ -498,7 +498,12 @@ static int pool_rx_thread_fn(void *data)
                      * unrelated sessions. If this branch ever starts carrying
                      * data for a real remote peer, revalidate first.
                      */
-                    if (sess->peer_sess_idx >= 0) {
+                    /* Loopback relay: also queue channel 0 packets on the
+                     * peer's queue so single-process loopback callers can
+                     * recv() on their own slot. Subscribed channels (!= 0)
+                     * belong to independent protocol endpoints (vault, relay)
+                     * and must never echo requests back onto the sender. */
+                    if (assembled_channel == 0 && sess->peer_sess_idx >= 0) {
                         struct pool_session *peer = &pool.sessions[sess->peer_sess_idx];
                         struct pool_rx_entry *peer_entry;
 
@@ -556,9 +561,8 @@ static int pool_rx_thread_fn(void *data)
                 wake_up_interruptible(&sess->rx_wait);
                 pool_takeover_wake(sess);
 
-                /* Loopback relay: also queue on the peer's queue so the
-                 * sender can recv() the data back (same module only). */
-                if (sess->peer_sess_idx >= 0) {
+                /* Loopback relay on channel 0 only; see fragmented path above. */
+                if (hdr.channel == 0 && sess->peer_sess_idx >= 0) {
                     struct pool_session *peer = &pool.sessions[sess->peer_sess_idx];
                     struct pool_rx_entry *peer_entry;
 

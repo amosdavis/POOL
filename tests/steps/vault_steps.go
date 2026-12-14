@@ -336,6 +336,8 @@ func (v *vaultCtx) theOutputIncludes(expected string) error {
 func (v *vaultCtx) cleanup() {
 	if v.serverCmd != nil && v.serverCmd.Process != nil {
 		v.serverCmd.Process.Kill()
+		_ = v.serverCmd.Wait()
+		v.serverCmd = nil
 	}
 	if v.testFile != "" {
 		os.Remove(v.testFile)

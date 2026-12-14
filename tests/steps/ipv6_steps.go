@@ -1250,9 +1250,17 @@ func (ctx *IPv6TestContext) returnedSockaddrIs(family int) error {
 	if !strings.Contains(s, "sockaddr") {
 		return fmt.Errorf("linux/pool_internal.h does not describe a sockaddr")
 	}
-	if ctx.AddrFamily != 0 && int(ctx.AddrFamily) != family {
-		return fmt.Errorf("session family is AF_INET%d but sockaddr_in%d was returned",
-			ctx.AddrFamily, family)
+	if ctx.AddrFamily != 0 {
+		got := int(ctx.AddrFamily)
+		if got == 2 || got == int(syscall.AF_INET) {
+			got = 4
+		} else if got == 10 || got == int(syscall.AF_INET6) {
+			got = 6
+		}
+		if got != family {
+			return fmt.Errorf("session family is AF_INET%d (raw %d) but sockaddr_in%d was returned",
+				got, ctx.AddrFamily, family)
+		}
 	}
 	return nil
 }
