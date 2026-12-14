@@ -101,6 +101,20 @@ name: Behavioural Tests
 #   GOOS=linux go vet ./...   -> clean, exit 0
 #   go vet ./...  (windows)   -> clean, exit 0
 #   go test ./...             -> builds and runs
+#
+# `scripts/stamp-pin.sh` belongs in the filter below. The build-tools step runs
+# `make -C <tree>` for linux, bridge, relay, vault and shim, and each of those
+# Makefiles' `stamp` target invokes ../scripts/stamp-pin.sh to write the
+# <tool>.sha256 sidecar the binary reads back at startup -- so an edit to that
+# script alone changes the pin, and therefore the attestation every tool
+# reports, without touching any path this filter used to list. The job could not
+# re-run on it. macos-build.yml and kernel-build.yml already list it for the
+# same reason; this filter was the last one still missing it.
+#
+# Named per file rather than as `scripts/**` because this job runs neither of
+# the other two scripts, and the whole-tree form would fire the suite on every
+# edit to them -- the precision debian-package.yml and macos-build.yml already
+# apply to their own scripts/ lists.
 on:
   push:
     branches: [master]
@@ -116,6 +130,7 @@ on:
       - 'macos/**'
       - 'tools/**'
       - 'spec/**'
+      - 'scripts/stamp-pin.sh'
       - '.github/workflows/behavioural-tests.yml'
   pull_request:
     branches: [master]
@@ -131,6 +146,7 @@ on:
       - 'macos/**'
       - 'tools/**'
       - 'spec/**'
+      - 'scripts/stamp-pin.sh'
       - '.github/workflows/behavioural-tests.yml'
 
 jobs:

@@ -47,14 +47,104 @@ static int open_pool(void)
     return 0;
 }
 
+/* ---- Numeric arguments ----
+ *
+ * Both ports and session slots were read with `atoi()` and cast to their
+ * narrow target, which bounds nothing and reports nothing: "70000" wrapped to
+ * 4464, "abc" and "-1" both became 0, and none of them said so.
+ *
+ * Out of range is an error rather than a clamp. A clamp is wrong in the
+ * direction that matters — `poolctl listen 70000` would come up on 4464 and
+ * look healthy while the peer dialled 70000 and was refused.
+ *
+ * An empty argument is rejected too. strtoul("") consumes nothing, so endptr
+ * comes back at the start of the string and *end alone cannot tell that apart
+ * from a value; requiring a digit first also keeps `poolctl listen ""` an
+ * error rather than a listener on a port nobody named.
+ *
+ * `what` names the argument in the complaint; the helpers do not know which
+ * one they were handed. Returns 0 and stores the value, or -1 with the message
+ * already on stderr.
+ */
+static int parse_port(const char *s, const char *what, uint16_t *out)
+{
+    char *end;
+    unsigned long v;
+
+    if (!*s) {
+        fprintf(stderr, "%s is empty; expected a port 0..65535\n", what);
+        return -1;
+    }
+    errno = 0;
+    v = strtoul(s, &end, 10);
+    if (end == s) {
+        fprintf(stderr, "%s must be a port 0..65535, not \"%s\"\n", what, s);
+        return -1;
+    }
+    if (*end != '\0') {
+        fprintf(stderr, "%s has trailing junk: \"%s\"\n", what, s);
+        return -1;
+    }
+    if (errno == ERANGE || v > 65535UL) {
+        fprintf(stderr, "%s must be 0..65535, not \"%s\"\n", what, s);
+        return -1;
+    }
+    *out = (uint16_t)v;
+    return 0;
+}
+
+/*
+ * A session slot. The module already refuses session_idx >= POOL_MAX_SESSIONS
+ * (pool_main.c), so "999" never indexed out of bounds — `poolctl send 999 x`
+ * failed in the kernel with EINVAL and said so. The cost of atoi() is the
+ * arguments that do NOT fail: "abc" became 0, and that one *acted*.
+ * `poolctl close abc` closed session 0 and printed "Session 0 closed" — a
+ * success nobody asked for, from a command that named no session. So this is
+ * not about the bound the kernel has; it is about the values that parse to
+ * something valid and wrong.
+ *
+ * Accepts non-negative decimal digits below POOL_MAX_SESSIONS and nothing
+ * else, so every argument that worked before works exactly as before.
+ */
+static int parse_idx(const char *s, uint32_t *out)
+{
+    char *end;
+    unsigned long v;
+
+    if (!*s) {
+        fprintf(stderr, "session index is empty; expected 0..%d\n",
+                POOL_MAX_SESSIONS - 1);
+        return -1;
+    }
+    errno = 0;
+    v = strtoul(s, &end, 10);
+    if (end == s || *end != '\0') {
+        fprintf(stderr, "session index must be 0..%d, not \"%s\"\n",
+                POOL_MAX_SESSIONS - 1, s);
+        return -1;
+    }
+    if (errno == ERANGE || v >= (unsigned long)POOL_MAX_SESSIONS) {
+        fprintf(stderr, "session index must be 0..%d, not \"%s\"\n",
+                POOL_MAX_SESSIONS - 1, s);
+        return -1;
+    }
+    *out = (uint32_t)v;
+    return 0;
+}
+
 static void cmd_listen(int argc, char **argv)
 {
-    uint16_t port;
+    /* Initialised, not merely "about to be assigned": parse_port writes
+     * through a pointer, which no compiler is obliged to prove it does on the
+     * zero-return path, and these tools build with -Werror. */
+    uint16_t port = 0;
+
     if (argc < 3) {
         fprintf(stderr, "Usage: poolctl listen <port>\n");
         return;
     }
-    port = (uint16_t)atoi(argv[2]);
+    if (parse_port(argv[2], "port", &port) < 0)
+        return;
     if (pool_dev_ioctl(pool_fd, POOL_IOC_LISTEN, &port) < 0) {
         perror("POOL_IOC_LISTEN");
         if (errno == ENOKEY)
@@ -69,12 +159,18 @@ static void cmd_connect(int argc, char **argv)
 {
     struct pool_connect_req req;
     struct addrinfo hints, *res;
+    uint16_t port = 0;
     int ret;
 
     if (argc < 4) {
         fprintf(stderr, "Usage: poolctl connect <ip|host> <port> [pool-address]\n");
         return;
     }
+    /* Before resolving the host: a bad port should cost nothing, and after the
+     * resolution the same "70000" that wrapped to 4464 would already have paid
+     * for a DNS lookup it was going to fail on anyway. */
+    if (parse_port(argv[3], "port", &port) < 0)
+        return;
 
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
@@ -94,7 +190,7 @@ static void cmd_connect(int argc, char **argv)
         pool_ipv4_to_mapped(ntohl(s4->sin_addr.s_addr), req.peer_addr);
         req.addr_family = AF_INET;
     }
-    req.peer_port = (uint16_t)atoi(argv[3]);
+    req.peer_port = port;
     freeaddrinfo(res);
     /* Optional: the POOL address the peer must prove (64 hex digits) */
     if (argc > 4 && hex_decode(argv[4], req.expect_addr, POOL_ADDR_SIZE) < 0) {
@@ -230,11 +326,14 @@ static void cmd_status(void)
 static void cmd_send(int argc, char **argv)
 {
     struct pool_send_req req;
+
+    memset(&req, 0, sizeof(req));
     if (argc < 4) {
         fprintf(stderr, "Usage: poolctl send <session_idx> <data>\n");
         return;
     }
-    req.session_idx = (uint32_t)atoi(argv[2]);
+    if (parse_idx(argv[2], &req.session_idx) < 0)
+        return;
     req.channel = 0;
     req.flags = 0;
     req.reserved = 0;
@@ -249,12 +348,18 @@ static void cmd_send(int argc, char **argv)
 
 static void cmd_close(int argc, char **argv)
 {
-    uint32_t idx;
+    uint32_t idx = 0;
     if (argc < 3) {
         fprintf(stderr, "Usage: poolctl close <session_idx>\n");
         return;
     }
-    idx = (uint32_t)atoi(argv[2]);
+    /* The one site where the silent 0 was a lie rather than a shrug: `poolctl
+     * close abc` used to close session 0 and print "Session 0 closed" — a
+     * success nobody asked for, naming a session the command never mentioned.
+     * The module would have refused 999 for us; it had no chance to refuse a
+     * word that had already parsed as 0. */
+    if (parse_idx(argv[2], &idx) < 0)
+        return;
     if (pool_dev_ioctl(pool_fd, POOL_IOC_CLOSE_SESS, &idx) < 0)
         perror("POOL_IOC_CLOSE_SESS");
     else
@@ -406,17 +511,39 @@ static int write_secret(const char *path, const uint8_t *p, size_t n,
 {
     char tmp[4096];
     const char *target = path;
-    int fd, flags = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | POOL_OPEN_BINARY;
+    int i, fd;
+    int flags = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | POOL_OPEN_BINARY;
 
     if (!exclusive) {
         if (snprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp)) {
             errno = ENAMETOOLONG;
             return -1;
         }
-        unlink(tmp);
         target = tmp;
     }
-    fd = pool_open_private(target, flags, 0600);
+
+    /*
+     * The old code unlinked the temp name and only then opened it with
+     * O_CREAT|O_EXCL: the unlink handed the check back, so the open proved
+     * nothing and left a window in which another writer could claim the
+     * name first. The name is also predictable, so a pre-existing symlink
+     * at it would be opened and written straight through. Opening first —
+     * exclusively, with no unlink in front — is the check.
+     *
+     * A .tmp left behind by a killed run must not wedge the write for ever,
+     * so EEXIST is retried exactly once, after clearing the name. Only the
+     * temp name is retried: an existing final file still fails on the
+     * exclusive path.
+     */
+    fd = -1;
+    for (i = 0; i < 2; i++) {
+        fd = pool_open_private(target, flags, 0600);
+        if (fd >= 0)
+            break;
+        if (errno != EEXIST || exclusive)
+            break;
+        unlink(target);
+    }
     if (fd < 0)
         return -1;
     while (n > 0) {
@@ -511,7 +638,41 @@ struct ident_file {
 
 static int ident_read(const char *path, struct ident_file *id)
 {
-    static uint8_t buf[POOL_IDENT_HDR + POOL_KEL_MAX_LEN + 1];
+    /* T1: no `+ 1` here — the file bound must equal the storage bound.
+     *
+     * POOL_IDENT_HDR is 48 (8 magic + 4 kel_len + 4 reserved + 32 seed) and
+     * POOL_KEL_MAX_LEN is 212 * 64 = 13568, so the slack made the buffer
+     * 13617 bytes and read_all() would accept a file of exactly that size:
+     * `got == cap`, the one-byte probe hits EOF, `len` comes back 13617. The
+     * length-consistency test below then permits kel_len = 13617 - 48 =
+     * 13569 — one more than id->kel holds.
+     *
+     * It did not actually overflow, because the explicit `kel_len >
+     * POOL_KEL_MAX_LEN` term rejects 13569 first. That is the whole finding:
+     * the overrun was held by a SECOND bound, and the bound that ought to
+     * carry it — `len == POOL_IDENT_HDR + kel_len`, which is the only test
+     * that speaks about the bytes actually in the buffer — did not. Drop the
+     * explicit term and the slack version copies 13569 bytes into 13568; the
+     * tight version still cannot, because len <= 13616 forces kel_len <=
+     * 13568 on its own. One of the two numbers is now redundant, and it is
+     * the one that needs no second check.
+     *
+     * Cost of the change is one message: a 13617-byte file used to be
+     * accepted by read_all and then reported "bad key event log length", and
+     * is now reported "File too big", which is what it is. The largest
+     * accepted log is unchanged at 13568 bytes — 64 events, the count the
+     * verifier allows.
+     *
+     * ident_write() needs no guard of its own: its buffer is sized to exactly
+     * POOL_IDENT_HDR + POOL_KEL_MAX_LEN and both callers keep kel_len at or
+     * below that ("new" writes 212; "rotate" tests kel_len + POOL_KEL_EVENT_LEN
+     * before appending), so n <= sizeof(buf) on every path that reaches it.
+     *
+     * key_read() keeps its `+ 1` deliberately. Its bound is `len != 40`, an
+     * exact size with no arithmetic to keep in step, and the slack is what
+     * lets read_all distinguish a 41-byte file from a 40-byte one.
+     */
+    static uint8_t buf[POOL_IDENT_HDR + POOL_KEL_MAX_LEN];
     uint8_t pk[32], sk[64];
     size_t len = 0;
     int ret = -1;

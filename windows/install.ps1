@@ -37,7 +37,33 @@ function Initialize-PoolNodeIdentity([string]$PoolctlPath) {
         Write-Warning "poolctl.exe not found at $PoolctlPath; skipping identity initialization."
         return
     }
-    New-Item -ItemType Directory -Force -Path $idDir | Out-Null
+    # Created with a protected ACL rather than inheriting C:\ProgramData's, which
+    # is readable by every local user. The identity FILE gets the same treatment
+    # one level down, from poolctl's own 0600 (pool_open_private in
+    # common/pool_win_compat.h), but a world-readable PARENT hands out the names
+    # of what is inside it, and the folder holds the node's address -- the one
+    # thing the README says must not leak when next.key does.
+    #
+    # Applied on creation only: an existing directory keeps whatever ACL the
+    # operator gave it, which an installer has no business resetting.
+    if (-not (Test-Path $idDir)) {
+        New-Item -ItemType Directory -Path $idDir | Out-Null
+        try {
+            $acl = Get-Acl -Path $idDir
+            $acl.SetAccessRuleProtection($true, $false)   # protected: drop inheritance
+            foreach ($rule in @($acl.Access)) { $acl.RemoveAccessRule($rule) | Out-Null }
+            foreach ($sid in @('NT AUTHORITY\SYSTEM', 'BUILTIN\Administrators',
+                               [Security.Principal.WindowsIdentity]::GetCurrent().Name)) {
+                $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+                    $sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+                $acl.AddAccessRule($rule)
+            }
+            Set-Acl -Path $idDir -AclObject $acl
+        } catch {
+            # Not fatal: the identity file still gets its own private DACL below.
+            Write-Warning "Could not protect ${idDir}: $($_.Exception.Message)"
+        }
+    }
     $nextPath = Join-Path $idDir 'next.key'
     if (Test-Path $nextPath) {
         $nextPath = Join-Path $idDir "next-$(Get-Date -Format 'yyyyMMddHHmmss')-$PID.key"
@@ -87,7 +113,23 @@ $BridgeFile = 'pool_bridge.exe'
 $installTools = -not $SkipTools
 $installBridge = -not $SkipBridge
 $installDriver = (-not $SkipDriver) -and (Test-Path (Join-Path $DriverSrcDir 'pool.sys'))
-$trustAndStartDriver = $installDriver -and (($InstallTestCert -or $StartDriver) -or (-not $SkipDriverStart))
+# Trust and start were one decision and are now two. The old expression's third
+# clause, (-not $SkipDriverStart), was true for a bare `install.ps1
+# -NonInteractive` -- so the default silent install imported pool-test.cer into
+# LocalMachine\Root and TrustedPublisher on EVERY machine, including the
+# Secure-Booted production hosts where a test-signed driver cannot load at all
+# and the import buys nothing.
+#
+# This is a DEFAULT change, not an API change: every switch keeps its meaning.
+#     -InstallTestCert   -> trust                (unchanged)
+#     -StartDriver       -> trust AND start      (unchanged; the two went together)
+#     -SkipDriverStart   -> start nothing        (unchanged)
+#     no switches        -> register and start, but do NOT trust
+# Only that last line differs, which is the point: trusting a test certificate
+# is a lab action (README's "Enabling the Kernel Driver" documents
+# `install-driver.ps1 -InstallTestCert -Start`), and it is now one flag.
+$trustDriver = $installDriver -and ($InstallTestCert -or $StartDriver)
+$startDriver = $installDriver -and (-not $SkipDriverStart)
 $autoIdentity = $installTools -and (-not $SkipAutoIdentity)
 
 if (-not $NonInteractive -and
@@ -121,11 +163,16 @@ if (-not $NonInteractive -and
         $drvAns = Read-Host 'Register POOL Kernel Driver (pool.sys / \\.\POOL)? [Y/n]'
         if ($drvAns -match '^(n|no)$') {
             $installDriver = $false
-            $trustAndStartDriver = $false
+            $trustDriver = $false
+            $startDriver = $false
         } elseif (-not $PSBoundParameters.ContainsKey('SkipDriverStart')) {
+            # Still one question, because -StartDriver and -InstallTestCert have
+            # always travelled together in install-driver.ps1's -TrustAndStartOnly.
+            # Answering no turns off both, exactly as it did before.
             $drvStartAns = Read-Host 'Trust test certificate and start POOL Kernel Driver now? [Y/n]'
             if ($drvStartAns -match '^(n|no)$') {
-                $trustAndStartDriver = $false
+                $trustDriver = $false
+                $startDriver = $false
             }
         }
     }
@@ -184,8 +231,13 @@ if ($existing) {
 # POOL's pool_service.exe (Program Files vs a dev tree), and only the one living
 # in $InstallDir blocks the copy.
 foreach ($stale in (Get-Process -Name 'pool_service' -ErrorAction SilentlyContinue)) {
+    # A prefix on a path boundary, not a bare StartsWith: $InstallDir is
+    # "...\POOL", which also prefixes a sibling like "...\POOLX" -- and that
+    # sibling's pool_service.exe is a different POOL whose files this install
+    # does not replace, so stopping it protects nothing.
     if ($stale.Path -and
-        $stale.Path.StartsWith($InstallDir, [StringComparison]::OrdinalIgnoreCase)) {
+        $stale.Path.StartsWith($InstallDir.TrimEnd('\') + '\',
+                               [StringComparison]::OrdinalIgnoreCase)) {
         Write-Host "Stopping orphaned pool_service.exe (PID $($stale.Id)) ..."
         Stop-Process -Id $stale.Id -Force -ErrorAction SilentlyContinue
     }
@@ -281,8 +333,8 @@ if ($installDriver) {
     $helper = Join-Path $DriverDstDir 'install-driver.ps1'
     if (Test-Path $helper) {
         $drvParams = @{}
-        if ($trustAndStartDriver -or $InstallTestCert) { $drvParams['InstallTestCert'] = $true }
-        if ($trustAndStartDriver -or $StartDriver)     { $drvParams['Start'] = $true }
+        if ($trustDriver) { $drvParams['InstallTestCert'] = $true }
+        if ($startDriver) { $drvParams['Start'] = $true }
         if ($Ports)           { $drvParams['Ports'] = $Ports }
         $drvParams['AnyPort'] = $AnyPort
         & $helper @drvParams

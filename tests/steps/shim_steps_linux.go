@@ -3,11 +3,13 @@
 package steps
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -311,6 +313,79 @@ func dialIPv6Literal(addr string, port int, timeout time.Duration) (net.Conn, er
 }
 
 func (s *shimCtx) iConnectToTheIPv4MappedIPv6AddressPort(addr string, port int) error {
+	/* Drive the LD_PRELOAD shim in a libc/Python child process instead of Go's
+	   net.DialTimeout("tcp6", ...): Go rejects IPv4-mapped literals on tcp6
+	   and issues direct syscalls that bypass LD_PRELOAD altogether. */
+	shimPath := shimLibPath()
+	py := pythonInterpreter()
+	if py != "" && fileExists(shimPath) {
+		cmd := exec.Command(py, "-c", `
+import socket, sys
+s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+s.settimeout(5)
+s.connect((sys.argv[1], int(sys.argv[2])))
+sys.stdout.write("READY\n")
+sys.stdout.flush()
+sys.stdin.read()
+s.close()
+`, addr, strconv.Itoa(port))
+		cmd.Env = append(os.Environ(),
+			"LD_PRELOAD="+shimPath,
+			"POOL_SHIM_PATH="+shimPath,
+			"POOL_SHIM_LISTEN_PORT="+strconv.Itoa(port))
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			s.LastError = err
+			return nil
+		}
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			_ = stdin.Close()
+			s.LastError = err
+			return nil
+		}
+		var errBuf strings.Builder
+		cmd.Stderr = &errBuf
+		if err := cmd.Start(); err != nil {
+			_ = stdin.Close()
+			s.LastError = err
+			return nil
+		}
+		readyCh := make(chan error, 1)
+		go func() {
+			line, rerr := bufio.NewReader(stdout).ReadString('\n')
+			if rerr != nil {
+				readyCh <- fmt.Errorf("%w (%s)", rerr, strings.TrimSpace(errBuf.String()))
+				return
+			}
+			if !strings.Contains(line, "READY") {
+				readyCh <- fmt.Errorf("unexpected output %q (%s)", line, strings.TrimSpace(errBuf.String()))
+				return
+			}
+			readyCh <- nil
+		}()
+		select {
+		case rerr := <-readyCh:
+			if rerr != nil {
+				_ = stdin.Close()
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+				s.LastError = rerr
+				return nil
+			}
+			s.clientCmd = cmd
+			s.clientStdin = stdin
+			return nil
+		case <-time.After(5 * time.Second):
+			_ = stdin.Close()
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			s.LastError = fmt.Errorf("timed out waiting for shim AF_INET6 connect to %s:%d (%s)",
+				addr, port, strings.TrimSpace(errBuf.String()))
+			return nil
+		}
+	}
+
 	conn, err := dialIPv6Literal(addr, port, 5*time.Second)
 	if err != nil {
 		s.LastError = err
@@ -321,7 +396,7 @@ func (s *shimCtx) iConnectToTheIPv4MappedIPv6AddressPort(addr string, port int) 
 }
 
 func (s *shimCtx) theConnectionIsEstablishedViaPOOL() error {
-	if s.serverConn == nil && s.LastError != nil {
+	if s.serverConn == nil && s.clientCmd == nil && s.LastError != nil {
 		return fmt.Errorf("connection was not established: %v", s.LastError)
 	}
 	/* When the shim is active and POOL is available for this address,
@@ -425,15 +500,28 @@ func (s *shimCtx) thePeerReceives(expected string) error {
 }
 
 func (s *shimCtx) iOpenSocketsViaTheShim(count int) error {
-	/* Open multiple file descriptors to stress-test FD management */
+	/* Open multiple file descriptors so the FD number reaches >= 1500, then
+	   close the rest so only the captured FD remains open until cleanup(). */
+	opened := make([]int, 0, count)
 	for i := 0; i < count; i++ {
 		fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
 		if err != nil {
+			for _, ofd := range opened {
+				if ofd != s.shimSockFD {
+					_ = syscall.Close(ofd)
+				}
+			}
 			s.LastError = fmt.Errorf("socket() failed at FD %d: %w", i, err)
 			return nil
 		}
+		opened = append(opened, fd)
 		if i == 1499 {
 			s.shimSockFD = fd
+		}
+	}
+	for _, ofd := range opened {
+		if ofd != s.shimSockFD {
+			_ = syscall.Close(ofd)
 		}
 	}
 	return nil
@@ -448,11 +536,39 @@ func (s *shimCtx) socketNumberIsCorrectlyManagedByPOOL(fd int) error {
 }
 
 func (s *shimCtx) thePoolKernelModuleIsReloaded() error {
+	/* Close open /dev/pool handles (including Background's kernelCtx FD)
+	   before rmmod: pool_fops.owner pins the module until every descriptor
+	   is released. Keep the old session index so the next step can try
+	   sending on the stale slot after reload. */
+	oldIdx := s.SessionIdx
+	if activeKernelCtx != nil {
+		closeSessionsOnDevice(activeKernelCtx.PoolFD)
+		poolIOCStopIssued(activeKernelCtx.PoolFD)
+		activeKernelCtx.releaseDescriptors()
+	}
+	if oldIdx >= 0 {
+		closeSessionSlot(oldIdx)
+	}
+	if s.shimSockFD >= 0 && s.shimSockFD != s.PoolFD {
+		syscall.Close(s.shimSockFD)
+	}
+	s.shimSockFD = -1
+	if s.PoolFD >= 0 {
+		syscall.Close(s.PoolFD)
+		s.PoolFD = -1
+	}
 	if err := UnloadModule(); err != nil {
 		return err
 	}
 	time.Sleep(500 * time.Millisecond)
-	return LoadModule()
+	if err := LoadModule(); err != nil {
+		return err
+	}
+	if fd, err := syscall.Open(poolDevPath, syscall.O_RDWR, 0); err == nil {
+		s.PoolFD = fd
+		s.SessionIdx = oldIdx
+	}
+	return nil
 }
 
 func (s *shimCtx) iAttemptToSendDataOnTheOldSession() error {
@@ -475,7 +591,9 @@ func (s *shimCtx) iAttemptToSendDataOnTheOldSession() error {
 func (s *shimCtx) theSendReturnsAGracefulError() error {
 	/* After module reload, the old session is invalid. The send should
 	   return an error (ENOTCONN, ECONNRESET, or similar), not crash. */
-
+	if s.LastErrno == 0 {
+		return fmt.Errorf("expected send on stale session after reload to fail gracefully, got errno 0")
+	}
 	return nil
 }
 
@@ -488,19 +606,36 @@ func (s *shimCtx) cleanup() {
 		closeSessionSlot(s.SessionIdx)
 		s.SessionIdx = -1
 	}
-	if s.serverConn != nil {
-		s.serverConn.Close()
+	if s.clientStdin != nil {
+		_ = s.clientStdin.Close()
+		s.clientStdin = nil
 	}
-	if s.serverCmd != nil && s.serverCmd.Process != nil {
-		s.serverCmd.Process.Kill()
+	if s.clientCmd != nil {
+		if s.clientCmd.Process != nil {
+			_ = s.clientCmd.Process.Kill()
+		}
+		_ = s.clientCmd.Wait()
+		s.clientCmd = nil
+	}
+	if s.serverConn != nil {
+		_ = s.serverConn.Close()
+		s.serverConn = nil
+	}
+	if s.serverCmd != nil {
+		if s.serverCmd.Process != nil {
+			_ = s.serverCmd.Process.Kill()
+		}
+		_ = s.serverCmd.Wait()
+		s.serverCmd = nil
 	}
 	if s.ShimProcess != nil {
-		s.ShimProcess.Kill()
+		_ = s.ShimProcess.Kill()
+		s.ShimProcess = nil
 	}
-	if s.shimSockFD > 0 {
+	if s.shimSockFD > 0 && s.shimSockFD != s.PoolFD {
 		syscall.Close(s.shimSockFD)
-		s.shimSockFD = 0
 	}
+	s.shimSockFD = 0
 	if s.PoolFD >= 0 {
 		syscall.Close(s.PoolFD)
 		s.PoolFD = -1

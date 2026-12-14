@@ -762,9 +762,45 @@ int pool_km_flow_on_recv(POOL_KM_FLOW *f, size_t len, int fin, int abort,
                     need_worker = TRUE;
                 }
             } else if (verdict == POOL_WFP_V_WAIT) {
-                if (len > 0 && f->sniff_len + len < POOL_HEADER_SIZE) {
-                    memcpy(f->sniff + f->sniff_len, seg_head, len);
-                    f->sniff_len += (uint32_t)len;
+                /* Sniff this segment, but only as far as the header.
+                 *
+                 * `f->sniff` is POOL_HEADER_SIZE bytes (80) and every flush
+                 * below copies exactly f->sniff_len of it, so the bound has to
+                 * be a bound on the TOTAL, not on the increment. Written as
+                 * `sniff_len + len < POOL_HEADER_SIZE` -- as it was -- it
+                 * compares the total against 80 too, but the wrong way: the
+                 * segment is admitted while the total stays BELOW 80, so a
+                 * segment that completes the header is not copied at all.
+                 *
+                 * Reachable case, and the whole point of the buffer. The first
+                 * indication is 40 bytes: comb_len is 40, the verdict is WAIT
+                 * (pool_wfp_inbound_verdict returns WAIT for anything under
+                 * POOL_HEADER_SIZE), and 40 + 40 is not < 80, so the second
+                 * half is thrown away and sniff_len stays 40. The next
+                 * indication is then 40 bytes against a 40-byte buffer --
+                 * comb_len is 40, take is 40, the verdict is POOL -- and the
+                 * 40 bytes just flushed are 40 bytes of zeros. A POOL INIT
+                 * split at 40 bytes is therefore never recognised and the
+                 * connection runs as plain TCP, which is the one outcome
+                 * this callout exists to avoid.
+                 *
+                 * `< POOL_HEADER_SIZE` rather than `<=`: `<=` would copy the
+                 * whole of a segment that arrives when the header is already
+                 * complete, writing up to 80 bytes past f->sniff. The
+                 * complete-header case needs no copy either -- the next
+                 * indication rebuilds comb from sniff plus its own segment,
+                 * so bytes past the header are not the verdict's concern.
+                 *
+                 * The bound is on sniff_len + len, so a segment of 200 bytes
+                 * against a 70-byte buffer copies 10 and drops the rest, which
+                 * is what "the first 80 bytes decide" means. */
+                if (len > 0 && f->sniff_len < POOL_HEADER_SIZE) {
+                    uint32_t room = (uint32_t)POOL_HEADER_SIZE - f->sniff_len;
+                    uint32_t copy_n = (uint32_t)len < room ? (uint32_t)len
+                                                           : room;
+
+                    memcpy(f->sniff + f->sniff_len, seg_head, copy_n);
+                    f->sniff_len += copy_n;
                 }
                 if (f->sniff_start_ns == 0)
                     f->sniff_start_ns = pool_km_mono_ns();

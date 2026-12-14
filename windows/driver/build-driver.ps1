@@ -5,7 +5,7 @@
 #>
 #Requires -Version 5.1
 param(
-    [string]$Version = '2.0.6',
+    [string]$Version = '2.0.7',
     [string]$WdkVersion = '10.0.28000.3231',
     [string]$CacheDir = $(if ($env:RUNNER_TEMP) { Join-Path $env:RUNNER_TEMP 'pool-wdk-cache' } else { Join-Path $env:TEMP 'pool-wdk-cache' }),
     [string]$OutDir = $PSScriptRoot,
@@ -258,6 +258,16 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # 5. Update DriverVer version in pool.inf if present and sign pool.sys
+#
+# This is the one place the checked-in pool.inf's DriverVer line gets read, and
+# it is overwritten on every run: `-replace 'DriverVer\s*=.*'` matches the whole
+# line, and the date is `(Get-Date)`, i.e. the build's clock. So the literal in
+# the file is a placeholder for the local build only (windows/README.md:208 runs
+# this script with no -Version, so $Version falls back to the param default
+# above), and CI passes -Version ${{ needs.build-windows-binaries.outputs.version }}
+# -- which windows-build.yml:56 derives from the very same dkms.conf PACKAGE_VERSION
+# this tree now carries. Keep the default in step with dkms.conf or a local
+# build stamps pool.sys and pool.inf with a version the package disagrees with.
 $infPath = Join-Path $OutDir 'pool.inf'
 if (Test-Path $infPath) {
     $ver4 = "$Version.0"

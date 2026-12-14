@@ -624,7 +624,14 @@ static uint32_t pool_km_state_digest(POOL_KM_SESSION *sess)
 
 /* ---- Telemetry (linux/pool_telemetry.c) ---- */
 
-/* RTT and jitter as EWMAs (7/8), from the ACKs to this end's packets */
+/* RTT and jitter as EWMAs (7/8), from the ACKs to this end's packets
+ *
+ * Known limitation, both engines: (prev * 7 + sample) can overflow. The
+ * fields are u64 nanoseconds, so prev * 7 has to reach ~2^64, i.e. an
+ * accumulated RTT near 2.6e18 ns -- about 84 years of one session's RTTs.
+ * Unreachable, and unlike the two bounds below it is not worth a guard.
+ * Documented, not fixed, and identical on Linux.
+ */
 static void pool_km_rtt_sample(POOL_KM_SESSION *sess, uint64_t rtt)
 {
     struct pool_telemetry *t = &sess->telemetry;
@@ -644,11 +651,57 @@ static void pool_km_telemetry_update(POOL_KM_SESSION *sess, uint64_t now)
     uint64_t total = sess->packets_recv + lost;
     uint64_t sent = sess->bytes_sent;
 
-    t->loss_rate_ppm = total ? (uint32_t)(lost * 1000000ULL / total) : 0;
-    if (now > sess->tput_ns + 1000000ULL) {
-        uint64_t us = (now - sess->tput_ns) / 1000ULL;
-        uint64_t bps = (sent - sess->tput_bytes) * 8ULL * 1000000ULL / us;
+    /*
+     * loss_ppm = lost * 1e6 / total, and the multiply has to come first:
+     * dividing first truncates lost / total to zero for every session that
+     * has not lost its whole send.  The multiply itself wraps once
+     * packets_lost passes ~0ULL / 1e6 (~1.8e13); because the counter never
+     * resets, that would corrupt every later sample, not just one, so
+     * bound it as linux/pool_telemetry.c's pool_telemetry_record_recv()
+     * does.  Past that point the answer is what the 32-bit wire field
+     * carries anyway (100%), so saturate rather than wrap, and clamp the
+     * quotient too: packets_lost is fed by the gap accounting and a gap can
+     * overshoot the true loss.  ~0ULL, not UINT64_MAX, because this file is
+     * compiled both by the WDK and by mingw and the two disagree on whether
+     * stdint.h's macro reaches here; the file already spells ceilings this
+     * way (0xFFFFFFFFULL).
+     */
+    {
+        const uint64_t max_lost = ~0ULL / 1000000ULL;
+        uint64_t ppm;
 
+        if (!total || lost >= max_lost || lost >= total) {
+            ppm = total ? 1000000ULL : 0;
+        } else {
+            ppm = (lost * 1000000ULL) / total;
+            if (ppm > 1000000ULL)
+                ppm = 1000000ULL;
+        }
+        t->loss_rate_ppm = (uint32_t)ppm;
+    }
+
+    if (now > sess->tput_ns + 1000000ULL) {
+        /*
+         * bps = delta * 8e6 / us, likewise multiply first -- and likewise
+         * bound the multiply.  The bound is ~0ULL / 8e6, ~2.3e12 bytes in
+         * one interval.  The interval is one heartbeat -- tput_ns is reset
+         * on every call -- so reaching it needs ~1845 s at 10 Gbps, some
+         * 369 heartbeats at the 5 s default without the thread having
+         * advanced the sample.  Not reachable, but nothing here is bounded
+         * by the wire either.  Past it the rate is past the 32-bit field's
+         * 4.29 Gbps ceiling regardless, so saturate.  As on Linux this
+         * trusts that the interval counter (tput_bytes) only ever moves
+         * forward with bytes_sent, so the difference cannot underflow.
+         */
+        const uint64_t max_delta = ~0ULL / 8000000ULL;
+        uint64_t delta = sent - sess->tput_bytes;
+        uint64_t us = (now - sess->tput_ns) / 1000ULL;
+        uint64_t bps;
+
+        if (delta > max_delta)
+            bps = 0xFFFFFFFFULL;
+        else
+            bps = (delta * 8ULL * 1000000ULL) / us;
         t->throughput_bps = bps > 0xFFFFFFFFULL ? 0xFFFFFFFFu : (uint32_t)bps;
         sess->tput_ns = now;
         sess->tput_bytes = sent;
@@ -1615,8 +1668,15 @@ static int32_t pool_km_hs_install(POOL_KM_SESSION *sess, int32_t sess_idx,
     memcpy(sess->crypto.remote_pubkey, remote_pub, POOL_KEY_SIZE);
     memcpy(sess->crypto.shared_secret, k->master, POOL_KEY_SIZE);
 
-    if (pool_km_derive_keys(&sess->crypto) != 0)
+    if (pool_km_derive_keys(&sess->crypto) != 0) {
+        /* RT-C04: shared_secret was copied in above and derive_keys has
+         * already written session_key and hmac_key, so all three are live
+         * secrets by now. The two sibling failure paths below each wipe;
+         * this one did not, which made it the single gap in the "every
+         * secret is wiped on every exit path" claim. */
+        RtlSecureZeroMemory(&sess->crypto, sizeof(sess->crypto));
         return POOL_WIN_ERR_GENERIC;
+    }
     /* T2: derive_keys picked the random sequence start; the shadow
      * counter starts there too (rekeys keep the counter) */
     sess->shadow_local_seq = sess->crypto.local_seq;

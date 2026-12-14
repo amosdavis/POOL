@@ -1078,6 +1078,21 @@ void pool_crypto_cleanup_session(struct pool_crypto_state *cs)
     memzero_explicit(cs->local_privkey, POOL_KEY_SIZE);
 }
 
+/*
+ * F1: the ceiling the AEAD entry points accept for one length.
+ *
+ * 0xFFFF is the wire's own limit: hdr.payload_len is be16, so pool_net.c
+ * refuses a payload past POOL_MAX_PAYLOAD before it reaches this file
+ * (:129) and refuses the ciphertext again before cpu_to_be16 (:186).
+ * POOL_NET_MAX_PAYLOAD is that same 0xFFFF, declared there, so the value is
+ * the one the transport already uses rather than a second opinion of it.
+ *
+ * Naming it here is what lets the length arithmetic below be checked at the
+ * site that does the arithmetic. Three callers bound these lengths today and
+ * do not bound them identically; this file should not have to know which.
+ */
+#define POOL_CRYPTO_MAX_LEN  0xFFFF
+
 /* Encrypt data with ChaCha20-Poly1305 */
 int pool_crypto_encrypt(struct pool_crypto_state *cs,
                         const uint8_t *plaintext, int plain_len,
@@ -1088,9 +1103,31 @@ int pool_crypto_encrypt(struct pool_crypto_state *cs,
     struct scatterlist sg_plain, sg_cipher;
     uint8_t nonce[POOL_NONCE_SIZE];
     uint8_t *combined;
-    int ret, total_len;
+    int ret;
+    size_t total_len;
     DECLARE_CRYPTO_WAIT(wait);
 
+    /*
+     * F1: the bound that makes total_len = plain_len + POOL_TAG_SIZE safe.
+     *
+     * A negative plain_len used to reach the addition as -1, so total_len
+     * became 15: a 15-byte kmalloc, a memcpy of (size_t)-1 bytes into it,
+     * and a scatterlist 15 bytes long over a buffer the caller had sized
+     * from its own plain_len. Refuse the range rather than guard the
+     * arithmetic, and say it in the same -EINVAL the entry point already
+     * uses for a length it will not take.
+     *
+     * The upper bound is not reachable today -- pool_net.c:129 has already
+     * refused a payload over POOL_MAX_PAYLOAD - POOL_TAG_SIZE -- but this is
+     * the site that does the addition, and pool_net.c's own comment at :181
+     * ("keep the bound here too") is the same rule applied one frame out.
+     *
+     * total_len is size_t, not int, so the + POOL_TAG_SIZE cannot overflow
+     * a signed int and the memcpy/scatter lengths below cannot be read as
+     * huge unsigned values.
+     */
+    if (plain_len < 0 || plain_len > POOL_CRYPTO_MAX_LEN - POOL_TAG_SIZE)
+        return -EINVAL;
     if (!cs->aead)
         return -EINVAL;
 
@@ -1117,7 +1154,7 @@ int pool_crypto_encrypt(struct pool_crypto_state *cs,
     if (ret)
         return ret;
 
-    total_len = plain_len + POOL_TAG_SIZE;
+    total_len = (size_t)plain_len + POOL_TAG_SIZE;
     combined = kmalloc(total_len, GFP_KERNEL);
     if (!combined)
         return -ENOMEM;
@@ -1141,7 +1178,7 @@ int pool_crypto_encrypt(struct pool_crypto_state *cs,
     ret = crypto_wait_req(crypto_aead_encrypt(req), &wait);
     if (ret == 0) {
         memcpy(ciphertext, combined, total_len);
-        *cipher_len = total_len;
+        *cipher_len = (int)total_len;
     }
 
     aead_request_free(req);
@@ -1162,7 +1199,28 @@ int pool_crypto_decrypt(struct pool_crypto_state *cs,
     int ret;
     DECLARE_CRYPTO_WAIT(wait);
 
-    if (!cs->aead || cipher_len < POOL_TAG_SIZE)
+    /*
+     * F1: the same bound as the encrypt path, at the site that does the
+     * subtraction.
+     *
+     * cipher_len already had its lower bound (`cipher_len <
+     * POOL_TAG_SIZE`), which is what keeps `cipher_len - POOL_TAG_SIZE`
+     * from going negative into *plain_len; what it did not have was an
+     * upper one. The caller that matters here is pool_net_recv_packet(),
+     * whose plen comes straight off hdr.payload_len -- a wire u16 -- and
+     * whose own guard is `plen > POOL_MAX_PAYLOAD + POOL_TAG_SIZE`, one
+     * whole tag wider than anything this function can hand back. A peer
+     * sending a 65535-byte INTEGRITY packet therefore drove the memcpy at
+     * the bottom of the success path with a length the caller's buffer had
+     * no room for.
+     *
+     * POOL_CRYPTO_MAX_LEN - POOL_TAG_SIZE is the widest plaintext this
+     * function can report, and it is the widest plaintext pool_net.c will
+     * accept on the way back in, so the two ends of the round trip now agree
+     * on the ceiling instead of only on the lower one.
+     */
+    if (!cs->aead || cipher_len < POOL_TAG_SIZE ||
+        cipher_len > POOL_CRYPTO_MAX_LEN)
         return -EINVAL;
 
     /* C01: Match nonce construction from encrypt (big-endian sequence) */
@@ -1380,7 +1438,24 @@ static int pool_crypto_seal_op(const uint8_t key[POOL_KEY_SIZE],
 
     aead_request_free(req);
 out_buf:
-    memzero_explicit(buf, buf_len);
+    /*
+     * F4: only wipe a buffer that exists.
+     *
+     * The ENOMEM path below jumps to out_tfm, past this label, so the
+     * memzero_explicit here never sees a NULL today. That is the accident
+     * the finding is about: out_buf is a fall-through label, not an
+     * allocation check, and a future `ret = -ENOMEM; goto out_buf;` — the
+     * natural thing to write for a failure between the kzalloc and the
+     * request allocation — would hand memzero_explicit() a NULL and a
+     * buf_len-byte length. On the kernel's memzero_explicit that is
+     * memset(NULL, 0, n), which for n > 0 is a NULL dereference rather than
+     * a no-op.
+     *
+     * The guard costs nothing at run time and removes the requirement that
+     * the label's contract hold by luck of who jumps where.
+     */
+    if (buf)
+        memzero_explicit(buf, buf_len);
     kfree(buf);
 out_tfm:
     crypto_free_aead(tfm);

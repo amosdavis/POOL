@@ -41,7 +41,18 @@
 # merely stale: packaging that rewrites the binary after the sidecar was
 # written. See the note at the --restamp branch for why that is not drift.
 #
-# No dependency beyond sh, awk and sha256sum (or shasum on BSD/macOS).
+# No dependency beyond sh, awk, tr, od and sha256sum (or shasum on BSD/macOS).
+#
+# `tr` and `od` are here because the script really does use them and a reader
+# checking the claim would otherwise go looking for a missing dependency:
+#
+#   - tr, in read_sidecar() to strip whitespace from the sidecar's first field,
+#     and in is_shared_object() on the od output.
+#   - od, in is_shared_object() to read e_type out of the ELF header (see that
+#     function's own note for the offset and why od rather than readelf).
+#
+# Both are POSIX, so this adds nothing a POSIX system lacks; the list above is
+# the honest one.
 
 set -e
 
@@ -131,11 +142,25 @@ dests=""
 for dest in "$@"; do
 	case "$dest" in
 		/*) abs="$dest" ;;
-		*)  abs=$(pwd)/"$dest" ;;
+		*) abs=$(pwd)/"$dest" ;;
 	esac
+	# A Windows-style argument is left alone, and that is not cosmetic. Under
+	# MSYS a path handed over as `C:\foo\bar` does not start with `/`, so the
+	# case above joins the working directory onto it and produces
+	# `//c/Users/.../POOL/C:\foo\bar` — a path nothing resolves, reported as
+	# "no such file". `pwd` here returns an MSYS path while the argument is a
+	# Windows one, and the two do not compose. Callers on that platform pass
+	# MSYS paths (`build/poolctl`) or absolute ones (`/c/...`), and both work;
+	# this branch exists so a `C:\` argument is handed to the tool as given
+	# rather than quietly prefixed.
+	#
 	# Newline-joining keeps this POSIX-sh-compatible (no arrays, no eval) while
-	# still surviving a space in a path; the consumer reads it back line by
-	# line rather than with `$(...)`, which would split on the space.
+	# still surviving a space in a path — but only if the consumer reads the
+	# list back a line at a time. `for dest in $(...)` does not: word splitting
+	# keeps newlines as separators, yet splits on every SPACE inside a field, so
+	# one path becomes two. Both loops below therefore redirect a here-document
+	# onto `done`, whose contents are never field-split (see the note at the
+	# first loop).
 	dests="$dests$abs
 "
 done
@@ -152,7 +177,7 @@ done
 #
 # Byte offset 0x10 of an ELF header is e_type, half-word little-endian on the
 # machines this ships to; ET_DYN is 3. od is POSIX, so this adds no dependency
-# the script does not already have beyond sh, awk and sha256sum.
+# beyond the sh, awk, tr and od listed at the top of this file.
 is_shared_object()
 {
 	etype=$(od -An -tu2 -N2 -j16 "$1" 2>/dev/null | tr -d ' \n')
@@ -165,13 +190,19 @@ is_shared_object()
 
 # One entry per line rather than `for x in "$@"`: the absolute paths are
 # newline-joined so an argument containing a space stays one entry, and the
-# loop below reads them back with `while read`. A heredoc feeds the list rather
-# than `< <(printf ...)`, because process substitution leaves the shell reading
-# the loop body off a pipe it must then seek back into; on some platforms the
-# first `read` returns EOF before a byte is delivered, which would check
-# nothing and still exit 0.
+# loop below reads them back with `while read`. A here-document feeds the list
+# rather than `< <(printf ...)`, because process substitution leaves the shell
+# reading the loop body off a pipe it must then seek back into; on some
+# platforms the first `read` returns EOF before a byte is delivered, which
+# would check nothing and still exit 0. A pipe would not do either: the body
+# of a `while` after `|` runs in a subshell, so the `rc` the loop accumulates
+# would be lost when it ended.
 stamp_one()
 {
+		# `$1` into the same global the loop uses, so the function reads the
+		# argument it was handed rather than whatever the caller's variable
+		# happens to hold. `local` would be tidier but the script has no arrays
+		# and no other reason to reach for a bashism.
 		dest=$1
 
 		if [ ! -f "$dest" ]; then
@@ -272,9 +303,110 @@ stamp_one()
 }
 
 rc=0
-for dest in $(printf '%s\n' "$dests" | sed '/^$/d'); do
-	stamp_one "$dest" || rc=1
-done
+
+# One iteration per line of $dests, in this shell.
+#
+# The old form was `for dest in $(printf '%s\n' "$dests" | sed '/^$/d')`, which
+# word-splits the substitution: newlines survive as separators (field splitting
+# does not re-split on IFS whitespace after another IFS whitespace char) but
+# every space inside a path is also a split point, so one path became two
+# entries and the guarantee the $dests builder claims was false. `make install
+# DESTDIR="/mnt/node 1"` from linux/Makefile is the reachable case.
+#
+# A here-document redirected onto `done` instead of a command substitution in a
+# `for` word list, because here-document contents are never field-split or
+# globbed. Measured on paths carrying a space, a `$`, a backtick and a
+# backslash: the old form returns nine fragments where four paths were meant,
+# and this form returns the four whole. Two details that are load-bearing:
+#
+#   - The delimiter is UNQUOTED so that `$dests` expands into the here-doc. A
+#     quoted delimiter would make it literal text and the loop would run once
+#     over "$dests". The value a parameter expansion contributes is not re-scanned
+#     for $, ` or \, so nothing inside a path is expanded a second time; and
+#     `<<-` strips leading TABS only, never spaces, so the indentation and the
+#     path's own spaces are different things.
+#   - `|| [ -n "$dest" ]` covers the last line: bash's here-doc appends a
+#     newline, so nothing is lost here, but a list whose final line has none
+#     would otherwise be dropped. The empty iteration it produces for the
+#     trailing newline is skipped by the `[ -n "$dest" ]` guard below rather
+#     than left to stamp_one, which would print a bare "no such file: ".
+#
+# `done <<-\tLIST` rather than `for dest in <<-LIST`: bash 5.2 in sh mode
+# rejects a redirection on a `for` word list ("redirection unexpected"), and
+# dash says "redirection unexpected" too, so the redirect has to go on `done`.
+# The loop body has to update `rc` anyway, which a piped `while` could not do
+# (a compound after `|` runs in a subshell, so its assignments are gone).
+#
+# `rc` accumulates the WORST status stamp_one returns, not just "any failure":
+# 2 means "this argument was never a file", which the second pass would only
+# repeat, while 1 means drift or a missing sidecar, which the second pass
+# re-derives from the bytes it just wrote. The old `|| rc=1` flattened the two
+# into 1, so the documented distinction was unobservable and the restamp guard
+# below meant "no argument failed at all". `exit "$rc"` still reports 0/1/2 —
+# 2 for "an argument was not a file" — and nothing leaks a 2 out of a
+# successful restamp, because the second pass re-runs only over the arguments
+# that were files and each of those returns 0 or 1.
+#
+# Under `set -e` the status must be taken with `|| st=$?`, never with a bare
+# `stamp_one "$dest"; st=$?`: a function call whose status is non-zero ends the
+# script, because the list it belongs to is not an exempt context. Measured —
+# with `f() { return 2; }`, `f; st=$?; echo reached` prints nothing and exits
+# 2, so the first argument that was not a file would have ended the run before
+# the second pass was ever reached. `st=0` first, because `|| st=$?` assigns
+# only on failure: an empty `st` makes the `-gt` comparison below print
+# "integer expression expected" and read as false, which would silently drop
+# the status. (`st=$0` was the first attempt and is wrong here — dash sets `$0`
+# to "0" while bash-in-sh-mode sets it to "sh", so it works under one and not
+# the other.)
+if [ "$mode" = restamp ]; then
+	rc=0
+	missing=0
+	missing_seen=""
+	restamped=0
+	# The arguments that were files, newline-joined the same way $dests is. The
+	# second pass runs over THIS list: a non-file would only repeat the first
+	# pass's message, appended after the success lines for the good ones rather
+	# than beside the failure that caused it.
+	files=""
+	while IFS= read -r dest || [ -n "$dest" ]; do
+		# Skip a blank line. `dests` ends in a newline by construction, so the
+		# here-document's own trailing newline arrives as one empty line, and
+		# stamp_one would report "no such file: " and return 2 for it — which
+		# would make every successful run exit 2. This is the job the old form's
+		# `sed '/^$/d'` was doing.
+		[ -n "$dest" ] || continue
+		# `st=0`, then `|| st=$?` — never a bare `stamp_one` followed by
+		# `st=$?`. Two measured traps: under `set -e` a compound list whose last
+		# command fails exits the script instead of returning the status (`f;
+		# st=$?` after `f() { return 2; }` never reaches the next echo), so the
+		# capture has to be an `||`; and `$?` is only assigned on failure, so a
+		# success would otherwise leave `st` empty and the `-gt` test below
+		# complain "integer expression expected".
+		st=0
+		stamp_one "$dest" || st=$?
+		# Count what each status means for the second pass, then accumulate the
+		# worst one for `exit`. 2 ("never a file") is not re-checked — see below
+		# — but it still has to reach the exit status.
+		case "$st" in
+			0) restamped=$((restamped + 1))
+			   files="$files$dest
+" ;;
+			2) missing=$((missing + 1)); missing_seen="$missing_seen $dest" ;;
+		esac
+		[ "$st" -gt "$rc" ] && rc="$st"
+	done <<-LIST
+		$dests
+		LIST
+else
+	while IFS= read -r dest || [ -n "$dest" ]; do
+		[ -n "$dest" ] || continue
+		st=0
+		stamp_one "$dest" || st=$?
+		[ "$st" -gt "$rc" ] && rc="$st"
+	done <<-LIST
+		$dests
+		LIST
+fi
 
 # --restamp wants a *second* pass. The first rewrote the sidecars; the second
 # verifies each tool agrees with what it now says, which is the whole point of
@@ -289,16 +421,30 @@ done
 # nothing to do with the pin. Callers that want the run too pass --verify
 # explicitly, and a .so simply is not one of them.
 #
-# Return 2 from the first pass means "this argument was never a file", so the
-# second pass would only repeat the message — accumulate it and skip the loop.
+# Run it over the arguments that WERE files, not over all of them: an argument
+# that was never a file would only repeat the first pass's message, appended
+# after the success lines for the good ones rather than beside its own failure.
+# That is what `missing` counts, and it is why the old guard — `if [ "$rc" = 0 ]`
+# over a flattened status — was wrong in the other direction: one argument with
+# no sidecar suppressed the verification pass for every other argument, which is
+# the opposite of what "rewrite and then re-verify in one step" is for. A
+# restamp that verified nothing at all would be a silent no-op, so the loop is
+# skipped only when there was nothing to restamp.
 if [ "$mode" = restamp ]; then
 	mode=check
-	if [ "$rc" = 0 ]; then
-		rc=0
-		for dest in $(printf '%s\n' "$dests" | sed '/^$/d'); do
-			stamp_one "$dest" || rc=1
-		done
+	if [ "$restamped" -gt 0 ]; then
+		while IFS= read -r dest || [ -n "$dest" ]; do
+			[ -n "$dest" ] || continue
+			st=0
+			stamp_one "$dest" || st=$?
+			[ "$st" -gt "$rc" ] && rc="$st"
+		done <<-LIST
+			$files
+			LIST
+	fi
+	if [ "$missing" -gt 0 ]; then
+		echo "stamp-pin: $missing argument(s) were not files; not re-checked:$missing_seen" >&2
 	fi
 fi
 
-exit $rc
+exit "$rc"

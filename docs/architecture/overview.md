@@ -75,9 +75,11 @@ directories to `protocol/`, `crypto/`, `transport/`, `adapters/`. POOL
 deliberately keeps the OS-named layout (`linux/`, `macos/`, `windows/`,
 `bridge/`, `shim/`, `relay/`, `vault/`) because:
 
-1. The kernel build (`linux/Kbuild`), DKMS packaging
-   (`debian/pool-dkms.dkms`), and the platform service units all encode
-   these paths; renaming would break the build and packaging.
+1. The kernel build (`linux/Kbuild`, whose `pool-y` object list reaches
+   into `../common/`), DKMS packaging (`linux/packaging/dkms.conf`, plus the
+   `usr/src/pool-<version>/{linux,common}` tree `debian/rules` stages that
+   config into), and the platform service units all encode these paths;
+   renaming would break the build and packaging.
 2. The SAMM typed model (`model.toml`) already captures the intent-based
    layering machine-checkably, so the directory names do not need to
    carry that load.

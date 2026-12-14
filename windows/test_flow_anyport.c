@@ -37,6 +37,26 @@ static int g_failures;
     } \
 } while (0)
 
+/* W1: the fatal sibling of CHECK. Same tally, same report, then main's single
+ * cleanup block runs - for the checks whose failure leaves the next statement
+ * dereferencing the very thing that failed (a pipe_create() that returned NULL,
+ * a listener that failed to bind). CHECK stays non-fatal everywhere else, so a
+ * payload or state mismatch still reports every remaining assertion instead of
+ * only the first.
+ *
+ * It is safe because EVERY pipe_create()/bind_loopback_listener() call site in
+ * this file is the first statement of its { } block, and because everything the
+ * cleanup path reads is initialised at file scope or before the tests start -
+ * see the notes on `fail:` at the end of main. */
+#define CHECKF(cond, what) do { \
+    g_checks++; \
+    if (!(cond)) { \
+        g_failures++; \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, what); \
+        goto fail; \
+    } \
+} while (0)
+
 static void make_loopback_v4(uint8_t addr[16])
 {
     pool_km_ipv4_to_mapped(0x7F000001u, addr);
@@ -399,6 +419,20 @@ struct fwd_pair {
     SOCKET b;
 };
 
+/* W2: fwd_pump does NOT own its struct fwd_pair, so it must not free it.
+ * fwd_conn owns base, p1 and p2 and frees all three after joining both pumps,
+ * so the struct that was handed to a pump is live for the whole pump life.
+ *
+ * Termination, with no timeout in sight:
+ *   - recv(fp->a) blocks until fp->a carries data, EOF or an error.
+ *   - fp->a is written only by fwd_conn, which keeps it open until both joins
+ *     return, and is closed by fwd_conn right after them. A close of a socket
+ *     with a receive pending completes the recv: EOF (0) or WSAECONNRESET
+ *     (-1), never a re-block.
+ *   - send_all_sock(fp->b) only returns while making progress (Winsock sends
+ *     are synchronous), so the loop advances or exits; it never stalls here.
+ * Hence every pump exits on its own, and the unconditional join below cannot
+ * deadlock. */
 static DWORD WINAPI fwd_pump(LPVOID param)
 {
     struct fwd_pair *fp = (struct fwd_pair *)param;
@@ -410,16 +444,18 @@ static DWORD WINAPI fwd_pump(LPVOID param)
             break;
     }
     (void)shutdown(fp->b, SD_SEND);
-    free(fp);
     return 0;
 }
 
+/* One accepted connection: two half-pipes, two pump threads, one owner. The
+ * pair structs and all three sockets belong here - nothing is freed until both
+ * pumps have been joined. */
 static DWORD WINAPI fwd_conn(LPVOID param)
 {
     struct fwd_pair *base = (struct fwd_pair *)param;
     struct fwd_pair *p1 = (struct fwd_pair *)malloc(sizeof(*p1));
     struct fwd_pair *p2 = (struct fwd_pair *)malloc(sizeof(*p2));
-    HANDLE t1, t2;
+    HANDLE t1 = NULL, t2 = NULL;
 
     if (!p1 || !p2) {
         free(p1);
@@ -433,10 +469,12 @@ static DWORD WINAPI fwd_conn(LPVOID param)
     p2->a = base->b; p2->b = base->a;
     t1 = CreateThread(NULL, 0, fwd_pump, p1, 0, NULL);
     t2 = CreateThread(NULL, 0, fwd_pump, p2, 0, NULL);
-    if (t1) { WaitForSingleObject(t1, 10000); CloseHandle(t1); }
-    if (t2) { WaitForSingleObject(t2, 10000); CloseHandle(t2); }
+    if (t1) { WaitForSingleObject(t1, INFINITE); CloseHandle(t1); }
+    if (t2) { WaitForSingleObject(t2, INFINITE); CloseHandle(t2); }
     closesocket(base->a);
     closesocket(base->b);
+    free(p1);
+    free(p2);
     free(base);
     return 0;
 }
@@ -478,79 +516,6 @@ static DWORD WINAPI forwarder_thread_fn(LPVOID param)
         th = CreateThread(NULL, 0, fwd_conn, base, 0, NULL);
         if (th)
             CloseHandle(th);
-    }
-    return 0;
-}
-
-struct plain_srv_cfg {
-    SOCKET ls;
-    int server_first;
-    volatile LONG stop;
-    volatile LONG saw_secret;
-    volatile LONG http_ok;
-};
-
-static DWORD WINAPI plain_srv_fn(LPVOID param)
-{
-    struct plain_srv_cfg *cfg = (struct plain_srv_cfg *)param;
-
-    while (InterlockedCompareExchange(&cfg->stop, 0, 0) == 0) {
-        fd_set rfds;
-        struct timeval tv;
-        SOCKET cs;
-        char buf[4096];
-        int total = 0;
-
-        FD_ZERO(&rfds);
-        FD_SET(cfg->ls, &rfds);
-        tv.tv_sec = 0;
-        tv.tv_usec = 50000;
-        if (select(0, &rfds, NULL, NULL, &tv) <= 0)
-            continue;
-        cs = accept(cfg->ls, NULL, NULL);
-        if (cs == INVALID_SOCKET)
-            continue;
-
-        if (cfg->server_first) {
-            (void)send_all_sock(cs, "220 SMTP Ready\r\n", 16);
-            for (;;) {
-                int n = recv(cs, buf + total, (int)sizeof(buf) - 1 - total, 0);
-                if (n <= 0)
-                    break;
-                total += n;
-                buf[total] = '\0';
-                if ((unsigned char)buf[0] == 0x40) {
-                    (void)send_all_sock(cs, "500 Syntax Error\r\n", 18);
-                    break;
-                }
-                if (strstr(buf, "QUIT\r\n")) {
-                    (void)send_all_sock(cs, "221 Bye\r\n", 9);
-                    break;
-                }
-            }
-        } else {
-            DWORD rto = 1500;
-            (void)setsockopt(cs, SOL_SOCKET, SO_RCVTIMEO, (const char *)&rto, sizeof(rto));
-            for (;;) {
-                int n = recv(cs, buf + total, (int)sizeof(buf) - 1 - total, 0);
-                if (n <= 0)
-                    break;
-                total += n;
-                buf[total] = '\0';
-                if ((unsigned char)buf[0] == 0x40) {
-                    (void)send_all_sock(cs, "HTTP/1.1 400 Bad Request\r\n\r\n", 28);
-                    break;
-                }
-                if (strstr(buf, "SECRET"))
-                    InterlockedExchange(&cfg->saw_secret, 1);
-                if (strstr(buf, "GET /hello HTTP/1.1\r\n\r\n")) {
-                    InterlockedIncrement(&cfg->http_ok);
-                    (void)send_all_sock(cs, "HTTP/1.1 200 OK\r\n\r\nPlainWorks", 29);
-                    break;
-                }
-            }
-        }
-        closesocket(cs);
     }
     return 0;
 }
@@ -621,15 +586,280 @@ static DWORD WINAPI client_connect_thread_fn(LPVOID param)
     return 0;
 }
 
+/* ---- KEVENT manual/auto-reset (4d8118c) ----
+ *
+ * The regression is the pair `SynchronizationEvent` / `NotificationEvent`
+ * itself. pool_km_um.h maps them to ntdef.h's meanings,
+ *
+ *     #define NotificationEvent    0   (auto-reset)
+ *     #define SynchronizationEvent 1   (manual-reset)
+ *
+ * and 4d8118c had them the other way round. The one that bites is f->inj_gate
+ * (pool_km_flow.c:1648, SynchronizationEvent + TRUE), the gate flow_gate_-
+ * enter/flow_gate_leave hand the injector through one io call at a time.
+ *
+ * NOTE WHAT THIS BLOCK CAN AND CANNOT CATCH, because the obvious test is the
+ * wrong one. pool_um_wait clears a NON-manual event on the wake that
+ * satisfied it -- `if (ok && !ev->manual) ev->signaled = 0;` -- and the first
+ * cut of this block tried to reproduce the header's deadlock by driving the
+ * gate. That cannot fire: every gate use is a MATCHED pair (all three sites,
+ * pool_km_flow.c:268/271, 310/329, 335/329/338), and a matched enter/leave is
+ * a strict mutex under either mapping. The re-inverted build passed 91/91 for
+ * exactly that reason. So the discriminating checks below are the mapping
+ * itself and the latching behaviour its clear-on-wake produces, asserted on a
+ * raw KEVENT; `struct _POOL_KM_FLOW` is private to pool_km_flow.c, so f->
+ * inj_gate was never reachable from here in any case.
+ *
+ * Every wait is BOUNDED. flow_gate_enter waits INFINITE (NULL), and a
+ * re-inverted mapping would park this block there instead of failing it -- a
+ * hang is a worse test than a reported failure. */
+
+#define TFA_GATE_PAIRS   2u     /* gate_enter/leave pairs per worker below */
+#define TFA_WAIT_MS      2000   /* bounded wait for every check in this block */
+
+/* One injector: wait for the gate, count the pair, hand it on. Its own counter
+ * and its own index, so the two workers never write the same field; volatile
+ * + Interlocked like every other cross-thread counter in this file. */
+struct tfa_gate_run {
+    KEVENT *ev;
+    volatile LONG passes;
+};
+
+static void tfa_gate_worker(void *ctx)
+{
+    struct tfa_gate_run *r = (struct tfa_gate_run *)ctx;
+    unsigned i;
+
+    for (i = 0; i < TFA_GATE_PAIRS; i++) {
+        (void)KeWaitForSingleObject(r->ev, Executive, KernelMode, FALSE, NULL);
+        InterlockedIncrement(&r->passes);
+        KeSetEvent(r->ev, IO_NO_INCREMENT, FALSE);
+    }
+}
+
+static void test_kevent_reset_kind(void)
+{
+    KEVENT sync, notif;
+    LARGE_INTEGER wait_ms;
+
+    /* 1. The mapping itself. These two ARE the regression, stated literally:
+     * an inversion fails both and names the constant that was expected. */
+    KeInitializeEvent(&sync, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&notif, NotificationEvent, FALSE);
+    CHECK(sync.manual == 1,
+          "KeInitializeEvent(SynchronizationEvent) is MANUAL-reset (ntdef.h)");
+    CHECK(notif.manual == 0,
+          "KeInitializeEvent(NotificationEvent) is AUTO-reset (ntdef.h)");
+
+    /* 2. What that mapping makes of a latched event. pool_um_wait's clear-on-
+     * wake means a manual-reset event stays latched until someone clears it,
+     * and an auto-reset one is consumed by the first wait that finds it --
+     * which is the whole difference between the two kinds, and what inj_gate's
+     * "meant to stay latched" rests on. Bounded, so an inversion reports here
+     * rather than hanging on the INFINITE wait flow_gate_enter uses. */
+    wait_ms.QuadPart = -(LONGLONG)(TFA_WAIT_MS * 10000);   /* 100 ns units */
+    KeInitializeEvent(&sync, SynchronizationEvent, TRUE);
+    KeInitializeEvent(&notif, NotificationEvent, TRUE);
+    CHECK(KeWaitForSingleObject(&sync, Executive, KernelMode, FALSE,
+                                &wait_ms) == STATUS_SUCCESS &&
+          KeWaitForSingleObject(&sync, Executive, KernelMode, FALSE,
+                                &wait_ms) == STATUS_SUCCESS,
+          "a latched MANUAL-reset event stays latched across two waits "
+          "(SynchronizationEvent)");
+    CHECK(KeWaitForSingleObject(&notif, Executive, KernelMode, FALSE,
+                                &wait_ms) == STATUS_SUCCESS &&
+          KeWaitForSingleObject(&notif, Executive, KernelMode, FALSE,
+                                &wait_ms) == POOL_UM_STATUS_TIMEOUT,
+          "a latched AUTO-reset event is consumed by the first wait "
+          "(NotificationEvent)");
+
+    /* 3. The one thing the two kinds agree on: KeClearEvent clears either,
+     * unconditionally. Non-discriminating, but the block would be lopsided
+     * without it -- a shim that cleared only one kind would still pass 1 and 2. */
+    KeClearEvent(&sync);
+    CHECK(sync.signaled == 0, "KeClearEvent clears a manual-reset event");
+    KeClearEvent(&notif);
+    CHECK(notif.signaled == 0, "KeClearEvent clears an auto-reset event");
+
+    /* 4. What inj_gate is FOR: the gate really passes threads one at a time and
+     * loses no wakeups, so both workers complete every pair. Non-discriminating
+     * under the shim (a matched enter/leave serialises under either mapping --
+     * see the note above), and kept because it is the property the gate exists
+     * for, and it fails if pool_um_wait ever stops re-checking under its lock. */
+    {
+        struct tfa_gate_run r0, r1;
+        PKTHREAD t0 = NULL, t1 = NULL;
+        int ok = 1;
+
+        KeInitializeEvent(&sync, SynchronizationEvent, TRUE);
+        r0.ev = r1.ev = &sync;
+        r0.passes = r1.passes = 0;
+
+        if (pool_km_spawn_thread(tfa_gate_worker, &r0, &t0) != 0)
+            ok = 0;
+        else if (pool_km_spawn_thread(tfa_gate_worker, &r1, &t1) != 0)
+            ok = 0;
+        else {
+            ULONGLONG dl = GetTickCount64() + 20000;   /* 20 s ceiling */
+            while (GetTickCount64() < dl &&
+                   ((unsigned)(r0.passes + r1.passes) < (2u * TFA_GATE_PAIRS)))
+                Sleep(5);
+            ok = ((unsigned)r0.passes == TFA_GATE_PAIRS &&
+                  (unsigned)r1.passes == TFA_GATE_PAIRS);
+        }
+
+        CHECK(ok,
+              "a SynchronizationEvent gate passes both injector threads all the "
+              "way through (inj_gate: no lost wakeup)");
+
+        if (t0) {
+            (void)KeWaitForSingleObject(t0, Executive, KernelMode, FALSE, NULL);
+            ObDereferenceObject(t0);
+        }
+        if (t1) {
+            (void)KeWaitForSingleObject(t1, Executive, KernelMode, FALSE, NULL);
+            ObDereferenceObject(t1);
+        }
+    }
+}
+
+/* ---- Plain TCP test server ---- */
+
+struct plain_srv_cfg {
+    SOCKET ls;
+    int server_first;
+    volatile LONG stop;
+    volatile LONG saw_secret;
+    volatile LONG http_ok;
+};
+
+/* W3: the three background servers' cfgs, their listener sockets and their
+ * thread handles live HERE rather than in main's frame. main hands each thread
+ * the address of one of these and then joins it with a FINITE timeout, so a
+ * thread can still be running once main has returned; static storage never dies
+ * and the listener sockets are closed only after the joins, so a stranded thread
+ * neither reads a dead frame nor races main for a field. */
+static struct forwarder_cfg g_fwd;
+static struct plain_srv_cfg g_http_srv, g_smtp_srv;
+static SOCKET g_fwd_ls = INVALID_SOCKET, g_http_ls = INVALID_SOCKET,
+              g_smtp_ls = INVALID_SOCKET;
+static HANDLE g_fwd_thr = NULL, g_http_thr = NULL, g_smtp_thr = NULL;
+
+/* W3: main joins each of these threads with a FINITE timeout, so a thread may
+ * still be running when main returns - and it may then touch cfg. That is safe
+ * only because of where cfg lives (see the static-storage block above) and
+ * because of one rule: after a thread's CreateThread, main writes no field of
+ * its cfg, so the thread is the last writer of every field it owns and cfg->stop
+ * (set once, before the joins) is the only field two threads ever share. A timed
+ * join is then merely late, not wrong. */
+static DWORD WINAPI plain_srv_fn(LPVOID param)
+{
+    struct plain_srv_cfg *cfg = (struct plain_srv_cfg *)param;
+
+    while (InterlockedCompareExchange(&cfg->stop, 0, 0) == 0) {
+        fd_set rfds;
+        struct timeval tv;
+        SOCKET cs;
+        char buf[4096];
+        int total = 0;
+
+        FD_ZERO(&rfds);
+        FD_SET(cfg->ls, &rfds);
+        tv.tv_sec = 0;
+        tv.tv_usec = 50000;
+        if (select(0, &rfds, NULL, NULL, &tv) <= 0)
+            continue;
+        cs = accept(cfg->ls, NULL, NULL);
+        if (cs == INVALID_SOCKET)
+            continue;
+
+        /* W3: on BOTH paths. The receive timeout used to be set only in the
+         * client-speaks-first branch, so a server-speaks-first peer that
+         * connected and sent nothing parked this thread in recv() with nothing
+         * to wake it - which is what let it outlive main's join and then read
+         * cfg out of main's dead stack frame. 1500 ms bounds one idle
+         * connection, so shutdown_servers()' 2000 ms join now has time to
+         * catch the thread's return from recv() and its re-read of cfg->stop. */
+        {
+            DWORD rto = 1500;
+            (void)setsockopt(cs, SOL_SOCKET, SO_RCVTIMEO, (const char *)&rto, sizeof(rto));
+        }
+
+        if (cfg->server_first) {
+            (void)send_all_sock(cs, "220 SMTP Ready\r\n", 16);
+            for (;;) {
+                int n = recv(cs, buf + total, (int)sizeof(buf) - 1 - total, 0);
+                if (n <= 0)
+                    break;
+                total += n;
+                buf[total] = '\0';
+                if ((unsigned char)buf[0] == 0x40) {
+                    (void)send_all_sock(cs, "500 Syntax Error\r\n", 18);
+                    break;
+                }
+                if (strstr(buf, "QUIT\r\n")) {
+                    (void)send_all_sock(cs, "221 Bye\r\n", 9);
+                    break;
+                }
+            }
+        } else {
+            for (;;) {
+                int n = recv(cs, buf + total, (int)sizeof(buf) - 1 - total, 0);
+                if (n <= 0)
+                    break;
+                total += n;
+                buf[total] = '\0';
+                if ((unsigned char)buf[0] == 0x40) {
+                    (void)send_all_sock(cs, "HTTP/1.1 400 Bad Request\r\n\r\n", 28);
+                    break;
+                }
+                if (strstr(buf, "SECRET"))
+                    InterlockedExchange(&cfg->saw_secret, 1);
+                if (strstr(buf, "GET /hello HTTP/1.1\r\n\r\n")) {
+                    InterlockedIncrement(&cfg->http_ok);
+                    (void)send_all_sock(cs, "HTTP/1.1 200 OK\r\n\r\nPlainWorks", 29);
+                    break;
+                }
+            }
+        }
+        closesocket(cs);
+    }
+    return 0;
+}
+
+/* W3: stop and join the three background servers. Idempotent - main's fall-through
+ * and the `fail:` path both call it, and a CHECKF can only fire once.
+ *
+ * The join is a TIMEOUT, so it can lose the race: each server spends up to 50 ms
+ * in select() before it re-reads cfg->stop, so 2000 ms is generous but not
+ * proven. That is why nothing a server touches lives in main's frame - the cfgs
+ * are static (see W3 above) and the listener sockets are closed here, AFTER the
+ * joins, so a server that overruns its join never sees a closed listener and
+ * never races main for a field. */
+static void shutdown_servers(void)
+{
+    InterlockedExchange(&g_fwd.stop, 1);
+    InterlockedExchange(&g_http_srv.stop, 1);
+    InterlockedExchange(&g_smtp_srv.stop, 1);
+    if (g_fwd_thr) { WaitForSingleObject(g_fwd_thr, 2000); CloseHandle(g_fwd_thr); g_fwd_thr = NULL; }
+    if (g_http_thr) { WaitForSingleObject(g_http_thr, 2000); CloseHandle(g_http_thr); g_http_thr = NULL; }
+    if (g_smtp_thr) { WaitForSingleObject(g_smtp_thr, 2000); CloseHandle(g_smtp_thr); g_smtp_thr = NULL; }
+    if (g_fwd_ls != INVALID_SOCKET) { closesocket(g_fwd_ls); g_fwd_ls = INVALID_SOCKET; }
+    if (g_http_ls != INVALID_SOCKET) { closesocket(g_http_ls); g_http_ls = INVALID_SOCKET; }
+    if (g_smtp_ls != INVALID_SOCKET) { closesocket(g_smtp_ls); g_smtp_ls = INVALID_SOCKET; }
+}
+
 /* ---- Main test suite ---- */
 
 int main(void)
 {
+    /* W1: main's cleanup path reads no local at all that a test block owns -
+     * the servers' cfgs, listener sockets and thread handles are the statics
+     * above (for W3's reason), and the one local it could read, `tmp`, is
+     * initialised here. `infos` is uninitialised, but neither shutdown_servers()
+     * nor the cleanup calls read it. */
     uint16_t listen_port = 0, any_port = 0, http_port = 0, smtp_port = 0, in_port = 0;
-    SOCKET tmp, fwd_ls, http_ls, smtp_ls, in_ls;
-    struct forwarder_cfg fwd;
-    struct plain_srv_cfg http_srv, smtp_srv;
-    HANDLE fwd_thr, http_thr, smtp_thr;
+    SOCKET tmp = INVALID_SOCKET;
     struct pool_win_session_info infos[POOL_MAX_SESSIONS];
 
     CHECK(NT_SUCCESS(pool_km_crypto_init()), "crypto init");
@@ -649,27 +879,24 @@ int main(void)
     CHECK(pool_km_is_listen_port((uint16_t)(listen_port + 1)) == 0, "other port is not listen_port");
 
     /* Start TCP forwarder simulating a POOL-capable server on any_port */
-    fwd_ls = bind_loopback_listener(&any_port);
-    CHECK(fwd_ls != INVALID_SOCKET, "bind forwarder");
-    memset(&fwd, 0, sizeof(fwd));
-    fwd.ls = fwd_ls;
-    fwd.target_port = listen_port;
-    fwd_thr = CreateThread(NULL, 0, forwarder_thread_fn, &fwd, 0, NULL);
+    g_fwd_ls = bind_loopback_listener(&any_port);
+    CHECKF(g_fwd_ls != INVALID_SOCKET, "bind forwarder");
+    g_fwd.ls = g_fwd_ls;
+    g_fwd.target_port = listen_port;
+    g_fwd_thr = CreateThread(NULL, 0, forwarder_thread_fn, &g_fwd, 0, NULL);
 
     /* Start plain HTTP server */
-    http_ls = bind_loopback_listener(&http_port);
-    CHECK(http_ls != INVALID_SOCKET, "bind http server");
-    memset(&http_srv, 0, sizeof(http_srv));
-    http_srv.ls = http_ls;
-    http_thr = CreateThread(NULL, 0, plain_srv_fn, &http_srv, 0, NULL);
+    g_http_ls = bind_loopback_listener(&http_port);
+    CHECKF(g_http_ls != INVALID_SOCKET, "bind http server");
+    g_http_srv.ls = g_http_ls;
+    g_http_thr = CreateThread(NULL, 0, plain_srv_fn, &g_http_srv, 0, NULL);
 
     /* Start plain server-speaks-first SMTP server */
-    smtp_ls = bind_loopback_listener(&smtp_port);
-    CHECK(smtp_ls != INVALID_SOCKET, "bind smtp server");
-    memset(&smtp_srv, 0, sizeof(smtp_srv));
-    smtp_srv.ls = smtp_ls;
-    smtp_srv.server_first = 1;
-    smtp_thr = CreateThread(NULL, 0, plain_srv_fn, &smtp_srv, 0, NULL);
+    g_smtp_ls = bind_loopback_listener(&smtp_port);
+    CHECKF(g_smtp_ls != INVALID_SOCKET, "bind smtp server");
+    g_smtp_srv.ls = g_smtp_ls;
+    g_smtp_srv.server_first = 1;
+    g_smtp_thr = CreateThread(NULL, 0, plain_srv_fn, &g_smtp_srv, 0, NULL);
 
     /* 1. Outbound STRICT to POOL server */
     {
@@ -681,7 +908,7 @@ int main(void)
 
         make_req(&req, listen_port);
         p = pipe_create(&req, s, POOL_KM_FLOW_DIR_OUTBOUND, POOL_KM_FLOW_STRICT, 0, 1);
-        CHECK(p != NULL, "T1 pipe created");
+        CHECKF(p != NULL, "T1 pipe created");
         CHECK(pipe_app_send(p, "GET /strict HTTP/1.0\r\n\r\n", 24, 0) == POOL_KM_FLOW_ABSORB,
               "T1 strict send absorbed");
 
@@ -716,10 +943,10 @@ int main(void)
         pool_km_flows_stats(NULL, NULL, &f0);
         make_req(&req, http_port);
         p = pipe_create(&req, s, POOL_KM_FLOW_DIR_OUTBOUND, POOL_KM_FLOW_STRICT, 0, 1);
-        CHECK(p != NULL, "T2 pipe created");
+        CHECKF(p != NULL, "T2 pipe created");
         (void)pipe_app_send(p, "SECRET_MUST_NOT_LEAK", 20, 0);
         CHECK(pipe_wait_app_rx(p, 0, 1, 5000), "T2 strict non-POOL aborted");
-        CHECK(InterlockedCompareExchange(&http_srv.saw_secret, 0, 0) == 0,
+        CHECK(InterlockedCompareExchange(&g_http_srv.saw_secret, 0, 0) == 0,
               "T2 plain server never saw SECRET plaintext");
         {
             ULONGLONG dl = GetTickCount64() + 2000;
@@ -750,7 +977,7 @@ int main(void)
 
         s1 = connect_loopback(any_port);
         p1 = pipe_create(&req, s1, POOL_KM_FLOW_DIR_OUTBOUND, POOL_KM_FLOW_PREFER, 0, 1);
-        CHECK(p1 != NULL, "T3a pipe created");
+        CHECKF(p1 != NULL, "T3a pipe created");
         (void)pipe_app_send(p1, "Hello AnyPort", 13, 0);
 
         srv_idx = wait_for_one_visible_session(5000);
@@ -774,7 +1001,7 @@ int main(void)
         /* Second connection uses cached_pool=1 -> skips probe */
         s2 = connect_loopback(any_port);
         p2 = pipe_create(&req, s2, POOL_KM_FLOW_DIR_OUTBOUND, POOL_KM_FLOW_PREFER, 1, 1);
-        CHECK(p2 != NULL, "T3b pipe created");
+        CHECKF(p2 != NULL, "T3b pipe created");
         (void)pipe_app_send(p2, "Second AnyPort", 14, 0);
         srv_idx = wait_for_one_visible_session(5000);
         CHECK(srv_idx != 0xFFFFFFFFu, "T3b upgraded via cache");
@@ -799,7 +1026,7 @@ int main(void)
         make_req(&req, http_port);
         s = connect_loopback(http_port);
         p = pipe_create(&req, s, POOL_KM_FLOW_DIR_OUTBOUND, POOL_KM_FLOW_PREFER, 0, 1);
-        CHECK(p != NULL, "T4 pipe created");
+        CHECKF(p != NULL, "T4 pipe created");
         /* Send first part before probe decides */
         (void)pipe_app_send(p, "GET /hello ", 11, 0);
         Sleep(250);
@@ -810,7 +1037,7 @@ int main(void)
         CHECK(pipe_wait_app_rx(p, 29, 0, 5000) &&
               memcmp(p->app_rx, "HTTP/1.1 200 OK\r\n\r\nPlainWorks", 29) == 0,
               "T4 plain HTTP response received intact");
-        CHECK(InterlockedCompareExchange(&http_srv.http_ok, 0, 0) == 1,
+        CHECK(InterlockedCompareExchange(&g_http_srv.http_ok, 0, 0) == 1,
               "T4 HTTP server saw exact ordered request");
         CHECK(pool_km_peer_cache_lookup(req.peer_addr, http_port) == POOL_WFP_PEER_NO,
               "T4 HTTP peer cached NO");
@@ -827,7 +1054,7 @@ int main(void)
         make_req(&req, smtp_port);
         s = connect_loopback(smtp_port);
         p = pipe_create(&req, s, POOL_KM_FLOW_DIR_OUTBOUND, POOL_KM_FLOW_PREFER, 0, 1);
-        CHECK(p != NULL, "T5 pipe created");
+        CHECKF(p != NULL, "T5 pipe created");
         CHECK(pipe_wait_app_rx(p, 16, 0, 5000) &&
               memcmp(p->app_rx, "220 SMTP Ready\r\n", 16) == 0,
               "T5 deferred server banner delivered intact after probe failed");
@@ -851,6 +1078,7 @@ int main(void)
         fake_init[45] = 0x10;
         make_req(&req, listen_port);
         p = pipe_create(&req, s, POOL_KM_FLOW_DIR_OUTBOUND, POOL_KM_FLOW_PREFER, 0, 0);
+        CHECKF(p != NULL, "T6 pipe created");
         res = pipe_app_send(p, fake_init, sizeof(fake_init), 0);
         CHECK(res == POOL_KM_FLOW_PERMIT, "T6 native POOL client gets FLOW_PASS");
         CHECK(InterlockedCompareExchange(&p->probe_calls, 0, 0) == 0,
@@ -863,6 +1091,7 @@ int main(void)
         struct pool_win_connect_req req;
         struct client_connect_ctx cc;
         SOCKET acc_s;
+        SOCKET in_ls = INVALID_SOCKET;
         HANDLE cthr;
         struct test_pipe *p;
         uint32_t cli_idx;
@@ -870,7 +1099,7 @@ int main(void)
         uint32_t got = 0;
 
         in_ls = bind_loopback_listener(&in_port);
-        CHECK(in_ls != INVALID_SOCKET, "T7 bind inbound listener");
+        CHECKF(in_ls != INVALID_SOCKET, "T7 bind inbound listener");
         make_req(&cc.req, in_port);
         cc.sess_idx = -1;
         cthr = CreateThread(NULL, 0, client_connect_thread_fn, &cc, 0, NULL);
@@ -879,6 +1108,7 @@ int main(void)
 
         make_req(&req, 50000);
         p = pipe_create(&req, acc_s, POOL_KM_FLOW_DIR_INBOUND, POOL_KM_FLOW_PREFER, 0, 0);
+        CHECKF(p != NULL, "T7 pipe created");
         WaitForSingleObject(cthr, 5000);
         CloseHandle(cthr);
         cli_idx = (uint32_t)cc.sess_idx;
@@ -905,6 +1135,7 @@ int main(void)
         (void)pool_km_close_session(cli_idx);
         close_all_sessions_direct();
         closesocket(in_ls);
+        in_ls = INVALID_SOCKET;
     }
 
     /* 8. Inbound ANY-PORT -> plain HTTP GET -> immediate FLOW_PASS, zero worker */
@@ -916,6 +1147,7 @@ int main(void)
 
         make_req(&req, 50001);
         p = pipe_create(&req, s, POOL_KM_FLOW_DIR_INBOUND, POOL_KM_FLOW_PREFER, 0, 0);
+        CHECKF(p != NULL, "T8 pipe created");
         res = pool_km_flow_on_recv(p->flow, 16, 0, 0, test_copy_buf,
                                    "GET / HTTP/1.1\r\n");
         CHECK(res == POOL_KM_FLOW_PERMIT, "T8 plain HTTP GET gets immediate FLOW_PASS");
@@ -933,6 +1165,7 @@ int main(void)
 
         make_req(&req, 50002);
         p = pipe_create(&req, s, POOL_KM_FLOW_DIR_INBOUND, POOL_KM_FLOW_PREFER, 0, 0);
+        CHECKF(p != NULL, "T9 pipe created");
         res = pipe_app_send(p, "SSH-2.0-Server\r\n", 16, 0);
         CHECK(res == POOL_KM_FLOW_PERMIT, "T9 server-speaks-first gets immediate FLOW_PASS");
         CHECK(InterlockedCompareExchange(&p->start_calls, 0, 0) == 0,
@@ -950,6 +1183,7 @@ int main(void)
 
         make_req(&req, 50003);
         p = pipe_create(&req, s, POOL_KM_FLOW_DIR_INBOUND, POOL_KM_FLOW_PREFER, 0, 0);
+        CHECKF(p != NULL, "T10 pipe created");
         res = pool_km_flow_on_recv(p->flow, 1, 0, 0, test_copy_buf, &at);
         CHECK(res == POOL_KM_FLOW_ABSORB, "T10 partial 0x40 absorbed");
         CHECK(InterlockedCompareExchange(&p->start_calls, 0, 0) == 1,
@@ -963,6 +1197,11 @@ int main(void)
         pipe_destroy(p);
     }
 
+    /* 13. KEVENT manual/auto-reset (4d8118c's regression). Last: it needs no
+     * listener, no session and no port, and every check in it drives a raw
+     * KEVENT rather than flow state. */
+    test_kevent_reset_kind();
+
     /* 11. Outbound ANY-PORT (cached_pool=1) -> delayed app write (>10ms) upgrades cleanly */
     {
         struct pool_win_connect_req req;
@@ -974,7 +1213,7 @@ int main(void)
         make_req(&req, any_port);
         s = connect_loopback(any_port);
         p = pipe_create(&req, s, POOL_KM_FLOW_DIR_OUTBOUND, POOL_KM_FLOW_PREFER, 1, 1);
-        CHECK(p != NULL, "T11 pipe created");
+        CHECKF(p != NULL, "T11 pipe created");
         Sleep(150);
         CHECK(wait_for_one_visible_session(50) == 0xFFFFFFFFu,
               "T11 waits for first app write before opening POOL session");
@@ -1012,7 +1251,7 @@ int main(void)
             make_req(&req, any_port);
             s = connect_loopback(any_port);
             p = pipe_create(&req, s, POOL_KM_FLOW_DIR_OUTBOUND, POOL_KM_FLOW_PREFER, 1, 1);
-            CHECK(p != NULL, "T12a pipe created");
+            CHECKF(p != NULL, "T12a pipe created");
             CHECK(pipe_app_send(p, "GET /big HTTP/1.0\r\n\r\n", 21, 0) == POOL_KM_FLOW_ABSORB,
                   "T12a request absorbed");
             srv_idx = wait_for_one_visible_session(5000);
@@ -1044,7 +1283,7 @@ int main(void)
         make_req(&req, any_port);
         s = connect_loopback(any_port);
         p = pipe_create(&req, s, POOL_KM_FLOW_DIR_OUTBOUND, POOL_KM_FLOW_PREFER, 1, 1);
-        CHECK(p != NULL, "T12b pipe created");
+        CHECKF(p != NULL, "T12b pipe created");
         CHECK(pipe_app_send(p, "PING", 4, 0) == POOL_KM_FLOW_ABSORB,
               "T12b request absorbed");
         srv_idx = wait_for_one_visible_session(5000);
@@ -1062,16 +1301,7 @@ int main(void)
         close_all_sessions_direct();
     }
 
-    InterlockedExchange(&fwd.stop, 1);
-    InterlockedExchange(&http_srv.stop, 1);
-    InterlockedExchange(&smtp_srv.stop, 1);
-    closesocket(fwd_ls);
-    closesocket(http_ls);
-    closesocket(smtp_ls);
-    if (fwd_thr) { WaitForSingleObject(fwd_thr, 2000); CloseHandle(fwd_thr); }
-    if (http_thr) { WaitForSingleObject(http_thr, 2000); CloseHandle(http_thr); }
-    if (smtp_thr) { WaitForSingleObject(smtp_thr, 2000); CloseHandle(smtp_thr); }
-
+    shutdown_servers();
     pool_km_flows_cleanup();
     pool_km_sessions_cleanup();
     pool_wsk_cleanup();
@@ -1079,4 +1309,27 @@ int main(void)
 
     printf("test_flow_anyport: %d check(s), %d failure(s)\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
+
+fail:
+    /* Reached from a CHECKF that lost. shutdown_servers() reads only the three
+     * static cfgs and the three static listener sockets, each statically
+     * initialised (INVALID_SOCKET / NULL) or written before the check that
+     * failed, so every one is valid here. Nothing local to a test block is read:
+     * each CHECKF sits as the first statement of its { } block, so no CHECKF can
+     * run while a block local is still uninitialised, and the pipes and sessions
+     * the completed tests left behind are reclaimed by the cleanup calls below.
+     *
+     * What this path does NOT reclaim is what the failing block itself held: a
+     * pipe_create() that returned NULL leaks nothing, but the T12a path leaks
+     * `big`'s 16 KB plus its socket, and a pipe whose pipe_destroy() never ran
+     * leaks its rx thread's 5 s join and the flow's memory. Those are the price
+     * of aborting rather than continuing; hoisting them would mean touching the
+     * payload assertions, which are not part of this finding. */
+    shutdown_servers();
+    pool_km_flows_cleanup();
+    pool_km_sessions_cleanup();
+    pool_wsk_cleanup();
+    pool_km_crypto_cleanup();
+    printf("test_flow_anyport: %d check(s), %d failure(s)\n", g_checks, g_failures);
+    return 1;
 }

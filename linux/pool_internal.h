@@ -181,6 +181,13 @@ struct pool_session {
     uint64_t packets_recv;
     uint64_t expected_remote_seq; /* next expected remote seq for loss detection */
     uint64_t packets_lost;        /* estimated lost packets (seq gaps) */
+    /* Throughput interval state, as windows/driver/pool_km_session.c keeps
+     * it (POOL_KM_SESSION::tput_ns/tput_bytes). The heartbeat thread's
+     * sweep advances both, so a session's throughput_bps is the rate over
+     * the last interval rather than a cumulative average pinned at the
+     * wire field's ceiling for the rest of a long-lived session's life. */
+    uint64_t tput_ns;             /* start of the throughput interval */
+    uint64_t tput_bytes;          /* bytes_sent at that start */
 
     /* N02: anti-replay window for the peer's sequence numbers. Guarded by
      * crypto_lock, which the receive path holds across HMAC verification,
@@ -232,6 +239,7 @@ struct pool_session {
      * credit_wait. */
     struct pool_credit_state *credit;
     wait_queue_head_t credit_wait;
+    uint8_t  freeing;          /* 1 while close/reclaim owns teardown */
 };
 
 /* ---- v2 handshake responder tables ---- */

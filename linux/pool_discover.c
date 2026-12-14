@@ -277,16 +277,38 @@ void pool_discover_handle_exchange(struct pool_session *sess,
     mutex_unlock(&peer_lock);
 }
 
-/* Build peer exchange payload for sharing with a session peer */
+/*
+ * Build peer exchange payload for sharing with a session peer.
+ * Returns the payload length, or 0 when nothing can be sent.
+ */
 int pool_discover_build_exchange(uint8_t *buf, int max_len)
 {
     struct pool_peer_exchange *pex = (struct pool_peer_exchange *)buf;
     int i, count = 0;
-    int max_entries = (max_len - sizeof(uint16_t)) /
-                      sizeof(struct pool_peer_entry);
+    int max_entries;
 
     if (max_len < (int)sizeof(uint16_t))
         return 0;
+
+    max_entries = (max_len - sizeof(uint16_t)) /
+                  sizeof(struct pool_peer_entry);
+
+    /*
+     * The count field is a big-endian uint16, so cpu_to_be16(count) cannot
+     * carry 256 — it wraps to 0. The whole payload was then built and sent
+     * at its real length with a count field saying zero peers, and every
+     * receiver parsed an empty peer table, because
+     * pool_discover_handle_exchange() trusts that field to find them. Cap
+     * what the loop can emit, so the count on the wire and the entries
+     * beside it are always the same number.
+     *
+     * Reachable only with a buffer holding more entries than uint16_t can
+     * name — the in-tree caller passes 4096 bytes, which holds 84 — but
+     * POOL_MAX_PEERS is 256, so a caller that sized its buffer for the peer
+     * table (9730 bytes) would have hit it, and silently.
+     */
+    if (max_entries > 65535)
+        max_entries = 65535;
 
     mutex_lock(&peer_lock);
     for (i = 0; i < POOL_MAX_PEERS && count < max_entries; i++) {
@@ -300,6 +322,7 @@ int pool_discover_build_exchange(uint8_t *buf, int max_len)
     mutex_unlock(&peer_lock);
 
     pex->count = cpu_to_be16(count);
+    /* Exactly count entries are emitted, so the length and the count agree */
     return sizeof(uint16_t) + count * sizeof(struct pool_peer_entry);
 }
 

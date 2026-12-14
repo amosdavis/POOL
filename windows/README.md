@@ -64,7 +64,8 @@ With the kernel driver loaded, TCP connections can carry POOL transparently in b
 The setup wizard offers:
 - **POOL Windows Service** (required): `pool_service.exe` (`POOLProtocol`), and adds `C:\Program Files\POOL` to `PATH`.
 - **POOL Kernel Driver (`pool.sys`)** (selected by default): installs `driver\pool.sys`, `pool.inf`, `pool-test.cer` and `install-driver.ps1`, and registers `POOLDriver` as an auto-start kernel driver, so Windows loads it at every boot.
-  - **Trust Test Certificate & Start Kernel Driver** (selected by default under the driver feature; uncheckable): imports `pool-test.cer` into `LocalMachine\Root` and `TrustedPublisher` and attempts to start `POOLDriver` immediately (non-fatal if Test Signing is off).
+  - **Trust Test Certificate & Start POOLDriver** (selected by default under the driver feature; uncheckable): imports `pool-test.cer` into `LocalMachine\Root` and `TrustedPublisher`, then starts `POOLDriver`; with Secure Boot on the import is skipped and a driver that fails to start is not fatal — so the `POOLProtocol` service on `\\.\pipe\pool_control` stays available either way.
+    Both scripts skip the import and say so when Secure Boot is on, since a test-signed driver cannot load there at all; and `-Uninstall` / `uninstall.ps1` remove the certificate again rather than leaving one release's throwaway CA in the root store forever.
 - **POOL CLI Tools** (selected by default): `poolctl.exe`, `pool_migrate.exe`, `pool_vault.exe`, `pool_relay.exe`, `pool_test.exe`, `pool_behavioral_number.exe` and `pool_exporter.py`.
   - **Initialize & Auto-Load Node Identity** (selected by default under CLI Tools; uncheckable): creates `C:\ProgramData\POOL\identity` if absent and sets `AutoLoadIdentity=1` so `POOLProtocol` automatically loads the identity into `POOLProtocol` (and `POOLDriver` if running) on every start.
 - **POOL TCP-to-POOL Bridge** (selected by default): `pool_bridge.exe`.
@@ -92,6 +93,7 @@ Read this before starting `pool.sys`:
 - **What Windows needs to load it.** With Secure Boot on, 64-bit Windows 10 (1607 and later) and Windows 11 load only kernel drivers signed by Microsoft: attestation signing through the Partner Center hardware program (which needs an EV code-signing certificate) or WHQL. `pool.sys` has been through neither. A test-signed driver loads only in **Test Signing mode**, which needs Secure Boot turned off.
 - **Status.** `pool.sys` builds with `/kernel`, `/GS` and `/guard:cf`, and its session engine is tested as `pool_service.exe`. The driver has been loaded on one test machine (Windows 11, Memory integrity on), where it carried HTTP over POOL to a v4 server. A fault in a kernel driver stops Windows with a blue screen: use a lab machine.
 - **It starts at every boot.** `POOLDriver` is registered as auto-start, so once Windows can load it (Test Signing on and the certificate trusted), it loads at each boot. A fault while it loads would then repeat on every boot: start Windows in Safe Mode, which does not load it, and run `sc.exe config POOLDriver start= disabled`. Where Windows cannot load it, each boot only logs that it did not load.
+- **Trust and start are two flags, not one.** `install.ps1` registers and starts `POOLDriver` by default but no longer trusts `pool-test.cer` unless you pass `-InstallTestCert` (or `-StartDriver`, which still does both, as before). Trusting a test certificate is a lab action, and doing it on every install meant every production host carried a one-shot CA in its root of trust for a certificate that could never make `pool.sys` load. Where Secure Boot state cannot be determined the import still happens, because refusing would strand the lab hosts the driver was ever loaded on.
 
 On a lab machine:
 
@@ -104,7 +106,7 @@ cd "C:\Program Files\POOL\driver"
 .\install-driver.ps1 -InstallTestCert -Start
 ```
 
-`-InstallTestCert` adds `pool-test.cer` to the machine's Trusted Root and Trusted Publishers stores. Remove it (`certlm.msc`) and run `bcdedit /set testsigning off` when you finish testing; Test Signing mode lowers the machine's protection and shows a desktop watermark.
+`-InstallTestCert` adds `pool-test.cer` to the machine's Trusted Root and Trusted Publishers stores. `-Uninstall` removes it again, and `install.ps1` now trusts it only when you ask (see above). On a Secure-Booted host both scripts skip the import and say so, because `pool.sys` is test-signed and Test Signing mode requires Secure Boot off; there it needs a Microsoft countersignature instead. Remove the certificate by hand (`certlm.msc`) and run `bcdedit /set testsigning off` when you finish testing; Test Signing mode lowers the machine's protection and shows a desktop watermark.
 
 While `POOLDriver` is stopped, or on machines where it can't load, the tools use `POOLProtocol` (`\\.\pipe\pool_control`).
 
@@ -116,7 +118,9 @@ Run `install.ps1` from an elevated (Administrator) PowerShell prompt. Without sw
 # Interactive prompts
 .\install.ps1
 
-# Silent install with all components (registers POOLDriver, trusts test cert & tries starting driver, initializes/auto-loads identity)
+# Silent install with all components (registers POOLDriver and tries starting it,
+# initializes/auto-loads identity; does NOT trust the test certificate -- add
+# -InstallTestCert for that)
 .\install.ps1 -NonInteractive
 
 # Opt out of automatic driver start/cert trust or automatic node identity creation/load
@@ -166,7 +170,7 @@ poolctl.exe connect 10.4.4.101 9253 <peer-address>
 poolctl.exe sessions
 ```
 
-`poolctl` creates the identity folder and key files with a private ACL (you, SYSTEM and Administrators, nothing inherited), the Windows counterpart of the 0600/0700 modes it uses on Linux. Keep `next.key` offline: it is the only way to recover the address if the current key is lost or stolen (`poolctl identity rotate`). Set `POOL_IDENTITY_FILE` to use another path.
+`poolctl` creates the identity folder and key files with a private ACL (you, SYSTEM and Administrators, nothing inherited), the Windows counterpart of the 0600/0700 modes it uses on Linux. Keep `next.key` offline: it is the only way to recover the address if the current key is lost or stolen (`poolctl identity rotate`). Set `POOL_IDENTITY_FILE` to use another path. `install.ps1` is the exception, and it says so when it runs: unattended installs write `next.key` beside the identity, because there is nowhere else to put it, so move it to offline storage afterwards.
 
 ### TCP <-> POOL Bridge (`pool_bridge.exe`)
 

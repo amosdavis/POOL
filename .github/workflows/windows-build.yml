@@ -18,6 +18,12 @@ on:
       - 'tools/pool_exporter.py'
       - 'linux/packaging/dkms.conf'
       - 'scripts/generate-sbom.py'
+      # The pin script the cross-compile step below runs --check over all seven
+      # MinGW-built .exe. The step gained that --check without the script ever
+      # being added to either filter, so an edit to the script alone could not
+      # re-run the job that now depends on it -- the same omission
+      # kernel-build.yml and macos-build.yml made of their own pin scripts.
+      - 'scripts/stamp-pin.sh'
       - '.github/workflows/windows-build.yml'
   pull_request:
     branches: [master]
@@ -34,6 +40,7 @@ on:
       - 'tools/pool_exporter.py'
       - 'linux/packaging/dkms.conf'
       - 'scripts/generate-sbom.py'
+      - 'scripts/stamp-pin.sh'
       - '.github/workflows/windows-build.yml'
   workflow_dispatch:
 
@@ -168,6 +175,54 @@ jobs:
           $ErrorActionPreference = 'Stop'
           & '.\windows\driver\build-driver.ps1' -Version $env:VERSION
           if ($LASTEXITCODE -ne 0) { throw "build-driver.ps1 exited with code $LASTEXITCODE" }
+
+      # pool-test.cer is NOT tracked by git: the path holds a 4-byte "stub"
+      # placeholder, and build-driver.ps1 overwrites it with the certificate it
+      # just signed pool.sys with -- the signer cert from Get-AuthenticodeSignature
+      # in the PFX branch, the freshly minted self-signed cert in the other.
+      # install-driver.ps1 then ships that file and imports it into
+      # LocalMachine\Root + TrustedPublisher, matched BY THUMBPRINT, never by
+      # subject (its comment: the subject is a constant while the certificate is
+      # new every run).
+      #
+      # So the file's whole job is "this is what signed the driver you installed",
+      # and no existing step asserted that. Every assertion on it is Test-Path,
+      # which the 4-byte stub passes -- so a build that stopped re-signing would
+      # package a file named pool-test.cer whose contents are "stub",
+      # Import-PoolTestCert would warn "Skipping test certificate import
+      # (placeholder stub)", and the MSI would ship an untrusted driver with a
+      # green build. This closes that, on the same 32-byte boundary the importer
+      # uses, and asserts the thumbprint PAIR rather than a literal value: the
+      # certificate is minted per run, so only its relationship to pool.sys is
+      # stable enough to check.
+      - name: Assert pool-test.cer is the certificate that signed pool.sys
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cer = 'windows\driver\pool-test.cer'
+          $sys = 'windows\driver\pool.sys'
+          if (-not (Test-Path $cer)) { throw "$cer missing after build-driver.ps1" }
+          $len = (Get-Item $cer).Length
+          # install-driver.ps1 calls anything "<= 32 bytes" the placeholder stub
+          # (both Import-PoolTestCert and Get-PoolCertThumbprint). A 2048-bit
+          # X.509 in DER is ~700+ bytes, so this boundary is not a tight margin.
+          if ($len -le 32) {
+            throw "$cer is $len bytes -- the repo placeholder stub, not a certificate. build-driver.ps1 did not re-sign pool.sys, and the MSI would ship without a trusted root."
+          }
+          $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 $cer
+          $signed = Get-AuthenticodeSignature -FilePath $sys
+          if (-not $signed.SignerCertificate) { throw "$sys is not Authenticode-signed" }
+          if ($cert.Thumbprint -ne $signed.SignerCertificate.Thumbprint) {
+            throw "$cer is $($cert.Thumbprint) but the certificate that signed $sys is $($signed.SignerCertificate.Thumbprint). install-driver.ps1 matches by thumbprint, so this is the exact pair the MSI ships."
+          }
+          # Reported, not asserted: the self-signed branch gives
+          # 'CN=POOL Protocol Kernel Driver (Test Signing)', but the PFX branch
+          # signs with the production certificate, whose subject is whatever the
+          # secret holds -- a fork without WIN_CODESIGN_PFX_BASE64 would fail a
+          # literal subject match for a reason that has nothing to do with this.
+          # (Status is deliberately not checked either: the certificate is not in
+          # a trusted store yet at this point, so it reads NotTrusted.)
+          Write-Host "pool-test.cer verified: $($cert.Thumbprint), subject '$($cert.Subject)', $len bytes -- the signer of $sys."
 
       - name: Package MSI, portable ZIP, CycloneDX SBOM, and checksums
         env:

@@ -58,8 +58,18 @@ static const GUID POOL_WFP_STREAM_V6 =
     { 0x2b8e6d41, 0x7c3a, 0x4f19, { 0x9a, 0x52, 0x1e, 0x6b, 0xd0, 0x92, 0x53, 0x04 } };
 
 #define POOL_WFP_DEFAULT_PORT 9253
-#define POOL_WFP_REJECT       ((UINT64)1)  /* flow context: reset on first byte */
-#define POOL_WFP_BYPASS       ((UINT64)2)  /* flow context: pass through untouched */
+/* There used to be POOL_WFP_REJECT ((UINT64)1) and POOL_WFP_BYPASS ((UINT64)2)
+ * here, flow contexts the ALE callout could associate in place of a real one.
+ * Their producers went with commit 4e4b59a, which removed the calls that
+ * associated them; what was left were two tests that could never pass and two
+ * labels that always agreed. Every context associated now is
+ * (UINT64)(ULONG_PTR)w of a struct pool_wfp_flow, whose first member is a
+ * LIST_ENTRY and which pool_km_flow_create_ex() places at FLOW_ALIGN of the
+ * flow -- 16-byte aligned, so neither 1 nor 2 can ever be one. What the ALE
+ * callout does instead of naming those two outcomes is nothing: a strict port
+ * with no flow is dropped by the stream callout's default (its res
+ * initialiser), and a non-strict one is passed by wfp_is_preexisting_non_strict().
+ * See wfp_stream_classify, where that contract is met. */
 #define POOL_WFP_NCALLOUTS    4            /* est v4, est v6, stream v4, stream v6 */
 #define POOL_WFP_BYPASS_MAX   128
 
@@ -100,13 +110,30 @@ struct pool_wfp_flow {
     UINT32 defer_flags;         /* stream flags of the deferred indication */
     BOOLEAN strict;             /* TRUE: configured Ports (fail closed) */
     volatile LONG associated;
-    volatile LONG work_queued;  /* 0: unqueued, 1: queued, 2: cancelled on delete */
+    volatile LONG work_queued;  /* a one-shot latch, NOT a queue state:
+                                 *   0  the work item may be queued (pre-first queue)
+                                 *   1  queued or running -- never queued again
+                                 *   2  deleted: the work item is freed and the
+                                 *      flow's work is never queued again
+                                 * Nothing resets 1 to 0. wfp_start_work frees the
+                                 * work item and leaves w->work pointing at it, so a
+                                 * reset would let the next request free it twice;
+                                 * NULLing it instead would make a second request
+                                 * drop on the !w->work test rather than queue.
+                                 * Either way the flow starts once, and a second
+                                 * request is redundant: the work item exists to
+                                 * start the flow thread, and pool_km_flow_start()
+                                 * has already run. */
     PIO_WORKITEM work;
 };
 
 struct pool_wfp_bypass_slot {
     uint16_t port;
     uint16_t refs;
+    /* When this slot was last added to or hit, in the same clock
+     * pool_km_mono_ns() reports. Only the ordering matters, and it is read and
+     * written under bypass_lock, so no interlock is owed here. */
+    uint64_t last_used_ns;
 };
 
 /* one injection in flight */
@@ -119,6 +146,29 @@ struct pool_wfp_inj {
 };
 
 static volatile LONG g_wfp_bypass_ready;
+
+/*
+ * The bypass table's clock, and the eviction counter that rate-limits its
+ * journal.
+ *
+ * Both are plain increments, not interlocked, because every writer of them
+ * holds bypass_lock -- pool_wsk_connect()'s add and pool_wsk_teardown()'s del,
+ * the only two places that reach this table, both PASSIVE_LEVEL. bypass_lock is
+ * what makes a slot consistent across the two IRQLs that read it (the WSK paths
+ * at PASSIVE, the stream callout's lookup at DISPATCH), so the lock is the
+ * interlock here and a second one on a counter nobody reads is noise.
+ *
+ * The counter counts evictions rather than marking time, so the journal's rate
+ * limit is "one entry per N evictions": exact, and it needs no clock
+ * conversion. (Nothing here reads the clock on the dispatch-level path -- the
+ * callout's lookup only compares ports.)
+ */
+static volatile LONG64 g_wfp_bypass_clock;
+static volatile LONG64 g_wfp_bypass_evictions;
+
+/* Evictions between two bypass journal entries. See
+ * pool_km_wfp_bypass_journal: a full table evicts on every add. */
+#define POOL_WFP_BYPASS_JOURNAL_EVERY 64
 
 static struct {
     PDEVICE_OBJECT dev;
@@ -174,6 +224,55 @@ static void wfp_sync_policy(void)
     KeReleaseSpinLock(&g_wfp.policy_lock, irql);
 }
 
+/* The number formatters wfp_journal_ports uses; defined further down, next to
+ * the registry-port journal they were written for. */
+static size_t wfp_append_str(char *dst, size_t cap, size_t at, const char *s);
+static size_t wfp_append_u32(char *dst, size_t cap, size_t at, uint32_t v);
+
+/*
+ * Record one bypass-table eviction.
+ *
+ * A full bypass table evicts on every subsequent add, so an unthrottled entry
+ * per eviction would be one journal line per new WSK connection for the rest of
+ * the driver's life -- the journal is bounded and append-only, so the eviction
+ * lines would push the entries that matter (connects, rekeys, config) out of
+ * the window peers read in heartbeats. Every POOL_WFP_BYPASS_JOURNAL_EVERY-th
+ * eviction journals instead, carrying the running total, so the rate is visible
+ * without one line per connection.
+ *
+ * Both ports are named because the eviction alone does not say what it cost:
+ * the evicted port's bytes go back to being inspected until that port's next
+ * indication re-adds it, and the new port is the connection that paid for it.
+ * RT-K02's impact is a driver reporting itself intercepting while its own
+ * bypass is short of slots, and this is the only record of that trade.
+ *
+ * PASSIVE_LEVEL only: pool_km_journal_add takes a KMUTEX and hashes. Its only
+ * caller is pool_km_wfp_bypass_add, which pool_wsk_connect() calls while
+ * opening a socket, and that is PASSIVE_LEVEL. Called after
+ * KeReleaseSpinLock(&g_wfp.bypass_lock) for exactly this reason.
+ */
+static void pool_km_wfp_bypass_journal(uint16_t evicted_port,
+                                       uint16_t new_port)
+{
+    char detail[160];
+    size_t at = 0;
+    uint64_t n;
+
+    at = wfp_append_str(detail, sizeof(detail), 0, "intercept: bypass table full");
+    at = wfp_append_str(detail, sizeof(detail), at, " (evicted port ");
+    at = wfp_append_u32(detail, sizeof(detail), at, (uint32_t)evicted_port);
+    at = wfp_append_str(detail, sizeof(detail), at, " for ");
+    at = wfp_append_u32(detail, sizeof(detail), at, (uint32_t)new_port);
+    at = wfp_append_str(detail, sizeof(detail), at, ")");
+    n = (uint64_t)InterlockedCompareExchange64(&g_wfp_bypass_evictions, 0, 0);
+    if (n > 1u) {
+        at = wfp_append_str(detail, sizeof(detail), at, " x");
+        at = wfp_append_u32(detail, sizeof(detail), at, (uint32_t)n);
+    }
+
+    pool_km_journal_add(POOL_JOURNAL_CONFIG, detail);
+}
+
 void pool_km_wfp_bypass_add(uint16_t local_port)
 {
     KIRQL irql;
@@ -189,15 +288,68 @@ void pool_km_wfp_bypass_add(uint16_t local_port)
             g_wfp.bypass_ports[i].port == local_port) {
             if (g_wfp.bypass_ports[i].refs < 0xFFFFu)
                 g_wfp.bypass_ports[i].refs++;
+            g_wfp.bypass_ports[i].last_used_ns = ++g_wfp_bypass_clock;
             KeReleaseSpinLock(&g_wfp.bypass_lock, irql);
             return;
         }
         if (g_wfp.bypass_ports[i].refs == 0 && empty < 0)
             empty = i;
     }
+    /* Every slot taken, and the caller still needs one.
+     *
+     * The table is the set of local ephemeral ports of this node's own WSK
+     * connections and probes -- the sockets through which pool.sys talks to
+     * itself, so that interception does not recurse. Each distinct port holds
+     * a slot with a reference count, so the 128 entries are shared by every
+     * connection that happens to reuse a port, but they are not unbounded:
+     * 128 concurrent POOL connections each on their own local port exhaust
+     * it, and POOL_KM_MAX_FLOWS is 64, so this is reachable.
+     *
+     * Silently dropping the add was the worse answer. wfp_is_preexisting_
+     * non_strict() and the outbound path both consult wfp_bypass_contains()
+     * and skip interception when it hits, so a port with no slot is a port
+     * whose bytes get inspected -- and for pool.sys's own WSK connection to
+     * another POOL node, inspection means starting a flow, which means a new
+     * WSK connection, whose local port wants a slot. Recursion is bounded
+     * only by POOL_KM_MAX_FLOWS running out, and the failure arrives as a
+     * flow that resets rather than as anything that names this table.
+     *
+     * So steal the slot: drop the least-recently-used entry's reference
+     * count. The port it belonged to is a live one, so its next indication
+     * finds no slot and re-adds itself -- one re-add per port per eviction,
+     * and a port that is used often enough to matter keeps its slot, because
+     * a hit refreshes last_used_ns. An eviction is journalled, throttled,
+     * because a driver reporting itself intercepting while its own bypass is
+     * short of slots is RT-K02's impact by another route.
+     *
+     * The steal happens under bypass_lock, which every reader of this table
+     * takes, so no reader can observe a half-evicted entry. */
+    if (empty < 0) {
+        int lru = 0;
+        uint16_t evicted_port;
+        BOOLEAN do_journal;
+
+        for (i = 1; i < POOL_WFP_BYPASS_MAX; i++) {
+            if (g_wfp.bypass_ports[i].last_used_ns <
+                g_wfp.bypass_ports[lru].last_used_ns)
+                lru = i;
+        }
+        evicted_port = g_wfp.bypass_ports[lru].port;
+        g_wfp.bypass_ports[lru].port = local_port;
+        g_wfp.bypass_ports[lru].refs = 1;
+        g_wfp.bypass_ports[lru].last_used_ns = ++g_wfp_bypass_clock;
+        g_wfp_bypass_evictions++;
+        do_journal = (BOOLEAN)(g_wfp_bypass_evictions %
+                               POOL_WFP_BYPASS_JOURNAL_EVERY == 0);
+        KeReleaseSpinLock(&g_wfp.bypass_lock, irql);
+        if (do_journal)
+            pool_km_wfp_bypass_journal(evicted_port, local_port);
+        return;
+    }
     if (empty >= 0) {
         g_wfp.bypass_ports[empty].port = local_port;
         g_wfp.bypass_ports[empty].refs = 1;
+        g_wfp.bypass_ports[empty].last_used_ns = ++g_wfp_bypass_clock;
     }
     KeReleaseSpinLock(&g_wfp.bypass_lock, irql);
 }
@@ -451,6 +603,10 @@ static VOID wfp_start_work(PDEVICE_OBJECT dev, PVOID ctx)
     }
     pool_km_flow_release(f);            /* the work item's reference */
     IoFreeWorkItem(wi);
+    /* w->work is left dangling on purpose. It was freed, and nothing reads it
+     * again: work_queued is a latch, so a flow whose item ran never reaches the
+     * !w->work test in wfp_request_start() a second time. See the field's
+     * comment for why it is not NULLed here. */
     InterlockedDecrement(&g_wfp.work_pending);
 }
 
@@ -480,13 +636,17 @@ static void NTAPI wfp_flow_established(const FWPS_INCOMING_VALUES0 *in,
     UNREFERENCED_PARAMETER(classify_ctx);
     UNREFERENCED_PARAMETER(filter);
     UNREFERENCED_PARAMETER(flow_ctx);
+    /* flow_ctx is suppressed rather than read because the ALE callout decides
+     * nothing from it: the only context associated anywhere is
+     * (UINT64)(ULONG_PTR)w, stored on the flow, and the stream callout is what
+     * tests it. See the POOL_WFP_REJECT note at the top of this file. */
 
     /* an inspection callout: it decides nothing about the connection */
     if (out->rights & FWPS_RIGHT_ACTION_WRITE)
         out->actionType = FWP_ACTION_CONTINUE;
 
     if (!FWPS_IS_METADATA_FIELD_PRESENT(meta, FWPS_METADATA_FIELD_FLOW_HANDLE))
-        return;                         /* no flow: the stream callout resets it */
+        return;                         /* no context: the stream callout drops it */
     dir = in->incomingValue[v6 ? FWPS_FIELD_ALE_FLOW_ESTABLISHED_V6_DIRECTION
                                : FWPS_FIELD_ALE_FLOW_ESTABLISHED_V4_DIRECTION].value.uint32;
     proto = in->incomingValue[v6 ? FWPS_FIELD_ALE_FLOW_ESTABLISHED_V6_IP_PROTOCOL
@@ -536,11 +696,8 @@ static void NTAPI wfp_flow_established(const FWPS_INCOMING_VALUES0 *in,
             goto bypass;
         if (mode == POOL_INTERCEPT_OFF)
             goto bypass;
-        if (unloading_or_reconf) {
-            if (strict)
-                goto reject;
-            goto bypass;
-        }
+        if (unloading_or_reconf)
+            goto bypass;                /* strict needs no reject of its own */
 
         flow_dir = POOL_KM_FLOW_DIR_OUTBOUND;
         flow_policy = strict ? POOL_KM_FLOW_STRICT : POOL_KM_FLOW_PREFER;
@@ -571,11 +728,8 @@ static void NTAPI wfp_flow_established(const FWPS_INCOMING_VALUES0 *in,
 
     f = pool_km_flow_create_ex(&req, &g_wfp_io, flow_dir, flow_policy,
                                cached_pool, sizeof(*w), (void **)&w);
-    if (!f) {
-        if (strict)
-            goto reject;
-        goto bypass;
-    }
+    if (!f)
+        goto bypass;                    /* strict: no context, the stream drops */
     w->flow = f;
     w->flow_id = meta->flowHandle;
     w->stream_layer = slayer;
@@ -585,9 +739,7 @@ static void NTAPI wfp_flow_established(const FWPS_INCOMING_VALUES0 *in,
     w->work = IoAllocateWorkItem(g_wfp.dev);
     if (!w->work) {
         pool_km_flow_release(f);
-        if (strict)
-            goto reject;
-        goto bypass;
+        goto bypass;                    /* strict: no context, the stream drops */
     }
     st = FwpsFlowAssociateContext0(meta->flowHandle, slayer, scallout,
                                    (UINT64)(ULONG_PTR)w);
@@ -625,9 +777,6 @@ static void NTAPI wfp_flow_established(const FWPS_INCOMING_VALUES0 *in,
 
 bypass:
     return;
-
-reject:
-    return;
 }
 
 static void NTAPI wfp_stream_classify(const FWPS_INCOMING_VALUES0 *in,
@@ -656,31 +805,44 @@ static void NTAPI wfp_stream_classify(const FWPS_INCOMING_VALUES0 *in,
     io->countBytesEnforced = 0;
     io->streamAction = FWPS_STREAM_ACTION_NONE;
 
-    if (flow_ctx != 0 && flow_ctx != POOL_WFP_REJECT) {
-        if (flow_ctx == POOL_WFP_BYPASS) {
-            res = POOL_KM_FLOW_PERMIT;
-        } else {
-            struct pool_wfp_flow *w = (struct pool_wfp_flow *)(ULONG_PTR)flow_ctx;
-            UINT32 fl = sd->flags;
-            int fin = (fl & (FWPS_STREAM_FLAG_SEND_DISCONNECT |
-                             FWPS_STREAM_FLAG_RECEIVE_DISCONNECT)) != 0;
-            int abort = (fl & (FWPS_STREAM_FLAG_SEND_ABORT |
-                               FWPS_STREAM_FLAG_RECEIVE_ABORT)) != 0;
+    if (flow_ctx != 0) {
+        struct pool_wfp_flow *w = (struct pool_wfp_flow *)(ULONG_PTR)flow_ctx;
+        UINT32 fl = sd->flags;
+        int fin = (fl & (FWPS_STREAM_FLAG_SEND_DISCONNECT |
+                         FWPS_STREAM_FLAG_RECEIVE_DISCONNECT)) != 0;
+        int abort = (fl & (FWPS_STREAM_FLAG_SEND_ABORT |
+                           FWPS_STREAM_FLAG_RECEIVE_ABORT)) != 0;
 
-            if (io->missedBytes != 0)
-                res = POOL_KM_FLOW_DROP;    /* bytes went by unseen: give up */
-            else if (fl & FWPS_STREAM_FLAG_SEND)
-                res = pool_km_flow_on_send(w->flow, sd->dataLength, fin, abort,
-                                           wfp_copy, sd);
-            else
-                res = pool_km_flow_on_recv(w->flow, sd->dataLength, fin, abort,
-                                           wfp_copy, sd);
-            if (res == POOL_KM_FLOW_DEFER)
-                w->defer_flags = fl;
-        }
-    } else if (flow_ctx == 0 && wfp_is_preexisting_non_strict(in)) {
+        if (io->missedBytes != 0)
+            res = POOL_KM_FLOW_DROP;    /* bytes went by unseen: give up */
+        else if (fl & FWPS_STREAM_FLAG_SEND)
+            res = pool_km_flow_on_send(w->flow, sd->dataLength, fin, abort,
+                                       wfp_copy, sd);
+        else
+            res = pool_km_flow_on_recv(w->flow, sd->dataLength, fin, abort,
+                                       wfp_copy, sd);
+        if (res == POOL_KM_FLOW_DEFER)
+            w->defer_flags = fl;
+    } else if (wfp_is_preexisting_non_strict(in)) {
         res = POOL_KM_FLOW_PERMIT;
     }
+
+    /* Fail closed, by two branches rather than by a named context. The ALE
+     * callout associates (UINT64)(ULONG_PTR)w or nothing at all, so there is
+     * no third value to test:
+     *
+     *   a context          the flow decides (above)
+     *   no context, non-   this node's own WSK traffic and its listener ports
+     *     strict            pass, because a flow there would recurse
+     *   no context, strict nothing above matched: the connection is not POOL,
+     *     or it is, and POOL could not be made for it. res is still its
+     *     POOL_KM_FLOW_DROP initialiser and the switch's default resets the
+     *     connection -- the outcome the old POOL_WFP_REJECT context produced,
+     *     reached without a producer for it.
+     *
+     * RT-K02's mitigation is that default branch, so the scenario's two greps
+     * read it here rather than a sentinel: the drop below, and the
+     * flow-context test above the PERMIT case. */
 
     switch (res) {
     case POOL_KM_FLOW_PERMIT:
@@ -715,8 +877,7 @@ static void NTAPI wfp_flow_delete(UINT16 layer_id, UINT32 callout_id,
 
     UNREFERENCED_PARAMETER(layer_id);
     UNREFERENCED_PARAMETER(callout_id);
-    if (flow_ctx == 0 || flow_ctx == POOL_WFP_REJECT ||
-        flow_ctx == POOL_WFP_BYPASS)
+    if (flow_ctx == 0)                  /* no context was ever associated */
         return;
     w = (struct pool_wfp_flow *)(ULONG_PTR)flow_ctx;
     if (InterlockedExchange(&w->associated, 0) == 0)
@@ -918,23 +1079,38 @@ static void wfp_close_engine(void)
 static void wfp_sweep(BOOLEAN remove, const char *why)
 {
     struct pool_wfp_flow **snap = NULL;
-    ULONG n = 0, cap = 0, i;
+    ULONG n = 0, i;
     PLIST_ENTRY e;
     KIRQL irql;
 
+    /* Two walks of the list, so the first one's count is stale by the time the
+     * second runs, and it was padded by 16 to cover that. This list is not
+     * bounded by POOL_KM_MAX_FLOWS: every intercepted connection's flow joins
+     * it, and that cap is on the thread table in pool_km_flow.c, not here. The
+     * pad is therefore not a bound, it is a guess -- and a 17th arrival between
+     * the two walks was dropped, which on the remove = FALSE path means a flow
+     * that is never reset at all (its context stays associated, so a later sweep
+     * sees it, but this one did not).
+     *
+     * One walk, sized to the list at the moment it is taken. Nothing can join
+     * between the count and the copy, because both hold list_lock; a flow
+     * arriving after the lock is released is on the list for the next sweep,
+     * which is this function's own contract -- it resets what it found, and
+     * pool_km_wfp_cleanup() re-runs it after the filters go. */
     KeAcquireSpinLock(&g_wfp.list_lock, &irql);
     for (e = g_wfp.flows.Flink; e != &g_wfp.flows; e = e->Flink)
-        cap++;
-    KeReleaseSpinLock(&g_wfp.list_lock, irql);
-    if (cap == 0)
+        n++;
+    if (n == 0) {
+        KeReleaseSpinLock(&g_wfp.list_lock, irql);
         return;
-    cap += 16;                          /* a few more may come meanwhile */
-    snap = (struct pool_wfp_flow **)pool_km_zalloc(cap * sizeof(*snap));
-    if (!snap)
+    }
+    snap = (struct pool_wfp_flow **)pool_km_zalloc(n * sizeof(*snap));
+    if (!snap) {
+        KeReleaseSpinLock(&g_wfp.list_lock, irql);
         return;
-
-    KeAcquireSpinLock(&g_wfp.list_lock, &irql);
-    for (e = g_wfp.flows.Flink; e != &g_wfp.flows && n < cap; e = e->Flink) {
+    }
+    n = 0;
+    for (e = g_wfp.flows.Flink; e != &g_wfp.flows; e = e->Flink) {
         struct pool_wfp_flow *w = CONTAINING_RECORD(e, struct pool_wfp_flow, link);
         pool_km_flow_addref(w->flow);   /* keeps w (inside the flow) too */
         snap[n++] = w;
@@ -1038,6 +1214,38 @@ static void wfp_unregister(void)
             wfp_sleep_ms(20);
         }
         g_wfp.registered[i] = FALSE;
+        /* Ten attempts of 20 ms is two seconds, and after that the callout is
+         * still registered: WFP refused because a flow still holds our context,
+         * and two lines from now pool_km_wfp_cleanup() frees the NDIS object the
+         * callout was registered against. That is the give-up this records --
+         * without an entry the driver simply stops intercepting and nothing says
+         * so, which is the same blind spot the bounded waits have.
+         *
+         * registered[i] is set FALSE either way, and that is deliberate rather
+         * than an oversight. The field has exactly one reader -- the continue
+         * test above, in this same loop -- and wfp_unregister has exactly one
+         * caller, pool_km_wfp_cleanup(), which returns early once g_wfp.inited is
+         * FALSE and clears it on the way out. So the value this writes is never
+         * read again, and writing TRUE instead would only suggest a retry that
+         * nothing performs. It is left FALSE because "do not try to unregister
+         * this again" is the true statement about a give-up. */
+        if (tries >= 100) {
+            /* Named by role rather than by id alone: the id is WFP's own
+             * allocation and means nothing to whoever reads the journal, while
+             * "stream v6" says which of the four stopped working. i maps to the
+             * same roles wfp_callout_key() does. */
+            static const char *const names[POOL_WFP_NCALLOUTS] = {
+                "est v4", "est v6", "stream v4", "stream v6"
+            };
+            char detail[128];
+            size_t at = 0;
+
+            at = wfp_append_str(detail, sizeof(detail), 0, "intercept: ");
+            at = wfp_append_str(detail, sizeof(detail), at, names[i]);
+            at = wfp_append_str(detail, sizeof(detail), at,
+                                " callout still registered after 2 s");
+            pool_km_journal_add(POOL_JOURNAL_ERROR, detail);
+        }
     }
 }
 
@@ -1111,6 +1319,36 @@ static void wfp_journal_ports(const uint16_t *ports, uint32_t n,
     }
 
     pool_km_journal_add(POOL_JOURNAL_CONFIG, detail);
+}
+
+/*
+ * The bounded waits, and what each one costs when it expires.
+ *
+ * Every wait in pool_km_wfp_cleanup() is a loop of at most 250 wfp_sleep_ms(20)
+ * calls -- five seconds -- and each one expired silently: it fell out of the
+ * loop and the driver went on to free the thing it had been waiting for. Those
+ * are the three places a teardown can lose work without a word, and they are
+ * journalled from there. The reason is the same as wfp_journal_ports': the
+ * journal is the only external record of what the driver believes it did, and
+ * "the driver stopped" is not a record of a wait that ran out with POOL still
+ * on the wire.
+ *
+ * The expiry counts are read once, after the loop, not per iteration: they are
+ * diagnostics, and a loop that exited early must not journal at all. Nothing
+ * here journals a wait that finished in time, for the reason wfp_read_ports()
+ * journals neither a missing nor an empty Ports value.
+ */
+static void wfp_journal_timeout(const char *what, uint32_t left)
+{
+    char detail[128];
+    size_t at = 0;
+
+    at = wfp_append_str(detail, sizeof(detail), 0, what);
+    at = wfp_append_str(detail, sizeof(detail), at, " still outstanding after 5 s (");
+    at = wfp_append_u32(detail, sizeof(detail), at, left);
+    at = wfp_append_str(detail, sizeof(detail), at, ")");
+
+    pool_km_journal_add(POOL_JOURNAL_ERROR, detail);
 }
 
 /* PASSIVE_LEVEL: read the interception ports from the service's Parameters key.
@@ -1333,6 +1571,14 @@ fail:
     g_wfp.last_error = (int32_t)st;
     InterlockedExchange(&g_wfp.state, POOL_WFP_FAILED);
     pool_km_journal_add(POOL_JOURNAL_ERROR, "intercept: WFP unavailable");
+    /* Cleanup on a partially built g_wfp, and it is safe by construction
+     * rather than by ordering: every step tests the handle it is about to
+     * release; wfp_unregister() skips a callout whose registered[] is FALSE, so
+     * a wfp_register() that failed part-way unregisters only what registered;
+     * and the three bounded waits find their counters already at zero, because
+     * nothing was queued yet. It also means cleanup is the only teardown,
+     * reached from here and from PoolDriverUnload -- so a change to it has to
+     * stay correct on the half-built path too. */
     pool_km_wfp_cleanup();
     InterlockedExchange(&g_wfp.state, POOL_WFP_FAILED);
     return st;
@@ -1341,6 +1587,9 @@ fail:
 void pool_km_wfp_cleanup(void)
 {
     int i;
+    PLIST_ENTRY e;
+    ULONG left = 0;
+    uint32_t inflight = 0;
 
     if (!g_wfp.inited)
         return;
@@ -1354,6 +1603,11 @@ void pool_km_wfp_cleanup(void)
     for (i = 0; i < 250 &&
          InterlockedCompareExchange(&g_wfp.work_pending, 0, 0) != 0; i++)
         wfp_sleep_ms(20);
+    {
+        LONG pending = (LONG)InterlockedCompareExchange(&g_wfp.work_pending, 0, 0);
+        if (pending != 0)
+            wfp_journal_timeout("intercept: start work", (uint32_t)pending);
+    }
 
     /* Reset every connection carrying POOL while the filters still see
      * its bytes, and stop the flow threads; only then remove the filters,
@@ -1366,16 +1620,44 @@ void pool_km_wfp_cleanup(void)
     pool_km_mutex_unlock(&g_wfp.cfg_lock);
 
     wfp_sweep(TRUE, "driver stopping");
-    for (i = 0; i < 250; i++) {         /* flow deletes, injections: <= 5 s */
+    {
+        /* Declared here, not in the loop below: the count-walk after
+         * it takes the same lock. It was inside the loop body, where that
+         * walk cannot see it -- error C2065, which this file's only build
+         * (build-driver.ps1) is the first thing to have ever reported. */
         KIRQL irql;
-        BOOLEAN empty;
 
+        for (i = 0; i < 250; i++) {     /* flow deletes, injections: <= 5 s */
+            BOOLEAN empty;
+
+            KeAcquireSpinLock(&g_wfp.list_lock, &irql);
+            empty = (BOOLEAN)IsListEmpty(&g_wfp.flows);
+            KeReleaseSpinLock(&g_wfp.list_lock, irql);
+            if (empty && InterlockedCompareExchange(&g_wfp.inflight, 0, 0) == 0)
+                break;
+            wfp_sleep_ms(20);
+        }
+        /* Both counts, and the entry only if one is non-zero. A flow left on
+         * the list with nothing in flight is a different teardown from one
+         * whose injection has not completed, so an entry naming only one of
+         * them would name the wrong half. */
         KeAcquireSpinLock(&g_wfp.list_lock, &irql);
-        empty = (BOOLEAN)IsListEmpty(&g_wfp.flows);
+        for (e = g_wfp.flows.Flink; e != &g_wfp.flows; e = e->Flink)
+            left++;
         KeReleaseSpinLock(&g_wfp.list_lock, irql);
-        if (empty && InterlockedCompareExchange(&g_wfp.inflight, 0, 0) == 0)
-            break;
-        wfp_sleep_ms(20);
+        inflight = (uint32_t)InterlockedCompareExchange(&g_wfp.inflight, 0, 0);
+        if (left != 0 || inflight != 0) {
+            char detail[128];
+            size_t at = 0;
+
+            at = wfp_append_str(detail, sizeof(detail), 0,
+                                "intercept: flows not drained after 5 s (");
+            at = wfp_append_u32(detail, sizeof(detail), at, left);
+            at = wfp_append_str(detail, sizeof(detail), at, " on the list, ");
+            at = wfp_append_u32(detail, sizeof(detail), at, inflight);
+            at = wfp_append_str(detail, sizeof(detail), at, " injecting)");
+            pool_km_journal_add(POOL_JOURNAL_ERROR, detail);
+        }
     }
     if (g_wfp.inj) {
         (void)FwpsInjectionHandleDestroy0(g_wfp.inj);
@@ -1385,6 +1667,9 @@ void pool_km_wfp_cleanup(void)
     for (i = 0; i < 250 &&
          InterlockedCompareExchange(&g_wfp.bfe_work_queued, 0, 0) != 0; i++)
         wfp_sleep_ms(20);
+    if (InterlockedCompareExchange(&g_wfp.bfe_work_queued, 0, 0) != 0)
+        pool_km_journal_add(POOL_JOURNAL_ERROR,
+                            "intercept: BFE work still queued after 5 s");
     if (g_wfp.bfe_work) {
         IoFreeWorkItem(g_wfp.bfe_work);
         g_wfp.bfe_work = NULL;

@@ -259,9 +259,11 @@ layers supply them, so there is exactly one hash and one MAC implementation:
 
 **Why the directories are still OS-named.** A pure restructuring would rename
 `linux/`, `windows/`, `macos/` to `protocol/`, `adapters/`, … . The kernel
-build (`linux/Kbuild`), DKMS packaging (`debian/pool-dkms.dkms`) and the
-platform service units all encode those paths. The typed model carries the
-intent instead, so the directory names stay buildable.
+build (`linux/Kbuild`, whose `pool-y` object list reaches into `../common/`),
+DKMS packaging (`linux/packaging/dkms.conf`, plus the
+`usr/src/pool-<version>/{linux,common}` tree `debian/rules` stages that config
+into) and the platform service units all encode those paths. The typed model
+carries the intent instead, so the directory names stay buildable.
 
 ---
 

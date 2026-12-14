@@ -1,3 +1,139 @@
+pool (2.0.7-1) unstable; urgency=medium
+
+  * windows/driver/pool.inf: DriverVer carried the previous release, 2.0.6.0.
+    It is not decorative -- it is what Windows compares when it decides
+    whether the driver in the package is newer than the one installed -- and
+    windows/driver/build-driver.ps1 rewrites the line from its -Version on
+    every CI build, so the checked-in literal is the local build's
+    (windows/README.md runs that script with no -Version). It disagreed with
+    dkms.conf's PACKAGE_VERSION, which is the single source windows-build.yml
+    derives its own -Version from. Both now say 2.0.7.
+  * linux/packaging/dkms.conf: PACKAGE_VERSION 2.0.6 -> 2.0.7, following
+    debian/changelog. debian-package.yml now asserts the changelog's
+    version against this one (see above), so the two had to move together.
+  * .github/workflows/kernel-build.yml: added a per-directory
+    `stamp-pin.sh --check` step after each of the five `make` invocations, and
+    renamed the single all-eight step that followed them to "(all eight)". The
+    single step could not tell which directory a drifted sidecar came from, and
+    the per-directory form is what windows-build.yml:69-72 already does. Both
+    `paths:` lists also gained `scripts/check-model-consistency.sh` and
+    `scripts/stamp-pin.sh` (both were missing from both lists, so an edit to
+    either never re-ran the job that runs it), and every `.sha256` the upload
+    step now names is confirmed by a check that precedes it.
+  * linux/packaging/pool-module.service: the ExecStartPost that made the two
+    runtime directories was a bare `mkdir -p`, so a node installed by apt got
+    /var/lib/pool at 0755 and the identity key's own 0600 was the only thing
+    between it and every other account. Now two `install -d -m 700` lines,
+    which is what debian/rules and linux/packaging/install.sh already did, so
+    the mode no longer depends on which path a node took. Split into two lines
+    rather than one `sh -c` with `&&` so a failure of the second is
+    attributable in the journal.
+  * linux/packaging/pool-exporter.service: the exporter ran as root on
+    0.0.0.0 while serving one unauthenticated GET endpoint whose body is
+    peer addresses and counters. Now User=nobody/Group=nogroup (nogroup is the
+    group Ubuntu's nobody has on every release since bionic, so no Depends is
+    needed) and `--address 127.0.0.1`, matching the exporter's own
+    DEFAULT_ADDRESS; a remote Prometheus opts in with an explicit --address.
+  * linux/packaging/poold.service: the unit's comment above ExecReload said the
+    re-exec was "a documented no-op today, since poold takes no configuration
+    file", which is what the daemon does not do. The handler now re-exports the
+    module's own listen port from POOL_LISTEN_PORT when it is set, so a node
+    that moves poold to a second port only has to edit the unit and reload,
+    rather than the unit and the drop-in or the operator's shell.
+  * spec/RUNTIME_INTEGRITY.md: the RT-K07 row said "no CI step runs
+    stamp-pin.sh --check yet, so drift is caught only at install". Three jobs
+    now run it. Replaced with what each one does, and with the bare-`make`
+    behaviour that is still true.
+  * debian-package.yml: the two .deb filenames were spelled with a literal
+    Debian revision -- `pool-dkms_${VERSION}-1_all.deb` and
+    `pool-tools_${VERSION}-1_amd64.deb`, where ${VERSION} is only the
+    upstream half, `sed` off dkms.conf's PACKAGE_VERSION with the revision
+    never parsed. dpkg-buildpackage names the files after the changelog's
+    full version, so the first bump of the revision made the Collect step
+    cp a name nothing had written and the job died there. All ten such
+    sites now use ${DEB}, `dpkg-parsechangelog -SVersion` -- the same
+    command debian/rules' own guard derives POOL_VERSION from. The
+    revision is kept for the log line only; a changelog carrying no
+    revision now yields `pool-dkms_<upstream>_all.deb`, the name dpkg
+    itself gives, rather than an invented `-1`.
+  * debian-package.yml: the two version sources are now asserted equal
+    rather than trusted to stay equal. The changelog's version is the
+    package version (.deb filename, dpkg) and dkms.conf's PACKAGE_VERSION
+    is the module version (/usr/src/pool-<upstream>, `dkms status`): they
+    answer two questions, so both are kept -- and a disagreement now fails
+    the job here instead of at install time on a user's machine, the
+    failure the B3 guard in debian/rules was added for.
+  * linux/packaging/install.sh: REPO_ROOT was `$(dirname)/..` of
+    linux/packaging/, i.e. linux/, one directory short of the repository
+    root it was named for. Split into LINUX_DIR and a real REPO_ROOT, with
+    SCRIPTS_DIR for the one path the pin script lives at. The pin block
+    resolved `${SCRIPT_DIR}/../scripts/stamp-pin.sh` -- linux/scripts/,
+    which does not exist -- so its guard was always false and every
+    script-installed tool reported pin=ABSENT: the L3-05 symptom this
+    file's own header comment claimed to have fixed.
+  * linux/packaging/install.sh: installed pool_exporter
+    (tools/pool_exporter.py -> ${PREFIX}/sbin/pool_exporter) and the fifth
+    systemd unit, pool-exporter.service. debian/rules installs both; this
+    script installed neither, so the unit it did offer pointed at a binary
+    that was not there. Guarded like the four optional tools above it,
+    because a tree without tools/ still has to be installable.
+  * linux/packaging/install.sh: created /var/lib/pool (0700),
+    /var/log/pool (0700) and ${SYSCONFDIR}/pool (0755). The first two
+    disagreed with `make install` on macOS and with debian/rules, and the
+    third was created by nobody: pool_migrate reads it, pool-bridge.service
+    reads it, and its EnvironmentFile= is `-`-prefixed so a missing
+    directory was not fatal -- which is exactly how the omission stayed
+    invisible.
+  * macos/Makefile: all three stamp-pin.sh sites -- the POOL_STAMP_GUARD,
+    `stamp:` and `install:` -- spelled `scripts/stamp-pin.sh` relative to
+    the CWD, which from macos/ is macos/scripts/. `test -x` returned 1,
+    the guard's `|| exit 0` swallowed it, and neither stamp ever ran:
+    poold_darwin shipped in the .pkg reporting pin=ABSENT, RT-U01's refusal
+    branch dead. All three are now ../scripts/, matching the six other
+    Makefiles in the tree.
+  * macos: /var/lib/pool and /etc/pool were created by neither
+    `make install` nor the .pkg, though poolctl's identity
+    (/var/lib/pool/identity, POOL_IDENT_FILE_DEFAULT), pool_relay's state
+    (/var/lib/pool/relay_state.dat, RELAY_STATE_FILE -- whose own comment
+    says fopen() does not create parents) and pool_vault's
+    (/var/lib/pool/vault/) all default into it, and pool_migrate reads
+    /etc/pool/migrate.conf. Both `make install` and macos-build.yml's
+    staging now create them.
+  * macos-build.yml: the runtime directories are staged with
+    `install -d -m` rather than `mkdir -p`, because pkgbuild records the
+    mode as staged: postinstall's `install -d -m 700` cannot fix a
+    directory the payload already placed, so a bare mkdir shipped
+    /var/pool world-readable and disagreed with `make install`,
+    debian/rules and install.sh, all of which install the same two at
+    0700.
+  * macos/postinstall: /var/pool and /var/log/pool at 0755, against
+    0700 in the three installers above. /var/pool holds this node's
+    identity and the signing key inside it is written 0600, so neither
+    directory should ever be world-readable.
+  * behavioural-tests.yml: `scripts/stamp-pin.sh` added to both
+    `paths:` blocks. The job now runs the pin check, and an edit to the
+    script alone could not re-run it -- the same omission kernel-build.yml
+    made of check-model-consistency.sh.
+  * attestation.yml: a step running `python3 tools/pool_exporter.py
+    --self-test`. Nothing in CI ran the exporter's /proc/pool parser
+    before, so a change to SESSION_COLUMNS or TELEMETRY_COLUMNS on one
+    side only -- the exporter's, or linux/pool_sysinfo.c's -- was green
+    until someone ran smoke.py by hand.
+  * .gitignore: 21 paths had no rule and showed as `??` on every status
+    (scratch scripts under tests/, .scratch-*.sh, two Python probes,
+    `__pycache__/`). All classified scratch or artifact and ignored;
+    `/.scratch-*` is a new root-anchored rule, because the existing
+    `/scratch-*` spells the name without the dot and `/.scratch/` matches
+    only a directory.
+  * docs/architecture/{overview.md,protocol-architecture.md,
+    protocol-architecture.html} and COMPLETION_PLAN.md 8.2: the
+    `debian/pool-dkms.install` and `debian/pool-tools.install` files they
+    described no longer exist -- `override_dh_install` is a no-op, so
+    neither was ever read -- and "10 files" is now 7, with the deletions
+    recorded the way the file records everything else.
+
+ -- POOL Protocol Maintainers <pool-dev@example.com>  Sat, 12 Dec 2026 14:00:00 +0000
+
 pool (2.0.6-1) unstable; urgency=medium
 
   * Windows kernel driver: send and receive POOL traffic over any TCP port
@@ -31,9 +167,9 @@ pool (2.0.5-1) unstable; urgency=medium
 
 pool (2.0.4-1) unstable; urgency=medium
 
-  * Windows engine: unify kernel/user-mode CNG crypto with RNG health tests,
-    handshake limits, runtime integrity checks, rekey/key-wipe lifecycle,
-    and protocol-error telemetry.
+  * Windows kernel driver: unify kernel/user-mode CNG crypto with RNG health tests,
+    handshake limits, runtime integrity checks, rekey/key-wipe lifecycle, and
+    protocol-error telemetry.
   * Protocol v4: mandatory per-channel receive credit across common, Linux,
     Windows engine, browser extension, CLI tools, and shim.
   * Fix big-endian section 7 telemetry encoding/decoding, monotonic recv

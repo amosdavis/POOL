@@ -18,7 +18,13 @@
 
 #ifndef POOL_STUB_KERNEL_MAJOR
 #define POOL_STUB_KERNEL_MAJOR 6
+#endif
+
+#ifndef POOL_STUB_KERNEL_MINOR
 #define POOL_STUB_KERNEL_MINOR 19
+#endif
+
+#ifndef POOL_STUB_KERNEL_PATCH
 #define POOL_STUB_KERNEL_PATCH 0
 #endif
 

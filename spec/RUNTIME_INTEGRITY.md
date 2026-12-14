@@ -1385,6 +1385,7 @@ This matrix maps each failure mode to the tenets that mitigate it.
 | RT-U03 Shim interception | | | | | | | | ✓ |
 | RT-U04 Vault path bypass | | ✓ | | | | ✓ | | ✓ |
 | RT-U05 Relay score manipulation | | | | ✓ | | | ✓ | ✓ |
+| RT-X01 Architecture drift | | | | | | ✓ | | ✓ |
 | RT-K01 Driver unload order | | | | | | | | ✓ |
 | RT-K02 WFP callout bypass | | ✓ | | | | | | ✓ |
 | RT-K03 IRQL / non-paged pool | | | | | | | | ✓ |
@@ -1404,8 +1405,8 @@ This matrix maps each failure mode to the tenets that mitigate it.
 Every failure mode is covered by T8 (Assume Compromise). No failure mode
 should have fewer than two tenet mitigations; the exceptions are structural
 and are recorded rather than papered over — RT-U01, RT-U03, RT-K01, RT-K03
-and RT-K09 have exactly one tenet mark, matching the single mitigation their
-§2 entries describe.
+and RT-K04 have exactly one tenet mark, and each of those
+§2 entries carries exactly one mitigation bullet for it to name.
 
 The `RT-T*` rows deserve a word, because two of their marks are marks about
 the *detection* rather than the prevention. RT-T01's T2 is the tenet that
@@ -1453,7 +1454,7 @@ Mitigations are prioritized by implementability and impact:
 | **P3** | T3 (enclave integration) | High | High | Hardware-dependent |
 | **P0** | RT-X01 (architecture drift linter) | Low | High | **Wired in.** `scripts/check-architecture.sh` enforces `docs/architecture/model.toml`; `.github/workflows/kernel-build.yml` runs it as an "Architecture layering check" step, and exits 2 on linter misconfiguration so an unresolved include also fails |
 | **P1** | RT-K01 (driver unload order) | Low | High | `open_count`/`irp_users` quiesce before WFP and session teardown — `windows/driver/pool_km_main.c:312-333` |
-| **P1** | RT-K07 (pinned hash for `pool.sys`) | Medium | High | The userspace tools pin themselves from a sidecar digest written post-link by `scripts/stamp-pin.sh`, and `debian/rules` plus four Makefile `install:` targets now call it, so a packaged or installed tree is pinned while a bare `make` is not (`POOL_EXPECTED_SHA256` overrides either); no CI step runs `stamp-pin.sh --check` yet, so drift is caught only at install. The driver has no counterpart at all, and its own code-hash check switches itself off when the PE has no usable section table |
+| **P1** | RT-K07 (pinned hash for `pool.sys`) | Medium | High | The userspace tools pin themselves from a sidecar digest written post-link by `scripts/stamp-pin.sh`, and `debian/rules` plus four Makefile `install:` targets now call it, so a packaged or installed tree is pinned while a bare `make` is not (`POOL_EXPECTED_SHA256` overrides either). `stamp-pin.sh --check` is wired into CI: `kernel-build.yml` runs it per directory as each `make` completes and again over all eight before the artefact upload, `debian-package.yml` runs `--check` over the staged tree and `--verify` over the installed `/usr/sbin` copies, and `windows-build.yml` runs `--check` over the seven `.exe` files. A bare `make` in a tree with no sidecars is still `pin=ABSENT` rather than a failure — `POOL_STAMP_GUARD` in every Makefile exits 0 when the script or a SHA-256 tool is missing, so an unpacked source tree builds. The driver has no counterpart at all, and its own code-hash check switches itself off when the PE has no usable section table |
 | **P2** | RT-K08 (degraded Windows journal) | Low | Medium | `pool_km_journal_add()` zeroes the hash on a SHA failure; Linux stamps `0xA5`, raises `journal_degraded` and sends the marker to peers (`linux/pool_journal.c:100-116`, `pool_sysinfo.c:348-354`) |
 | **P2** | RT-K05 (replay-window epoch cross-check) | Medium | Medium | Three windows live per session during a rekey; nothing verifies the epoch a packet was checked against |
 | **P3** | RT-K03 (IRQL assertions at the call sites) | Medium | Medium | Non-paged-pool discipline is documented, not checked |

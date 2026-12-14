@@ -3025,7 +3025,14 @@ func (f *failureModeCtx) connectionDroppedNotPassedThrough() error {
 	}
 	// The permit is only reachable when a flow context existed, because
 	// `res` starts at DROP unless a real flow handled the segment.
-	ctx := strings.Index(body, "flow_ctx != 0 && flow_ctx != POOL_WFP_REJECT")
+	//
+	// The needle is the shape of the test, not a particular value in it: this
+	// step asserts ordering (the context test must come before the PERMIT
+	// case), and both the old `flow_ctx != 0 && flow_ctx != POOL_WFP_REJECT`
+	// and the current `flow_ctx != 0` satisfy it. Grepping the sentinel
+	// instead would have made the scenario about a name the ALE callout
+	// stopped producing.
+	ctx := strings.Index(body, "if (flow_ctx != 0)")
 	if ctx < 0 {
 		return fmt.Errorf("RT-K02: the stream callout does not test for a flow context")
 	}

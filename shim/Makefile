@@ -17,7 +17,20 @@ CFLAGS += -fPIC -shared
 # prototypes, so the compiler flags the shim's own forwarding calls as
 # dropped results. Verified clean under -Wall -Wextra -Werror with it off.
 CFLAGS += -Wno-unused-result
-LDFLAGS = -ldl -lpthread
+# See bridge/Makefile: `?=` so debian/rules' dpkg-buildflags reach the link,
+# `+=` for the libraries this target needs. -ldl and -lpthread are load-bearing
+# here (dlsym/dladdr for the LD_PRELOAD interposition), so they must survive a
+# caller-supplied LDFLAGS rather than be replaced by it -- which is why this is
+# `?=` then `+=` and not `?=` alone.
+LDFLAGS ?=
+LDFLAGS += -ldl -lpthread
+# Two guards rather than the `-` every stamp line carried: a tree with no
+# scripts/stamp-pin.sh or no SHA-256 tool cannot be pinned and the shim then
+# reports pin=ABSENT rather than lying, but a drifted sidecar must fail rather
+# than print and pass. See bridge/Makefile.
+POOL_STAMP_GUARD = test -x ../scripts/stamp-pin.sh || exit 0
+POOL_HASH_GUARD  = command -v sha256sum >/dev/null 2>&1 \
+                   || command -v shasum  >/dev/null 2>&1 || exit 0
 
 all: libpool_shim.so stamp
 
@@ -29,16 +42,19 @@ libpool_shim.so: pool_shim.c ../linux/pool.h
 # beside whichever copy is loaded — including the one an LD_PRELOAD from the
 # repo would name.
 stamp: libpool_shim.so
-	-../scripts/stamp-pin.sh libpool_shim.so
+	$(POOL_STAMP_GUARD)
+	$(POOL_HASH_GUARD)
+	../scripts/stamp-pin.sh libpool_shim.so
 
 install: libpool_shim.so
 	install -m 755 libpool_shim.so /usr/lib/
 	# Pin the installed object to its own digest so the shim's RT-U03 abort is
 	# reachable in an installed tree rather than pin=ABSENT (L3-05). Stamp after
-	# the install, not before: the digest is of the bytes on disk. The leading
-	# '-' keeps a tree without the script from failing the install; dladdr
+	# the install, not before: the digest is of the bytes on disk. dladdr
 	# resolves the .so's real path, so the sidecar is found beside it.
-	-../scripts/stamp-pin.sh /usr/lib/libpool_shim.so
+	$(POOL_STAMP_GUARD)
+	$(POOL_HASH_GUARD)
+	../scripts/stamp-pin.sh /usr/lib/libpool_shim.so
 	@echo "Installed. Usage: LD_PRELOAD=/usr/lib/libpool_shim.so <command>"
 
 clean:

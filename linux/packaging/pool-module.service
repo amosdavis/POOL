@@ -10,10 +10,25 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStart=/sbin/modprobe pool
 ExecStop=/sbin/modprobe -r pool
-ExecStartPost=/bin/sh -c 'mkdir -p /var/lib/pool /var/log/pool'
+ExecStartPost=/bin/sh -c 'install -d -m 700 /var/lib/pool'
+ExecStartPost=/bin/sh -c 'install -d -m 700 /var/log/pool'
 # The module will not listen or connect without a node identity. Create one
 # once with 'poolctl identity new --next-out <offline file>'.
 ExecStartPost=/usr/sbin/poolctl identity load
+
+# The two ExecStartPost= lines above create the runtime directories *with their
+# modes*, which is the whole reason they are not a bare `mkdir -p`. This unit is
+# on the path most nodes take -- `apt install pool-tools` enables it and
+# install.sh offers it -- so with `mkdir -p` and no chmod a .deb-installed node
+# ended up with /var/lib/pool at 0755 (umask permitting) and the identity key's
+# own 0600 was the only thing standing between it and every other account.
+# debian/rules and linux/packaging/install.sh both install these two at 0700;
+# the modes must not depend on which path a node took.
+#
+# `install -d -m` rather than `mkdir -p` plus a separate chmod so there is no
+# window in which the directory exists at 0755, and two separate lines rather
+# than one `sh -c` with `&&` so a failure of the second is attributable in the
+# journal (systemd runs each ExecStartPost= with /bin/sh -c anyway).
 
 [Install]
 WantedBy=multi-user.target

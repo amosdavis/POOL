@@ -373,6 +373,33 @@ uint32_t pool_hs2_epoch_of(uint64_t unix_sec)
     return (uint32_t)(unix_sec / POOL_HS2_EPOCH_SEC);
 }
 
+/*
+ * Epoch wrapping is deliberate, and both terms of the guard survive it.
+ *
+ * pool_hs2_epoch_of() truncates a uint64_t second count to uint32_t, so the
+ * epoch counter wraps at 2^32 * POOL_HS2_EPOCH_SEC = 2^32 * 300 s, i.e.
+ * about 40,800 years. (The audit that raised this said "129 years"; that is
+ * 2^32 SECONDS, not 2^32 EPOCHS, and it is worth stating here because the
+ * wrong number is what makes the wrap look near rather than remote.)
+ *
+ * The wrap does not break the guard, because every quantity here is unsigned
+ * and the comparison is made on the TRUNCATED values, which is the same
+ * arithmetic a non-wrapping compare would do right up to the wrap:
+ *
+ *   claimed <= now       a future claim still fails, either side of the wrap
+ *   now - claimed < N    wraps consistently, since both sides are uint32_t
+ *
+ * What wrapping WOULD change is a peer that keeps a claimed epoch across the
+ * wrap and is still inside the POOL_HS2_EPOCHS_KEPT window (3 epochs = 15
+ * minutes): its claim would look like it came from 40,800 years ago and be
+ * refused. Once per 40,800 years, per peer, at the price of one re-key. The
+ * alternative -- widening the return type -- would move the epoch out of the
+ * wire format, where the peer's stored value is a uint32_t regardless of what
+ * this side computes.
+ *
+ * So this is left as it is rather than widened. The one-line version of the
+ * rule: compare in the truncated domain, do not mix domains.
+ */
 int pool_hs2_epoch_ok(uint32_t claimed, uint64_t now_sec)
 {
     uint32_t now = pool_hs2_epoch_of(now_sec);

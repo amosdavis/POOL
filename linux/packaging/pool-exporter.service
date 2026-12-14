@@ -6,7 +6,11 @@ Wants=pool-module.service
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 /usr/sbin/pool_exporter --port 9254
+# nobody, not root: the exporter only reads /proc/pool (0444 procfs files) and
+# serves one unauthenticated GET endpoint, so it needs no privileges at all.
+User=nobody
+Group=nogroup
+ExecStart=/usr/bin/python3 /usr/sbin/pool_exporter --address 127.0.0.1 --port 9254
 Restart=on-failure
 RestartSec=5
 ProtectSystem=strict

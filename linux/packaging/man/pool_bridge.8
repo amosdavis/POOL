@@ -73,6 +73,27 @@ data relay. At most
 .BR MAX_BRIDGES " (256, bridge/pool_bridge.c)"
 bridges are active at once; the 257th client is dropped and the bridge logs
 the count it had reached.
+.SH FILES
+.TP
+.I /dev/pool
+POOL kernel module device, opened once per bridged connection.
+.I pool_bridge
+holds a global descriptor for the listener and then a
+.I second
+one per worker
+.RI ( bc->pool_fd ),
+each closed when that connection ends — so the descriptor count tracks the
+bridges in flight, up to
+.IR MAX_BRIDGES ,
+and a connection refused for want of a session still opens and closes one.
+A module that is not loaded fails the bridge at start, before any TCP
+connection is accepted.
+.PP
+The other six
+.I /proc/pool
+entries are the operator-facing view of the same module and are documented in
+.BR poolctl (8);
+all seven are 0444, and none of them pins the module.
 .SH SEE ALSO
 .BR poolctl (8),
 .BR pool_migrate (8)

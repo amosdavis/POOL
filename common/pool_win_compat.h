@@ -122,6 +122,29 @@ static inline int pool_open_private(const char *path, int flags, int mode)
 #define ENOTCONN 126
 #endif
 
+/*
+ * Largest POOL_IOC_SET_IDENTITY kel_len either transport will carry.
+ *
+ * Both SET_IDENTITY paths send the same thing -- a 64-byte cert_sig followed
+ * by the key event log -- over different transports with different room for
+ * it: the driver path takes a heap buffer of `64 + kel_len`, the pipe path
+ * fits the same pair into struct pool_pipe_cmd.data, which is
+ * POOL_PIPE_MAX_DATA wide. Two different bounds were written at the two
+ * sites and they disagreed: POOL_MAX_PAYLOAD - 64 is 65471, while
+ * POOL_PIPE_MAX_DATA - 64 is 65532. Each path therefore accepted 61 bytes of
+ * KEL the other rejected, and which limit a caller got depended on whether
+ * pool.sys answered the open or the service did.
+ *
+ * The bound is the SMALLER of the two transport capacities minus the 64-byte
+ * header -- 65471 -- so it is what both paths can carry, and neither can
+ * accept a kel_len the other refuses. A transport getting wider must not
+ * silently widen this too; if that is ever meant, this constant is the single
+ * place to say so.
+ */
+#define POOL_WIN_KEL_MAX_LEN \
+    ((uint32_t)((POOL_MAX_PAYLOAD < POOL_PIPE_MAX_DATA) ? POOL_MAX_PAYLOAD \
+                                                        : POOL_PIPE_MAX_DATA) - 64u)
+
 __attribute__((constructor))
 static void pool_win_auto_wsa_init(void)
 {
@@ -203,6 +226,28 @@ static inline int pool_win_errno_from(DWORD e)
     case ERROR_FILE_NOT_FOUND:
     case ERROR_PATH_NOT_FOUND:
         return ENOENT;
+    /* Everything that is not one of the above used to come back as EACCES,
+     * which named the wrong cause for the two failures a caller can act on.
+     *
+     * A file in use is the common one: Remove-Item on a directory a running
+     * service still holds, or a Copy-Item over pool_service.exe before the
+     * orphaned process is stopped -- exactly the case install.ps1's stale-process
+     * block above exists for. EACCES tells the operator to go and change
+     * permissions they cannot see; EBUSY says the file is held and will free
+     * up when the holder exits. ERROR_LOCK_VIOLATION is the same thing from
+     * the byte-range side, and ERROR_OPEN_FAILED / ERROR_DIRECTORY round out
+     * the set a path lookup can produce.
+     *
+     * ERROR_NO_MORE_FILES is here because _findnext reports it and it must
+     * not be read as a permission problem. */
+    case ERROR_SHARING_VIOLATION:
+    case ERROR_LOCK_VIOLATION:
+        return EBUSY;
+    case ERROR_NO_MORE_FILES:
+        return ENOENT;
+    case ERROR_OPEN_FAILED:
+    case ERROR_DIRECTORY:
+        return ENOTDIR;
     default:
         return EACCES;
     }
@@ -234,8 +279,36 @@ static inline int pool_mkdir(const char *path, int mode)
     return 0;
 }
 
-/* Secret files (node identity, offline keys): created with the private
- * DACL in place, so no handle can be opened under a wider one first */
+/*
+ * Secret files (node identity, offline keys): created with the private DACL in
+ * place, so no handle can be opened under a wider one first.
+ *
+ * The guard below used to read `!(flags & O_CREAT) || (mode & 077)`, i.e.
+ * "hand off to plain open() unless this is a create with no group or other
+ * bits". It inverted both halves of what it meant to test.
+ *
+ * The DACL only applies when CreateFileA creates the file -- CREATE_NEW and
+ * CREATE_ALWAYS. On OPEN_ALWAYS it opens what is already there and the
+ * security descriptor is ignored, which is the one case a caller most needs
+ * checked: poolctl.c:540 opens an *existing* identity with
+ * pool_open_private(target, flags, 0600) and expects the private DACL to hold,
+ * and it did not. A node identity that had been written by a wider create, or
+ * copied in from a backup, kept its wider ACL forever -- the file the whole
+ * identity story is built on was readable by every local user.
+ *
+ * The mode test then read every real call as "public". pool_mkdir's and
+ * pool_relay's callers pass 0700, which is 0x1C0, and (0x1C0 & 077) is 0x40 --
+ * the group bit -- so the private-DACL branch was never taken by them either.
+ * The test wanted "no group and no other bits", which is `(mode & 0077) == 0`,
+ * not `(mode & 077)` being truthy. And `mode` is not merely mis-tested here:
+ * the CreateFileA path ignores it entirely, because Windows has no umask to
+ * honour and the DACL is the only permission mechanism available.
+ *
+ * So: apply the DACL whenever the file is being created (the only case where
+ * CreateFileA can honour it), and put it on the existing file with
+ * SetFileSecurityA otherwise. Both callers pass a mode the DACL already
+ * encodes, so nothing is lost by dropping the mode test.
+ */
 static inline int pool_open_private(const char *path, int flags, int mode)
 {
     SECURITY_ATTRIBUTES sa;
@@ -243,9 +316,15 @@ static inline int pool_open_private(const char *path, int flags, int mode)
     HANDLE h;
     DWORD disp, access, e;
     int fd;
+    int creating;
 
-    if (!(flags & O_CREAT) || (mode & 077))
+    UNREFERENCED_PARAMETER(mode);
+    creating = (flags & O_CREAT) ? 1 : 0;
+    if (!creating && (flags & O_ACCMODE) == O_RDONLY) {
+        /* Nothing to put on an existing file with a read-only handle, and
+         * nothing was being created for the DACL to apply to. */
         return open(path, flags, mode);
+    }
     if (pool_win_private_sd(0, &psd) != 0) {
         errno = EACCES;
         return -1;
@@ -265,6 +344,24 @@ static inline int pool_open_private(const char *path, int flags, int mode)
         access |= GENERIC_READ;
     h = CreateFileA(path, access, 0, &sa, disp, FILE_ATTRIBUTE_NORMAL, NULL);
     e = GetLastError();
+    if (h != INVALID_HANDLE_VALUE && !creating) {
+        /* OPEN_ALWAYS: the descriptor above was ignored, so put it on the
+         * existing file now. A failure here is not fatal -- the handle is good
+         * and the contents readable -- but it must not be silent either,
+         * because a secret file that quietly kept a wider ACL is the exact
+         * bug this function exists to prevent. Reported on stderr, which is
+         * where every other diagnostic in these tools goes. */
+        if (!SetFileSecurityA(path,
+                              OWNER_SECURITY_INFORMATION |
+                              GROUP_SECURITY_INFORMATION |
+                              DACL_SECURITY_INFORMATION |
+                              PROTECTED_DACL_SECURITY_INFORMATION,
+                              psd)) {
+            fprintf(stderr,
+                    "pool: could not apply the private DACL to %s (error %lu)"
+                    " -- it keeps the ACL it had\n", path, GetLastError());
+        }
+    }
     LocalFree(psd);
     if (h == INVALID_HANDLE_VALUE) {
         errno = pool_win_errno_from(e);
@@ -281,8 +378,20 @@ static inline int pool_open_private(const char *path, int flags, int mode)
 
 static inline int pool_rename_replace(const char *src, const char *dst)
 {
+    DWORD e;
+
     if (!MoveFileExA(src, dst, MOVEFILE_REPLACE_EXISTING)) {
-        errno = EACCES;
+        /* This one hard-coded EACCES, so the two moves a caller distinguishes
+         * -- the source does not exist, and the destination is held open --
+         * arrived at the log as the same permission complaint. MoveFileExA
+         * fails with ERROR_FILE_NOT_FOUND when src is gone and
+         * ERROR_SHARING_VIOLATION when dst is in use, and both were reported
+         * as EACCES. Reuse the mapping every other call site uses rather than
+         * growing a second opinion here. */
+        e = GetLastError();
+        errno = (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND)
+                    ? ENOENT
+                    : pool_win_errno_from(e);
         return -1;
     }
     return 0;
@@ -394,6 +503,18 @@ static int pool_win_pipe_transact(const struct pool_pipe_cmd *cmd,
     HANDLE h = pool_win_open_pipe_handle();
     DWORD total_out, written = 0, read_bytes = 0;
     BOOL ok;
+
+    /* cmd->len is the caller's, and total_out below is derived from it with no
+     * bound: a caller that sets it past cmd->data gets WriteFile running off
+     * the end of the struct rather than a message the server would have taken.
+     * This is the same check the server makes -- see handle_pipe_command() in
+     * windows/pool_win_service.c, which refuses `cmd->len > sizeof(cmd->data)`
+     * with POOL_WIN_ERR_INVAL -- made on the sending side, and before the
+     * WriteFile, so an over-long command never reaches the pipe at all. */
+    if (cmd->len > sizeof(cmd->data)) {
+        errno = EINVAL;
+        return -1;
+    }
 
     if (h == INVALID_HANDLE_VALUE)
         return -1;
@@ -766,10 +887,23 @@ static int pool_win_km_ioctl(HANDLE h, unsigned long req, va_list ap)
     if (req == (unsigned long)POOL_IOC_SESSIONS) {
         struct pool_session_list *slist = va_arg(ap, struct pool_session_list *);
         uint32_t cap_cnt = slist->max_sessions ? slist->max_sessions : POOL_MAX_SESSIONS;
-        size_t out_sz = (size_t)cap_cnt * sizeof(struct pool_win_session_info);
-        struct pool_win_session_info *infos =
-            (struct pool_win_session_info *)calloc(cap_cnt, sizeof(*infos));
+        size_t out_sz;
+        struct pool_win_session_info *infos;
         BOOL ok;
+        /* The session table is POOL_MAX_SESSIONS deep (the same bound
+         * windows/pool_win_service.c allocates on the other side of the pipe),
+         * and max_sessions is caller-supplied uint32_t, so clamp before it is
+         * used twice over: calloc() would happily build a cap_cnt-wide array,
+         * then (DWORD)out_sz truncates cap_cnt for DeviceIoControl -- so the
+         * driver would be handed a smaller count than the buffer it fills, and
+         * pool_win_sessions_copy() still indexes in[] with the untruncated
+         * avail it computes back from ret_bytes. Same wording as the count
+         * clamp vault/pool_vault.c cmd_status() applies: bound the count
+         * independently so a bogus value cannot walk off the end. */
+        if (cap_cnt > POOL_MAX_SESSIONS)
+            cap_cnt = POOL_MAX_SESSIONS;
+        out_sz = (size_t)cap_cnt * sizeof(struct pool_win_session_info);
+        infos = (struct pool_win_session_info *)calloc(cap_cnt, sizeof(*infos));
         if (!infos) {
             errno = ENOMEM;
             return -1;
@@ -824,7 +958,10 @@ static int pool_win_km_ioctl(HANDLE h, unsigned long req, va_list ap)
         size_t in_sz;
         uint8_t *in_buf;
         BOOL ok;
-        if (ireq->kel_len > POOL_MAX_PAYLOAD - 64) {
+        /* POOL_WIN_KEL_MAX_LEN, not POOL_MAX_PAYLOAD - 64: the pipe transport
+         * must accept every kel_len this one does, and it is the tighter of
+         * the two. */
+        if (ireq->kel_len > POOL_WIN_KEL_MAX_LEN) {
             errno = EINVAL;
             return -1;
         }
@@ -1063,7 +1200,10 @@ static inline int pool_dev_ioctl(int fd, unsigned long req, ...)
         }
     } else if (req == (unsigned long)POOL_IOC_SET_IDENTITY) {
         struct pool_identity_req *ireq = va_arg(ap, struct pool_identity_req *);
-        if (ireq->kel_len > POOL_PIPE_MAX_DATA - 64) {
+        /* POOL_WIN_KEL_MAX_LEN, not POOL_PIPE_MAX_DATA - 64: this was 61 bytes
+         * looser than the driver path's bound, so a kel_len in between made
+         * the pipe succeed and the driver refuse. One constant, both paths. */
+        if (ireq->kel_len > POOL_WIN_KEL_MAX_LEN) {
             errno = EINVAL;
             rc = -1;
         } else {

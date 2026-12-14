@@ -94,6 +94,11 @@ void pool_credit_rx_init(struct pool_credit_rx *rx)
     rx[0].told_bytes = POOL_CREDIT_START_BYTES;
 }
 
+/* The sender's "does this fit" and the receiver's rx_take() are one test,
+ * written twice: tx_fits() is exactly NOT(rx_take()'s refusal) with
+ * sent_* in place of got_*. The second term is not redundant -- it is
+ * what keeps the subtraction below from underflowing once sent_bytes is
+ * past max_bytes, which is why rx_take() carries the same guard. */
 int pool_credit_tx_fits(const struct pool_credit_tx *c, uint32_t len)
 {
     return c->sent_msgs < c->max_msgs &&

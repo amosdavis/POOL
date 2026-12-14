@@ -1,6 +1,20 @@
+# Man pages shipped in pool-tools.
+#
+# This list is documentation rather than the mechanism. `override_dh_install`
+# is a no-op because debian/pool-dkms.install and debian/pool-tools.install
+# were both deleted, and what actually ships the pages is the glob in
+# debian/rules -- `install -m 644 linux/packaging/man/*.8` into
+# $(TOOLS_DST)/usr/share/man/man8/ -- which takes whatever is in that
+# directory, listed here or not.
+#
+# Keep the two in step anyway. The list is what a reviewer checks against the
+# package, and a page missing from it looks like a page that was dropped. One
+# page per installed command or tool, the exporter included: eight today.
 linux/packaging/man/poolctl.8
 linux/packaging/man/poold.8
 linux/packaging/man/pool_bridge.8
+linux/packaging/man/pool_migrate.8
 linux/packaging/man/pool_relay.8
 linux/packaging/man/pool_test.8
 linux/packaging/man/pool_vault.8
+linux/packaging/man/pool_exporter.8

@@ -44,6 +44,20 @@ jobs:
         working-directory: tools/pool_behavioral_number
         run: go build -o pool_behavioral_number .
 
+      # The exporter's format check. It lives here rather than in
+      # tests.yml because this job is the one that runs `go mod verify` against
+      # tools/pool_behavioral_number, and a parser that has stopped matching the
+      # kernel's /proc/pool output is the same class of drift as a stale go.sum:
+      # both are "the file the build reads no longer matches the code".
+      #
+      # tools/pool_exporter.py's _self_test() pins both parsers to the exact
+      # field counts linux/pool_sysinfo.c emits, with no /proc needed, and
+      # exits non-zero on a mismatch. Nothing in CI ran it before -- smoke.py
+      # did, by hand -- so a change to SESSION_COLUMNS or TELEMETRY_COLUMNS on
+      # one side only was green until someone ran smoke.py.
+      - name: Verify the /proc/pool parsers (tools/pool_exporter.py --self-test)
+        run: python3 tools/pool_exporter.py --self-test
+
       - name: Verify HMAC-SHA256 BN (RFC 4231 TC2)
         working-directory: tools/pool_behavioral_number
         run: |

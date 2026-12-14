@@ -31,9 +31,7 @@ frame      = { rank = 4, description = "Foundational primitives: state machine, 
 "common/pool_proto.h"      = "interface"
 "common/pool_state.h"      = "frame"
 "common/pool_state.c"      = "frame"
-"common/pool_state.c"      = "frame"
 "common/pool_integrity.h"  = "frame"
-"common/pool_crypto_policy.h" = "frame"   # cipher-suite policy: the fixed-suite Entity rule
 "common/pool_crypto_policy.h" = "frame"   # cipher-suite policy: the fixed-suite Entity rule
 "common/pool_platform.h"   = "frame"
 "common/pool_ed25519.h"    = "frame"   # Ed25519, the one implementation (identity signatures)
@@ -44,10 +42,6 @@ frame      = { rank = 4, description = "Foundational primitives: state machine, 
 "common/pool_hs2.c"        = "frame"
 "common/pool_credit.h"     = "frame"   # receive credit (flow control) bookkeeping, spec 14
 "common/pool_credit.c"     = "frame"
-# Files not listed here but covered by the linter's default rules:
-# every other linux/*.c is "component", and everything under tests/ is
-# "component" (see scripts/check-architecture.sh layer_of()). linux/Kbuild
-# and linux/Makefile are "framework" in the linter via explicit entries.
 # Files not listed here but covered by the linter's default rules:
 # every other linux/*.c is "component", and everything under tests/ is
 # "component" (see scripts/check-architecture.sh layer_of()). linux/Kbuild

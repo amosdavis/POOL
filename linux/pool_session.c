@@ -92,6 +92,8 @@ void pool_session_cleanup(void)
  *
  * Returns the session, or NULL when no slot was reclaimable.
  */
+static void pool_session_stop_rx(struct pool_session *sess);
+
 static struct pool_session *pool_session_reclaim(void)
 {
     int i;
@@ -99,18 +101,23 @@ static struct pool_session *pool_session_reclaim(void)
     for (i = 0; i < POOL_MAX_SESSIONS; i++) {
         struct pool_session *sess = &pool.sessions[i];
 
-        if (!sess->active)
+        if (!mutex_trylock(&sess->lock))
             continue;
-        if (sess->state != POOL_STATE_CLOSING)
+        if (!sess->active || sess->state != POOL_STATE_CLOSING ||
+            !sess->rx_thread || sess->freeing) {
+            mutex_unlock(&sess->lock);
             continue;
-        /* A session with no rx thread is not one whose thread exited; it
-         * never started, or is mid-handshake. Leave it alone. */
-        if (!sess->rx_thread)
-            continue;
+        }
+        sess->freeing = 1;
+        mutex_unlock(&sess->lock);
 
-        /* pool_session_free() shuts the socket and stops the thread; both
-         * are safe on a session that already ended. */
+        /* Stop RX before freeing under sess->lock so concurrent close paths
+         * cannot invoke kthread_stop() twice on the same rx_thread. */
+        pool_session_stop_rx(sess);
+
+        mutex_lock(&sess->lock);
         pool_session_free(sess);
+        mutex_unlock(&sess->lock);
         return sess;
     }
     return NULL;
@@ -177,6 +184,16 @@ struct pool_session *pool_session_alloc(void)
             pool.sessions[i].active = 1;
             pool.sessions[i].state = POOL_STATE_IDLE;
             pool.sessions[i].peer_sess_idx = -1;
+            /* N02/L1-02: an empty anti-replay window for the new slot. The
+             * loop above already does this; a slot taken here goes through
+             * pool_session_reclaim() -> pool_session_free(), which resets
+             * them too, but the two loops must not be allowed to drift
+             * apart — this one runs on the path that reclaims, and a
+             * sequence number left over from the last tenant would let the
+             * new session accept the peer's first packet as a duplicate. */
+            memset(&pool.sessions[i].rx_replay, 0,
+                   sizeof(pool.sessions[i].rx_replay));
+            pool.sessions[i].expected_remote_seq = 0;
             mutex_unlock(&pool.sessions_lock);
             return &pool.sessions[i];
         }
@@ -201,11 +218,7 @@ void pool_session_free(struct pool_session *sess)
      * call pool_session_stop_rx before taking sess->lock, so rx_thread is
      * NULL here and this never stops the receiver under a held lock. Kept
      * as a backstop for any future caller that frees directly. */
-    if (sess->rx_thread) {
-        kthread_stop(sess->rx_thread);
-        put_task_struct(sess->rx_thread);
-        sess->rx_thread = NULL;
-    }
+    pool_session_stop_rx(sess);
 
     if (sess->sock) {
         sock_release(sess->sock);
@@ -265,6 +278,7 @@ void pool_session_free(struct pool_session *sess)
     sess->takeover = NULL;
     sess->peer_closed = 0;
     sess->peer_sess_idx = -1;
+    sess->freeing = 0;
     sess->active = 0;
     sess->state = POOL_STATE_IDLE;
     wake_up_interruptible(&sess->rx_wait);
@@ -278,6 +292,8 @@ void pool_session_free(struct pool_session *sess)
     sess->packets_recv = 0;
     sess->expected_remote_seq = 0;
     sess->packets_lost = 0;
+    sess->tput_ns = 0;
+    sess->tput_bytes = 0;
     /* N02/L1-02: the slot goes back with an empty anti-replay window */
     memset(&sess->rx_replay, 0, sizeof(sess->rx_replay));
     memset(&sess->telemetry, 0, sizeof(sess->telemetry));
@@ -445,8 +461,49 @@ static int pool_rx_thread_fn(void *data)
                     pool_telemetry_record_recv(sess, assembled_len);
 
                     /* Loopback relay: also queue on the peer's queue so the
-                     * sender can recv() the data back (same module only). */
-                    if (sess->peer_sess_idx >= 0) {
+                     * sender can recv() the data back (same module only).
+                     *
+                     * peer_sess_idx is read here with no lock held. pool_session_free()
+                     * clears it (both the peer's pointer to us and any other
+                     * session's pointer to it) taking no lock at all -- its
+                     * callers hold the CLOSING session's lock, and the two
+                     * writes to a peer's field are guarded only by the
+                     * `peer->peer_sess_idx == sess_idx` symmetry test -- so
+                     * the index can go stale between this read and the
+                     * list_add_tail below: if the peer slot is closed and
+                     * REUSED in that window the message lands on the new
+                     * tenant's queue.
+                     *
+                     * That is misdirection, not corruption, and it is worth
+                     * stating why it cannot be worse. pool.sessions[] is a
+                     * static array whose slots are never kfree'd -- free only
+                     * resets fields -- so &pool.sessions[idx] is always valid
+                     * memory however stale idx is, and the spinlock taken on
+                     * peer->rx_lock belongs to a real, initialised session.
+                     * The worst case is plaintext arriving at the wrong local
+                     * session in the loopback-test topology, which is the only
+                     * topology where peer_sess_idx >= 0 at all (it is set in
+                     * pool_session_pair() only when both endpoints live in
+                     * this module; a real two-node deployment leaves it -1).
+                     *
+                     * The strict fix is to revalidate that the slot is still
+                     * active and still carries the session id this one paired
+                     * with, or to hold sessions_lock across the relay. Both are
+                     * deliberately not done: the relay runs on the rx hot path,
+                     * and buying exactness for a misdirection that only a local
+                     * test can observe would put a lock on every fragment. Note
+                     * that sessions_lock is not free here either -- the
+                     * heartbeat sweep holds it across the whole table, so
+                     * taking it per fragment serialises the relay against
+                     * unrelated sessions. If this branch ever starts carrying
+                     * data for a real remote peer, revalidate first.
+                     */
+                    /* Loopback relay: also queue channel 0 packets on the
+                     * peer's queue so single-process loopback callers can
+                     * recv() on their own slot. Subscribed channels (!= 0)
+                     * belong to independent protocol endpoints (vault, relay)
+                     * and must never echo requests back onto the sender. */
+                    if (assembled_channel == 0 && sess->peer_sess_idx >= 0) {
                         struct pool_session *peer = &pool.sessions[sess->peer_sess_idx];
                         struct pool_rx_entry *peer_entry;
 
@@ -504,9 +561,8 @@ static int pool_rx_thread_fn(void *data)
                 wake_up_interruptible(&sess->rx_wait);
                 pool_takeover_wake(sess);
 
-                /* Loopback relay: also queue on the peer's queue so the
-                 * sender can recv() the data back (same module only). */
-                if (sess->peer_sess_idx >= 0) {
+                /* Loopback relay on channel 0 only; see fragmented path above. */
+                if (hdr.channel == 0 && sess->peer_sess_idx >= 0) {
                     struct pool_session *peer = &pool.sessions[sess->peer_sess_idx];
                     struct pool_rx_entry *peer_entry;
 
@@ -675,7 +731,8 @@ static int pool_rx_thread_fn(void *data)
                                                 integrity_resp,
                                                 int_resp_len);
                 mutex_unlock(&sess->send_lock);
-            } else if (plen > 16 && sess->integrity_challenge_pending) {
+            } else if (plen > 16 + POOL_TAG_SIZE &&
+                       sess->integrity_challenge_pending) {
                 /*
                  * Incoming response: verify against our pending challenge.
                  * pool_net_recv_packet stripped the *outer* layer, so
@@ -686,10 +743,32 @@ static int pool_rx_thread_fn(void *data)
                  * Comparing the ciphertext against the nonce could never
                  * match, so every challenge failed and T8 then refused
                  * every session for the life of the module.
+                 *
+                 * The bound is plen == 16 + POOL_TAG_SIZE, not merely
+                 * "> 16": pool_crypto_decrypt() writes
+                 * cipher_len - POOL_TAG_SIZE bytes into `decrypted`
+                 * before the caller can look at dec_len (pool_crypto.c),
+                 * and plen is peer-controlled up to 65535. A 16 K-byte
+                 * INTEGRITY packet therefore overflowed this 16-byte
+                 * stack array by 16 KB — past the frame and into the next
+                 * one, with no canary to catch it, because
+                 * -fstack-protector only instruments frames that have
+                 * arrays the compiler saw being written past. Anything
+                 * larger than the response we could have sent is a
+                 * protocol error now, and says so.
                  */
                 uint8_t decrypted[16];
                 int dec_len = 0;
                 int rc;
+
+                if (plen != 16 + POOL_TAG_SIZE) {
+                    pr_crit("POOL: peer integrity response is %d bytes, "
+                            "want %d — crypto behavior mismatch\n",
+                            plen, 16 + (int)POOL_TAG_SIZE);
+                    sess->integrity_challenge_pending = 0;
+                    pool.integrity_compromised = 1;
+                    break;
+                }
 
                 mutex_lock(&sess->crypto_lock);
                 rc = pool_crypto_decrypt(&sess->crypto,
@@ -1259,6 +1338,10 @@ static int pool_hs_install(struct pool_session *sess, struct socket *sock,
     sess->state = st;
     sess->connect_time = ktime_get_ns();
     sess->last_heartbeat = sess->connect_time;
+    /* The throughput interval starts with the session, as on Windows:
+     * pool_telemetry_record_send() divides the delta since here. */
+    sess->tput_ns = sess->connect_time;
+    sess->tput_bytes = 0;
     /*
      * Spec 6.1: MTU starts at POOL_DEFAULT_MTU on establishment, before
      * anything is sent. pool_mtu_init_session is also called from
@@ -1294,8 +1377,10 @@ static int pool_hs_install(struct pool_session *sess, struct socket *sock,
      * takeover socket to pool_takeover and returns, which is correct because
      * an application sets that timeout and expects its own reads to honour it.
      */
-    pool_net_set_sock_rcvtimeo(sock,
-                               (POOL_FRAG_TIMEOUT_MS + 999) / 1000);
+    /* Wake every 1 s on idle sockets so fragment expiry (POOL_FRAG_TIMEOUT_MS,
+     * 5 s) and MTU probe timeout (2 s) fire promptly instead of having their
+     * 5 s socket wait reset by periodic heartbeats or probes. */
+    pool_net_set_sock_rcvtimeo(sock, 1);
     {
         struct task_struct *rx_task;
 
@@ -2241,34 +2326,38 @@ out:
  * this finds the accepted side by the same pointer that relays its data.
  * sess_idx is taken first because pool_session_free clears the link.
  */
-static void pool_session_close_peer(int sess_idx)
+static void pool_session_close_peer(int peer_idx,
+                                    const uint8_t sid[POOL_SESSION_ID_SIZE])
 {
     struct pool_session *peer;
-    int peer_idx = pool.sessions[sess_idx].peer_sess_idx;
+    bool same;
 
     if (peer_idx < 0 || peer_idx >= POOL_MAX_SESSIONS)
         return;
     peer = &pool.sessions[peer_idx];
-    if (peer->peer_sess_idx != sess_idx)
-        return;   /* the link is not symmetric any more; leave it alone */
+    mutex_lock(&peer->lock);
+    same = peer->active &&
+           memcmp(peer->session_id, sid, POOL_SESSION_ID_SIZE) == 0;
+    mutex_unlock(&peer->lock);
+    if (!same)
+        return;
 
     pool_session_close(peer);
 }
 
-/* SESS-03: the receiver thread takes sess->lock on its way out, so it has
- * to be stopped before the caller holds that lock, or kthread_stop waits
- * for a lock the caller is not going to release. pool_session_free also
- * shuts the socket down first, which unblocks a pending kernel_recvmsg. */
+/* SESS-03: claim rx_thread atomically so concurrent close/reclaim callers
+ * never invoke kthread_stop() twice on the same kthread. */
 static void pool_session_stop_rx(struct pool_session *sess)
 {
-    if (!sess->rx_thread)
+    struct task_struct *rx = xchg(&sess->rx_thread, NULL);
+
+    if (!rx)
         return;
 
     if (sess->sock)
         kernel_sock_shutdown(sess->sock, SHUT_RDWR);
-    kthread_stop(sess->rx_thread);
-    put_task_struct(sess->rx_thread);
-    sess->rx_thread = NULL;
+    kthread_stop(rx);
+    put_task_struct(rx);
 }
 
 /*
@@ -2297,13 +2386,15 @@ static void pool_session_stop_rx(struct pool_session *sess)
  */
 void pool_session_close(struct pool_session *sess)
 {
-    int sess_idx = sess - pool.sessions;
+    int peer_idx = -1;
+    uint8_t sid[POOL_SESSION_ID_SIZE];
     uint8_t established;
 
-    if (!sess->active)
-        return;
-
     mutex_lock(&sess->lock);
+    if (!sess->active || sess->freeing) {
+        mutex_unlock(&sess->lock);
+        return;
+    }
     if (sess->takeover) {
         /* An application's socket reads this slot: the session ends now,
          * the slot stays the application's until it closes the socket
@@ -2322,6 +2413,9 @@ void pool_session_close(struct pool_session *sess)
         pool_takeover_wake(sess);
         return;
     }
+    sess->freeing = 1;
+    peer_idx = sess->peer_sess_idx;
+    memcpy(sid, sess->session_id, POOL_SESSION_ID_SIZE);
     mutex_unlock(&sess->lock);
 
     pool_session_stop_rx(sess);
@@ -2338,7 +2432,7 @@ void pool_session_close(struct pool_session *sess)
     mutex_lock(&sess->lock);
     pool_session_free(sess);
     mutex_unlock(&sess->lock);
-    pool_session_close_peer(sess_idx);
+    pool_session_close_peer(peer_idx, sid);
 }
 
 /* The application closed the socket that carried the session */
@@ -2348,7 +2442,9 @@ void pool_session_close_takeover(struct pool_session *sess, struct pool_tko *t)
     uint8_t established;
 
     mutex_lock(&sess->lock);
-    free_it = sess->active && sess->takeover == t;
+    free_it = sess->active && sess->takeover == t && !sess->freeing;
+    if (free_it)
+        sess->freeing = 1;
     established = free_it && sess->state == POOL_STATE_ESTABLISHED;
     mutex_unlock(&sess->lock);
 

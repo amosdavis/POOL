@@ -77,7 +77,8 @@ static struct tpm_chip *pool_tpm_chip;
 static void pool_tpm_hw_extend(const uint8_t sha256_digest[32])
 {
     struct tpm_digest *digests;
-    int i, rc;
+    unsigned int nr, i;
+    int rc;
 
     /* Both guards matter. pool_tpm_chip being NULL means no chip was found;
      * tpm_pcr_extend being NULL means the kernel resolved the weak reference
@@ -87,12 +88,25 @@ static void pool_tpm_hw_extend(const uint8_t sha256_digest[32])
     if (!pool_tpm_chip || !tpm_pcr_extend)
         return;
 
-    digests = kcalloc(pool_tpm_chip->nr_allocated_banks,
-                      sizeof(*digests), GFP_KERNEL);
+    /*
+     * The bank count is read ONCE. It used to be read twice — once for the
+     * allocation and again in the loop bound, outside any lock — so a bank
+     * hot-add landing in between would have the loop write past the end of
+     * an allocation sized for the smaller count. The saved copy is also what
+     * the zero case below can be answered from: kcalloc(0, ...) returns
+     * ZERO_SIZE_PTR, which is not NULL, so the `if (!digests)` guard let it
+     * through and tpm_pcr_extend() was then handed a pointer into the middle
+     * of the zero page with a count of zero banks to walk.
+     */
+    nr = pool_tpm_chip->nr_allocated_banks;
+    if (nr == 0)
+        return;
+
+    digests = kcalloc(nr, sizeof(*digests), GFP_KERNEL);
     if (!digests)
         return;
 
-    for (i = 0; i < pool_tpm_chip->nr_allocated_banks; i++) {
+    for (i = 0; i < nr; i++) {
         digests[i].alg_id = pool_tpm_chip->allocated_banks[i].alg_id;
         memcpy(digests[i].digest, sha256_digest,
                min_t(size_t, 32, sizeof(digests[i].digest)));

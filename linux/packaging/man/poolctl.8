@@ -46,20 +46,147 @@ Initiate a POOL session to the given IP address and port. With
 \fIpool-address\fR (64 hex digits) the peer must prove that address with its
 key event log before any puzzle work, or the connect fails.
 .TP
+.B status
+Report the device and the session table.
+On Linux this is
+.B "Device: /dev/pool"
+followed by
+.BR "Active sessions: N" ,
+or the
+.IR perror ()
+text when
+.I POOL_IOC_SESSIONS
+fails — the device line is printed either way, so the output says what was
+asked and what was answered.
+On Windows the same command reports the driver instead:
+.BR "Driver: pool.sys" ,
+the intercept mode
+.RB ( off ,
+.B ports\-only
+or
+.BR any\-port ),
+the WFP state
+.RB ( off ,
+.BR wait\-bfe ,
+.B active
+or
+.BR failed ),
+the strict ports, and the intercepted-flow counters; when the kernel driver is
+not reachable it names the
+.B pool_control
+named-pipe backend and the fact that an Administrator is needed to query
+.I \\\\.\\POOL
+instead, and prints the session count under
+.BR "Direct sessions" .
+The session table itself is documented under
+.BR sessions .
+.PP
+The Windows branch has three outcomes, not two, and only the first two are
+about the driver. A successful
+.I pool_win_get_intercept()
+prints the driver, the mode, the WFP state, the strict ports and the flow
+counters, and then
+.B Direct sessions
+from the ioctl. A
+.I rc > 0
+is the named-pipe fallback: the POOLProtocol service is reachable but the
+kernel driver is not, so it prints
+.B "Backend: POOLProtocol service"
+and the Administrator hint, and prints
+.B Direct sessions
+only when the ioctl answered. A
+.I rc < 0
+is a driver that is there and refused the query —
+.B "IOCTL_POOL_INTERCEPT failed"
+with
+.IR strerror (),
+no backend line and no session count at all.
+.TP
 .B send \fIsession_idx data\fR
 Send data on an established session.
 .TP
-.B recv \fIsession_idx\fR
-Receive data from an established session.
-.TP
 .B sessions
-List all active POOL sessions and their state.
+List all active POOL sessions and their state, with a sent-bytes,
+received-bytes and RTT column. The RTT is the module's telemetry: it is
+published per established session in
+.I /proc/pool/telemetry
+and exported by
+.BR pool_exporter (8).
+The header is
+.B "IDX  PEER  PORT  STATE  SENT  RECV  RTT(us) "
+and
+.IR SENT " and " RECV
+are raw byte counts, not megabytes. A state the tool does not know prints as
+.BR ? .
+The module's count is bounded against the array before the table is walked, so a
+bogus count cannot read past the end of it.
 .TP
 .B close \fIsession_idx\fR
 Gracefully close a POOL session.
 .TP
 .B stop
 Stop the POOL listener and close all sessions.
+.SH ARGUMENTS
+The numeric arguments — a port, a session index — are parsed strictly: the
+whole argument must be a plain decimal number in range, and anything else is an
+error naming the argument. Out of range is an error rather than a clamp, which
+matters most on
+.BR close :
+\fBpoolctl close\fR abc used to become session 0, so a typo closed somebody
+else's session and printed "Session 0 closed" as though it had worked. An
+empty argument is rejected for the same reason — a parser that consumes nothing
+would otherwise land on 0.
+The index bound is
+.I POOL_MAX_SESSIONS
+(64), so a slot at or above it is an error here rather than the kernel's
+.BR EINVAL .
+.SH DISPATCH
+Every command other than
+.B identity
+is dispatched after
+.BR open_pool (),
+so a host whose module is not loaded answers
+.I "open /dev/pool"
+before the command can complain about its own arguments.
+.B identity
+is dispatched first, and its file commands
+.RB ( keygen ,
+.BR new ,
+.B show
+and
+.B rotate
+) work with no module at all;
+.B load
+opens the device itself and says so if it cannot. An unknown command prints
+.B "Unknown command:"
+with the name, then the usage text, and exits 1.
+.PP
+The dispatch table is
+.BR listen ,
+.BR connect ,
+.BR status ,
+.BR sessions ,
+.BR send ,
+.B close
+and
+.BR stop ,
+plus
+.BR identity .
+There is no
+.B recv
+command, although the page this file grew out of documented one: a
+.I POOL_IOC_RECV
+exists and is what
+.BR pool_test (8)
+and
+.BR pool_vault (8)
+call, but poolctl never exposes it.
+.B poolctl recv
+is an unknown command and exits 1. Read the session table with
+.BR sessions ", "
+and the telemetry with
+.IR /proc/pool/telemetry ;
+the per-message receive belongs to an application, not to a control tool.
 .SH IOCTL INTERFACE
 .B poolctl
 uses the following ioctl commands on
@@ -116,9 +243,58 @@ This node's identity: key event log and current signing key (mode 0600).
 Override with the
 .B POOL_IDENTITY_FILE
 environment variable.
+.PP
+The file is
+\fBPOOLID02\fR, the key-event-log length as a 32-bit big-endian value, four
+reserved bytes, the 32-byte seed, then the log; the keys live beside it in
+\fBPOOLKEY2\fR files. It is written 0600 by temp-file-plus-fsync-plus-rename, so
+a crash cannot leave a half-written identity that still looks like one. Its
+directory is created at 0700.
+.PP
+\fBidentity load\fR signs the module's handshake key with the current key and
+gives the module the log and the signature (\fBPOOL_IOC_SET_IDENTITY\fR, which
+needs CAP_NET_ADMIN).
+\fBidentity new\fR refuses to overwrite an existing file;
+\fBidentity rotate\fR requires the next key to match the digest the log
+committed to and refuses when the log is full.
 .TP
 .I /dev/pool
 Character device for ioctl communication.
+.SH PROCFS
+All seven
+.I /proc/pool
+entries are mode 0444, so reading any of them needs no privilege: that is
+why
+.B pool-exporter.service
+runs as
+.BR nobody ,
+and the difference between a monitoring agent that needs no privileges and one
+that needs root.
+.PP
+An open does not pin the module. None of the seven
+.I proc_ops
+tables carries an
+.I .owner
+and none could:
+.I struct proc_ops
+has no module field in 5.6, 5.9, 6.12 or 7.0. What the open path does buy is
+.IR use_pde ()
+and
+.IR unuse_pde (),
+which make
+.IR proc_remove ()
+drain in-flight readers and force-call
+.IR ->proc_release ,
+so a reader still holding a file descriptor after the module has begun to
+unload gets
+.B ENOENT
+from the next read rather than a use-after-free. Holding a descriptor does not
+block the unload; the unload simply leaves the descriptor answering nothing.
+.PP
+The entries:
+.TP
+.I /proc/pool/status
+Module status, identity and session count (read-only).
 .TP
 .I /proc/pool/sessions
 Current session table (read-only).
@@ -128,6 +304,60 @@ Per-session telemetry data.
 .TP
 .I /proc/pool/journal
 Change journal (recent events).
+.TP
+.I /proc/pool/integrity
+Integrity-compromise status, heartbeat count, checks performed, and the
+stack-canary level actually compiled in.
+.TP
+.I /proc/pool/attestation
+External attestation record: text CRC32, BN digest status, sessions ready,
+RNG health, TPM presence, and every peer's journal chain head.
+.TP
+.I /proc/pool/tpm_pcr
+Software measurement chain (SHA-256 PCR), its extension count and value.
+.PP
+An open does not pin the module, and neither does a descriptor held by
+.IR poolctl .
+It closes its own on every path that has one —
+.IR identity ,
+the unknown-command branch and normal exit — so a long-lived
+.B poolctl
+is not what keeps the module loaded.
+.I pool_migrate
+is the exception in both directions: its
+.B status
+and
+.B test
+each open and close the device, though
+.I cmd_status()
+leaves the descriptor open when
+.I /dev/pool
+could not be opened at all and closes it on every path that got one.
+.B poold
+and
+.I pool_vault
+never close theirs, so those two do hold one for as long as they run;
+.I pool_bridge
+holds a global descriptor plus one per bridged connection.
+.SH SELF\-CHECK
+.B poolctl
+calls
+.I pool_integrity_selfcheck
+.RI ( common/pool_integrity.h )
+and refuses to run when the SHA-256 of the running executable
+.RI ( /proc/self/exe )
+does not match the
+.I poolctl.sha256
+sidecar
+.B scripts/stamp-pin.sh
+wrote beside it.
+.I POOL_EXPECTED_SHA256
+overrides the sidecar. A
+.I LD_PRELOAD
+interposer is warned about and refused when
+.I POOL_STRICT_INTEGRITY=1
+is set, or acknowledged with
+.IR POOL_ALLOW_PRELOAD=1 .
 .SH SECURITY
 All POOL sessions use X25519 key exchange, ChaCha20-Poly1305 AEAD encryption,
 and HMAC-SHA256 authentication. Node identities use Ed25519 key event logs;
@@ -139,6 +369,8 @@ load and refuses to initialize if any test fails.
 .BR pool_test (8),
 .BR pool_bridge (8),
 .BR pool_vault (8),
-.BR pool_relay (8)
+.BR pool_relay (8),
+.BR pool_migrate (8),
+.BR pool_exporter (8)
 .SH AUTHORS
 POOL Protocol Team

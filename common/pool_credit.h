@@ -70,7 +70,19 @@ struct pool_credit_rx {
 void pool_credit_tx_init(struct pool_credit_tx *tx);
 void pool_credit_rx_init(struct pool_credit_rx *rx);
 
-/* Sender: 1 if one more message of len bytes is within the limits. */
+/* Sender: 1 if one more message of len bytes is within the limits.
+ *
+ * This is the SAME test as pool_credit_rx_take()'s, written against
+ * sent_* instead of got_*: for any state where the sender's totals match
+ * what the receiver has counted, tx_fits(c, len) is 1 exactly when
+ * rx_take(c, len) returns 0. A message that fits must therefore never be
+ * refused on the far side. Both carry a `total <= max` term before the
+ * subtraction so a past-the-limit state refuses instead of underflowing
+ * the uint64_t difference into a false pass; that term is unreachable
+ * today (limits only rise and totals only grow, so a total never passes
+ * its limit) but is the only thing that would keep the two in agreement
+ * if it ever were.
+ */
 int  pool_credit_tx_fits(const struct pool_credit_tx *c, uint32_t len);
 void pool_credit_tx_charge(struct pool_credit_tx *c, uint32_t len);
 /* Keeps the higher of each limit; returns 1 if either rose. */
@@ -78,7 +90,8 @@ int  pool_credit_tx_raise(struct pool_credit_tx *c, uint64_t max_msgs,
                           uint64_t max_bytes);
 
 /* Receiver: counts a message of len bytes against the limits. Returns 0,
- * or -1 if it is past them (an overrun, 14.5: nothing is counted). */
+ * or -1 if it is past them (an overrun, 14.5: nothing is counted).
+ * Must agree with pool_credit_tx_fits(); see there. */
 int  pool_credit_rx_take(struct pool_credit_rx *c, uint32_t len);
 /* A counted message was delivered to the application or discarded. */
 void pool_credit_rx_used(struct pool_credit_rx *c, uint32_t len);

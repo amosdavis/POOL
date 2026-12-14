@@ -3,12 +3,14 @@ package steps
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -150,13 +152,19 @@ type poolSessionList struct {
 // which the module reports independently of any descriptor.
 type kernelCtx struct {
 	*PoolTestContext
-	SessionFD int
+	SessionFD  int
+	dummyLn    net.Listener
+	dummyConns []net.Conn
+	simCtxs    []*kernelCtx
+	ctxMu      sync.Mutex
 }
 
 type shimCtx struct {
 	*PoolTestContext
 	shimCmd      *exec.Cmd
 	serverCmd    *exec.Cmd
+	clientCmd    *exec.Cmd
+	clientStdin  io.WriteCloser
 	serverConn   net.Conn
 	shimSockFD   int
 	sendData     []byte

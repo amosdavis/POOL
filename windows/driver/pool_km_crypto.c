@@ -359,6 +359,14 @@ static int pool_km_puzzle_keep_going(void)
 int pool_km_solve_puzzle(const uint8_t seed[32], unsigned int difficulty,
                          uint64_t *nonce)
 {
+    /* pool_win_sha256_search writes *found only on a match, so a refusal
+     * leaves the caller's variable holding whatever it held before. Zero it
+     * here so a caller that tests the return and then logs *nonce anyway --
+     * or a future one that forgets to test -- cannot read an
+     * indeterminate value. The single caller in this tree tests first; this
+     * is the contract made true at the boundary rather than relied on. */
+    if (nonce)
+        *nonce = 0;
     if (difficulty < POOL_HS2_DIFF_MIN || difficulty > POOL_HS2_DIFF_MAX)
         return -1;
     return pool_win_sha256_search(seed, difficulty, 1ULL << 30,

@@ -10,10 +10,10 @@ Feature: POOL Bridge Robustness
   # 2.1 HIGH — Bridge connection limit with no feedback
   @high
   Scenario: Exceeding bridge connection limit notifies the client
-    Given a pool_bridge is running in tcp2pool mode on TCP port 8080 to POOL "127.0.0.1" port 9253
-    And 256 TCP clients are connected through the bridge
-    When a 257th TCP client attempts to connect on port 8080
-    Then the 257th client receives a connection refused or reset
+    Given a pool_bridge is running in tcp2pool mode on TCP port 8080 to POOL "127.0.0.1" port 9253 with connection limit 32
+    And 32 TCP clients are connected through the bridge
+    When a 33rd TCP client attempts to connect on port 8080
+    Then the 33rd client receives a connection refused or reset
     And a warning is logged with the current and maximum bridge count
 
   # 2.2 HIGH — TOCTOU race in session lookup

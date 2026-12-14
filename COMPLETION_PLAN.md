@@ -432,9 +432,15 @@ have since been widened — `windows-build.yml` now also watches `bridge/`,
   as 1 on drift.
 
 ### 8.2 Debian Packaging — ✅ DONE
-- `debian/` directory with 10 files (control, rules, changelog, copyright, compat, source/format, pool-dkms.dkms, pool-dkms.install, pool-tools.install, pool-tools.manpages)
+- `debian/` directory with 7 files (control, rules, changelog, copyright, compat, source/format, pool-tools.manpages)
 - Two binary packages: `pool-dkms` (kernel module via DKMS) and `pool-tools` (all userspace binaries)
 - dpkg-buildpackage produces .deb artifacts uploaded to GitHub Actions
+
+(Note: `debian/pool-dkms.dkms`, `pool-dkms.install` and `pool-tools.install` have since
+ been deleted — 7 files, not the 10 listed above. Nothing read the two `.install` files:
+ `override_dh_install` is a no-op comment, and the DKMS config now lives only in
+ `linux/packaging/dkms.conf`, which `debian/rules` stages into
+ `usr/src/pool-<version>/` and hands to `dh_dkms -p pool-dkms -V $(DKMS_VERSION)`.)
 
 ### 8.3 Cross-Platform Build Fixes — ✅ DONE
 - Kernel: `class_create()` API compat for kernel 6.4+, `sock_setsockopt` for removed `kernel_setsockopt`, `sockaddr_in6` include, `pool_net_set_keepalive` forward declaration, ML-KEM NTT zeta constants completion

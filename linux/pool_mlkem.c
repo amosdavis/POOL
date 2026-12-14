@@ -60,9 +60,26 @@ static const u8 pool_keccak_rho[POOL_KECCAK_LANES] = {
 	18,  2, 61, 56, 14,   /* y = 4 */
 };
 
+/*
+ * F3: rotate left by n, n in [0, 64].
+ *
+ * The `(x << n) | (x >> (64 - n))` form is the one every Keccak transcription
+ * uses, and it is undefined behaviour for n == 0: `x >> 64` is a shift by the
+ * width of the promoted type, which C says is UB, and the result is whatever
+ * the target does.  rho[0] is 0 (pool_keccak_rho's first entry, and the Rho
+ * step applies it to lane (0,0)), so pool_keccakf() reaches this with n == 0
+ * on every one of its 24 rounds — it is not a rare path, it is the one path
+ * that always runs.
+ *
+ * In practice gcc emits `x << 0 | x >> 0` for it and gets the right answer,
+ * which is why 24 rounds of Keccak have been producing the right SHA3 here.
+ * The branch costs nothing that the caller can measure — the compiler keeps
+ * both sides and picks — and it makes the function correct for the whole
+ * range its signature admits rather than correct by luck over [1, 63].
+ */
 static inline u64 pool_rotl64(u64 x, unsigned n)
 {
-	return (x << n) | (x >> (64 - n));
+	return n ? ((x << n) | (x >> (64 - n))) : x;
 }
 
 static void pool_keccakf(u64 st[POOL_KECCAK_LANES])
@@ -108,7 +125,14 @@ static void pool_keccakf(u64 st[POOL_KECCAK_LANES])
 
 #define POOL_SHA3_256_RATE 136   /* (1600 - 2*256) / 8 */
 #define POOL_SHA3_512_RATE 72    /* (1600 - 2*512) / 8 */
-#define POOL_SHAKE128_RATE 168   /* (1600 - 2*128) / 8 */
+/*
+ * The SHAKE128 rate is not restated here.  It is POOL_MLKEM_SHAKE128_RATE
+ * from pool_mlkem.h, which is where the workspace's sample buffer is sized
+ * from it, and the alias below makes that one definition rather than a second
+ * one that happens to carry the same value.  Two literals for one constant is
+ * how a buffer ends up sized from one and filled from the other.
+ */
+#define POOL_SHAKE128_RATE POOL_MLKEM_SHAKE128_RATE   /* (1600-2*128)/8 */
 #define POOL_SHAKE256_RATE 136   /* (1600 - 2*512) / 8 */
 
 /* FIPS 202 multi-rate padding suffixes. */
@@ -707,6 +731,23 @@ static void pool_poly_tomsg(u8 *msg, const struct pool_mlkem_poly *a)
 /*
  * Compress a polynomial to 4 bits per coefficient (128 bytes) and
  * serialise.  d0 = ((u << 4) + q/2 rounded) & 15.
+ *
+ * F2: d0 is u64, not u32.
+ *
+ * The 32-bit form did not produce a wrong answer, but it produced one by an
+ * accident of the mask rather than by the arithmetic.  With t < 3329 the
+ * largest input to the multiply is (3328 << 4) + 1665 = 54913, and
+ * 54913 * 80635 = 4427921155, which is 133 million past UINT32_MAX — so
+ * d0 wrapped on every coefficient above t = 2288 or so.  What is extracted
+ * from it is `d0 & 0xf`, the low four bits, and 2^32 is a multiple of 16, so
+ * a 2^32 wrap cannot move them.  The result was right for that reason and
+ * for no other.
+ *
+ * u64 removes the reliance: the largest product is 4427921155, comfortably
+ * inside 64 bits, and the `>> 28` then lands d0 in [0, 15] exactly as the
+ * standard says.  It is also what pool_polyvec_compress() below already does
+ * with the same shape of multiply, so the two compressors now agree on the
+ * width they carry the intermediate in.
  */
 static void pool_poly_compress(u8 *r, const struct pool_mlkem_poly *a)
 {
@@ -716,7 +757,7 @@ static void pool_poly_compress(u8 *r, const struct pool_mlkem_poly *a)
 		u8 t[8];
 
 		for (j = 0; j < 8; j++) {
-			u32 d0 = ((u32)pool_positive(a->coeffs[8 * i + j])
+			u64 d0 = ((u64)pool_positive(a->coeffs[8 * i + j])
 				  << 4);
 
 			d0 += 1665;

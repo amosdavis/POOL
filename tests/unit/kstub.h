@@ -355,6 +355,9 @@ typedef unsigned int irqflags_t;
 #ifndef EILSEQ
 #define EILSEQ        84
 #endif
+#ifndef O_NONBLOCK
+#define O_NONBLOCK    00004000
+#endif
 
 #define pr_debug(...)         ((void)0)
 #define pr_info(...)          ((void)0)
@@ -735,6 +738,13 @@ static inline int  atomic_dec_and_test(atomic_t *a) { return --a->refcount == 0;
 static inline int  atomic_inc_and_test(atomic_t *a) { return ++a->refcount == 0; }
 static inline void atomic_long_set(atomic_long_t *a, long v) { a->counter = v; }
 static inline long atomic_long_read(const atomic_long_t *a) { return a->counter; }
+#ifndef xchg
+#define xchg(ptr, v) ({ \
+    __typeof__(*(ptr)) __kstub_xchg_old = *(ptr); \
+    *(ptr) = (v); \
+    __kstub_xchg_old; \
+})
+#endif
 static inline void refcount_set(refcount_t *r, int v) { r->refs = v; }
 static inline void refcount_inc(refcount_t *r) { r->refs++; }
 /* Takes no reference on a zeroed count and says so, which is what lets
@@ -1577,7 +1587,7 @@ struct class {
     char *name;
     char *(*devnode)(const struct device *, umode_t *);
 };
-struct file { void *private_data; void *f; };
+struct file { void *private_data; void *f; unsigned int f_flags; };
 struct inode { int k; };
 struct dentry { int k; };
 struct seq_file { char *buf; size_t size; size_t from; size_t count;
