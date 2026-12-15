@@ -621,6 +621,10 @@ int pool_crypto_hkdf_sha256(const uint8_t *ikm, size_t ikm_len,
     size_t offset = 0;
     int ret = -1;
 
+    /* HKDF expands at most 255 hash blocks (RFC 5869 Appendix A, line 1);
+     * the counter is a uint8_t and wraps past 255, so an okm_len past
+     * 255 * POOL_HMAC_SIZE would loop forever re-deriving block 1. Refuse
+     * it rather than wrap. */
     if (okm_len == 0 || okm_len > 255 * POOL_HMAC_SIZE)
         return -1;
 
@@ -762,10 +766,22 @@ int pool_net_tcp_accept(pool_socket_t listen_sock, pool_socket_t *client_sock)
     return 0;
 }
 
+/*
+ * Both return int and cast the running total through (int)(len - total) per
+ * chunk, so a len past INT_MAX would truncate the per-call length and the
+ * loop would move the wrong number of bytes. The in-tree callers pass lens
+ * bounded by POOL_MAX_PAYLOAD, but the platform header's contract is int, so
+ * the bound belongs here: refuse what cannot be carried rather than truncate
+ * it silently.
+ */
 int pool_net_send(pool_socket_t sock, const void *buf, size_t len)
 {
     SOCKET s = (SOCKET)(uintptr_t)sock;
     int total = 0;
+    if (len > (size_t)INT_MAX) {
+        WSASetLastError(WSAENOBUFS);
+        return -1;
+    }
     while ((size_t)total < len) {
         int sent = send(s, (const char *)buf + total,
                         (int)(len - total), 0);
@@ -780,6 +796,10 @@ int pool_net_recv(pool_socket_t sock, void *buf, size_t len)
 {
     SOCKET s = (SOCKET)(uintptr_t)sock;
     int total = 0;
+    if (len > (size_t)INT_MAX) {
+        WSASetLastError(WSAENOBUFS);
+        return -1;
+    }
     while ((size_t)total < len) {
         int rcvd = recv(s, (char *)buf + total,
                         (int)(len - total), 0);

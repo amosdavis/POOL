@@ -684,6 +684,18 @@ ssize_t send(int fd, const void *buf, size_t len, int flags)
      * socket gets EAGAIN instead, as from a full TCP send buffer. */
     if (sf->nonblocking || (flags & MSG_DONTWAIT))
         req.flags = POOL_SEND_NONBLOCK;
+    /*
+     * Reject a length the request cannot carry instead of truncating it.
+     * req.len is uint32_t and the module caps a send at POOL_MAX_PAYLOAD,
+     * so a size_t past that would otherwise go on the wire as len mod 2^32
+     * while send() returned the full (ssize_t)len -- a silent short write
+     * the caller believes completed. POOL_MAX_PAYLOAD is the bound both the
+     * request field and the module honour.
+     */
+    if (len > POOL_MAX_PAYLOAD) {
+        errno = EMSGSIZE;
+        return -1;
+    }
     req.len = (uint32_t)len;
     req.data_ptr = (uint64_t)(unsigned long)buf;
 
@@ -731,6 +743,13 @@ ssize_t recv(int fd, void *buf, size_t len, int flags)
     req.channel = 0;
     if (sf->nonblocking || (flags & MSG_DONTWAIT))
         req.flags = POOL_SEND_NONBLOCK;
+    /* Same bound as send(): req.len is uint32_t and the module caps a receive
+     * at POOL_MAX_PAYLOAD, so a size_t past that would truncate and return a
+     * lying ssize_t. */
+    if (len > POOL_MAX_PAYLOAD) {
+        errno = EMSGSIZE;
+        return -1;
+    }
     req.len = (uint32_t)len;
     req.data_ptr = (uint64_t)(unsigned long)buf;
 
@@ -816,6 +835,21 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
         for (i = 0; i < (int)msg->msg_iovlen; i++)
             total += msg->msg_iov[i].iov_len;
 
+        /*
+         * Guard the iovec sum before it reaches malloc(). The lengths are
+         * caller-supplied size_t values; on a 32-bit build (where this
+         * LD_PRELOAD shim actually runs) a sum near 2^32 wraps, and
+         * malloc(wrapped total) would be followed by memcpys of the
+         * UNWRAPPED lengths — a heap overflow. Reject anything the POOL
+         * transport could not carry anyway: the module caps a send at
+         * POOL_MAX_PAYLOAD, so a total past that can never complete on
+         * this path.
+         */
+        if (total > POOL_MAX_PAYLOAD) {
+            errno = EMSGSIZE;
+            return -1;
+        }
+
         flat = malloc(total);
         if (!flat) { errno = ENOMEM; return -1; }
 
@@ -851,6 +885,13 @@ ssize_t recvmsg(int fd, struct msghdr *msg, int flags)
 
         for (i = 0; i < (int)msg->msg_iovlen; i++)
             total += msg->msg_iov[i].iov_len;
+
+        /* Same iovec-sum guard as sendmsg(): a wrapped 32-bit sum would
+         * malloc a small buffer and then recv() `total` bytes into it. */
+        if (total > POOL_MAX_PAYLOAD) {
+            errno = EMSGSIZE;
+            return -1;
+        }
 
         flat = malloc(total);
         if (!flat) { errno = ENOMEM; return -1; }
@@ -891,6 +932,14 @@ ssize_t writev(int fd, const struct iovec *iov, int iovcnt)
         for (i = 0; i < iovcnt; i++)
             total += iov[i].iov_len;
 
+        /* Same iovec-sum guard as sendmsg(): a wrapped 32-bit sum would
+         * malloc a small buffer and then memcpy the unwrapped lengths
+         * into it. */
+        if (total > POOL_MAX_PAYLOAD) {
+            errno = EMSGSIZE;
+            return -1;
+        }
+
         flat = malloc(total);
         if (!flat) { errno = ENOMEM; return -1; }
 
@@ -924,6 +973,13 @@ ssize_t readv(int fd, const struct iovec *iov, int iovcnt)
 
         for (i = 0; i < iovcnt; i++)
             total += iov[i].iov_len;
+
+        /* Same iovec-sum guard as writev(): a wrapped 32-bit sum would
+         * malloc a small buffer and then recv() `total` bytes into it. */
+        if (total > POOL_MAX_PAYLOAD) {
+            errno = EMSGSIZE;
+            return -1;
+        }
 
         flat = malloc(total);
         if (!flat) { errno = ENOMEM; return -1; }
@@ -1039,11 +1095,19 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout)
 
     /* If nothing ready and timeout > 0, retry with a short delay */
     if (ready == 0 && timeout != 0) {
-        int elapsed = 0;
+        /*
+         * A deadline, not an accumulating counter. `elapsed` was a signed
+         * int in 10 ms steps: an unbounded wait (timeout < 0) overflowed it
+         * after ~59.7 hours of continuous polling -- undefined behaviour,
+         * and after the wrap the loop condition `elapsed < timeout` could
+         * read true forever against a positive timeout as well. A uint64
+         * deadline from shim_now_ms() cannot wrap in any reachable wait.
+         */
+        uint64_t deadline = (timeout > 0)
+            ? shim_now_ms() + (uint64_t)timeout : ~0ULL;
         int step = 10; /* 10ms polling interval */
-        while (ready == 0 && (timeout < 0 || elapsed < timeout)) {
+        while (ready == 0 && shim_now_ms() < deadline) {
             usleep(step * 1000);
-            elapsed += step;
             for (i = 0; i < nfds; i++) {
                 fds[i].revents = 0;
                 sf = get_shim(fds[i].fd);

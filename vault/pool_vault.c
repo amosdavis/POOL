@@ -460,6 +460,17 @@ static int cmd_push(const char *peer_ip, const char *local_path,
         memset(&msg, 0, sizeof(msg));
         msg.cmd = VAULT_CMD_PUT;
         msg.path_len = (uint16_t)strlen(wire_path);
+        /*
+         * The wire's size field is uint32_t. A file past 4 GiB would
+         * announce a truncated size and the transfer would end early with a
+         * success-shaped ACK; refuse instead of lying about the size.
+         */
+        if ((uint64_t)st.st_size > UINT32_MAX) {
+            fprintf(stderr, "Vault: %s is too large to push (>4 GiB)\n",
+                    local_path);
+            close(fd);
+            return 1;
+        }
         msg.data_len = (uint32_t)st.st_size;
 
         /* Send header, then path. Both must land or the peer reads a command

@@ -1408,8 +1408,26 @@ static void wfp_read_ports(void)
         goto done;
     }
 
-    /* The second call can still fail -- the value grew between the two -- and
-     * that is a different reason from the value never having been readable. */
+    /*
+     * The second call can still fail -- the value grew between the two -- and
+     * that is a different reason from the value never having been readable.
+     *
+     * The failure must SKIP the parse, not merely journal: on a failed
+     * ZwQueryValueKey nothing guarantees pv->Type or pv->DataLength were
+     * written, so falling into the checks below would read whatever the
+     * (zeroed) buffer holds as a MULTI_SZ image and hand pool_wfp_ports_parse
+     * a char count that never described the bytes in it -- an out-of-bounds
+     * read of the allocation at DriverEntry, on a value an admin (or a race
+     * with the value growing) can arrange. The default port list stands.
+     *
+     * And a successful read is not enough either: DataLength is the value's
+     * own length claim, so it is re-checked against the buffer actually
+     * allocated (len) and against whole-WCHAR alignment before the parse. An
+     * odd DataLength floors to chars and drops the last byte silently; a
+     * DataLength past len would read the allocation's tail. Both are refused
+     * with the default list standing, which is the fail-closed direction for
+     * an interception port list.
+     */
     st = ZwQueryValueKey(key, &value_name, KeyValuePartialInformation,
                          pv, len, &len);
     if (!NT_SUCCESS(st)) {
@@ -1418,10 +1436,21 @@ static void wfp_read_ports(void)
     } else if (pv->Type != REG_MULTI_SZ) {
         pool_km_journal_add(POOL_JOURNAL_CONFIG,
                             "intercept: Ports is not REG_MULTI_SZ");
-    } else if (pv->DataLength >= sizeof(WCHAR)) {
+    } else if (pv->DataLength < sizeof(WCHAR) ||
+               (pv->DataLength % sizeof(WCHAR)) != 0 ||
+               pv->DataLength > len) {
+        /* Less than one WCHAR, not a whole number of them, or more than the
+         * buffer holds: the image is not a MULTI_SZ the parse may read. */
+        pool_km_journal_add(POOL_JOURNAL_CONFIG,
+                            "intercept: Ports data length is not usable");
+    } else {
         const PWSTR buf = (const PWSTR)pv->Data;
         const uint32_t chars =
             (uint32_t)(pv->DataLength / sizeof(WCHAR));
+
+        /* chars <= len / sizeof(WCHAR) <= 8192 here: the first call reported
+         * len <= 16 KiB and DataLength is now bounded by len, so the parse's
+         * bounded loop cannot run away. */
 
         /* Each entry is a decimal port, and so is a comma-separated run
          * inside one entry: the value is read for the ports in it rather than
@@ -1437,9 +1466,8 @@ static void wfp_read_ports(void)
                                 "intercept: Ports holds no usable port");
         }
     }
-    /* else: a REG_MULTI_SZ that holds nothing. The default stands, and an
-     * empty value is not worth a journal entry. This is the case the old
-     * combined condition reported as "not REG_MULTI_SZ". */
+    /* The old silent "a REG_MULTI_SZ that holds nothing" branch is gone: a
+     * value that short is now the DataLength branch above, which says so. */
 
     pool_km_free(pv);
 
