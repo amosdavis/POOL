@@ -586,7 +586,11 @@ static int cmd_pull(const char *peer_ip, const char *remote_path,
         return 1;
     }
 
-    fd = open(local_path, O_WRONLY | O_CREAT | O_TRUNC | POOL_OPEN_BINARY, 0644);
+    /* VAULT_OPEN_DEST, not hand-rolled flags: local_path is peer-named on a
+     * pull, and O_CREAT follows a symlink in the final component, so a link
+     * left at the destination would have O_TRUNC overwrite the link target.
+     * See the O_NOFOLLOW note at the top of the file. */
+    fd = open(local_path, VAULT_OPEN_DEST, 0644);
     if (fd < 0) {
         perror(local_path);
         idx = session;
@@ -603,6 +607,16 @@ static int cmd_pull(const char *peer_ip, const char *remote_path,
         if (len > msg.data_len - received)
             len = msg.data_len - received;
         if (pool_recv(session, buf, &len) < 0) break;
+        /*
+         * A zero-length receive ends the transfer. A peer can put a 0-length
+         * DATA packet on the wire (the rx path queues entry->len = 0 and
+         * delivers it), and without this guard the loop below treats it as
+         * progress with nothing to write: received never moves, the loop
+         * spins, and the single-threaded serve loop never gets back to other
+         * sessions. vault_drain_payload already refuses a 0-length chunk for
+         * the same reason.
+         */
+        if (len == 0) break;
         if (vault_write_all(fd, buf, len) < 0) {
             fprintf(stderr, "Vault: write to %s failed: %s\n",
                     local_path, strerror(errno));
@@ -855,6 +869,21 @@ static int cmd_serve(const char *directory)
                  * line. */
                 memset(&resp, 0, sizeof(resp));
                 resp.cmd = VAULT_CMD_ACK;
+                /*
+                 * The wire's size field is uint32_t, the same field cmd_push
+                 * now guards. A served file past 4 GiB would announce a
+                 * truncated size while the read loop below streams the whole
+                 * file, and the peer's pull loop stops at the announced
+                 * size — a wasted transfer ending in a confusing hash
+                 * mismatch. Refuse instead of lying about the size.
+                 */
+                if ((uint64_t)st.st_size > UINT32_MAX) {
+                    close(fd);
+                    memset(&resp, 0, sizeof(resp));
+                    resp.cmd = VAULT_CMD_ERR;
+                    pool_send(infos[i].index, &resp, sizeof(resp));
+                    continue;
+                }
                 resp.data_len = (uint32_t)st.st_size;
                 memcpy(resp.sha256, want, sizeof(want));
                 failed = pool_send(infos[i].index, &resp, sizeof(resp)) < 0;
@@ -904,9 +933,18 @@ static int cmd_serve(const char *directory)
                      * daemon runs with elevated privileges (e.g. CAP_DAC_OVERRIDE). */
                     open_err = EACCES;
                 } else {
-                    fd = open(fullpath, O_WRONLY | O_CREAT | O_TRUNC | POOL_OPEN_BINARY, 0644);
+                    /*
+                     * VAULT_OPEN_DEST, not hand-rolled flags: fullpath is
+                     * peer-named, and O_CREAT follows a symlink in the final
+                     * component — a link planted in the serve directory would
+                     * have O_TRUNC overwrite the link TARGET anywhere on the
+                     * filesystem and still report success. O_NOFOLLOW fails
+                     * with ELOOP instead. See the O_NOFOLLOW note at the top
+                     * of the file.
+                     */
+                    fd = open(fullpath, VAULT_OPEN_DEST, 0644);
                     if (fd < 0 && errno == ENOENT && vault_mkdir_parents(fullpath) == 0)
-                        fd = open(fullpath, O_WRONLY | O_CREAT | O_TRUNC | POOL_OPEN_BINARY, 0644);
+                        fd = open(fullpath, VAULT_OPEN_DEST, 0644);
                     if (fd < 0)
                         open_err = errno;
                 }
@@ -935,6 +973,16 @@ static int cmd_serve(const char *directory)
                     len = sizeof(buf);
                     if (len > remaining) len = remaining;
                     if (pool_recv(infos[i].index, buf, &len) < 0) break;
+                    /*
+                     * A zero-length receive ends the transfer, the way
+                     * vault_drain_payload refuses a 0-length chunk. A peer
+                     * can deliver a 0-length DATA packet on channel 1 (the
+                     * rx path queues and delivers entry->len = 0); without
+                     * this the loop consumes it as w == 0, remaining never
+                     * decreases, and the single-threaded serve loop spins on
+                     * one hostile session instead of serving the others.
+                     */
+                    if (len == 0) break;
                     w = vault_write_all(fd, buf, len);
                     if (w < 0) {
                         /* Short write: the file on disk is now smaller than
