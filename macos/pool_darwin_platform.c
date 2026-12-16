@@ -295,6 +295,16 @@ int pool_crypto_hkdf_sha256(const uint8_t *ikm, size_t ikm_len,
         return ret;
 
     /* Expand */
+    /*
+     * Bound the alloc before it is computed: POOL_HMAC_SIZE + info_len + 1
+     * wraps on a 32-bit build once info_len passes ~4 GiB, and the wrapped
+     * size would be followed by memcpys of the UNWRAPPED info_len — a heap
+     * overflow. RFC 5869 also caps the whole expansion at 255 * HashLen, so
+     * an info longer than that can never contribute output anyway.
+     */
+    if (info_len > 255 * POOL_HMAC_SIZE ||
+        info_len > (size_t)-1 - POOL_HMAC_SIZE - 1)
+        return -1;
     uint8_t *hmac_input = (uint8_t *)pool_alloc(POOL_HMAC_SIZE + info_len + 1);
     if (!hmac_input) {
         pool_crypto_zeroize(prk, sizeof(prk));
@@ -405,10 +415,23 @@ int pool_net_tcp_accept(pool_socket_t listen_sock, pool_socket_t *client_sock)
     return 0;
 }
 
+/*
+ * pool_net_send / pool_net_recv return int, so a length past INT_MAX cannot
+ * be reported truthfully: the loop would move every byte and the return would
+ * truncate to a (possibly negative) value the caller reads as an error or a
+ * short transfer. The in-tree callers all pass small lens (and the darwin
+ * daemon does not call these at all), but the contract is the platform
+ * header's, so the bound belongs here: refuse what cannot be reported rather
+ * than lie about what was moved.
+ */
 int pool_net_send(pool_socket_t sock, const void *buf, size_t len)
 {
     int fd = (int)(intptr_t)sock;
     ssize_t total = 0;
+    if (len > (size_t)INT_MAX) {
+        errno = EMSGSIZE;
+        return -1;
+    }
     while ((size_t)total < len) {
         ssize_t sent = send(fd, (const char *)buf + total,
                             len - total, MSG_NOSIGNAL);
@@ -423,6 +446,10 @@ int pool_net_recv(pool_socket_t sock, void *buf, size_t len)
 {
     int fd = (int)(intptr_t)sock;
     ssize_t total = 0;
+    if (len > (size_t)INT_MAX) {
+        errno = EMSGSIZE;
+        return -1;
+    }
     while ((size_t)total < len) {
         ssize_t rcvd = recv(fd, (char *)buf + total, len - total, 0);
         if (rcvd <= 0)

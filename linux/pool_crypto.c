@@ -1396,11 +1396,26 @@ static int pool_crypto_seal_op(const uint8_t key[POOL_KEY_SIZE],
     uint8_t nonce[POOL_NONCE_SIZE];
     uint8_t *buf;
     int buf_len, ret;
+    size_t buf_alloc;
     DECLARE_CRYPTO_WAIT(wait);
 
-    if (ad_len < 0 || in_len < 0 || (!encrypt && in_len < POOL_TAG_SIZE))
+    /*
+     * F1 again, at the site that does the addition: the check below guards
+     * only the lower bound, so ad_len + in_len + POOL_TAG_SIZE could wrap a
+     * signed int, and a negative buf_len would hand kzalloc a huge size_t
+     * (int -> size_t conversion) with the memcpys then writing unwrapped
+     * lengths into it. The live callers (pool_session.c's CHALLENGE seal)
+     * pass 32-byte constants, so this is not reachable today -- but this is
+     * the site that does the arithmetic, and the same rule pool_crypto_
+     * encrypt/decrypt already apply at POOL_CRYPTO_MAX_LEN is the rule that
+     * keeps it that way.
+     */
+    if (ad_len < 0 || in_len < 0 || (!encrypt && in_len < POOL_TAG_SIZE) ||
+        ad_len > POOL_CRYPTO_MAX_LEN ||
+        in_len > POOL_CRYPTO_MAX_LEN - (encrypt ? POOL_TAG_SIZE : 0))
         return -EINVAL;
     buf_len = ad_len + in_len + (encrypt ? POOL_TAG_SIZE : 0);
+    buf_alloc = (size_t)buf_len;
 
     tfm = crypto_alloc_aead("rfc7539(chacha20,poly1305)", 0, 0);
     if (IS_ERR(tfm))
@@ -1411,7 +1426,7 @@ static int pool_crypto_seal_op(const uint8_t key[POOL_KEY_SIZE],
     if (ret)
         goto out_tfm;
 
-    buf = kzalloc(buf_len, GFP_KERNEL);
+    buf = kzalloc(buf_alloc, GFP_KERNEL);
     if (!buf) {
         ret = -ENOMEM;
         goto out_tfm;
@@ -1455,7 +1470,7 @@ out_buf:
      * the label's contract hold by luck of who jumps where.
      */
     if (buf)
-        memzero_explicit(buf, buf_len);
+        memzero_explicit(buf, buf_alloc);
     kfree(buf);
 out_tfm:
     crypto_free_aead(tfm);
