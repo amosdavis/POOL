@@ -812,8 +812,15 @@ static void pool_km_credit_window(const struct pool_km_credit *cr,
                                   uint64_t *win_m, uint64_t *win_b)
 {
     uint64_t share = (uint64_t)POOL_RX_SESS_MAX_BYTES;
-    uint64_t even = ((uint64_t)POOL_RX_MEM_MAX_BYTES -
-                     (uint64_t)POOL_MAX_SESSIONS * POOL_CREDIT_FLOOR_BYTES) /
+    /* The floors must come off the budget before the remainder is split.
+     * POOL_MAX_SESSIONS * POOL_CREDIT_FLOOR_BYTES only exceeds the budget
+     * above ~512 sessions, so this cannot underflow at today's 64 -- but
+     * the day MAX_SESSIONS is raised the subtraction would wrap to ~2^64
+     * and every window would revert to the full share, quietly ending the
+     * engine-wide split. Clamp instead of trusting the constant. */
+    uint64_t floors = (uint64_t)POOL_MAX_SESSIONS * POOL_CREDIT_FLOOR_BYTES;
+    uint64_t even = ((uint64_t)POOL_RX_MEM_MAX_BYTES > floors
+                     ? (uint64_t)POOL_RX_MEM_MAX_BYTES - floors : 0) /
                     (g_pool.credit_sessions ? g_pool.credit_sessions : 1);
     uint64_t parts = (uint64_t)cr->subscribed + 1;
 
@@ -1077,8 +1084,14 @@ static int pool_km_hs_take_token(void)
 
     pool_km_mutex_lock(&g_pool.hs_lock);
     if (now > g_pool.hs_refill_ns) {
-        uint64_t add = (now - g_pool.hs_refill_ns) * POOL_HS_CHAL_RATE /
-                       POOL_KM_HS_NSEC;
+        /* delta * POOL_HS_CHAL_RATE overflows once the delta reaches
+         * 2^64/256 ns (~2.3 years without a CHALLENGE), and the wrapped
+         * add would leave the bucket refilling at ~0 for the life of the
+         * driver. Divide first: POOL_KM_HS_NSEC / POOL_HS_CHAL_RATE is
+         * 3906250 ns per token exactly, and the bucket caps at BURST
+         * anyway, so a lost sub-token remainder costs nothing. */
+        uint64_t add = (now - g_pool.hs_refill_ns) /
+                       (POOL_KM_HS_NSEC / POOL_HS_CHAL_RATE);
 
         if (add > 0) {
             uint64_t t = (uint64_t)g_pool.hs_tokens + add;
