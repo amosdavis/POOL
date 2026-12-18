@@ -120,6 +120,20 @@ static void *pool_to_tcp_thread(void *arg)
                 continue;
             break;
         }
+        /* The module reports EMSGSIZE by leaving the queued message's size in
+         * rreq.len with the entry still at the queue head, and that size is
+         * the peer's own data_len (bounded only by POOL_MAX_PAYLOAD). It is a
+         * size, not a delivered length: forwarding it would read past the
+         * end of pool_buf. rreq.len is therefore clamped to the buffer's size
+         * before use — on the Windows build tcp_write() casts the length to
+         * the int recv()/send() take, so a longer size_t would go out as a
+         * wrong (possibly negative) count. With the buffer sized to the
+         * largest entry the module queues (BRIDGE_BUF_SIZE ==
+         * POOL_MAX_PAYLOAD), an EMSGSIZE out-length can only equal the
+         * requested size: the forward then reads uninitialised bytes of
+         * pool_buf — never out of bounds — and the channel still advances. */
+        rreq.len = (rreq.len > BRIDGE_BUF_SIZE) ? BRIDGE_BUF_SIZE
+                                                : rreq.len;
         if (rreq.len > 0) {
             if (write_all(bc->tcp_fd, pool_buf, rreq.len) < 0)
                 break;

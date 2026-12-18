@@ -477,8 +477,8 @@ static uint8_t *relay_alloc_drain(void)
     uint8_t *buf = malloc(RELAY_DRAIN_BUF_SIZE);
 
     if (!buf)
-        fprintf(stderr, "Relay: cannot allocate a %d-byte drain buffer: %s\n",
-                RELAY_DRAIN_BUF_SIZE, strerror(ENOMEM));
+        fprintf(stderr, "Relay: cannot allocate a %u-byte drain buffer: %s\n",
+                (unsigned)RELAY_DRAIN_BUF_SIZE, strerror(ENOMEM));
     return buf;
 }
 
@@ -746,8 +746,8 @@ static int cmd_start(void)
             if (got < 0) {
                 if (errno == EMSGSIZE)
                     fprintf(stderr, "Relay: session %u has a message larger "
-                                    "than the %d-byte drain buffer — dropped\n",
-                            infos[i].index, RELAY_DRAIN_BUF_SIZE);
+                                    "than the %u-byte drain buffer — dropped\n",
+                            infos[i].index, (unsigned)RELAY_DRAIN_BUF_SIZE);
                 continue;
             }
 
@@ -834,9 +834,24 @@ static int cmd_start(void)
         /* Periodic score exchange (every 30 seconds) */
         {
             static time_t last_score_exchange = 0;
+            /* The stamp moved ahead of the send loop, and the comparison is
+             * absolute. The old form (`now - last >= 30`, stamped only after
+             * the loop ran) had two arithmetic defects: a backwards wall-clock
+             * step (NTP correction, VM resume) made the signed difference
+             * negative, so the exchange — and with it the only save_state() on
+             * the running path — stopped for as long as the clock stayed
+             * behind; and a peer whose send wedged inside the loop meant the
+             * stamp was never set, so the first comparison (0 against a
+             * ~1.7e9 `now`) was due immediately and the exchange plus its
+             * save_state() re-entered on every 100 ms turn of the loop,
+             * forever. Stamping first bounds the wedge to the loop it already
+             * blocked; `now - last >= 30` with an unsigned comparison keeps a
+             * backwards step from ever being "not due" (a difference that
+             * wraps is huge, hence due). */
             time_t now = time(NULL);
-            if (now - last_score_exchange >= 30) {
+            if ((uint64_t)(now - last_score_exchange) >= 30) {
                 int j;
+                last_score_exchange = now;
                 pthread_mutex_lock(&state_lock);
                 update_score();
                 for (j = 0; j < state.peer_count; j++) {
@@ -861,7 +876,6 @@ static int cmd_start(void)
                     pool_dev_ioctl(pool_fd, POOL_IOC_SEND, &sreq);
                 }
                 pthread_mutex_unlock(&state_lock);
-                last_score_exchange = now;
                 save_state();
             }
         }
