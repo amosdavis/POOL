@@ -265,9 +265,17 @@ static void cmd_client(int argc, char **argv)
          * the loop never ran and the report it printed read "0.0 MB, nan
          * Mbps". Anything outside 1..4096 is a mistake, not a run — and it is
          * caught before resolving the host, so a bad argument costs nothing. */
-        int mb_arg = atoi(argv[4]);
+        char *end = argv[4];
+        unsigned long mb_arg = 0;
 
-        if (mb_arg < 1 || mb_arg > 4096) {
+        /* strtoul, not atoi: atoi is undefined past INT_MAX, and glibc's
+         * narrows a long, so "4294967297" came back as 1 and passed the
+         * range check as a 1 MB run. A leading sign or space is refused
+         * before strtoul can read "-4294967295" as 1. */
+        errno = 0;
+        if (argv[4][0] >= '0' && argv[4][0] <= '9')
+            mb_arg = strtoul(argv[4], &end, 10);
+        if (*end != '\0' || errno == ERANGE || mb_arg < 1 || mb_arg > 4096) {
             fprintf(stderr, "mb must be 1..4096, not %s\n", argv[4]);
             return;
         }

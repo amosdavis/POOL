@@ -103,11 +103,40 @@ static void cmd_status(void)
     pool_dev_close(pool_fd);
 }
 
+/*
+ * A port argument. (uint16_t)atoi() took "70000" as 4464 and "80x" as 80, so
+ * a mistyped port tested a different service instead of failing; and atoi()
+ * itself is undefined past INT_MAX. Digits only, nothing after them, 0..65535
+ * -- the rule linux/poolctl.c's parse_port() already applies.
+ */
+static int parse_port_arg(const char *s, const char *what, uint16_t *out)
+{
+    char *end;
+    unsigned long v;
+
+    if (*s < '0' || *s > '9') {
+        fprintf(stderr, "%s must be a port 0..65535, not \"%s\"\n", what, s);
+        return -1;
+    }
+    errno = 0;
+    v = strtoul(s, &end, 10);
+    if (*end != '\0' || errno == ERANGE || v > 65535UL) {
+        fprintf(stderr, "%s must be a port 0..65535, not \"%s\"\n", what, s);
+        return -1;
+    }
+    *out = (uint16_t)v;
+    return 0;
+}
+
 static void cmd_test(const char *ip, const char *port_str)
 {
     int pool_fd, ret;
     struct pool_connect_req req;
     uint32_t idx;
+    uint16_t port;
+
+    if (parse_port_arg(port_str, "port", &port) < 0)
+        return;
 
     pool_fd = pool_dev_open();
     if (pool_fd < 0) {
@@ -138,7 +167,7 @@ static void cmd_test(const char *ip, const char *port_str)
         pool_ipv4_to_mapped(ntohl(s4->sin_addr.s_addr), req.peer_addr);
         req.addr_family = AF_INET;
     }
-    req.peer_port = (uint16_t)atoi(port_str);
+    req.peer_port = port;
     freeaddrinfo(res);
 
     ret = pool_dev_ioctl(pool_fd, POOL_IOC_CONNECT, &req);

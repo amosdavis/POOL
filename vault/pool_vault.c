@@ -490,7 +490,15 @@ static int cmd_push(const char *peer_ip, const char *local_path,
            local_path, peer_ip, remote_path,
            (unsigned long long)st.st_size);
 
-    while ((n = read(fd, buf, sizeof(buf))) > 0) {
+    /* Bounded by the size the header announced, not by end of file: a file
+     * that grew after the stat() above would otherwise send its tail past
+     * data_len, and the server would take those bytes for the next command.
+     * One that shrank ends short, and the sent == size test below says so. */
+    while (sent < (uint64_t)st.st_size &&
+           (n = read(fd, buf,
+                     (uint64_t)st.st_size - sent < sizeof(buf)
+                         ? (size_t)((uint64_t)st.st_size - sent)
+                         : sizeof(buf))) > 0) {
         if (pool_send(session, buf, (uint32_t)n) < 0) {
             fprintf(stderr, "Send failed at %llu bytes\n",
                     (unsigned long long)sent);
@@ -516,6 +524,14 @@ static int cmd_push(const char *peer_ip, const char *local_path,
         peer_refused = 1;
         fprintf(stderr, "Vault: no answer from %s: %s\n",
                 peer_ip, strerror(errno));
+    } else if (len != sizeof(msg)) {
+        /* A short reply leaves the rest of msg as it was before the
+         * receive -- the header this end sent -- so it is not the peer's
+         * answer; with a zero-length reply even its cmd byte is the PUT
+         * this end sent. */
+        peer_refused = 1;
+        fprintf(stderr, "Vault: %s answered with %u bytes, not a %u-byte "
+                        "header\n", peer_ip, len, (unsigned)sizeof(msg));
     } else if (msg.cmd == VAULT_CMD_ERR) {
         peer_refused = 1;
         if (msg.flags == VAULT_ERR_PERM) {
@@ -579,7 +595,12 @@ static int cmd_pull(const char *peer_ip, const char *remote_path,
 
     /* Receive response header */
     len = sizeof(msg);
-    if (pool_recv(session, &msg, &len) < 0 || msg.cmd == VAULT_CMD_ERR) {
+    if (pool_recv(session, &msg, &len) < 0 || len != sizeof(msg) ||
+        msg.cmd == VAULT_CMD_ERR) {
+        /* len is checked before msg.cmd is read and before anything is
+         * opened: a short reply leaves the rest of msg holding the request,
+         * and the open below truncates the destination -- a 1-byte reply
+         * used to do that with data_len still the request's 0. */
         fprintf(stderr, "Remote error: file not found or access denied\n");
         idx = session;
         pool_dev_ioctl(pool_fd, POOL_IOC_CLOSE_SESS, &idx);
@@ -783,6 +804,17 @@ static int cmd_serve(const char *directory)
             len = sizeof(msg);
             if (pool_recv_nb(infos[i].index, &msg, &len) < 0)
                 continue;
+            /* A command is a whole header. A shorter message left the rest
+             * of msg holding the previous iteration's header -- possibly
+             * another session's -- and dispatched on it. */
+            if (len != sizeof(msg)) {
+                struct vault_msg err_resp;
+
+                memset(&err_resp, 0, sizeof(err_resp));
+                err_resp.cmd = VAULT_CMD_ERR;
+                pool_send(infos[i].index, &err_resp, sizeof(err_resp));
+                continue;
+            }
 
             /* Read path */
             path[0] = '\0';
@@ -890,13 +922,22 @@ static int cmd_serve(const char *directory)
 
                 /* Send file data */
                 if (!failed) {
+                    /* Bounded by the announced data_len, as cmd_push's
+                     * loop is: a file that grew since the stat() would send
+                     * its tail into the client's next read. */
+                    uint32_t left = resp.data_len;
+
                     printf("Serving: %s (%u bytes) → session %u\n",
                            path, resp.data_len, infos[i].index);
-                    while ((n = read(fd, buf, sizeof(buf))) > 0) {
+                    while (left > 0 &&
+                           (n = read(fd, buf, left < sizeof(buf)
+                                                  ? (size_t)left
+                                                  : sizeof(buf))) > 0) {
                         if (pool_send(infos[i].index, buf, (uint32_t)n) < 0) {
                             failed = 1;
                             break;
                         }
+                        left -= (uint32_t)n;
                     }
                 }
                 close(fd);
