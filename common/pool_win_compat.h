@@ -401,6 +401,15 @@ static inline ssize_t getrandom(void *buf, size_t buflen, unsigned int flags)
 {
     NTSTATUS status;
     (void)flags;
+    /* BCryptGenRandom's length is ULONG: a buflen past it would be truncated
+     * to a smaller (or zero) count while the return below still claims buflen
+     * bytes were filled, so callers would advance past unfilled memory and
+     * report success. Refuse what the shim cannot carry rather than truncate
+     * it -- the same rule pool_net_send/recv follow. */
+    if (buflen > 0xFFFFFFFFu) {
+        errno = EINVAL;
+        return -1;
+    }
     status = BCryptGenRandom(NULL, (PUCHAR)buf, (ULONG)buflen,
                              BCRYPT_USE_SYSTEM_PREFERRED_RNG);
     if (!BCRYPT_SUCCESS(status)) {
