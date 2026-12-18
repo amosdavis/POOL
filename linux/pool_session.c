@@ -207,6 +207,7 @@ struct pool_session *pool_session_alloc(void)
 void pool_session_free(struct pool_session *sess)
 {
     struct pool_rx_entry *entry, *tmp;
+    int peer_idx;
 
     /* Shut down socket FIRST to unblock any pending kernel_recvmsg
      * in the rx_thread before attempting to stop it. */
@@ -253,8 +254,12 @@ void pool_session_free(struct pool_session *sess)
 
     /* If this session had a loopback peer, clear the peer's pointer to us
      * so its rx thread doesn't queue on a slot that is about to be reused. */
-    if (sess->peer_sess_idx >= 0) {
-        struct pool_session *peer = &pool.sessions[sess->peer_sess_idx];
+    /* One read, range-checked: the peer's own free clears this field from
+     * another thread (the scan below), and a second read between the test
+     * and the index turned -1 into &pool.sessions[-1]. */
+    peer_idx = READ_ONCE(sess->peer_sess_idx);
+    if (peer_idx >= 0 && peer_idx < POOL_MAX_SESSIONS) {
+        struct pool_session *peer = &pool.sessions[peer_idx];
         int sess_idx = sess - pool.sessions;
         if (peer->peer_sess_idx == sess_idx)
             peer->peer_sess_idx = -1;
@@ -294,6 +299,12 @@ void pool_session_free(struct pool_session *sess)
     sess->packets_lost = 0;
     sess->tput_ns = 0;
     sess->tput_bytes = 0;
+    /* A challenge outstanding when the last tenant closed belongs to it: left
+     * set, the next session in this slot never sends one (the heartbeat only
+     * challenges when nothing is pending). And a stale send time would be
+     * the next tenant's first RTT sample. */
+    sess->integrity_challenge_pending = 0;
+    sess->last_send_ts = 0;
     /* N02/L1-02: the slot goes back with an empty anti-replay window */
     memset(&sess->rx_replay, 0, sizeof(sess->rx_replay));
     memset(&sess->telemetry, 0, sizeof(sess->telemetry));
@@ -366,6 +377,14 @@ static int pool_rx_thread_fn(void *data)
     uint8_t pkt_type;
     uint8_t integrity_resp[16 + POOL_TAG_SIZE];
     int int_resp_len = 0;
+    int peer_idx;
+    /* The state the packet below was received in. pool_net_recv_packet only
+     * removes the AEAD layer in ESTABLISHED; in REKEYING the payload is
+     * handed up as it came off the wire (see the INTEGRITY verifier). Only
+     * this thread moves a session between the two (install_keys and
+     * rekey_settled both run here), so the snapshot is the state the
+     * receive itself saw. */
+    uint8_t rx_state;
     /* Set when the read below timed out rather than returned a packet, so the
      * expiry pass knows the two are different and only one of them needs the
      * idle tick. */
@@ -382,8 +401,15 @@ static int pool_rx_thread_fn(void *data)
         pool_frag_sweep(sess);
 
         plen = POOL_MAX_PAYLOAD + POOL_TAG_SIZE;
+        rx_state = READ_ONCE(sess->state);
         ret = pool_net_recv_packet(sess, &hdr, payload, &plen);
         rx_timed_out = (ret == -EAGAIN || ret == -EINTR);
+        if (ret == -EALREADY) {
+            /* N02 / spec 13.12: a replay inside the window. It is dropped
+             * where it was found and nothing of it is dispatched; the
+             * session goes on. */
+            goto expire;
+        }
         if (ret < 0) {
             if (rx_timed_out) {
                 /* A read timeout is not an error, and it is not a reason to
@@ -503,8 +529,13 @@ static int pool_rx_thread_fn(void *data)
                      * recv() on their own slot. Subscribed channels (!= 0)
                      * belong to independent protocol endpoints (vault, relay)
                      * and must never echo requests back onto the sender. */
-                    if (assembled_channel == 0 && sess->peer_sess_idx >= 0) {
-                        struct pool_session *peer = &pool.sessions[sess->peer_sess_idx];
+                    /* One read, range-checked: the peer's free clears the
+                     * field from another thread, and the test and the index
+                     * reading it separately could index pool.sessions[-1]. */
+                    peer_idx = READ_ONCE(sess->peer_sess_idx);
+                    if (assembled_channel == 0 && peer_idx >= 0 &&
+                        peer_idx < POOL_MAX_SESSIONS) {
+                        struct pool_session *peer = &pool.sessions[peer_idx];
                         struct pool_rx_entry *peer_entry;
 
                         peer_entry = kmalloc(sizeof(*peer_entry), GFP_KERNEL);
@@ -562,8 +593,10 @@ static int pool_rx_thread_fn(void *data)
                 pool_takeover_wake(sess);
 
                 /* Loopback relay on channel 0 only; see fragmented path above. */
-                if (hdr.channel == 0 && sess->peer_sess_idx >= 0) {
-                    struct pool_session *peer = &pool.sessions[sess->peer_sess_idx];
+                peer_idx = READ_ONCE(sess->peer_sess_idx);
+                if (hdr.channel == 0 && peer_idx >= 0 &&
+                    peer_idx < POOL_MAX_SESSIONS) {
+                    struct pool_session *peer = &pool.sessions[peer_idx];
                     struct pool_rx_entry *peer_entry;
 
                     peer_entry = kmalloc(sizeof(*peer_entry), GFP_KERNEL);
@@ -731,7 +764,7 @@ static int pool_rx_thread_fn(void *data)
                                                 integrity_resp,
                                                 int_resp_len);
                 mutex_unlock(&sess->send_lock);
-            } else if (plen > 16 + POOL_TAG_SIZE &&
+            } else if (plen >= 16 + POOL_TAG_SIZE &&
                        sess->integrity_challenge_pending) {
                 /*
                  * Incoming response: verify against our pending challenge.
@@ -756,10 +789,33 @@ static int pool_rx_thread_fn(void *data)
                  * arrays the compiler saw being written past. Anything
                  * larger than the response we could have sent is a
                  * protocol error now, and says so.
+                 *
+                 * The branch test is >=, not >: the one length a response
+                 * can have is exactly 16 + POOL_TAG_SIZE, and with > every
+                 * correct response skipped the verifier, left the challenge
+                 * pending for the rest of the session (so no second one
+                 * was ever sent), and only a malformed one was examined.
                  */
                 uint8_t decrypted[16];
                 int dec_len = 0;
                 int rc;
+
+                /*
+                 * No verdict on a packet received during a key change. In
+                 * REKEYING pool_net_recv_packet leaves the outer AEAD layer
+                 * on, so the payload here is not the inner ciphertext: the
+                 * peer's own 16-byte challenge arrives as 32 bytes and our
+                 * response as 48, and judging either would latch
+                 * integrity_compromised -- which refuses every new session
+                 * for the life of the module -- on a session that did
+                 * nothing wrong. The challenge is dropped instead; the
+                 * heartbeat sends a fresh one under settled keys 12 beats
+                 * later.
+                 */
+                if (rx_state != POOL_STATE_ESTABLISHED) {
+                    sess->integrity_challenge_pending = 0;
+                    break;
+                }
 
                 if (plen != 16 + POOL_TAG_SIZE) {
                     pr_crit("POOL: peer integrity response is %d bytes, "
@@ -1159,11 +1215,19 @@ static int pool_kel_floor(const uint8_t aid[32], uint64_t sn, int update)
 /* CHALLENGE token bucket: X25519 per INIT is the server's cost */
 static int pool_hs_take_token(void)
 {
-    unsigned long now = jiffies;
+    unsigned long now;
     int ok = 0;
 
     spin_lock(&pool.hs_bucket_lock);
-    if (time_after(now, pool.hs_refill_jiffies)) {
+    /* now is read under the lock, so the refill time -- set at init and
+     * after that only here, to a now read under the same lock -- is never
+     * later than it, and the unsigned difference is the elapsed time.
+     * time_after() read it as a signed one: on a 32-bit kernel, an idle
+     * stretch of 2^31 jiffies (24.8 days at HZ=1000) made a past refill look
+     * like a future one, and an empty bucket then stayed empty for up to
+     * another 24.8 days. */
+    now = jiffies;
+    if (now != pool.hs_refill_jiffies) {
         uint64_t add = (uint64_t)(now - pool.hs_refill_jiffies) *
                        POOL_HS_CHAL_RATE / HZ;
 

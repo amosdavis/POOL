@@ -79,8 +79,15 @@ int pool_data_send(struct pool_session *sess, uint8_t channel,
 
         chunk = len > (uint32_t)cap ? (uint32_t)cap : len;
 
-        /* Charge credit for the fragment that actually goes out */
-        ret = pool_credit_charge(sess, channel, chunk,
+        /* Charge the whole message, as every other send does (spec 14.1).
+         * The fragment header announces total_len = len, the receiver takes
+         * that much credit when reassembly starts
+         * (pool_data_handle_fragment), and pool_frag_sweep returns all of it
+         * when it frees the incomplete buffer. Charging
+         * only the chunk left the sender len - chunk bytes of credit the
+         * receiver never granted, which a later burst spends as a
+         * credit-overrun that closes the session. */
+        ret = pool_credit_charge(sess, channel, len,
                                  (flags & POOL_SEND_NONBLOCK) != 0);
         if (ret)
             return ret;

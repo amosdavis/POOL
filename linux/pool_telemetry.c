@@ -30,9 +30,24 @@
 
 /* ---- Telemetry update helpers ---- */
 
+/* No round trip is longer than this (~36.5 years). Every operand of the two
+ * averages below is held under it, so prev * 7 + sample <= 2^63 and the
+ * multiply cannot wrap; below it the arithmetic is exact, so no real sample
+ * rounds differently. The previous value can be peer-written -- a HEARTBEAT
+ * copies the peer's rtt_ns and jitter_ns over these fields -- and the sample
+ * itself is a clock difference, so neither is bounded by anything else. */
+#define POOL_TELEM_NS_CEIL  (1ULL << 60)
+
 void pool_telemetry_update_rtt(struct pool_session *sess, uint64_t rtt_ns)
 {
     uint64_t prev_rtt = sess->telemetry.rtt_ns;
+
+    if (rtt_ns > POOL_TELEM_NS_CEIL)
+        rtt_ns = POOL_TELEM_NS_CEIL;
+    if (prev_rtt > POOL_TELEM_NS_CEIL)
+        prev_rtt = POOL_TELEM_NS_CEIL;
+    if (sess->telemetry.jitter_ns > POOL_TELEM_NS_CEIL)
+        sess->telemetry.jitter_ns = POOL_TELEM_NS_CEIL;
 
     /* EWMA: rtt = 7/8 * old + 1/8 * new */
     if (prev_rtt == 0)
@@ -90,13 +105,19 @@ void pool_telemetry_record_send(struct pool_session *sess, uint32_t bytes)
      * constants.
      */
     uint64_t now = ktime_get_ns();
-    uint64_t delta, elapsed, bps;
+    uint64_t delta, elapsed, bps, start, sent, base;
 
     sess->bytes_sent += bytes;
     if (!sess->connect_time)
         return;                     /* not established: no sample yet */
-    if (!sess->tput_ns) {
-        sess->tput_ns = sess->connect_time;
+    /* Senders on one session are not serialised (the single-packet path
+     * holds no lock), so the interval start is read once: the gate and the
+     * divisor must see the same value, or a second sender's store between
+     * them makes elapsed 0 -- a division by zero -- or wrap it. */
+    start = READ_ONCE(sess->tput_ns);
+    if (!start) {
+        start = sess->connect_time;
+        sess->tput_ns = start;
         sess->tput_bytes = 0;
     }
     /* Sample at heartbeat scale, not on every send: a burst of sends inside
@@ -105,10 +126,15 @@ void pool_telemetry_record_send(struct pool_session *sess, uint32_t bytes)
      * gate windows/driver/pool_km_session.c applies before its sweep
      * advances the interval. Strict <: a send exactly one interval old is
      * one that owes a sample. */
-    if (now < sess->tput_ns + 1000000000ULL)
+    if (now < start + 1000000000ULL)
         return;
-    elapsed = now - sess->tput_ns;
-    delta = sess->bytes_sent - sess->tput_bytes;
+    elapsed = now - start;
+    /* For the same reason the byte counters can be seen out of order: a
+     * stale bytes_sent below tput_bytes is an empty interval, not a wrap
+     * to ~2^64 that saturates the field. */
+    sent = READ_ONCE(sess->bytes_sent);
+    base = READ_ONCE(sess->tput_bytes);
+    delta = sent > base ? sent - base : 0;
     /*
      * Bound the multiply as the cumulative form's ceiling did, and as
      * windows/driver/pool_km_session.c bounds its own: delta past ~0ULL/8e9
@@ -124,7 +150,7 @@ void pool_telemetry_record_send(struct pool_session *sess, uint32_t bytes)
     sess->telemetry.throughput_bps = (uint32_t)(bps > 0xFFFFFFFFULL ?
                                      0xFFFFFFFFU : bps);
     sess->tput_ns = now;
-    sess->tput_bytes = sess->bytes_sent;
+    sess->tput_bytes = sent;
 }
 
 void pool_telemetry_record_recv(struct pool_session *sess, uint32_t bytes)
