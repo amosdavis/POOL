@@ -20,6 +20,20 @@ import time
 
 DEFAULT_PORT = 9254
 DEFAULT_INTERVAL = 5
+# Port is parsed as a plain int, so argparse alone accepts any integer and
+# defers every bad one to socket.bind(): --port 70000 dies with a raw
+# OverflowError traceback, --port 0 silently takes an ephemeral port that
+# scrapers pointed at 9254 never find, and a busy port only surfaces as a
+# server_bind traceback after the collector thread has already started.
+# Reject the whole invalid range up front instead.
+PORT_MIN = 1
+PORT_MAX = 65535
+# The collector thread does time.sleep(interval) every cycle, so the interval
+# must be a positive integer: 0 would spin a wake-collect-sleep(0) loop as
+# fast as the CPU allows, and a negative value raises ValueError inside the
+# daemon thread, killing collection while the HTTP server keeps serving
+# stale (or never-collected) metrics with no error visible to the operator.
+MIN_INTERVAL = 1
 # Loopback, not the empty string. /metrics carries peer addresses, byte and
 # packet counters, session states, MTU and RTT, and there is no auth on the
 # endpoint, so binding "" (every interface) hands all of it to anyone who can
@@ -495,8 +509,64 @@ def _self_test():
     assert "pool_bytes_recv_total 87654321" in out
     assert "pool_bytes_sent_total 12345720" in out
 
+    # --- argument validation -------------------------------------------------
+    # Bad --port / --interval values must be rejected up front (exit 2 via
+    # parser.error), not deferred to a bind() OverflowError or a collector
+    # thread that dies on the first sleep().
+    for bad_argv, label in (
+        (["--port", "0"], "port 0 (ephemeral-port ambush)"),
+        (["--port", "65536"], "port above 65535"),
+        (["--port", "-1"], "negative port"),
+        (["--interval", "0"], "zero interval (busy loop)"),
+        (["--interval", "-1"], "negative interval (dead collector)"),
+        (["--interval", "-999999"], "deeply negative interval"),
+    ):
+        bad_parser = argparse.ArgumentParser(exit_on_error=False)
+        bad_parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+        bad_parser.add_argument("--interval", type=int,
+                                default=DEFAULT_INTERVAL)
+        bad_args = bad_parser.parse_args(bad_argv)
+        try:
+            validate_args(bad_parser, bad_args)
+        except SystemExit as e:
+            assert e.code == 2, f"{label}: expected exit 2, got {e.code}"
+        else:
+            raise AssertionError(f"{label}: validate_args accepted it")
+
+    # Boundary values that must pass.
+    ok_parser = argparse.ArgumentParser()
+    ok_parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    ok_parser.add_argument("--interval", type=int, default=DEFAULT_INTERVAL)
+    validate_args(ok_parser, ok_parser.parse_args(
+        ["--port", "1", "--interval", "1"]))
+    validate_args(ok_parser, ok_parser.parse_args(
+        ["--port", "65535", "--interval", "3600"]))
+
     print("SELF-TEST PASS")
     return 0
+
+
+def validate_args(parser, args):
+    """Range-check the integer arguments argparse cannot constrain.
+
+    argparse's type=int accepts any integer; the invalid ones are only
+    caught deep inside socket.bind() (as an OverflowError traceback for
+    out-of-range ports) or inside the collector thread (a ValueError that
+    kills collection for a negative interval, or a busy-loop for 0). Reject
+    them here, before anything starts, so a bad flag exits with the parser's
+    clean usage error instead of a traceback or a silently dead collector.
+    """
+    if not PORT_MIN <= args.port <= PORT_MAX:
+        parser.error(
+            f"--port must be between {PORT_MIN} and {PORT_MAX} "
+            f"(got {args.port})"
+        )
+    if args.interval < MIN_INTERVAL:
+        parser.error(
+            f"--interval must be at least {MIN_INTERVAL} second "
+            f"(got {args.interval}); 0 would busy-loop the collector and "
+            f"negative values kill it"
+        )
 
 
 def main():
@@ -528,6 +598,8 @@ def main():
 
     if args.self_test:
         sys.exit(_self_test())
+
+    validate_args(parser, args)
 
     print(f"POOL Prometheus exporter starting on {args.address}:{args.port}")
 
