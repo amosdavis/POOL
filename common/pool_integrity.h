@@ -372,9 +372,17 @@ static POOL_INTEGRITY_UNUSED const char *pool_integrity_self_path(char *buf,
         return buf;
     return NULL;
 #else
-    ssize_t n = readlink("/proc/self/exe", buf, bufsize - 1);
+    ssize_t n;
 
-    if (n > 0) {
+    /* readlink() truncates without saying so: a result that fills the buffer
+     * may be the first bufsize - 1 bytes of a longer path, which names some
+     * other file, and the pin would be read from beside that one. A full
+     * buffer is refused, as GetModuleFileNameA's is above, and no pin is read
+     * at all. bufsize - 1 also wrapped for a zero bufsize. */
+    if (bufsize < 2)
+        return NULL;
+    n = readlink("/proc/self/exe", buf, bufsize - 1);
+    if (n > 0 && (size_t)n < bufsize - 1) {
         buf[n] = '\0';
         return buf;
     }

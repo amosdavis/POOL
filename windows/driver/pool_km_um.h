@@ -151,19 +151,20 @@ static __inline void pool_um_event_clear(KEVENT *ev)
     ReleaseSRWLockExclusive(&ev->lock);
 }
 
-/* Relative kernel timeouts are negative 100 ns units; NULL waits forever. */
+/* Relative kernel timeouts are negative 100 ns units; NULL waits forever.
+ * The magnitude is taken unsigned: -v overflowed for LLONG_MIN, and v + 9999
+ * for any v within 9999 of LLONG_MAX, both undefined; 2^63 + 9999 fits. */
 static __inline DWORD pool_um_timeout_ms(const LARGE_INTEGER *t)
 {
-    LONGLONG v;
+    ULONGLONG v;
     if (!t)
         return INFINITE;
-    v = t->QuadPart;
-    if (v >= 0)
+    if (t->QuadPart >= 0)
         return 0;
-    v = -v;
+    v = 0 - (ULONGLONG)t->QuadPart;
     v = (v + 9999) / 10000;
-    if (v >= (LONGLONG)INFINITE)
-        v = (LONGLONG)INFINITE - 1;
+    if (v >= (ULONGLONG)INFINITE)
+        v = (ULONGLONG)INFINITE - 1;
     return (DWORD)v;
 }
 
