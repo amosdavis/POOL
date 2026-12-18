@@ -343,7 +343,13 @@ static void pool_xof_blocks(struct pool_xof *x, u8 *out, u32 nblocks)
  */
 static inline s16 pool_montgomery_reduce(s32 a)
 {
-	s16 t = (s16)((u16)a * POOL_QINV);
+	/* Only the low 16 bits of a * QINV are wanted, so the multiply is done
+	 * unsigned. (u16)a promotes to int, and int * 62209 overflows -- UB --
+	 * for every (u16)a above 34519. GCC narrows the multiply and the kernel
+	 * builds with -fno-strict-overflow, so no build miscompiled it, but
+	 * neither is a property of the C this file is written in. The result is
+	 * bit-identical. */
+	s16 t = (s16)(u16)((u32)(u16)a * POOL_QINV);
 
 	return (s16)((a - (s32)t * POOL_MLKEM_Q) >> 16);
 }

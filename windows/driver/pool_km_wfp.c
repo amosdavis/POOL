@@ -99,6 +99,10 @@ static const GUID POOL_WFP_STREAM_V6 =
                               L"\\Services\\POOLDriver\\Parameters"
 #define POOL_WFP_PORTS_VALUE  L"Ports"
 #define POOL_WFP_ANYPORT_VALUE L"AnyPort"
+/* The header in front of a KEY_VALUE_PARTIAL_INFORMATION's Data, unsigned so
+ * it compares cleanly with the lengths the registry reports. */
+#define POOL_WFP_KVPI_DATA_OFF \
+    ((uint32_t)FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data))
 
 /* a flow's WFP state; lives inside the flow (pool_km_flow_create io_ctx) */
 struct pool_wfp_flow {
@@ -1374,6 +1378,7 @@ static void wfp_read_ports(void)
     KEY_VALUE_PARTIAL_INFORMATION *pv = NULL;
     struct pool_wfp_ports_result parsed;
     uint32_t len = 0;
+    uint32_t buf_len;
     NTSTATUS st;
 
     g_wfp.port_count = 1;
@@ -1388,10 +1393,19 @@ static void wfp_read_ports(void)
         goto done;                   /* no Parameters key: nothing configured */
 
     /* One call for the length, one for the value: the size is not known up
-     * front and a REG_MULTI_SZ can be arbitrarily long. */
+     * front and a REG_MULTI_SZ can be arbitrarily long.
+     *
+     * The sizing call never succeeds. Given no buffer, a value that exists
+     * answers STATUS_BUFFER_TOO_SMALL (STATUS_BUFFER_OVERFLOW once the buffer
+     * holds the header) and sets len: those two are the "it is there, and
+     * this long" answer. Tested with NT_SUCCESS they read as "no value", so a
+     * Ports list an admin set was never read -- the host intercepted the
+     * default port alone, and the journal stayed as quiet as for an install
+     * that never wrote the value. Anything else, not-found included, leaves
+     * the default standing. */
     st = ZwQueryValueKey(key, &value_name, KeyValuePartialInformation,
                          NULL, 0, &len);
-    if (!NT_SUCCESS(st))
+    if (st != STATUS_BUFFER_TOO_SMALL && st != STATUS_BUFFER_OVERFLOW)
         goto done;                   /* no Ports value: the default stands */
     if (len == 0)
         goto done;                   /* an empty value: the default stands */
@@ -1421,15 +1435,20 @@ static void wfp_read_ports(void)
      * with the value growing) can arrange. The default port list stands.
      *
      * And a successful read is not enough either: DataLength is the value's
-     * own length claim, so it is re-checked against the buffer actually
-     * allocated (len) and against whole-WCHAR alignment before the parse. An
-     * odd DataLength floors to chars and drops the last byte silently; a
-     * DataLength past len would read the allocation's tail. Both are refused
-     * with the default list standing, which is the fail-closed direction for
-     * an interception port list.
+     * own length claim, so it is re-checked against the room the allocation
+     * has for it and against whole-WCHAR alignment before the parse. The room
+     * is buf_len less the header in front of Data: the parse reads from
+     * pv->Data, so a bound of buf_len itself let a DataLength up to
+     * FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) bytes too large
+     * through, and the parse read that far past the allocation. An odd
+     * DataLength floors to chars and drops the last byte silently. Both are
+     * refused with the default list standing, which is the fail-closed
+     * direction for an interception port list. (len is the call's result
+     * length from here on, so the allocation's size is kept apart.)
      */
+    buf_len = len;
     st = ZwQueryValueKey(key, &value_name, KeyValuePartialInformation,
-                         pv, len, &len);
+                         pv, buf_len, &len);
     if (!NT_SUCCESS(st)) {
         pool_km_journal_add(POOL_JOURNAL_CONFIG,
                             "intercept: Ports could not be read");
@@ -1438,7 +1457,8 @@ static void wfp_read_ports(void)
                             "intercept: Ports is not REG_MULTI_SZ");
     } else if (pv->DataLength < sizeof(WCHAR) ||
                (pv->DataLength % sizeof(WCHAR)) != 0 ||
-               pv->DataLength > len) {
+               buf_len < POOL_WFP_KVPI_DATA_OFF ||
+               pv->DataLength > buf_len - POOL_WFP_KVPI_DATA_OFF) {
         /* Less than one WCHAR, not a whole number of them, or more than the
          * buffer holds: the image is not a MULTI_SZ the parse may read. */
         pool_km_journal_add(POOL_JOURNAL_CONFIG,
@@ -1448,9 +1468,9 @@ static void wfp_read_ports(void)
         const uint32_t chars =
             (uint32_t)(pv->DataLength / sizeof(WCHAR));
 
-        /* chars <= len / sizeof(WCHAR) <= 8192 here: the first call reported
-         * len <= 16 KiB and DataLength is now bounded by len, so the parse's
-         * bounded loop cannot run away. */
+        /* chars < buf_len / sizeof(WCHAR) <= 8192 here: the first call
+         * reported at most 16 KiB and DataLength is bounded by the room after
+         * the header, so the parse's bounded loop cannot run away. */
 
         /* Each entry is a decimal port, and so is a comma-separated run
          * inside one entry: the value is read for the ports in it rather than
@@ -1472,7 +1492,8 @@ static void wfp_read_ports(void)
     pool_km_free(pv);
 
 done:
-    ZwClose(key);
+    if (key)                         /* the failed ZwOpenKey comes here too */
+        ZwClose(key);
 }
 
 static void wfp_read_any_port(void)
@@ -1494,9 +1515,14 @@ static void wfp_read_any_port(void)
     if (!NT_SUCCESS(st))
         return;
 
+    /* As in wfp_read_ports: a value that exists answers the sizing call with
+     * STATUS_BUFFER_TOO_SMALL or STATUS_BUFFER_OVERFLOW, never success, so
+     * NT_SUCCESS here ignored the value and any-port stayed on whatever
+     * AnyPort said. */
     st = ZwQueryValueKey(key, &value_name, KeyValuePartialInformation,
                          NULL, 0, &len);
-    if (!NT_SUCCESS(st) || len == 0 || len > 4096u)
+    if ((st != STATUS_BUFFER_TOO_SMALL && st != STATUS_BUFFER_OVERFLOW) ||
+        len == 0 || len > 4096u)
         goto done;
 
     pv = (KEY_VALUE_PARTIAL_INFORMATION *)pool_km_zalloc(len);

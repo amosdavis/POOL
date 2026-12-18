@@ -120,6 +120,13 @@ static void *pool_to_tcp_thread(void *arg)
                 continue;
             break;
         }
+        /* rreq.len is the transport's word for what it wrote into pool_buf.
+         * Every transport in tree clamps it to the size asked for, but it is
+         * the one value here that indexes the buffer, so it is bounded by the
+         * buffer rather than by that promise -- as the relay and vault bound
+         * theirs. */
+        if (rreq.len > BRIDGE_BUF_SIZE)
+            rreq.len = BRIDGE_BUF_SIZE;
         if (rreq.len > 0) {
             if (write_all(bc->tcp_fd, pool_buf, rreq.len) < 0)
                 break;
@@ -539,6 +546,31 @@ static int run_pool_to_tcp(uint16_t pool_port,
     return 0;
 }
 
+/*
+ * A port argument. (uint16_t)atoi() took "70000" as 4464 and "80x" as 80, so
+ * a mistyped port bridged to a different service instead of failing; and atoi()
+ * itself is undefined past INT_MAX. Digits only, nothing after them, 0..65535
+ * -- the rule linux/poolctl.c's parse_port() already applies.
+ */
+static int parse_port_arg(const char *s, const char *what, uint16_t *out)
+{
+    char *end;
+    unsigned long v;
+
+    if (*s < '0' || *s > '9') {
+        fprintf(stderr, "%s must be a port 0..65535, not \"%s\"\n", what, s);
+        return -1;
+    }
+    errno = 0;
+    v = strtoul(s, &end, 10);
+    if (*end != '\0' || errno == ERANGE || v > 65535UL) {
+        fprintf(stderr, "%s must be a port 0..65535, not \"%s\"\n", what, s);
+        return -1;
+    }
+    *out = (uint16_t)v;
+    return 0;
+}
+
 static void usage(void)
 {
     fprintf(stderr,
@@ -680,15 +712,21 @@ int main(int argc, char **argv)
     if (argc < 4) { usage(); return 1; }
 
     if (strcmp(argv[1], "tcp2pool") == 0) {
-        uint16_t tcp_port = (uint16_t)atoi(argv[2]);
-        uint16_t pool_port = (argc > 4 && argv[4][0] != '-')
-                                 ? (uint16_t)atoi(argv[4])
-                                 : POOL_LISTEN_PORT;
+        uint16_t tcp_port, pool_port = POOL_LISTEN_PORT;
+
+        if (parse_port_arg(argv[2], "tcp_port", &tcp_port) < 0)
+            return 1;
+        if (argc > 4 && argv[4][0] != '-' &&
+            parse_port_arg(argv[4], "pool_port", &pool_port) < 0)
+            return 1;
         if (resolve_addr(argv[3], &dest_addr) < 0) return 1;
         return run_tcp_to_pool(tcp_port, &dest_addr, pool_port);
     }
     else if (strcmp(argv[1], "pool2tcp") == 0) {
-        uint16_t pool_port = (uint16_t)atoi(argv[2]);
+        uint16_t pool_port, tcp_port;
+
+        if (parse_port_arg(argv[2], "pool_port", &pool_port) < 0)
+            return 1;
         /* tcp_port has no sensible default — unlike tcp2pool's pool_port,
          * which falls back to the module's listen port, this is the port of an
          * arbitrary TCP service. `if (argc < 4)` above only proved argv[3] is
@@ -701,7 +739,8 @@ int main(int argc, char **argv)
             usage();
             return 1;
         }
-        uint16_t tcp_port = (uint16_t)atoi(argv[4]);
+        if (parse_port_arg(argv[4], "tcp_port", &tcp_port) < 0)
+            return 1;
         if (resolve_addr(argv[3], &dest_addr) < 0) return 1;
         return run_pool_to_tcp(pool_port, &dest_addr, tcp_port);
     }

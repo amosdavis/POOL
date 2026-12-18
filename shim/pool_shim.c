@@ -32,6 +32,7 @@
 #include <arpa/inet.h>
 #include <sys/uio.h>
 #include <poll.h>
+#include <limits.h>
 
 #include "../linux/pool.h"
 #include "../common/pool_integrity.h"
@@ -104,6 +105,64 @@ static int shim_required_ok = 1; /* cleared if a required dlsym was NULL */
 #define SHIM_LOG(fmt, ...) do { \
     if (shim_log) fprintf(stderr, "[pool_shim] " fmt "\n", ##__VA_ARGS__); \
 } while (0)
+
+#ifndef IOV_MAX
+#define IOV_MAX 1024    /* Linux's UIO_MAXIOV */
+#endif
+
+/*
+ * A port from the environment: 0..65535 in decimal, nothing else. Space
+ * around the digits is allowed, because atoi() allowed it and "80, 443" is
+ * how a list is naturally written; a sign, a suffix or a value past 65535 is
+ * refused rather than truncated into some other port.
+ */
+static int shim_parse_port(const char *s, uint16_t *out)
+{
+    char *end;
+    unsigned long v;
+
+    while (*s == ' ' || *s == '\t')
+        s++;
+    if (*s < '0' || *s > '9')
+        return -1;
+    errno = 0;
+    v = strtoul(s, &end, 10);
+    while (*end == ' ' || *end == '\t')
+        end++;
+    if (*end != '\0' || errno == ERANGE || v > 65535UL)
+        return -1;
+    *out = (uint16_t)v;
+    return 0;
+}
+
+/*
+ * The POOL path flattens an iovec into one message, so its lengths are summed
+ * into the size of a malloc(). Each addition is checked before it is made.
+ * The sum used to be taken first and compared with POOL_MAX_PAYLOAD after the
+ * loop, by which point {SIZE_MAX - 15, 32} had already wrapped to 16 -- or
+ * three lengths of 0x5555555555555556 to 2 -- the check passed, and the copy
+ * that followed used the unwrapped lengths: a heap overflow, where the real
+ * syscall answers EINVAL. The count is bounded the way the kernel bounds it,
+ * so a huge one cannot walk past the caller's array either.
+ */
+static int shim_iov_total(const struct iovec *iov, size_t cnt, size_t *out)
+{
+    size_t i, total = 0;
+
+    if (cnt > IOV_MAX) {
+        errno = EINVAL;
+        return -1;
+    }
+    for (i = 0; i < cnt; i++) {
+        if (iov[i].iov_len > (size_t)POOL_MAX_PAYLOAD - total) {
+            errno = EMSGSIZE;
+            return -1;
+        }
+        total += iov[i].iov_len;
+    }
+    *out = total;
+    return 0;
+}
 
 /* ---- Init ---- */
 
@@ -179,20 +238,45 @@ static void shim_init(void)
     env = getenv("POOL_SHIM_FALLBACK");
     shim_fallback = (env && atoi(env)) ? 1 : 0;
 
+    /* Ports are parsed, not atoi()'d: (uint16_t)atoi("75789") is 10253, so
+     * a mistyped port intercepted some other service and left the intended
+     * one on plain TCP. The list is no longer copied into a 256-byte buffer
+     * either -- a longer list had its last entry cut, and "8443" cut to "84"
+     * is a valid port. Entries that do not parse are logged and skipped. */
     env = getenv("POOL_SHIM_LISTEN_PORT");
-    if (env) shim_listen_port = (uint16_t)atoi(env);
+    if (env) {
+        uint16_t port;
+
+        if (shim_parse_port(env, &port) == 0)
+            shim_listen_port = port;
+        else
+            SHIM_LOG("POOL_SHIM_LISTEN_PORT=\"%s\" is not a port 0..65535; "
+                     "keeping %u", env, (unsigned)shim_listen_port);
+    }
 
     env = getenv("POOL_SHIM_PORTS");
     if (env) {
-        char buf[256];
-        char *tok;
-        strncpy(buf, env, sizeof(buf) - 1);
-        buf[sizeof(buf) - 1] = '\0';
-        tok = strtok(buf, ",");
-        while (tok && shim_port_count < POOL_SHIM_MAX_PORTS) {
-            shim_intercept_ports[shim_port_count++] = (uint16_t)atoi(tok);
-            tok = strtok(NULL, ",");
+        char *list = strdup(env);
+        char *tok, *save = NULL;
+
+        for (tok = list ? strtok_r(list, ",", &save) : NULL; tok;
+             tok = strtok_r(NULL, ",", &save)) {
+            uint16_t port;
+
+            if (shim_port_count >= POOL_SHIM_MAX_PORTS) {
+                SHIM_LOG("POOL_SHIM_PORTS lists more than %d ports; \"%s\" "
+                         "and the rest are not intercepted",
+                         POOL_SHIM_MAX_PORTS, tok);
+                break;
+            }
+            if (shim_parse_port(tok, &port) < 0) {
+                SHIM_LOG("POOL_SHIM_PORTS entry \"%s\" is not a port "
+                         "0..65535; skipped", tok);
+                continue;
+            }
+            shim_intercept_ports[shim_port_count++] = port;
         }
+        free(list);
     }
 
     /*
@@ -324,6 +408,11 @@ static int validate_session(struct pool_shim_fd *sf)
         return 0;
     }
 
+    /* infos[] holds POOL_MAX_SESSIONS entries; the count is the transport's
+     * to report, and is bounded by the array before it bounds a walk of it,
+     * as bridge/, relay/ and vault/ already bound theirs. */
+    if (list.count > POOL_MAX_SESSIONS)
+        list.count = POOL_MAX_SESSIONS;
     for (i = 0; i < list.count; i++) {
         if ((int)infos[i].index == sf->session_idx &&
             infos[i].state == POOL_STATE_ESTABLISHED) {
@@ -387,6 +476,18 @@ int connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
         return real_connect(fd, addr, addrlen);
     sf = get_shim(fd);
     if (!sf || !addr)
+        return real_connect(fd, addr, addrlen);
+
+    /* The address below is read at the size its family implies, so addrlen
+     * has to cover it: an AF_INET6 address passed with addrlen 16 was read 8
+     * bytes past the caller's object, and the POOL destination built from
+     * whatever lay there. The kernel refuses such a call with EINVAL;
+     * handing it to real_connect() gets the caller exactly that. */
+    if (addrlen < (socklen_t)sizeof(sa_family_t) ||
+        (addr->sa_family == AF_INET &&
+         addrlen < (socklen_t)sizeof(struct sockaddr_in)) ||
+        (addr->sa_family == AF_INET6 &&
+         addrlen < (socklen_t)sizeof(struct sockaddr_in6)))
         return real_connect(fd, addr, addrlen);
 
     /* Extract address into unified 128-bit format */
@@ -548,6 +649,9 @@ static int shim_accept(int fd, struct sockaddr *addr, socklen_t *addrlen,
         list.max_sessions = POOL_MAX_SESSIONS;
         list.info_ptr = (uint64_t)(unsigned long)infos;
         if (ioctl(sf->pool_fd, POOL_IOC_SESSIONS, &list) >= 0) {
+            /* Bounded by infos[], as in validate_session() */
+            if (list.count > POOL_MAX_SESSIONS)
+                list.count = POOL_MAX_SESSIONS;
             for (i = 0; i < list.count; i++) {
                 if (infos[i].state == POOL_STATE_ESTABLISHED) {
                     /* Check if we already have a shim FD for this session */
@@ -832,23 +936,12 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
         int i;
         char *flat;
 
-        for (i = 0; i < (int)msg->msg_iovlen; i++)
-            total += msg->msg_iov[i].iov_len;
-
-        /*
-         * Guard the iovec sum before it reaches malloc(). The lengths are
-         * caller-supplied size_t values; on a 32-bit build (where this
-         * LD_PRELOAD shim actually runs) a sum near 2^32 wraps, and
-         * malloc(wrapped total) would be followed by memcpys of the
-         * UNWRAPPED lengths — a heap overflow. Reject anything the POOL
-         * transport could not carry anyway: the module caps a send at
-         * POOL_MAX_PAYLOAD, so a total past that can never complete on
-         * this path.
-         */
-        if (total > POOL_MAX_PAYLOAD) {
-            errno = EMSGSIZE;
+        /* Summed with every addition checked (shim_iov_total): the module
+         * caps a send at POOL_MAX_PAYLOAD, so a total past that could never
+         * complete on this path, and a sum that wraps on the way there must
+         * not reach malloc() as a small number. */
+        if (shim_iov_total(msg->msg_iov, (size_t)msg->msg_iovlen, &total) < 0)
             return -1;
-        }
 
         flat = malloc(total);
         if (!flat) { errno = ENOMEM; return -1; }
@@ -883,20 +976,24 @@ ssize_t recvmsg(int fd, struct msghdr *msg, int flags)
         int i;
         char *flat;
 
-        for (i = 0; i < (int)msg->msg_iovlen; i++)
-            total += msg->msg_iov[i].iov_len;
-
-        /* Same iovec-sum guard as sendmsg(): a wrapped 32-bit sum would
-         * malloc a small buffer and then recv() `total` bytes into it. */
-        if (total > POOL_MAX_PAYLOAD) {
-            errno = EMSGSIZE;
+        /* Same iovec-sum guard as sendmsg() */
+        if (shim_iov_total(msg->msg_iov, (size_t)msg->msg_iovlen, &total) < 0)
             return -1;
-        }
 
         flat = malloc(total);
         if (!flat) { errno = ENOMEM; return -1; }
 
         ret = recv(fd, flat, total, flags);
+        if (ret >= 0) {
+            /* recvmsg() writes these lengths back, and a POOL message has no
+             * source address and no control data. Left alone, the caller
+             * read its own input sizes as output: CMSG_FIRSTHDR() walked a
+             * control buffer nothing had written, and a stale MSG_TRUNC
+             * survived. TCP's recvmsg() reports zero for all three here. */
+            msg->msg_namelen = 0;
+            msg->msg_controllen = 0;
+            msg->msg_flags = 0;
+        }
         if (ret > 0) {
             size_t off = 0;
             for (i = 0; i < (int)msg->msg_iovlen && off < (size_t)ret; i++) {
@@ -929,16 +1026,14 @@ ssize_t writev(int fd, const struct iovec *iov, int iovcnt)
         int i;
         char *flat;
 
-        for (i = 0; i < iovcnt; i++)
-            total += iov[i].iov_len;
-
-        /* Same iovec-sum guard as sendmsg(): a wrapped 32-bit sum would
-         * malloc a small buffer and then memcpy the unwrapped lengths
-         * into it. */
-        if (total > POOL_MAX_PAYLOAD) {
-            errno = EMSGSIZE;
+        /* Same iovec-sum guard as sendmsg(); a negative count is EINVAL,
+         * as writev(2) returns for it. */
+        if (iovcnt < 0) {
+            errno = EINVAL;
             return -1;
         }
+        if (shim_iov_total(iov, (size_t)iovcnt, &total) < 0)
+            return -1;
 
         flat = malloc(total);
         if (!flat) { errno = ENOMEM; return -1; }
@@ -971,15 +1066,13 @@ ssize_t readv(int fd, const struct iovec *iov, int iovcnt)
         char *flat;
         ssize_t ret;
 
-        for (i = 0; i < iovcnt; i++)
-            total += iov[i].iov_len;
-
-        /* Same iovec-sum guard as writev(): a wrapped 32-bit sum would
-         * malloc a small buffer and then recv() `total` bytes into it. */
-        if (total > POOL_MAX_PAYLOAD) {
-            errno = EMSGSIZE;
+        /* Same iovec-sum guard as writev() */
+        if (iovcnt < 0) {
+            errno = EINVAL;
             return -1;
         }
+        if (shim_iov_total(iov, (size_t)iovcnt, &total) < 0)
+            return -1;
 
         flat = malloc(total);
         if (!flat) { errno = ENOMEM; return -1; }
@@ -1076,13 +1169,17 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout)
                 if (ioctl(sf->pool_fd, POOL_IOC_RECV, &rreq) >= 0 ||
                     errno != EAGAIN) {
                     fds[i].revents |= POLLIN;
-                    ready++;
                 }
             }
             if ((fds[i].events & POLLOUT) && shim_send_ready(sf)) {
                 fds[i].revents |= POLLOUT;
-                ready++;
             }
+            /* poll() counts descriptors, not events: one fd ready for both
+             * reading and writing is one. Counting each event returned 2 for
+             * poll(fds, 1, ...), and a caller walking that many entries of
+             * fds[] read past the end. */
+            if (fds[i].revents)
+                ready++;
         } else {
             /* Non-POOL FD: use real poll with 0 timeout to check */
             struct pollfd pfd = fds[i];
@@ -1123,13 +1220,13 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout)
                         if (ioctl(sf->pool_fd, POOL_IOC_RECV, &rreq) >= 0 ||
                             errno != EAGAIN) {
                             fds[i].revents |= POLLIN;
-                            ready++;
                         }
                     }
                     if ((fds[i].events & POLLOUT) && shim_send_ready(sf)) {
                         fds[i].revents |= POLLOUT;
-                        ready++;
                     }
+                    if (fds[i].revents)     /* one per fd, as above */
+                        ready++;
                 } else {
                     struct pollfd pfd = fds[i];
                     if (!real_poll || real_poll(&pfd, 1, 0) > 0) {

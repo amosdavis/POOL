@@ -93,6 +93,41 @@ any of these failure modes.**
 - Kernel code must handle all error paths with proper cleanup (goto chains)
 - All state changes must go through the state machine in `pool_state.h`
 
+### Arithmetic and Length Handling
+
+Each of these has shipped here as a bug at least once. A change must not
+reintroduce one:
+
+- **Know each call's success convention.** `POOL_IOC_RECV` returns 0 and
+  writes `req.len`; a registry sizing query answers `STATUS_BUFFER_TOO_SMALL`;
+  a dropped packet reports length 0 and never leaves the caller's capacity
+  standing in for the length.
+- **Subtract only after proving the order.** Unsigned `a - b` needs `a >= b`
+  checked first: header lengths, timestamp deltas, byte counters.
+- **Check each addition, not the sum.** Caller-supplied lengths (iovecs) are
+  bounded term by term against the remaining budget, or the total wraps.
+- **Bound before narrowing.** `size_t` into `int`, `ULONG` or `uint16_t`
+  (EVP, `RAND_bytes`, BCrypt, `getrandom`, ports) is range-checked first;
+  ports are parsed with `strtoul`, the whole string, `0..65535`, never
+  `(uint16_t)atoi`.
+- **Read a shared field once.** A field another thread can change
+  (`peer_sess_idx`, `last_send_ts`) is snapshotted with `READ_ONCE`, and
+  the snapshot is both tested and used.
+- **Balance every counter.** A path that leaves a count (IRP users, receive
+  credit) entered it with the same amount; both ends charge the same total.
+- **Cap fixed-width counters at their limit.** HKDF output stops at
+  255 * HashLen; 32-bit `jiffies` and `useconds_t` arithmetic is done on
+  elapsed values in a wide type.
+- **Keep your own copy of a length a loop consumes.** `while (len--)` leaves
+  `len` at `SIZE_MAX`.
+- **Initialise what leaves the function.** A struct copied into state or onto
+  the wire is zeroed before its fields are filled.
+- **Treat a full buffer as truncated.** A `readlink` or
+  `GetModuleFileNameA` result that fills the buffer is refused.
+- **Do crypto intermediates in unsigned arithmetic.** Signed overflow and
+  left shifts of negative values are undefined even where the compiler
+  happens to agree.
+
 ## Key Files
 
 | Purpose | File |

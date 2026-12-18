@@ -242,6 +242,10 @@ static void *ctrl_client_thread(void *arg)
 
     n = read(client_fd, &cmd, sizeof(cmd));
     if (n >= (ssize_t)(sizeof(cmd.cmd) + sizeof(cmd.len))) {
+        /* The reply goes out whole, sizeof(resp), and a command fills at
+         * most resp.len bytes of data: the other ~4 KiB were this thread's
+         * stack, written to the client. */
+        memset(&resp, 0, sizeof(resp));
         handle_ctrl_command(&cmd, n, &resp);
         write(client_fd, &resp, sizeof(resp));
     }

@@ -531,6 +531,11 @@ int pool_crypto_aead_encrypt(const uint8_t key[POOL_KEY_SIZE],
         return -1;
     if (plain_len > 0xFFFFFFFFu || aad_len > 0xFFFFFFFFu)
         return -1;
+    /* A length with no buffer is the caller's bug, and BCrypt takes a NULL
+     * output as a size query: STATUS_SUCCESS with nothing encrypted and no
+     * tag written, which this returned as a sealed packet. */
+    if ((plain_len > 0 && (!plain || !cipher)) || (aad_len > 0 && !aad))
+        return -1;
 
     status = BCryptGenerateSymmetricKey(g_aead_alg, &bkey, NULL, 0,
                                         (PUCHAR)key, POOL_KEY_SIZE, 0);
@@ -570,6 +575,12 @@ int pool_crypto_aead_decrypt(const uint8_t key[POOL_KEY_SIZE],
     if (!g_aead_alg)
         return -1;
     if (cipher_len > 0xFFFFFFFFu || aad_len > 0xFFFFFFFFu)
+        return -1;
+    /* With plain NULL the call below decrypted into empty[1] while telling
+     * BCrypt the buffer was cipher_len long: cipher_len bytes written over a
+     * one-byte static. Nothing in the tree asks for a tag-only check, so a
+     * NULL buffer with a length is refused, as in encrypt. */
+    if ((cipher_len > 0 && (!cipher_in || !plain)) || (aad_len > 0 && !aad))
         return -1;
 
     status = BCryptGenerateSymmetricKey(g_aead_alg, &bkey, NULL, 0,

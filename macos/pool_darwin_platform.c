@@ -28,6 +28,8 @@
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <limits.h>
+#include <time.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -85,6 +87,8 @@ int pool_crypto_random(uint8_t *buf, size_t len)
 #ifdef __APPLE__
     return CCRandomGenerateBytes(buf, len) == kCCSuccess ? 0 : -1;
 #else
+    if (len > INT_MAX)              /* RAND_bytes takes an int */
+        return -1;
     return RAND_bytes(buf, (int)len) == 1 ? 0 : -1;
 #endif
 }
@@ -95,7 +99,12 @@ void pool_crypto_zeroize(void *buf, size_t len)
 {
     /* Use volatile pointer to prevent compiler optimization */
     volatile uint8_t *p = (volatile uint8_t *)buf;
-    while (len--)
+    size_t n = len;
+
+    /* The loop counts down its own copy. while (len--) left len at SIZE_MAX,
+     * so the memset_s below -- the call that is guaranteed to survive the
+     * optimiser -- got an smax past RSIZE_MAX and wrote nothing. */
+    while (n--)
         *p++ = 0;
 #ifdef __APPLE__
     /* macOS provides memset_s which is guaranteed not to be optimized away */
@@ -187,9 +196,19 @@ int pool_crypto_aead_encrypt(const uint8_t key[POOL_KEY_SIZE],
      * The previous XOR+HMAC approach was NOT real AEAD.
      * Build with: -lcrypto (link OpenSSL/LibreSSL)
      */
-    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    EVP_CIPHER_CTX *ctx;
     int outl, ret = -1;
 
+    /* EVP takes int lengths, so a size_t past INT_MAX went in negative or
+     * cut down. And EVP does not refuse a NULL buffer with a length: a NULL
+     * output makes the update an AAD update, so the plaintext was
+     * authenticated as associated data, nothing was encrypted, and this
+     * returned success. */
+    if (plain_len > INT_MAX || aad_len > INT_MAX)
+        return -1;
+    if ((plain_len > 0 && (!plain || !cipher)) || (aad_len > 0 && !aad))
+        return -1;
+    ctx = EVP_CIPHER_CTX_new();
     if (!ctx)
         return -1;
     if (EVP_EncryptInit_ex(ctx, EVP_chacha20_poly1305(), NULL, NULL, NULL) != 1)
@@ -224,9 +243,16 @@ int pool_crypto_aead_decrypt(const uint8_t key[POOL_KEY_SIZE],
                              uint8_t *plain)
 {
     /* D01: Use OpenSSL ChaCha20-Poly1305 on all platforms */
-    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    EVP_CIPHER_CTX *ctx;
     int outl, ret = -1;
 
+    /* As in encrypt: int lengths, and a NULL plain would have turned the
+     * ciphertext into AAD. */
+    if (cipher_len > INT_MAX || aad_len > INT_MAX)
+        return -1;
+    if ((cipher_len > 0 && (!cipher_in || !plain)) || (aad_len > 0 && !aad))
+        return -1;
+    ctx = EVP_CIPHER_CTX_new();
     if (!ctx)
         return -1;
     if (EVP_DecryptInit_ex(ctx, EVP_chacha20_poly1305(), NULL, NULL, NULL) != 1)
@@ -264,6 +290,8 @@ int pool_crypto_hmac_sha256(const uint8_t *key_data, size_t key_len,
     return 0;
 #else
     unsigned int len = POOL_HMAC_SIZE;
+    if (key_len > INT_MAX)          /* HMAC() takes the key length as int */
+        return -1;
     if (!HMAC(EVP_sha256(), key_data, (int)key_len, data, data_len, out, &len))
         return -1;
     return 0;
@@ -283,6 +311,12 @@ int pool_crypto_hkdf_sha256(const uint8_t *ikm, size_t ikm_len,
     size_t offset = 0;
     uint8_t counter = 1;
     int ret;
+
+    /* RFC 5869 2.3: L <= 255 * HashLen. The block counter is a uint8_t, so
+     * past that it wrapped to 0 and every block after the 255th was not
+     * HKDF output. Every caller asks for far less. */
+    if (okm_len > 255 * POOL_HMAC_SIZE)
+        return -1;
 
     /* Extract */
     if (!salt || salt_len == 0) {
@@ -593,7 +627,14 @@ uint64_t pool_time_ns(void)
 
 void pool_sleep_ms(uint32_t ms)
 {
-    usleep((useconds_t)ms * 1000);
+    /* useconds_t is 32 bits: (useconds_t)ms * 1000 wrapped past 4294967 ms
+     * (71 minutes) into a much shorter sleep. nanosleep() carries the whole
+     * uint32_t range and, like usleep(), returns early on a signal. */
+    struct timespec ts;
+
+    ts.tv_sec = (time_t)(ms / 1000u);
+    ts.tv_nsec = (long)(ms % 1000u) * 1000000L;
+    (void)nanosleep(&ts, NULL);
 }
 
 /* ---- Logging ---- */

@@ -899,6 +899,12 @@ int pool_crypto_hkdf_salted(const uint8_t *salt, int salt_len,
     /* C03: Enforce RFC 5869 output length limit: 255 * HashLen */
     if (okm_len <= 0 || okm_len > 255 * 32)
         return -EINVAL;
+    /* The input lengths are int here and unsigned int in
+     * crypto_shash_update(): a negative one became a ~4 GiB read. Every
+     * caller passes a small constant today, but pool_hs2_hkdf() narrows a
+     * size_t into ikm_len, so the bound belongs at the conversion's end. */
+    if (ikm_len < 0 || info_len < 0)
+        return -EINVAL;
     /* This implementation produces at most two blocks */
     if (okm_len > 64 || !salt || salt_len <= 0)
         return -EINVAL;
@@ -1272,7 +1278,9 @@ int pool_crypto_hmac(struct pool_crypto_state *cs,
     SHASH_DESC_ON_STACK(desc, cs->hmac);
     int ret;
 
-    if (!cs->hmac)
+    /* data_len is int here and unsigned int in crypto_shash_update(): a
+     * negative length would be read as ~4 GiB. */
+    if (!cs->hmac || data_len < 0)
         return -EINVAL;
 
     desc->tfm = cs->hmac;

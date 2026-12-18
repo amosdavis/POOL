@@ -339,7 +339,12 @@ int pool_net_recv_packet(struct pool_session *sess,
         return -EPROTOTYPE;
 
     plen = be16_to_cpu(hdr->payload_len);
-    if (plen > POOL_MAX_PAYLOAD + POOL_TAG_SIZE)
+    /* *payload_len is the capacity of payload on entry. The caller sizes it
+     * for the largest packet (POOL_MAX_PAYLOAD + POOL_TAG_SIZE), so the
+     * second test cannot fire today; it is here so the read below is
+     * bounded by the buffer it writes rather than by what the caller is
+     * assumed to have allocated. */
+    if (plen > POOL_MAX_PAYLOAD + POOL_TAG_SIZE || plen > *payload_len)
         return -EMSGSIZE;
 
     /* Read payload */
@@ -421,7 +426,14 @@ int pool_net_recv_packet(struct pool_session *sess,
             /* MISC-03: one forward jump must not inflate the loss rate
              * without bound — a gap counts as the window it exceeds at
              * most, exactly as the Windows engine bounds it. */
-            if (remote_seq > sess->expected_remote_seq) {
+            /* The first packet of a key epoch has nothing before it to
+             * have lost: expected_remote_seq is 0 at install while the
+             * peer's first seq is random, so counting that "gap" booked
+             * POOL_REPLAY_WINDOW phantom losses on every session start and
+             * every rekey (~984,615 ppm after the first packet). An empty
+             * window is the first packet; it only sets the watermark. */
+            if (sess->rx_replay.seen &&
+                remote_seq > sess->expected_remote_seq) {
                 gap = remote_seq - sess->expected_remote_seq;
                 sess->packets_lost += gap > POOL_REPLAY_WINDOW
                                     ? POOL_REPLAY_WINDOW : gap;
@@ -438,15 +450,35 @@ int pool_net_recv_packet(struct pool_session *sess,
 
         mutex_unlock(&sess->crypto_lock);
 
-        if (replay_seen)
-            return 0;
+        /* A replay is refused, not delivered. It used to return 0 here,
+         * before *payload_len was written below, so the rx thread took the
+         * capacity it had passed in (65551) as the length and dispatched
+         * the replayed header with the whole receive buffer behind it:
+         * stale and never-written kernel memory queued to the application,
+         * credit charged for bytes the sender never sent, and an INTEGRITY
+         * replay setting the module-wide integrity_compromised flag. The
+         * distinct code lets the caller drop it without closing the
+         * session (spec 13.12: discarded silently). */
+        if (replay_seen) {
+            *payload_len = 0;
+            return -EALREADY;
+        }
     }
 
     /* Update RTT from timestamp */
-    if (be64_to_cpu(hdr->ack) == sess->crypto.local_seq && sess->last_send_ts) {
-        uint64_t now = ktime_get_ns();
-        uint64_t rtt = now - sess->last_send_ts;
-        pool_telemetry_update_rtt(sess, rtt);
+    /* last_send_ts is written by senders under send_lock, which this thread
+     * does not hold: read it once, and only sample a send that is in the
+     * past. Two reads let a send land in between and made now - ts wrap to
+     * ~2^64, which then fed the RTT average. */
+    {
+        uint64_t sent_ts = READ_ONCE(sess->last_send_ts);
+
+        if (be64_to_cpu(hdr->ack) == sess->crypto.local_seq && sent_ts) {
+            uint64_t now = ktime_get_ns();
+
+            if (now > sent_ts)
+                pool_telemetry_update_rtt(sess, now - sent_ts);
+        }
     }
 
     sess->packets_recv++;

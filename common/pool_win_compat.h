@@ -401,6 +401,12 @@ static inline ssize_t getrandom(void *buf, size_t buflen, unsigned int flags)
 {
     NTSTATUS status;
     (void)flags;
+    /* BCryptGenRandom takes a ULONG and this returns an ssize_t: (ULONG)buflen
+     * filled the low 32 bits' worth while the return claimed all of buflen.
+     * Fill what both can carry and say so -- a short count is getrandom()'s
+     * own answer to a large request, and the caller's loop takes the rest. */
+    if (buflen > 0x7FFFFFFFu)
+        buflen = 0x7FFFFFFFu;
     status = BCryptGenRandom(NULL, (PUCHAR)buf, (ULONG)buflen,
                              BCRYPT_USE_SYSTEM_PREFERRED_RNG);
     if (!BCRYPT_SUCCESS(status)) {
@@ -551,6 +557,13 @@ static void pool_win_sessions_copy(struct pool_session_list *slist,
     struct pool_session_info *out =
         (struct pool_session_info *)(uintptr_t)slist->info_ptr;
     uint32_t i;
+
+    /* avail is the pipe server's count, and with max_sessions 0 nothing else
+     * bounds it: a full response is room for hundreds of entries, written
+     * into an array every caller in the tree sizes for POOL_MAX_SESSIONS.
+     * The engine never holds more, and Linux clamps to the same number. */
+    if (n > POOL_MAX_SESSIONS)
+        n = POOL_MAX_SESSIONS;
 
     for (i = 0; i < n; i++) {
         memset(&out[i], 0, sizeof(out[i]));

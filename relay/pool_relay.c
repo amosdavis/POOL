@@ -293,12 +293,23 @@ static void load_state(void)
         hdr.state_len == (uint32_t)sizeof(state) &&
         fread(&state, sizeof(state), 1, f) == 1) {
         state_digest(digest);
-        if (memcmp(digest, hdr.digest, sizeof(digest)) == 0) {
+        if (memcmp(digest, hdr.digest, sizeof(digest)) != 0) {
+            fprintf(stderr, "Relay: %s does not match its own digest — "
+                            "discarding it (RT-U05)\n", RELAY_STATE_FILE);
+        } else if (state.peer_count < 0 ||
+                   state.peer_count > RELAY_MAX_PEERS) {
+            /* The digest is an unkeyed SHA-256: it catches a torn or
+             * corrupted file, not one written to say something. peer_count
+             * bounds every walk of peers[] (find_peer, the score exchange,
+             * status), so a count past RELAY_MAX_PEERS read past the array
+             * on the first lookup. */
+            fprintf(stderr, "Relay: %s claims %d peers, outside 0..%d — "
+                            "discarding it\n", RELAY_STATE_FILE,
+                    state.peer_count, RELAY_MAX_PEERS);
+        } else {
             fclose(f);
             return;
         }
-        fprintf(stderr, "Relay: %s does not match its own digest — "
-                        "discarding it (RT-U05)\n", RELAY_STATE_FILE);
     } else if (got_hdr && hdr.magic == RELAY_STATE_MAGIC) {
         fprintf(stderr, "Relay: %s holds a state of %u bytes, this build "
                         "expects %zu — starting fresh\n",
@@ -544,6 +555,11 @@ static uint32_t relay_forward_msg(const uint8_t *raw, uint32_t got,
      * claiming less would forward less than the peer sent. The second bound is
      * the forward buffer's, and it is the one that keeps a 65535-byte message
      * off a 4096-byte buffer instead of being presented as a whole. */
+    /* The caller has already refused a message shorter than the header; the
+     * subtraction below is only safe while that stays true, so it is
+     * checked where it is made rather than assumed. */
+    if (got < (uint32_t)sizeof(*msg))
+        return 0;
     payload = raw + sizeof(*msg);
     payload_len = got - (uint32_t)sizeof(*msg);
     fwd_len = (uint32_t)msg->data_len;
@@ -751,13 +767,19 @@ static int cmd_start(void)
                 continue;
             }
 
-            /* `got` is an int out of an ioctl. RELAY_DRAIN_BUF_SIZE is the
-             * largest value the module can produce, and a transport that
-             * reported more would run past drain_buf on the next read, so it is
-             * bounded into got_len before anything indexes the buffer by it.
-             * got_len is also what the forward is bounded against: the
-             * peer's own data_len is never trusted as a length. */
-            got_len = (uint32_t)got;
+            /* The length received is rreq.len, not the ioctl's return value:
+             * POOL_IOC_RECV returns 0 on success and writes the delivered
+             * length back into the request (linux/pool_main.c), and both
+             * Windows transports in common/pool_win_compat.h do the same.
+             * Taking `got` -- 0 -- as the length made every message
+             * "shorter than the header" below, so the relay dropped all of
+             * them. RELAY_DRAIN_BUF_SIZE is the largest value the module can
+             * produce, and a transport that reported more would run past
+             * drain_buf on the next read, so it is bounded into got_len
+             * before anything indexes the buffer by it. got_len is also what
+             * the forward is bounded against: the peer's own data_len is
+             * never trusted as a length. */
+            got_len = rreq.len;
             if (got_len > RELAY_DRAIN_BUF_SIZE)
                 got_len = RELAY_DRAIN_BUF_SIZE;
 

@@ -220,6 +220,13 @@ void pool_config_handle_config(struct pool_session *sess,
     }
 
     memcpy(&pl, payload, sizeof(pl));
+    /* payload_to_config() fills the negotiated fields only. timestamp and
+     * rollback_deadline_ns were stack garbage copied into current_config:
+     * pool_config_check_deadline() compared ktime against it (a tentative
+     * config rolled back at a random moment, or never), and the pr_info
+     * below printed it -- raw kernel stack -- to the log. Zero is "no
+     * deadline", as pool_config_confirm() sets. */
+    memset(&proposed, 0, sizeof(proposed));
     payload_to_config(&pl, &proposed);
 
     /* MISC-02: the bounds are applied before the lock, so the lock only
