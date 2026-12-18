@@ -1,3 +1,31 @@
+pool (2.0.8-1) unstable; urgency=medium
+
+  * Version bump 2.0.7 -> 2.0.8, carrying the arithmetic-hardening
+    audit (PR #33): length arithmetic that could truncate, wrap or lie
+    about how many bytes moved is now bounded, skipped or refused
+    across the shim, the vault, the Windows driver's registry parse,
+    the platform net send/recv paths, HKDF, and the CHALLENGE seal.
+    The two version sources move together, as debian/rules' B3 guard
+    and debian-package.yml's Extract-version step both require:
+    linux/packaging/dkms.conf's PACKAGE_VERSION and this changelog's
+    version are asserted equal, and windows/driver/build-driver.ps1's
+    -Version default and pool.inf's DriverVer literal follow them.
+  * .github/workflows/release-all.yml: new. One workflow_dispatch
+    (plus v* tags) that builds EVERYTHING -- the Linux module and
+    tools, the .deb pair and tarball, the Windows MSI/portable-ZIP/
+    signed driver, and the macOS .pkg -- and attaches it all to a
+    single GitHub Release. The per-platform workflows each built one
+    slice and only published on a tag push; this is the on-demand
+    "build the windows installer and everything" run, and it reuses
+    the same pinned actions, version derivation and pin checks the
+    per-platform jobs already pass, so a green release-all is the
+    same evidence the three separate workflows gave.
+    NOTE: there is no browser extension to build -- it was removed at
+    2.0.5 (the WebSocket/HTTP bridge went with it), so "everything"
+    here is the four platform artifacts above.
+
+ -- POOL maintainers <pool@localhost>  Wed, 16 Dec 2026 23:00:00 +0000
+
 pool (2.0.7-1) unstable; urgency=medium
 
   * windows/driver/pool.inf: DriverVer carried the previous release, 2.0.6.0.

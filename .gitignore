@@ -153,6 +153,16 @@ ri*.diff
 # pattern.
 /*.*
 
+# Re-include .github/ after the sweep above. `/*.*` is meant to be root-
+# anchored ("every dotted file at the root is scratch"), but on some git builds
+# (seen here: 2.42 on Windows with core.ignorecase=true) it also matches paths
+# under a dot-directory, so a NEW .github/workflows/*.yml would be ignored and
+# `git add` would refuse it. The seven existing workflows survive only because
+# they are already tracked, and tracked files bypass ignore rules. .github/ holds
+# nothing but source (workflow YAML and copilot-instructions.md), so re-including
+# the whole directory is safe and keeps the next workflow addable without -f.
+!.github/
+
 #
 # `pool_migrate enable <service>` is the same kind of orphan. It is not
 # source — nothing regenerates it and nothing reads it programmatically — but

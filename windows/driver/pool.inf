@@ -8,7 +8,7 @@ Class       = NetTrans
 ClassGuid   = {4d36e975-e325-11ce-bfc1-08002be10318}
 Provider    = %ManufacturerName%
 CatalogFile = pool.cat
-DriverVer   = 12/12/2026,2.0.7.0
+DriverVer   = 12/16/2026,2.0.8.0
 PnpLockdown = 1
 
 [DestinationDirs]

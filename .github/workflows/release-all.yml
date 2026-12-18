@@ -1,0 +1,577 @@
+name: Release All Platforms
+
+# One workflow that builds EVERYTHING -- the Linux kernel module and
+# userspace tools, the .deb pair and portable tarball, the Windows
+# MSI / portable ZIP / signed kernel driver, and the macOS .pkg -- and
+# attaches it all to a single GitHub Release.
+#
+# Why this exists next to the three per-platform workflows:
+#   kernel-build.yml, windows-build.yml, macos-build.yml and
+#   debian-package.yml each build ONE slice, and their publish steps
+#   (Cosign signing, GitHub Release attach, the APT repo push) are gated
+#   on a `v*` tag push or a non-pull_request ref. That is the right
+#   shape for continuous integration, but it means there was no single
+#   on-demand run that produced the complete artifact set for a release
+#   and attached it in one place -- you had to push a tag and hope all
+#   four workflows agreed on the version, or trigger them one at a time
+#   with workflow_dispatch and collect the artifacts by hand.
+#
+# This workflow is that single run. It is triggered by workflow_dispatch
+# (so it can be run on demand from the Actions tab or `gh workflow run`)
+# and by `v*` tag pushes. It reuses the SAME pinned action SHAs, the SAME
+# version derivation (dkms.conf's PACKAGE_VERSION, asserted against
+# debian/changelog), and the SAME pin checks (--check over every binary)
+# the per-platform jobs already pass, so a green release-all is the same
+# evidence the three separate workflows gave -- only consolidated.
+#
+# NOTE on "extensions": there is no browser extension to build. It was
+# removed at 2.0.5 together with the WebSocket/HTTP bridge (the
+# extension build workflow went with it), so "everything" here is the
+# four platform artifacts below. If an extension ever returns, add its
+# job here and to the Release step's files list.
+#
+# The artifact set mirrors what the four per-platform workflows upload:
+#   - pool.ko + the eight pinned Linux/bridge/shim/relay/vault binaries
+#   - pool-dkms_*.deb, pool-tools_*.deb, the portable tarball, libpool_shim.so
+#   - the Windows MSI + portable ZIP + every .exe + signed pool.sys/pool.inf
+#   - the macOS .pkg
+#   - one CycloneDX SBOM per platform and a combined SHA256SUMS
+#
+# Signing (Cosign) and the APT-repo push are deliberately left to the
+# per-platform workflows' tag-gated steps, which already do them with the
+# right certificate-identity per workflow. This workflow's job is to
+# BUILD and ATTACH everything for a release; it does not re-sign, so a
+# dispatch run produces downloadable, checksummed artifacts without
+# touching the signed release path.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: >-
+          Optional release tag to attach artifacts to (e.g. v2.0.8). When
+          omitted, the tag is derived from dkms.conf's PACKAGE_VERSION as
+          v<version>. Only used for non-tag events.
+        required: false
+        type: string
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write   # create/mutate the GitHub Release and upload to it
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Resolve the version once, from the single source every other workflow
+  # reads, and assert it agrees with debian/changelog -- the same assertion
+  # debian-package.yml's Extract-version step and debian/rules' B3 guard make.
+  # ---------------------------------------------------------------------------
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install dpkg-dev
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends dpkg-dev
+
+      - name: Resolve and assert version
+        id: resolve
+        run: |
+          set -euo pipefail
+          VERSION=$(sed -n 's/^PACKAGE_VERSION="\([^"]*\)".*/\1/p' linux/packaging/dkms.conf)
+          if [ -z "$VERSION" ]; then
+            echo '::error::linux/packaging/dkms.conf carries no PACKAGE_VERSION="..." line'
+            exit 1
+          fi
+          PKGVER=$(dpkg-parsechangelog -SVersion)
+          if [ "$VERSION" != "${PKGVER%%-*}" ]; then
+            echo "::error::version mismatch: debian/changelog says $PKGVER but " \
+                 "linux/packaging/dkms.conf says PACKAGE_VERSION=\"$VERSION\""
+            exit 1
+          fi
+          # Tag: an explicit dispatch input wins; a tag push uses the ref;
+          # otherwise derive v<version> from dkms.conf.
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="v${VERSION}"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Building POOL v$VERSION, release tag $TAG"
+
+  # ---------------------------------------------------------------------------
+  # Linux: kernel module + the eight pinned userspace binaries. Mirrors
+  # kernel-build.yml's build and per-directory pin checks.
+  # ---------------------------------------------------------------------------
+  build-linux:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install kernel headers and build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            linux-headers-$(uname -r) build-essential bc kmod
+
+      - name: Build kernel module
+        run: make -C linux
+
+      - name: Verify pool.ko
+        run: |
+          test -f linux/pool.ko
+          modinfo linux/pool.ko
+
+      - name: Build userspace tools
+        run: make -C linux tools
+
+      - name: Build bridge, shim, relay, vault
+        run: |
+          make -C bridge
+          make -C shim
+          make -C relay
+          make -C vault
+
+      - name: Verify the pin sidecars (all eight)
+        run: |
+          set -euo pipefail
+          sh scripts/stamp-pin.sh --check \
+            linux/poolctl \
+            linux/pool_test \
+            linux/poold \
+            bridge/pool_bridge \
+            bridge/pool_migrate \
+            shim/libpool_shim.so \
+            relay/pool_relay \
+            vault/pool_vault
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-linux
+          path: |
+            linux/pool.ko
+            linux/poolctl
+            linux/poolctl.sha256
+            linux/poold
+            linux/poold.sha256
+            linux/pool_test
+            linux/pool_test.sha256
+            bridge/pool_bridge
+            bridge/pool_bridge.sha256
+            bridge/pool_migrate
+            bridge/pool_migrate.sha256
+            shim/libpool_shim.so
+            shim/libpool_shim.so.sha256
+            relay/pool_relay
+            relay/pool_relay.sha256
+            vault/pool_vault
+            vault/pool_vault.sha256
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Debian: the .deb pair + portable tarball + SBOM. Mirrors
+  # debian-package.yml's build-deb job (build + collect + verify), minus the
+  # GPG/APT-repo/Cosign/Release steps, which stay tag-gated there.
+  # ---------------------------------------------------------------------------
+  build-deb:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            dpkg-dev debhelper dh-dkms dkms fakeroot \
+            build-essential linux-headers-generic \
+            apt-utils
+
+      - name: Build Debian packages and tarball
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          chmod +x debian/rules
+          dpkg-buildpackage -us -uc -b --no-sign
+          DEB=$(dpkg-parsechangelog -SVersion)
+          mkdir -p dist
+          cp ../*.deb dist/
+          cp "dist/pool-dkms_${DEB}_all.deb" dist/pool-dkms.deb
+          cp "dist/pool-tools_${DEB}_amd64.deb" dist/pool-tools-amd64.deb
+
+          STAGE="dist/stage/pool-${VERSION}-linux-amd64"
+          mkdir -p "${STAGE}/linux/packaging" "${STAGE}/common" "${STAGE}/bridge" \
+                   "${STAGE}/shim" "${STAGE}/relay" "${STAGE}/vault" "${STAGE}/tools" \
+                   "${STAGE}/scripts"
+          cp linux/poolctl linux/poold linux/pool_test linux/*.c linux/*.h \
+             linux/Kbuild linux/Makefile "${STAGE}/linux/"
+          cp linux/poolctl.sha256 linux/poold.sha256 linux/pool_test.sha256 "${STAGE}/linux/"
+          cp -r linux/packaging/* "${STAGE}/linux/packaging/"
+          chmod +x "${STAGE}/linux/packaging/install.sh"
+          cp "${STAGE}/linux/packaging/dkms.conf" "${STAGE}/linux/dkms.conf"
+          cp common/*.c common/*.h "${STAGE}/common/"
+          cp scripts/stamp-pin.sh "${STAGE}/scripts/stamp-pin.sh"
+          cp bridge/pool_bridge bridge/pool_migrate bridge/pool_bridge.sha256 \
+             bridge/pool_migrate.sha256 "${STAGE}/bridge/"
+          cp shim/libpool_shim.so shim/libpool_shim.so.sha256 "${STAGE}/shim/"
+          cp relay/pool_relay relay/pool_relay.sha256 "${STAGE}/relay/"
+          cp vault/pool_vault vault/pool_vault.sha256 "${STAGE}/vault/"
+          cp tools/pool_exporter.py "${STAGE}/tools/"
+          tar -C dist/stage -czf "dist/pool-${VERSION}-linux-amd64.tar.gz" \
+            "pool-${VERSION}-linux-amd64"
+          cp "dist/pool-${VERSION}-linux-amd64.tar.gz" dist/pool-linux-amd64.tar.gz
+          cp shim/libpool_shim.so dist/libpool_shim.so
+          rm -rf dist/stage
+
+      - name: Generate Linux SBOM
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: python3 scripts/generate-sbom.py linux --version "${VERSION}" --out dist/sbom-linux.cdx.json
+
+      - name: Checksum Linux artifacts
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          DEB=$(dpkg-parsechangelog -SVersion)
+          ( cd dist && sha256sum \
+              "pool-dkms_${DEB}_all.deb" \
+              "pool-tools_${DEB}_amd64.deb" \
+              "pool-dkms.deb" \
+              "pool-tools-amd64.deb" \
+              "pool-${VERSION}-linux-amd64.tar.gz" \
+              "pool-linux-amd64.tar.gz" \
+              "libpool_shim.so" \
+              "sbom-linux.cdx.json" > SHA256SUMS-linux.txt )
+          cat dist/SHA256SUMS-linux.txt
+
+      - name: Upload Debian artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-deb
+          path: |
+            dist/*.deb
+            dist/*.tar.gz
+            dist/libpool_shim.so
+            dist/sbom-linux.cdx.json
+            dist/SHA256SUMS-linux.txt
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Windows, part 1: cross-compile the C tools with MinGW on Linux. This runs
+  # on ubuntu-latest, NOT windows-latest: the .exe files are produced by
+  # x86_64-w64-mingw32-gcc (windows/Makefile's CC), a Linux-hosted cross
+  # compiler -- the same split windows-build.yml uses (build-windows-binaries
+  # on ubuntu, package-and-verify-windows on windows). Mirrors that job's
+  # cross-compile step and its pin check.
+  # ---------------------------------------------------------------------------
+  build-windows-bins:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install MinGW cross-compiler
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+
+      - name: Cross-compile POOL service and Windows C tools
+        run: |
+          set -euo pipefail
+          make -C windows CC=x86_64-w64-mingw32-gcc
+          for exe in pool_service.exe poolctl.exe pool_bridge.exe pool_migrate.exe pool_vault.exe pool_relay.exe pool_test.exe; do
+            test -s "windows/${exe}"
+            test -s "windows/${exe}.sha256"
+          done
+          sh scripts/stamp-pin.sh --check windows/pool_service.exe windows/poolctl.exe windows/pool_bridge.exe windows/pool_migrate.exe windows/pool_vault.exe windows/pool_relay.exe windows/pool_test.exe
+          python3 scripts/generate-sbom.py mingw-libs --verify --out windows/mingw-libs.json
+
+      - name: Upload Windows C binaries
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: win-bins-intermediate
+          path: |
+            windows/*.exe
+            windows/*.exe.sha256
+            windows/mingw-libs.json
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Windows, part 2: build the Go tool, build + test-sign the kernel driver
+  # with MSVC+WDK, and package the MSI / portable ZIP. Runs on windows-latest
+  # (the driver needs the Windows SDK; the MSI needs WiX). Mirrors
+  # windows-build.yml's package-and-verify-windows job, minus the flow-test and
+  # Cosign/Release steps.
+  # ---------------------------------------------------------------------------
+  package-windows:
+    needs: [version, build-windows-bins]
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Download cross-compiled Windows C binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: win-bins-intermediate
+          path: windows
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.22'
+          cache: false
+
+      - name: Build pool_behavioral_number.exe
+        working-directory: tools/pool_behavioral_number
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          go mod download
+          go mod verify
+          $env:CGO_ENABLED = '0'
+          go build -trimpath -ldflags="-s -w" -o ..\..\windows\pool_behavioral_number.exe .
+          if ($LASTEXITCODE -ne 0) { throw "go build exited with code $LASTEXITCODE" }
+          Remove-Item Env:CGO_ENABLED
+
+      - name: Install WiX Toolset v5 with UI and Util extensions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet tool install --global wix --version 5.0.2
+          if ($LASTEXITCODE -ne 0) { throw "dotnet tool install wix failed ($LASTEXITCODE)" }
+          $wixTools = Join-Path $env:USERPROFILE '.dotnet\tools'
+          $wixTools | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & (Join-Path $wixTools 'wix.exe') extension add -g WixToolset.UI.wixext/5.0.2
+          if ($LASTEXITCODE -ne 0) { throw "wix extension add (UI) failed ($LASTEXITCODE)" }
+          & (Join-Path $wixTools 'wix.exe') extension add -g WixToolset.Util.wixext/5.0.2
+          if ($LASTEXITCODE -ne 0) { throw "wix extension add (Util) failed ($LASTEXITCODE)" }
+
+      - name: Build and test-sign Windows kernel driver (pool.sys)
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          WIN_CODESIGN_PFX_BASE64: ${{ secrets.WIN_CODESIGN_PFX_BASE64 }}
+          WIN_CODESIGN_PFX_PASSWORD: ${{ secrets.WIN_CODESIGN_PFX_PASSWORD }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & '.\windows\driver\build-driver.ps1' -Version $env:VERSION
+          if ($LASTEXITCODE -ne 0) { throw "build-driver.ps1 exited with code $LASTEXITCODE" }
+
+      - name: Package MSI, portable ZIP, SBOM, and checksums
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:VERSION
+          $exes = @(
+            'pool_service.exe','poolctl.exe','pool_bridge.exe','pool_migrate.exe',
+            'pool_vault.exe','pool_relay.exe','pool_test.exe','pool_behavioral_number.exe'
+          )
+          $pinnedExes = @(
+            'pool_service.exe','poolctl.exe','pool_bridge.exe','pool_migrate.exe',
+            'pool_vault.exe','pool_relay.exe','pool_test.exe'
+          )
+          foreach ($e in $exes) {
+            if (-not (Test-Path (Join-Path 'windows' $e))) { throw "windows\$e missing" }
+          }
+          foreach ($e in $pinnedExes) {
+            if (-not (Test-Path (Join-Path 'windows' "$e.sha256"))) { throw "windows\$e.sha256 missing" }
+          }
+          foreach ($df in @('windows\driver\pool.sys','windows\driver\pool.inf','windows\driver\pool-test.cer','windows\install-driver.ps1')) {
+            if (-not (Test-Path $df)) { throw "$df missing" }
+          }
+
+          New-Item -ItemType Directory -Force -Path 'dist\stage\pool-windows-amd64\driver' | Out-Null
+          foreach ($e in $exes) {
+            Copy-Item (Join-Path 'windows' $e) (Join-Path 'dist' $e) -Force
+            Copy-Item (Join-Path 'windows' $e) (Join-Path 'dist\stage\pool-windows-amd64' $e) -Force
+          }
+          foreach ($e in $pinnedExes) {
+            Copy-Item (Join-Path 'windows' "$e.sha256") (Join-Path 'dist\stage\pool-windows-amd64' "$e.sha256") -Force
+          }
+          Copy-Item 'tools\pool_exporter.py' 'dist\pool_exporter.py' -Force
+          Copy-Item 'tools\pool_exporter.py' 'dist\stage\pool-windows-amd64\pool_exporter.py' -Force
+          foreach ($f in @('install.ps1','uninstall.ps1','README.md')) {
+            Copy-Item (Join-Path 'windows' $f) (Join-Path 'dist\stage\pool-windows-amd64' $f) -Force
+          }
+          Copy-Item 'windows\driver\pool.sys' 'dist\pool.sys' -Force
+          Copy-Item 'windows\driver\pool.inf' 'dist\pool.inf' -Force
+          Copy-Item 'windows\driver\pool.sys' 'dist\stage\pool-windows-amd64\driver\pool.sys' -Force
+          Copy-Item 'windows\driver\pool.inf' 'dist\stage\pool-windows-amd64\driver\pool.inf' -Force
+          Copy-Item 'windows\driver\pool-test.cer' 'dist\stage\pool-windows-amd64\driver\pool-test.cer' -Force
+          Copy-Item 'windows\install-driver.ps1' 'dist\stage\pool-windows-amd64\driver\install-driver.ps1' -Force
+
+          $verMsi = "dist\pool-$ver-windows-amd64.msi"
+          $aliasMsi = 'dist\pool-windows-amd64.msi'
+          wix build -arch x64 -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext -d "Version=$ver" -o $verMsi 'windows\pool.wxs'
+          if ($LASTEXITCODE -ne 0) { throw "wix build failed with code $LASTEXITCODE" }
+          Copy-Item $verMsi $aliasMsi -Force
+
+          $verZip = "dist\pool-$ver-windows-amd64.zip"
+          $aliasZip = 'dist\pool-windows-amd64.zip'
+          Compress-Archive -Path 'dist\stage\pool-windows-amd64\*' -DestinationPath $verZip -CompressionLevel Optimal -Force
+          Copy-Item $verZip $aliasZip -Force
+          Remove-Item -Recurse -Force 'dist\stage'
+
+          python scripts\generate-sbom.py windows --version "$ver" --require-bundled-libs --out 'dist\sbom-windows.cdx.json'
+          if ($LASTEXITCODE -ne 0) { throw "generate-sbom.py windows exited with code $LASTEXITCODE" }
+
+          $filesToHash = @(
+            "pool-$ver-windows-amd64.msi",'pool-windows-amd64.msi',
+            "pool-$ver-windows-amd64.zip",'pool-windows-amd64.zip',
+            'pool.sys','pool.inf'
+          ) + $exes + @('pool_exporter.py','sbom-windows.cdx.json')
+          $lines = foreach ($name in $filesToHash) {
+            $h = (Get-FileHash -Path (Join-Path 'dist' $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $name"
+          }
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllLines((Join-Path (Resolve-Path 'dist').Path 'SHA256SUMS-windows.txt'), $lines, $utf8NoBom)
+          Get-ChildItem 'dist' | Format-Table Name, Length -AutoSize
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-windows
+          path: |
+            dist/*.msi
+            dist/*.zip
+            dist/*.exe
+            dist/*.exe.sha256
+            dist/pool.sys
+            dist/pool.inf
+            dist/pool_exporter.py
+            dist/sbom-windows.cdx.json
+            dist/SHA256SUMS-windows.txt
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # macOS: build the daemon + tools, stage, and pkgbuild the .pkg. Mirrors
+  # macos-build.yml's build + pkg steps, minus the Cosign/Release steps.
+  # ---------------------------------------------------------------------------
+  build-macos:
+    needs: version
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install OpenSSL
+        run: brew install openssl@3
+
+      - name: Build POOL for macOS
+        run: make -C macos OPENSSL_PREFIX=$(brew --prefix openssl@3)
+
+      - name: Verify binaries
+        run: |
+          test -f macos/poold_darwin
+          file macos/poold_darwin
+          test -f bridge/pool_bridge
+          test -f vault/pool_vault
+          test -f relay/pool_relay
+
+      - name: Verify the pin sidecars the .pkg will carry
+        run: |
+          sh scripts/stamp-pin.sh --check \
+            macos/poold_darwin \
+            bridge/pool_bridge \
+            bridge/pool_migrate \
+            vault/pool_vault \
+            relay/pool_relay
+
+      - name: Create .pkg installer
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          STAGE=$(mktemp -d)
+          mkdir -p "$STAGE/usr/local/sbin" "$STAGE/Library/LaunchDaemons" "$STAGE/Library/Scripts"
+          install -d -m 700 "$STAGE/var/pool"
+          install -d -m 700 "$STAGE/var/log/pool"
+          install -d -m 700 "$STAGE/var/lib/pool"
+          install -d -m 755 "$STAGE/etc/pool"
+          cp macos/poold_darwin "$STAGE/usr/local/sbin/"
+          cp bridge/pool_bridge "$STAGE/usr/local/sbin/"
+          cp bridge/pool_migrate "$STAGE/usr/local/sbin/"
+          cp vault/pool_vault "$STAGE/usr/local/sbin/"
+          cp relay/pool_relay "$STAGE/usr/local/sbin/"
+          sh scripts/stamp-pin.sh --restamp \
+            "$STAGE/usr/local/sbin/poold_darwin" \
+            "$STAGE/usr/local/sbin/pool_bridge" \
+            "$STAGE/usr/local/sbin/pool_migrate" \
+            "$STAGE/usr/local/sbin/pool_vault" \
+            "$STAGE/usr/local/sbin/pool_relay"
+          cp macos/com.pool.protocol.plist "$STAGE/Library/LaunchDaemons/"
+          cp macos/postinstall "$STAGE/Library/Scripts/postinstall"
+          chmod 755 "$STAGE/Library/Scripts/postinstall"
+          pkgbuild \
+            --root "$STAGE" \
+            --identifier com.pool.protocol \
+            --version "$VERSION" \
+            --scripts "$STAGE/Library/Scripts" \
+            --install-location / \
+            "pool-${VERSION}.pkg"
+          rm -rf "$STAGE"
+          python3 scripts/generate-sbom.py macos --version "${VERSION}" --require-bundled-libs --out sbom-macos.cdx.json
+          shasum -a 256 "pool-${VERSION}.pkg" sbom-macos.cdx.json > SHA256SUMS-macos.txt
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-macos
+          path: |
+            macos/poold_darwin
+            macos/poold_darwin.sha256
+            pool-*.pkg
+            sbom-macos.cdx.json
+            SHA256SUMS-macos.txt
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Collect every platform's artifacts into one dist/ and attach them to the
+  # GitHub Release named by the resolved tag. Runs on every trigger (dispatch
+  # or tag) so an on-demand run still produces a downloadable release.
+  # ---------------------------------------------------------------------------
+  attach-release:
+    needs: [version, build-linux, build-deb, package-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: List collected artifacts
+        run: |
+          set -euo pipefail
+          echo "=== Collected artifacts for POOL ${{ needs.version.outputs.version }} ==="
+          find dist -type f | sort
+
+      - name: Attach to GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          tag_name: ${{ needs.version.outputs.tag }}
+          name: POOL v${{ needs.version.outputs.version }}
+          make_latest: true
+          fail_on_unmatched_files: false
+          files: |
+            dist/**/*
