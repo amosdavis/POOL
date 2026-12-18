@@ -324,6 +324,14 @@ static int validate_session(struct pool_shim_fd *sf)
         return 0;
     }
 
+    /* infos[] is sized by POOL_MAX_SESSIONS; bound the count independently so
+     * a bogus list.count cannot walk off the end of the array — the same clamp
+     * bridge/pool_bridge.c, relay/pool_relay.c and vault/pool_vault.c apply.
+     * A shim that is LD_PRELoad-ed into an untrusted process must not trust
+     * the number a (possibly hostile, possibly newer) driver writes back. */
+    if (list.count > POOL_MAX_SESSIONS)
+        list.count = POOL_MAX_SESSIONS;
+
     for (i = 0; i < list.count; i++) {
         if ((int)infos[i].index == sf->session_idx &&
             infos[i].state == POOL_STATE_ESTABLISHED) {
@@ -548,6 +556,10 @@ static int shim_accept(int fd, struct sockaddr *addr, socklen_t *addrlen,
         list.max_sessions = POOL_MAX_SESSIONS;
         list.info_ptr = (uint64_t)(unsigned long)infos;
         if (ioctl(sf->pool_fd, POOL_IOC_SESSIONS, &list) >= 0) {
+            /* Same clamp as validate_session(): bound the driver-reported
+             * count against the array's real size before indexing it. */
+            if (list.count > POOL_MAX_SESSIONS)
+                list.count = POOL_MAX_SESSIONS;
             for (i = 0; i < list.count; i++) {
                 if (infos[i].state == POOL_STATE_ESTABLISHED) {
                     /* Check if we already have a shim FD for this session */

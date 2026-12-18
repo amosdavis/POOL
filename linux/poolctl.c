@@ -337,7 +337,23 @@ static void cmd_send(int argc, char **argv)
     req.channel = 0;
     req.flags = 0;
     req.reserved = 0;
-    req.len = strlen(argv[3]);
+    /* req.len is uint32_t, and the module refuses more than POOL_MAX_PAYLOAD
+     * bytes in one message (EMSGSIZE, pool_main.c) — the same bound bridge,
+     * relay and vault all hold before they send. strlen() is size_t, which
+     * is wider than both on 64-bit, so the old assignment could only be
+     * reached by an argument the module would then refuse; say what is wrong
+     * here instead. */
+    {
+        size_t dlen = strlen(argv[3]);
+
+        if (dlen == 0 || dlen > POOL_MAX_PAYLOAD) {
+            fprintf(stderr,
+                    "data must be 1..%d bytes, not %zu\n",
+                    POOL_MAX_PAYLOAD, dlen);
+            return;
+        }
+        req.len = (uint32_t)dlen;
+    }
     req.data_ptr = (uint64_t)(uintptr_t)argv[3];
 
     if (pool_dev_ioctl(pool_fd, POOL_IOC_SEND, &req) < 0)
@@ -873,9 +889,42 @@ static int cmd_identity(int argc, char **argv)
         const char *s_sec = opt_value(argc, argv, "--sec");
         const char *s_org = opt_value(argc, argv, "--org");
         const char *s_seg = opt_value(argc, argv, "--segment");
-        unsigned long sec = s_sec ? strtoul(s_sec, NULL, 0) : 1;
-        uint64_t org = s_org ? strtoull(s_org, NULL, 0) : 0;
-        uint64_t seg = s_seg ? strtoull(s_seg, NULL, 0) : 0;
+        /* MISC-12: strtoul() with a NULL endptr reports nothing about the
+         * string it was handed: "2x", "0x10" and "4294967298" all parsed to
+         * 2, 16 and 0 the same way "--sec 2" would, and ERANGE went unseen.
+         * The wrap mattered because the only bound below compares an
+         * unsigned long: on 32-bit, "4294967298" truncated to 2 and sailed
+         * through the 0..POOL_ADDR_SEC_MAX check, and pool_kel_make_icp
+         * stores sec in a one-byte field, so the event carried a difficulty
+         * the log never claimed. Parse strictly the way the port and index
+         * arguments already are — digits, nothing after them, in range — and
+         * hold the value in a bounded int rather than straight from
+         * strtoul's unsigned long. --org/--segment are uint64_t wire fields
+         * with no arithmetic on this side, so a truncated high half still
+         * names an address; what had to stop is a value that parses to a
+         * DIFFERENT sec than the one typed. */
+        unsigned long sec_v = 0;
+        char *end;
+        int sec_i = 1;
+
+        if (s_sec) {
+            if (!*s_sec) {
+                fprintf(stderr, "--sec is empty; expected 0..%d\n",
+                        POOL_ADDR_SEC_MAX);
+                return 1;
+            }
+            errno = 0;
+            sec_v = strtoul(s_sec, &end, 0);
+            if (end == s_sec || *end != '\0' || errno == ERANGE ||
+                sec_v > (unsigned long)POOL_ADDR_SEC_MAX) {
+                fprintf(stderr, "--sec must be 0..%d, not \"%s\"\n",
+                        POOL_ADDR_SEC_MAX, s_sec);
+                return 1;
+            }
+            sec_i = (int)sec_v;
+        }
+        uint64_t org = strtoull(s_org ? s_org : "0", NULL, 0);
+        uint64_t seg = strtoull(s_seg ? s_seg : "0", NULL, 0);
         uint8_t ev[POOL_KEL_EVENT_LEN], modifier[16], aid[32];
         unsigned long long tries = 0;
 
@@ -885,13 +934,9 @@ static int cmd_identity(int argc, char **argv)
                     path);
             return 1;
         }
-        if (sec > POOL_ADDR_SEC_MAX) {
-            fprintf(stderr, "--sec must be 0..%d\n", POOL_ADDR_SEC_MAX);
-            return 1;
-        }
-        if (sec >= 2)
-            fprintf(stderr, "sec %lu needs about 2^%lu hashes; this may take a long time\n",
-                    sec, 16 * sec);
+        if (sec_i >= 2)
+            fprintf(stderr, "sec %d needs about 2^%d hashes; this may take a long time\n",
+                    sec_i, 16 * sec_i);
         if (next_key_for(opt_value(argc, argv, "--next-pub"),
                          opt_value(argc, argv, "--next-out"), next_pk) < 0)
             return 1;
@@ -901,13 +946,13 @@ static int cmd_identity(int argc, char **argv)
         pool_ed25519_keypair(id.seed, pk, sk);
 
         /* Grind the modifier until the AID meets sec; sign once at the end */
-        if (pool_kel_make_icp(ev, sk, next_pk, (uint8_t)sec, org, seg,
+        if (pool_kel_make_icp(ev, sk, next_pk, (uint8_t)sec_i, org, seg,
                               modifier) != 0)
             goto new_out;
         for (;;) {
             memcpy(ev + 124, modifier, 16);
             pool_kel_event_digest(ev, aid);
-            if (pool_ident_sec_ok(aid, (uint8_t)sec))
+            if (pool_ident_sec_ok(aid, (uint8_t)sec_i))
                 break;
             tries++;
             {
@@ -916,7 +961,7 @@ static int cmd_identity(int argc, char **argv)
                     ;
             }
         }
-        if (pool_kel_make_icp(ev, sk, next_pk, (uint8_t)sec, org, seg,
+        if (pool_kel_make_icp(ev, sk, next_pk, (uint8_t)sec_i, org, seg,
                               modifier) != 0)
             goto new_out;
         memcpy(id.kel, ev, POOL_KEL_EVENT_LEN);

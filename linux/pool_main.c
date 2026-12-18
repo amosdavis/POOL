@@ -525,6 +525,12 @@ static long pool_compat_ioctl(struct file *filp, unsigned int cmd,
         req.session_idx = rreq.session_idx;
         req.channel = rreq.channel;
         req.flags = rreq.flags;
+        /* The compat body's `reserved` field IS the native timeout_ms (the
+         * field was renamed in place, same offset, same width). Dropping it
+         * left req.timeout_ms uninitialized, so the native handler waited an
+         * arbitrary stack-garbage deadline instead of the caller's, or the
+         * 5 s default a zeroed compat struct asks for. */
+        req.timeout_ms = rreq.reserved;
         req.len = rreq.len;
         req.data_ptr = rreq.data_ptr;
         r = pool_ioctl(filp, POOL_IOC_COMPAT_NUM(cmd, struct pool_recv_req),
@@ -601,6 +607,12 @@ static long pool_compat_ioctl(struct file *filp, unsigned int cmd,
             return -EFAULT;
         req.kel_len = ireq.kel_len;
         req.kel_ptr = ireq.kel_ptr;
+        /* Same shape as RECV's timeout_ms: the field is named `reserved`
+         * here but the native handler tests ireq.reserved for non-zero and
+         * refuses the request, so leaving it uninitialized made the check
+         * run on stack garbage — a properly zeroed 32-bit identity request
+         * was refused at random. */
+        req.reserved = ireq.reserved;
         memcpy(req.cert_sig, ireq.cert_sig, sizeof(req.cert_sig));
         r = pool_ioctl(filp,
                        POOL_IOC_COMPAT_NUM(cmd, struct pool_identity_req),
