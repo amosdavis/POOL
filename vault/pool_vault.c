@@ -265,8 +265,17 @@ static ssize_t vault_write_all(int fd, const char *buf, size_t len)
                 continue;
             return -1;
         }
-        if (w == 0)
-            return (ssize_t)off;   /* disk full, not an error to retry */
+        if (w == 0) {
+            /*
+             * The write moved nothing and is not EINTR: on a regular file
+             * this is ENOSPC (or an rlimit) with nothing left to do. It is
+             * NOT a success — the bytes that "fit" are zero. Report the
+             * truncation as an error; callers already treat -1 as "say so
+             * and stop", and returning a short count here let a full disk
+             * end a transfer as a silent partial file.
+             */
+            return -1;
+        }
         off += (size_t)w;
     }
     return (ssize_t)len;
@@ -985,8 +994,9 @@ static int cmd_serve(const char *directory)
                     if (len == 0) break;
                     w = vault_write_all(fd, buf, len);
                     if (w < 0) {
-                        /* Short write: the file on disk is now smaller than
-                         * the peer believes it sent. Stop and say so. */
+                        /* Disk full or write error: the file on disk is now
+                         * smaller than the peer believes it sent. Stop and
+                         * say so. */
                         fprintf(stderr, "Vault: write to %s failed: %s\n",
                                 fullpath, strerror(errno));
                         break;

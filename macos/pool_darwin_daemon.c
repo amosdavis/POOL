@@ -28,6 +28,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <signal.h>
+#include <stddef.h>   /* offsetof: the ctrl-msg validation arithmetic below */
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/stat.h>
@@ -136,7 +137,17 @@ static void handle_ctrl_command(const struct pool_ctrl_msg *cmd,
     /* D03: Validate cmd->len against bytes actually read and buffer size */
     if (bytes_read < (ssize_t)(sizeof(cmd->cmd) + sizeof(cmd->len)))
         return;
-    if (cmd->len > (uint32_t)(bytes_read - offsetof(struct pool_ctrl_msg, data))) {
+    /*
+     * The subtraction is only safe once bytes_read is known to reach the
+     * data[] offset. The check above only proves the 8-byte header arrived,
+     * so a client that sent fewer than offsetof(data) bytes (a socket may
+     * deliver a short read) turned `bytes_read - offsetof(...)` into a huge
+     * size_t, the > comparison then passed, and handle_ctrl_command() went
+     * on to parse cmd->data — uninitialized stack — as ip/port/session id.
+     */
+    if (bytes_read < (ssize_t)offsetof(struct pool_ctrl_msg, data))
+        return;
+    if (cmd->len > (uint32_t)(bytes_read - (ssize_t)offsetof(struct pool_ctrl_msg, data))) {
         pool_log_warn("control command len %u exceeds read %zd", cmd->len,
                       bytes_read);
         return;
@@ -186,6 +197,7 @@ static void handle_ctrl_command(const struct pool_ctrl_msg *cmd,
         for (i = 0; i < POOL_MAX_BSD_SESSIONS; i++) {
             if (!g_sessions[i].active)
                 continue;
+            /* Each record is 16 id + 4 ip + 2 port = 22 bytes. */
             int off = count * 22;
             if (off + 22 > (int)sizeof(resp->data))
                 break;
@@ -199,7 +211,12 @@ static void handle_ctrl_command(const struct pool_ctrl_msg *cmd,
         }
         pthread_mutex_unlock(&g_session_lock);
         resp->result = 0;
-        resp->len = count * 22;
+        /* (int) before the multiply: count is int, and count * 22 as int
+         * overflows before the assignment to resp->len (uint32_t) can warn
+         * about it. count cannot exceed POOL_MAX_BSD_SESSIONS here, but the
+         * loop bound above is the thing this line mirrors, so bound it the
+         * same way it is bounded. */
+        resp->len = (uint32_t)((size_t)count * 22);
         break;
     }
 
@@ -241,6 +258,18 @@ static void *ctrl_client_thread(void *arg)
     ssize_t n;
 
     n = read(client_fd, &cmd, sizeof(cmd));
+    /*
+     * A read() returns at most what the caller asks for. When the client
+     * wrote a partial header — the header alone is 4104 bytes — n is short,
+     * and handle_ctrl_command() then validated cmd->len against bytes that
+     * were never on the wire while the tail of the local struct held the
+     * uninitialized stack. Reject a short read instead: no control command
+     * is valid half-delivered. (read() < sizeof(cmd) also covers n < 0.)
+     */
+    if (n != (ssize_t)sizeof(cmd)) {
+        close(client_fd);
+        return NULL;
+    }
     if (n >= (ssize_t)(sizeof(cmd.cmd) + sizeof(cmd.len))) {
         handle_ctrl_command(&cmd, n, &resp);
         write(client_fd, &resp, sizeof(resp));
