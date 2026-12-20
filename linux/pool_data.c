@@ -470,8 +470,15 @@ static void pool_credit_window(const struct pool_credit_state *cr,
                                uint64_t *win_m, uint64_t *win_b)
 {
     uint64_t share = POOL_RX_SESS_MAX_BYTES;
-    uint64_t even = div64_u64(POOL_RX_MEM_MAX_BYTES -
-                              (uint64_t)POOL_MAX_SESSIONS * POOL_CREDIT_FLOOR_BYTES,
+    /* The floors must come off the budget before the remainder is split.
+     * POOL_MAX_SESSIONS * POOL_CREDIT_FLOOR_BYTES only exceeds the budget
+     * above ~512 sessions, so this cannot underflow at today's 64 -- but
+     * the day MAX_SESSIONS is raised the subtraction would wrap to ~2^64
+     * and every window would revert to the full share, quietly ending the
+     * module-wide split. Clamp instead of trusting the constant. */
+    uint64_t floors = (uint64_t)POOL_MAX_SESSIONS * POOL_CREDIT_FLOOR_BYTES;
+    uint64_t even = div64_u64(POOL_RX_MEM_MAX_BYTES > floors
+                              ? POOL_RX_MEM_MAX_BYTES - floors : 0,
                               pool.credit_sessions ? pool.credit_sessions : 1);
     uint64_t parts = (uint64_t)cr->subscribed + 1;
 
