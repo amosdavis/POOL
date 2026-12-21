@@ -73,16 +73,37 @@ struct pool_crypto_state {
     struct crypto_shash *hmac;               /* HMAC-SHA256 */
 };
 
+struct pool_frag_range {
+    uint32_t off;   /* half-open [off, off + len) */
+    uint32_t len;
+};
+
+/* A slot tracks at most this many disjoint covered ranges. A message of
+ * total_len <= 65535 needs at most total_len/1 non-empty ranges, and the
+ * sender emits one range per fragment, so this bounds the state a peer can
+ * make us hold per in-flight message without being unbounded. */
+#define POOL_FRAG_RANGES_MAX  64
+
 /* ---- Fragment reassembly buffer ---- */
 
 struct pool_frag_buf {
     uint32_t msg_id;
     uint32_t total_len;
+    /* Bytes covered by fragments that arrived, never above total_len: the
+     * coverage set only ever counts bytes that were not already covered,
+     * so the old "sum every fragment's length" reading could neither fall
+     * short of total_len nor wrap past it. */
     uint32_t received;
     uint8_t  *data;
     unsigned long start_jiffies;
     int      complete;
     uint8_t  channel;      /* counted in full against this channel's credit */
+    /* Round-5 H1: which byte ranges actually arrived, sorted and merged.
+     * Inline so a slot costs no second allocation; 16 slots x 64 ranges x
+     * 8 bytes is 8 KiB inside a struct that is already a static array of
+     * POOL_MAX_SESSIONS of them. */
+    struct pool_frag_range ranges[POOL_FRAG_RANGES_MAX];
+    unsigned int nranges;
 };
 
 /* ---- Receive credit (spec 14) ----
@@ -164,6 +185,16 @@ struct pool_session {
 
     struct pool_crypto_state crypto;
 
+    /*
+     * Round-5 M4: set when this session's own crypto/integrity checks fail
+     * (shadow-seq divergence, INTEGRITY challenge failure). Peer-influenced
+     * failures land here, not on the module-global
+     * pool.integrity_compromised, so one bad session cannot refuse new
+     * sessions node-wide; the rx thread notices the flag and ends this one.
+     * Cleared by pool_session_free() with the rest of the slot.
+     */
+    int      crypto_compromised;
+
     /* Peer identity proven by the v2 handshake */
     uint8_t  peer_node_addr[POOL_ADDR_SIZE]; /* verified POOL address */
     uint64_t peer_kel_sn;                    /* node peers: KEL sn at handshake */
@@ -219,6 +250,24 @@ struct pool_session {
     uint8_t  integrity_challenge[16]; /* pending challenge nonce */
     int      integrity_challenge_pending;
     uint64_t last_integrity_challenge; /* ktime_get_ns() of last challenge */
+
+    /*
+     * Round-5 M2 (spec 13.4 / P04 shape): fragment slot exhaustion
+     * (-ENOSPC from pool_data_handle_fragment) is tolerated once per
+     * message, but a peer that churns its reassembly — opens messages,
+     * never finishes them, refills the freed slots — would otherwise stall
+     * the session forever. After this many refusals the session is treated
+     * as misbehaving and closed. One -ENOSPC stays non-fatal.
+     */
+    uint32_t frag_enospc_count;
+
+    /*
+     * Round-5 H2 (spec 13.6 / P06): the REKEY wire payload is now
+     * be64(epoch) || 32-byte pubkey. rekey_epoch is the highest epoch
+     * accepted on this session; a REKEY with an equal or older epoch is a
+     * replay and is ignored, not installed.
+     */
+    uint64_t rekey_epoch;
 
     struct mutex send_lock;/* protects send_packet (seq, HMAC, socket write) */
     struct mutex frag_send_lock; /* serializes fragmented sends and next_msg_id */
