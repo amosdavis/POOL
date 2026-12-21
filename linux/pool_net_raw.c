@@ -130,8 +130,12 @@ static int pool_raw_listen_thread_fn(void *data)
 
         hdr = (struct pool_header *)pkt_buf;
 
-        /* Check version */
-        if ((hdr->ver_type >> 4) != POOL_VERSION)
+        /* Check version. The low nibble carries the packet type, so the
+         * version has to be masked out before the compare: without the
+         * mask the check passed for version nibbles 8/9 too, and those
+         * packets fell through to the session lookup below. Same form as
+         * pool_net.c and pool_session.c. */
+        if (((hdr->ver_type >> 4) & 0x0F) != POOL_VERSION)
             continue;
 
         /* Route to appropriate session based on session_id */

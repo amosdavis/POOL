@@ -147,10 +147,21 @@ int pool_net_send_packet_locked(struct pool_session *sess, uint8_t type,
     /* T2: Shadow sequence counter integrity check (RT-S02) */
     sess->shadow_local_seq++;
     if (sess->shadow_local_seq != sess->crypto.local_seq) {
-        pr_crit("POOL: sequence counter divergence detected — integrity compromised "
+        /*
+         * Round 5 (M4): the divergence is flagged on the session, not on
+         * the module. The counter is driven only by this function, so a
+         * mismatch means this session's send path is broken — it says
+         * nothing about the peer and nothing about the rest of the node,
+         * and latching pool.integrity_compromised here let one bad session
+         * refuse every new session node-wide for the life of the module.
+         * The global flag stays for the local self-test and RNG-health
+         * paths (pool_telemetry.c, pool_crypto.c). The rx thread notices
+         * the flag and ends the session.
+         */
+        pr_crit("POOL: sequence counter divergence detected — session integrity compromised "
                 "(shadow=%llu, primary=%llu)\n",
                 sess->shadow_local_seq, sess->crypto.local_seq);
-        pool.integrity_compromised = 1;
+        sess->crypto_compromised = 1;
     }
 
     /* Encrypt payload if session is established */
@@ -339,7 +350,18 @@ int pool_net_recv_packet(struct pool_session *sess,
         return -EPROTOTYPE;
 
     plen = be16_to_cpu(hdr->payload_len);
-    if (plen > POOL_MAX_PAYLOAD + POOL_TAG_SIZE)
+    /*
+     * POOL_MAX_PAYLOAD (65535) is also the field's whole range — be16 can
+     * never carry more — so the old bound of POOL_MAX_PAYLOAD +
+     * POOL_TAG_SIZE was dead code and its +POOL_TAG_SIZE was never needed:
+     * the rx thread's buffer holds exactly POOL_MAX_PAYLOAD + POOL_TAG_SIZE,
+     * which covers every value this field can take. Decryption strips the
+     * tag inside this function and hands back a shorter plain_len, so no
+     * caller ever sees the tag. The slack only let a non-encrypted packet
+     * queue a message one tag longer than POOL_MAX_PAYLOAD, past the ceiling
+     * pool_data_send() puts on every message it sends.
+     */
+    if (plen > POOL_MAX_PAYLOAD)
         return -EMSGSIZE;
 
     /* Read payload */
