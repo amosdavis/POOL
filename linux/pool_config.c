@@ -126,6 +126,22 @@ static uint32_t pool_cfg_clamp(uint32_t val, uint32_t lo, uint32_t hi,
     return v;
 }
 
+/* The 64-bit form of the same clamp, for the CONFIG timestamp and deadline. */
+static uint64_t pool_cfg_clamp64(uint64_t val, uint64_t lo, uint64_t hi,
+                                 const char *what)
+{
+    uint64_t v = val;
+
+    if (v < lo)
+        v = lo;
+    else if (v > hi)
+        v = hi;
+    if (v != val)
+        pr_warn_ratelimited("POOL: CONFIG %s %llu out of range [%llu, %llu] — clamped\n",
+                            what, val, lo, hi);
+    return v;
+}
+
 /*
  * S05: Global config is shared across all sessions. Protect with a
  * mutex to prevent concurrent modification races.
@@ -134,6 +150,17 @@ static struct pool_runtime_config current_config;
 static struct pool_runtime_config prev_config;
 static int config_tentative;  /* 1 if a tentative config is active */
 static DEFINE_MUTEX(config_lock);
+
+/*
+ * Round 5 (MISC-02, the two fields the clamp pass forgot): the CONFIG
+ * deadline is an absolute ktime ns instant, so it is bounded by ktime's own
+ * ceiling rather than by an arbitrary number. A peer that sends one below
+ * "now" gets an immediate auto-rollback of every session's tentative
+ * config; one that sends a huge value gets no rollback at all, defeating
+ * the P11/spec guarantee. 0 means "no deadline" — pool_config_confirm()
+ * uses exactly that.
+ */
+#define POOL_CFG_DEADLINE_MAX  KTIME_MAX
 
 void pool_config_init(void)
 {
@@ -183,6 +210,20 @@ static void payload_to_config(const struct pool_config_payload *pl,
         POOL_CFG_VERSION_MIN, POOL_CFG_VERSION_MAX, "prev_version");
     memcpy(cfg->config_hash, pl->config_hash, POOL_HMAC_SIZE);
     memcpy(cfg->prev_hash, pl->prev_hash, POOL_HMAC_SIZE);
+    /*
+     * Round 5 (MISC-02, the two fields the clamp pass forgot): timestamp
+     * and rollback_deadline_ns are peer-controlled too, and they used to be
+     * left unset here — the caller memcpy'd the uninitialized `proposed`
+     * into the GLOBAL current_config, so pool_config_check_deadline() acted
+     * on stack garbage: a random huge deadline skipped the P11 auto-rollback
+     * for every session, a random small one forced an immediate rollback,
+     * and the garbage was pr_info'd to dmesg. Both now come off the wire,
+     * the deadline bounded like every other field.
+     */
+    cfg->timestamp = be64_to_cpu(pl->timestamp);
+    cfg->rollback_deadline_ns =
+        pool_cfg_clamp64(be64_to_cpu(pl->rollback_deadline_ns),
+                         0, POOL_CFG_DEADLINE_MAX, "rollback_deadline_ns");
     cfg->puzzle_difficulty = (uint8_t)pool_cfg_clamp(pl->puzzle_difficulty,
         POOL_CFG_PUZZLE_MIN, POOL_CFG_PUZZLE_MAX, "puzzle_difficulty");
     cfg->heartbeat_sec = (uint16_t)pool_cfg_clamp(
@@ -211,7 +252,10 @@ void pool_config_handle_config(struct pool_session *sess,
                                const uint8_t *payload, uint32_t plen)
 {
     struct pool_config_payload pl;
-    struct pool_runtime_config proposed;
+    /* Zeroed so a field payload_to_config() ever leaves unset can never
+     * reach current_config (which is global across every session) as stack
+     * garbage — the round-5 timestamp/deadline bug's second half. */
+    struct pool_runtime_config proposed = {};
 
     if (plen < sizeof(pl)) {
         pr_warn("POOL: CONFIG packet too short (%u < %zu)\n",
