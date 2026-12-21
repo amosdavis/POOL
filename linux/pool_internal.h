@@ -281,6 +281,10 @@ struct pool_session {
     uint8_t  mtu_probing;      /* 1 if probe in flight */
     uint64_t mtu_last_probe;   /* ktime_get_ns() of last probe */
     uint16_t mtu_probe_size;   /* size of current in-flight probe */
+    /* Round-5 M3 (spec 13.5 / P05): rate limit on probe RESPONSES and
+     * binding of a response to the probe it answers. */
+    uint64_t mtu_last_echo;    /* ktime_get_ns() of last echo sent */
+    uint16_t mtu_probe_echo;   /* probe_mtu echoed in the last response */
 
     /* Receive credit (spec 14): NULL until the session is established,
      * guarded by pool.credit_lock. Channel subscriptions are
