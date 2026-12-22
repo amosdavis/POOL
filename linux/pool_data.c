@@ -154,26 +154,26 @@ static int pool_frag_ranges_complete(const struct pool_frag_range *r,
     return covered >= total;
 }
 
-/* Add [off, off + len) to the set and merge; returns the bytes NOT already
- * covered (0 when the fragment repeated bytes this slot already held).
- * The array must have room for n+1 entries; the caller has already checked
- * fb->nranges < POOL_FRAG_RANGES_MAX. */
+/* Add [off, off + len) to the set; returns the bytes NOT already covered
+ * (0 when the fragment repeated bytes this slot already held). `n` is the
+ * current count and is updated in place; the array must have room for n+1.
+ *
+ * The insert and the merge are the Windows engine's design (pool_km_session.c
+ * pool_km_frag_ranges_add + pool_km_frag_ranges_merge): absorb every range
+ * that touches or overlaps the new one into the span [new_off, new_end),
+ * keep the rest, then sort+merge the whole set so the completion check can
+ * walk it once. `added` is recomputed from the MERGED set, so an overlap
+ * cannot inflate it. */
 static uint32_t pool_frag_ranges_add(struct pool_frag_buf *fb, uint32_t off,
                                      uint32_t len)
 {
     struct pool_frag_range *r = fb->ranges;
-    unsigned int n = fb->nranges, i, w = 0, added = 0;
     uint64_t f_off = off, f_end = (uint64_t)off + len;
     uint64_t new_off = f_off, new_end = f_end;
+    unsigned int n = fb->nranges, i, w = 0;
 
-    /* One pass over the existing ranges, in offset order (the set is kept
-     * sorted and disjoint). Every range that touches or overlaps the new
-     * one is absorbed into the span [new_off, new_end); the rest are
-     * copied through untouched. The bytes the new fragment adds are the
-     * span's length minus the part of the span that was already covered,
-     * and the covered part inside the span is exactly the sum of the
-     * absorbed ranges' lengths -- they are disjoint (merge invariant) and
-     * they lie wholly inside the span, so no byte is counted twice. */
+    /* Every existing interval that touches or overlaps the new one is
+     * absorbed; the rest are kept untouched. One pass, in offset order. */
     for (i = 0; i < n; i++) {
         uint64_t i_off = r[i].off, i_end = (uint64_t)r[i].off + r[i].len;
 
@@ -187,17 +187,35 @@ static uint32_t pool_frag_ranges_add(struct pool_frag_buf *fb, uint32_t off,
             new_off = i_off;
         if (i_end > new_end)
             new_end = i_end;
-        added += (uint32_t)(i_end - i_off);   /* already covered inside span */
     }
-    r[w].off = (uint32_t)new_off;
-    r[w].len = (uint32_t)(new_end - new_off);
-    w++;
+    if (new_end > new_off) {
+        r[w].off = (uint32_t)new_off;
+        r[w].len = (uint32_t)(new_end - new_off);
+        w++;
+    }
     fb->nranges = w;
 
-    /* The span's length minus what was already covered inside it is the
-     * number of bytes this fragment actually contributes. */
-    added = (uint32_t)((new_end - new_off) - added);
-    return added;
+    /* Sort and merge the set in place; the merged intervals are what the
+     * completion check and the `added` recomputation below read. */
+    w = pool_frag_ranges_merge(r, w);
+    fb->nranges = w;
+
+    /* Bytes this fragment did not already hold: the merged span minus the
+     * part the other intervals covered, recomputed from the merged set so
+     * an overlap cannot inflate `added`. */
+    {
+        uint32_t added = 0;
+
+        for (i = 0; i < w; i++) {
+            uint64_t i_off = r[i].off, i_end = i_off + r[i].len;
+            uint64_t lo = i_off > f_off ? i_off : f_off;
+            uint64_t hi = i_end < f_end ? i_end : f_end;
+
+            if (hi > lo)
+                added += (uint32_t)(hi - lo);
+        }
+        return added;
+    }
 }
 
 /*

@@ -844,14 +844,12 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
         int i;
         char *flat;
 
-        /* A negative msg_iovlen would skip the sum loop below, let a total
-         * of 0 through, and fail as a spurious EINVAL from the module on a
-         * legitimate empty send. Reject the count itself instead. */
-        if (msg->msg_iovlen < 0) {
-            errno = EINVAL;
-            return -1;
-        }
-
+        /* msg_iovlen is size_t, so it is never negative; the count itself
+         * needs no sign check. What a hostile msg_iovlen CAN do is make the
+         * sum loop below run far past the array and wrap `total` -- the
+         * POOL_MAX_PAYLOAD bound after it refuses any total the transport
+         * could not carry, which is what keeps a wrapped sum from reaching
+         * malloc(). */
         for (i = 0; i < (int)msg->msg_iovlen; i++)
             total += msg->msg_iov[i].iov_len;
 
@@ -903,15 +901,9 @@ ssize_t recvmsg(int fd, struct msghdr *msg, int flags)
         int i;
         char *flat;
 
-        /* A negative msg_iovlen would skip the sum loop below and let a
-         * total of 0 through to recv(), which the module answers with a
-         * spurious EINVAL for a legitimate empty receive. Reject the
-         * count itself instead. */
-        if (msg->msg_iovlen < 0) {
-            errno = EINVAL;
-            return -1;
-        }
-
+        /* msg_iovlen is size_t (never negative); the POOL_MAX_PAYLOAD bound
+         * after the sum loop is what refuses a wrapped or oversized total.
+         * See the matching note in sendmsg(). */
         for (i = 0; i < (int)msg->msg_iovlen; i++)
             total += msg->msg_iov[i].iov_len;
 
