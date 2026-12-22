@@ -132,7 +132,12 @@ void pool_telemetry_record_recv(struct pool_session *sess, uint32_t bytes)
     /* Update loss rate (parts per million).
      * Total expected = packets_recv + packets_lost.
      * Loss = packets_lost / (packets_recv + packets_lost) * 1,000,000 */
-    uint64_t total = sess->packets_recv + sess->packets_lost;
+    /* Saturating add: the two counters wrap near 2^64 together (theoretical
+     * at 10^9 packets/s -- ~58,000 years -- but the guard below divides by
+     * this sum, and a wrapped sum is a wrong number, not a big one). */
+    uint64_t total = (~0ULL - sess->packets_recv < sess->packets_lost)
+                     ? ~0ULL
+                     : sess->packets_recv + sess->packets_lost;
 
     if (total > 0) {
         /*

@@ -72,6 +72,26 @@ static inline int pool_addr_is_v4mapped(const uint8_t addr[16])
 #define POOL_HEARTBEAT_SEC      5
 #define POOL_REKEY_PACKETS      ((uint32_t)1 << 28)  /* rekey every 256M pkts */
 #define POOL_REKEY_SEC          3600  /* or every hour */
+
+/* Sequence-number bounds (spec 13.1, P01).
+ *
+ * The CSPRNG start of a session's local_seq is drawn across its full 64-bit
+ * range, so without a bound a start above 2^62 - 1 would collide with the
+ * 2^63 rekey limit after a handful of packets, and a counter past 2^63 would
+ * set the top bit of the AEAD nonce's sequence field and reuse a (key, nonce)
+ * pair under this key epoch. The start is therefore masked into the low 62
+ * bits (POOL_SEQ_INIT_MASK keeps bits 0..61, so the start is < 2^62), and the
+ * send path refuses to advance the counter to 2^63 (POOL_SEQ_LIMIT is 2^63 -
+ * 1, the highest sequence number a session may send). The heartbeat's rekey
+ * (POOL_REKEY_PACKETS / POOL_REKEY_SEC) is what keeps the counter far below
+ * that in practice; the send-path bound is the backstop.
+ *
+ * The Windows engine applies the same bounds (POOL_KM_SEQ_INIT_MASK /
+ * POOL_KM_SEQ_LIMIT in windows/driver/pool_km_internal.h); the two names must
+ * carry the same values. */
+#define POOL_SEQ_INIT_MASK      (((uint64_t)1 << 62) - 1)  /* start < 2^62 */
+#define POOL_SEQ_LIMIT          (((uint64_t)1 << 63) - 1)  /* never send >= this */
+
 #define POOL_MAX_SESSIONS       64
 #define POOL_MAX_CHANNELS       256
 #define POOL_LISTEN_PORT        9253  /* default port (253 = experimental IP proto) */

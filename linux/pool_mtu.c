@@ -24,6 +24,11 @@
 #define POOL_MTU_REPROBE_NS       (60ULL * 1000000000ULL)  /* 60 seconds */
 #define POOL_MTU_CONVERGE_MARGIN   16  /* stop probing when range < 16 bytes */
 
+/* Round-5 M3 (spec 13.5 / P05): at most one probe RESPONSE per peer per
+ * second. A peer that floods DISCOVER must not be able to force an echo
+ * per packet — an amplification within an authenticated session. */
+#define POOL_MTU_ECHO_MIN_NS      (1000ULL * 1000000ULL)   /* 1 second */
+
 /* DISCOVER payload: just the probe size as a 16-bit BE value, padded */
 struct pool_discover_payload {
     uint16_t probe_mtu;  /* network byte order */
@@ -104,13 +109,35 @@ void pool_mtu_handle_discover(struct pool_session *sess,
     probe_mtu = get_unaligned_be16(payload);
 
     if (flags & POOL_FLAG_REQUIRE_ACK) {
-        /* This is a probe request — echo it back as an ACK */
+        /*
+         * This is a probe request — echo it back as an ACK.
+         *
+         * Round-5 M3 (spec 13.5 / P05): rate-limit the echoes to one per
+         * second per peer. The packet is HMAC-authenticated, so the sender
+         * is an established peer, but a peer that floods DISCOVER must not
+         * be able to force an echo per packet (amplification within the
+         * session). The timestamp is per-session, so every peer gets its
+         * own budget.
+         */
+        uint64_t now = ktime_get_ns();
+
+        if (sess->mtu_last_echo &&
+            now - sess->mtu_last_echo < POOL_MTU_ECHO_MIN_NS) {
+            pr_warn_ratelimited("POOL: MTU probe echo rate-limited\n");
+            return;
+        }
+        sess->mtu_last_echo = now;
         pool_net_send_packet(sess, POOL_PKT_DISCOVER,
                              0, 0, payload, plen);
         return;
     }
 
-    /* This is a probe response (ACK) — probe succeeded at this size */
+    /* Round-5 M3: bind the response to the probe it answers. The probe's
+     * distinguishing field is its size, and the response carries the same
+     * size back; requiring an exact match against the outstanding probe
+     * means a stale or spoofed response (a different probe_mtu, or one
+     * from a probe that already timed out) is ignored rather than moving
+     * the MTU. */
     if (sess->mtu_probing && probe_mtu == sess->mtu_probe_size) {
         sess->mtu_probe_lo = probe_mtu;
         sess->mtu = probe_mtu;

@@ -22,6 +22,7 @@
 #include <linux/ktime.h>
 #include <linux/timekeeping.h>
 #include <linux/workqueue.h>
+#include <linux/unaligned.h>
 #include <crypto/algapi.h>
 
 #include "pool_internal.h"
@@ -297,6 +298,11 @@ void pool_session_free(struct pool_session *sess)
     /* N02/L1-02: the slot goes back with an empty anti-replay window */
     memset(&sess->rx_replay, 0, sizeof(sess->rx_replay));
     memset(&sess->telemetry, 0, sizeof(sess->telemetry));
+    /* Round-5: the slot's own compromise flags and counters go with it,
+     * so a reused slot never inherits the last tenant's state. */
+    sess->crypto_compromised = 0;
+    sess->frag_enospc_count = 0;
+    sess->rekey_epoch = 0;
     pool_mtu_init_session(sess);
 }
 
@@ -423,6 +429,17 @@ static int pool_rx_thread_fn(void *data)
          * new keys, so the rekey has settled */
         pool_session_rekey_settled(sess);
 
+        /* Round-5 M4: the send path flags a session whose own counters or
+         * crypto checks diverge (pool_net.c). End this session; the
+         * module-global flag is not touched, so other sessions and new
+         * sessions are unaffected. */
+        if (READ_ONCE(sess->crypto_compromised)) {
+            pr_crit("POOL: session %d: integrity compromised, closing it\n",
+                    (int)(sess - pool.sessions));
+            pool_rx_fatal(sess, "session-compromised");
+            break;
+        }
+
         switch (pkt_type) {
         case POOL_PKT_DATA: {
             uint16_t pkt_flags = be16_to_cpu(hdr.flags);
@@ -526,6 +543,23 @@ static int pool_rx_thread_fn(void *data)
                     pool_rx_fatal(sess, "credit-overrun");
                 } else if (fret == -ENOMEM) {
                     pool_rx_fatal(sess, "rx-no-memory");
+                } else if (fret == -ENOSPC) {
+                    /* Round-5 M2 (spec 13.4 / P04 shape): a single
+                     * exhaustion is one message too many, but a peer that
+                     * churns — opens 16 messages, never finishes them,
+                     * refills the freed slots — would otherwise stall this
+                     * session's reassembly forever. Bound the refusals and
+                     * treat sustained exhaustion as a protocol error. */
+                    if (++sess->frag_enospc_count >= 8) {
+                        pr_warn("POOL: fragment slot exhaustion sustained "
+                                "(%u refusals), closing session\n",
+                                sess->frag_enospc_count);
+                        pool_rx_fatal(sess, "frag-slot-exhaustion");
+                        break;
+                    }
+                    pr_warn("POOL: fragment slot exhaustion (%u), "
+                            "message dropped\n", sess->frag_enospc_count);
+                    pool_journal_add(POOL_JOURNAL_ERROR, 0, 0, "frag-drop", 9);
                 } else if (fret < 0) {
                     pr_warn("POOL: fragment handling error %d\n", fret);
                     pool_journal_add(POOL_JOURNAL_ERROR, 0, 0, "frag-drop", 9);
@@ -623,14 +657,37 @@ static int pool_rx_thread_fn(void *data)
              * with the key this end generated for the PREVIOUS rekey, so
              * the half we owe is generated and sent first (SESS-04).
              *
+             * Round-5 H2 (spec 13.6 / P06): the payload is now
+             * be64(epoch) || 32-byte pubkey. The epoch is the peer's
+             * monotonically increasing rekey counter; a REKEY with an
+             * equal or older epoch is a replay (or a peer that rolled
+             * back) and is ignored rather than installed, so a recorded
+             * old REKEY cannot force the session onto keys it cannot
+             * settle.
+             *
              * If our own rekey is still outstanding the session is in
              * POOL_STATE_REKEYING and this packet is our answer: the keys
              * it carries are the ones we asked for. Otherwise it starts a
              * new rekey and we owe the peer our own. */
-            if (plen >= POOL_KEY_SIZE) {
+            if (plen == sizeof(uint64_t) + POOL_KEY_SIZE) {
+                uint64_t epoch;
+                const uint8_t *pub;
                 int answered = sess->state == POOL_STATE_REKEYING;
 
-                memcpy(sess->crypto.remote_pubkey, payload, POOL_KEY_SIZE);
+                /* payload is an offset into the decrypted receive buffer,
+                 * so its 8-byte alignment is not guaranteed; read the
+                 * epoch unaligned (the sender wrote cpu_to_be64 into a
+                 * kmalloc'd buffer). */
+                epoch = get_unaligned_be64(payload);
+                pub = payload + sizeof(uint64_t);
+
+                if (epoch <= sess->rekey_epoch) {
+                    pr_warn("POOL: stale REKEY epoch %llu (last %llu) "
+                            "ignored\n", epoch, sess->rekey_epoch);
+                    break;
+                }
+                sess->rekey_epoch = epoch;
+                memcpy(sess->crypto.remote_pubkey, pub, POOL_KEY_SIZE);
                 ret = pool_session_install_keys(sess);
                 if (ret) {
                     pr_warn("POOL: rekey derivation failed (%d)\n", ret);
@@ -643,15 +700,26 @@ static int pool_rx_thread_fn(void *data)
                     pool_journal_add(POOL_JOURNAL_REKEY, 0, 0, "peer", 4);
                     break;
                 }
-                ret = pool_net_send_packet(sess, POOL_PKT_REKEY, 0, 0,
-                                           sess->crypto.local_pubkey,
-                                           POOL_KEY_SIZE);
+                /* Answer with our own half, under the next epoch (P06):
+                 * the peer accepted this one, so it owes us an answer at
+                 * epoch+1. */
+                {
+                    uint8_t rp[8 + POOL_KEY_SIZE];
+                    uint64_t ans_epoch = epoch + 1;
+
+                    put_unaligned_be64(ans_epoch, rp);
+                    memcpy(rp + 8, sess->crypto.local_pubkey, POOL_KEY_SIZE);
+                    ret = pool_net_send_packet(sess, POOL_PKT_REKEY, 0, 0,
+                                               rp, sizeof(rp));
+                }
                 if (ret) {
                     /* The peer rekeys again on its own trigger; the
                      * keys stay usable in the meantime. */
                     pr_warn("POOL: could not answer rekey (%d)\n", ret);
                     break;
                 }
+                sess->rekey_epoch = epoch + 1;
+                sess->telemetry.rekey_count++;
                 pr_info("POOL: rekey completed (initiated by peer)\n");
                 pool_journal_add(POOL_JOURNAL_REKEY, 0, 0, "peer", 4);
             }
@@ -766,7 +834,14 @@ static int pool_rx_thread_fn(void *data)
                             "want %d — crypto behavior mismatch\n",
                             plen, 16 + (int)POOL_TAG_SIZE);
                     sess->integrity_challenge_pending = 0;
-                    pool.integrity_compromised = 1;
+                    /*
+                     * Round-5 M4: the mismatch is the PEER's, so it is
+                     * scoped to this session. Latching the module-global
+                     * flag here let one bad peer refuse every new session
+                     * node-wide for the life of the module; the rx thread
+                     * sees the session flag and ends this session.
+                     */
+                    sess->crypto_compromised = 1;
                     break;
                 }
 
@@ -784,7 +859,8 @@ static int pool_rx_thread_fn(void *data)
                             "dec=%d, wire_seq=%llu)\n",
                             rc, plen, dec_len,
                             (unsigned long long)be64_to_cpu(hdr.seq));
-                    pool.integrity_compromised = 1;
+                    /* Round-5 M4: session-scoped, not module-global. */
+                    sess->crypto_compromised = 1;
                 }
             }
             break;
@@ -2522,10 +2598,34 @@ int pool_session_rekey(struct pool_session *sess)
 {
     uint8_t new_priv[POOL_KEY_SIZE], new_pub[POOL_KEY_SIZE];
     uint8_t old_priv[POOL_KEY_SIZE], old_pub[POOL_KEY_SIZE];
+    uint8_t rp[8 + POOL_KEY_SIZE];
+    uint64_t epoch;
     int ret;
 
     if (sess->state != POOL_STATE_ESTABLISHED)
         return -EINVAL;
+
+    /*
+     * Round-5 H2 (spec 13.6 / P06): when both ends start a rekey at the
+     * same moment there is no way to tell whose REKEY answers whose, so
+     * one end yields. The yield test compares this end's ephemeral public
+     * key against the peer's: both ends hold the same pair in swapped
+     * order, so exactly one end sees local > remote and stands down, and
+     * the other sends. The peer's REKEY then answers the sender's, which
+     * the receiver treats as the answer because the session is REKEYING.
+     * (Comparing session_ids would need the peer's id stored locally; the
+     * key pair is already here and is symmetric.)
+     */
+    if (memcmp(sess->crypto.local_pubkey, sess->crypto.remote_pubkey,
+               POOL_KEY_SIZE) > 0) {
+        pr_debug("POOL: rekey deferred — this end yields the "
+                 "tie-break (P06)\n");
+        return 0;
+    }
+
+    /* The next epoch for this session (P06): strictly increasing, and the
+     * receive side refuses anything at or below what it last accepted. */
+    epoch = sess->rekey_epoch + 1;
 
     memcpy(old_priv, sess->crypto.local_privkey, POOL_KEY_SIZE);
     memcpy(old_pub, sess->crypto.local_pubkey, POOL_KEY_SIZE);
@@ -2545,9 +2645,10 @@ int pool_session_rekey(struct pool_session *sess)
     memcpy(sess->crypto.local_privkey, new_priv, POOL_KEY_SIZE);
     memcpy(sess->crypto.local_pubkey, new_pub, POOL_KEY_SIZE);
 
-    /* Send our new public key */
-    ret = pool_net_send_packet(sess, POOL_PKT_REKEY, 0, 0,
-                               new_pub, POOL_KEY_SIZE);
+    /* Send our new public key, prefixed by the epoch (P06) */
+    put_unaligned_be64(epoch, rp);
+    memcpy(rp + 8, new_pub, POOL_KEY_SIZE);
+    ret = pool_net_send_packet(sess, POOL_PKT_REKEY, 0, 0, rp, sizeof(rp));
     if (ret) {
         /* Our half is not on the wire; put the old pair back so a later
          * rekey does not derive against a key the peer never saw. */
@@ -2557,8 +2658,12 @@ int pool_session_rekey(struct pool_session *sess)
     }
 
     sess->crypto.last_rekey_jiffies = jiffies;
+    /* The epoch is only ours to claim once the packet is on the wire: a
+     * failed send above must not burn an epoch number. */
+    sess->rekey_epoch = epoch;
+    sess->telemetry.rekey_count++;
 
-    pr_info("POOL: rekey initiated\n");
+    pr_info("POOL: rekey initiated (epoch %llu)\n", epoch);
     pool_journal_add(POOL_JOURNAL_REKEY, 0, 0, "initiate", 8);
 
     return 0;

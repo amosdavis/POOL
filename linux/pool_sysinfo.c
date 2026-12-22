@@ -413,17 +413,36 @@ static int pool_proc_attestation_show(struct seq_file *m, void *v)
         seq_printf(m, "Journal chain: DEGRADED (entries not hashed)\n");
     {
         int i;
+        /*
+         * Round-5 (RT-A01): snapshot the peers' journal heads under
+         * sessions_lock, the way every other /proc reader in this file
+         * does. peer_journal_head is written by the rx thread on every
+         * HEARTBEAT with no lock, so reading it here unlocked raced the
+         * writer and let the attestation page print a torn or stale value
+         * — and the session table itself can be reused underneath the
+         * loop. The snapshot is a value copy; formatting happens with no
+         * Entity lock held.
+         */
+        uint64_t heads[POOL_MAX_SESSIONS];
+        uint8_t  live[POOL_MAX_SESSIONS];
+
+        mutex_lock(&pool.sessions_lock);
         for (i = 0; i < POOL_MAX_SESSIONS; i++) {
             struct pool_session *s = &pool.sessions[i];
-            if (!s->active || s->state != POOL_STATE_ESTABLISHED)
+            heads[i] = s->peer_journal_head;
+            live[i] = s->active && s->state == POOL_STATE_ESTABLISHED;
+        }
+        mutex_unlock(&pool.sessions_lock);
+        for (i = 0; i < POOL_MAX_SESSIONS; i++) {
+            if (!live[i])
                 continue;
             /* All-ones is the sentinel pool_journal_add() stamps on an
              * entry it could not hash. */
-            if (s->peer_journal_head == 0xA5A5A5A5A5A5A5A5ULL)
+            if (heads[i] == 0xA5A5A5A5A5A5A5A5ULL)
                 seq_printf(m, "Peer journal head [%d]: DEGRADED\n", i);
             else
                 seq_printf(m, "Peer journal head [%d]: %016llx\n",
-                           i, s->peer_journal_head);
+                           i, heads[i]);
         }
     }
     return 0;

@@ -87,6 +87,56 @@
 #define POOL_INTEGRITY_UNUSED
 #endif
 
+/*
+ * Resolve the running executable's own path into buf (NUL-terminated, at
+ * most bufsize bytes), returning 0 on success or -1 if it cannot.
+ *
+ * Linux reads /proc/self/exe directly. Windows reaches the same answer
+ * through GetModuleFileNameA() in the _WIN32 branches below (no hook
+ * needed there). The Apple/BSD platforms have no /proc, so they MUST
+ * define this themselves — macos/ overrides it with
+ * _NSGetExecutablePath / KERN_PROC_PATHNAME — by defining
+ * POOL_INTEGRITY_EXEC_PATH_DEFINED in the including TU before this header
+ * and providing `static int pool_integrity_exec_path(char *buf, size_t)`.
+ *
+ * Where no definition is supplied the fallback below returns -1 ("no pin"
+ * and "cannot hash"), which is the honest answer: a platform whose
+ * executable path cannot be resolved gets no attestation rather than a
+ * silently wrong one. An override is supplied by defining
+ * POOL_INTEGRITY_EXEC_PATH_DEFINED in the including TU before this header
+ * (no weak symbol: the header is linked into every tool, and a weak
+ * static in a header would collide across TUs).
+ */
+#if !defined(POOL_INTEGRITY_EXEC_PATH_DEFINED)
+#if defined(__linux__) && !defined(__APPLE__) && !defined(__FreeBSD__) && \
+    !defined(__NetBSD__) && !defined(__OpenBSD__)
+#define POOL_INTEGRITY_EXEC_PATH_DEFINED
+POOL_INTEGRITY_UNUSED
+static int pool_integrity_exec_path(char *buf, size_t bufsize)
+{
+    ssize_t n;
+
+    if (buf == NULL || bufsize == 0)
+        return -1;
+    n = readlink("/proc/self/exe", buf, bufsize - 1);
+    if (n <= 0)
+        return -1;
+    buf[n] = '\0';
+    return 0;
+}
+#else
+/* Apple/BSD with no override: no way to find the executable, so no pin. */
+#define POOL_INTEGRITY_EXEC_PATH_DEFINED
+POOL_INTEGRITY_UNUSED
+static int pool_integrity_exec_path(char *buf, size_t bufsize)
+{
+    (void)buf;
+    (void)bufsize;
+    return -1;
+}
+#endif
+#endif
+
 #if defined(__linux__) && !defined(POOL_INTEGRITY_NO_SYSLOG)
 #include <syslog.h>
 #define POOL_INTEGRITY_ALERT(fmt, ...) do { \
@@ -372,12 +422,8 @@ static POOL_INTEGRITY_UNUSED const char *pool_integrity_self_path(char *buf,
         return buf;
     return NULL;
 #else
-    ssize_t n = readlink("/proc/self/exe", buf, bufsize - 1);
-
-    if (n > 0) {
-        buf[n] = '\0';
+    if (pool_integrity_exec_path(buf, bufsize) == 0)
         return buf;
-    }
     return NULL;
 #endif
 }
@@ -608,25 +654,34 @@ static POOL_INTEGRITY_UNUSED int pool_integrity_selfcheck_ex(const char *tool_na
         }
     }
 #else
-    if (pool_integrity_hash_file("/proc/self/exe", hex) == 0) {
-        POOL_INTEGRITY_ALERT("%s: self sha256=%s (%s)", tool_name, hex,
-                             pin_present ? "pinned" : "pin=ABSENT");
-        /* Same rule as the _WIN32 branch: absent pin means "report, do not
-         * refuse". */
-        if (pin_present && pool_integrity_hex_cmp(hex, expected) != 0) {
+    {
+        /* Resolved through the platform hook so a non-Linux build that
+         * overrides pool_integrity_exec_path() (macOS: _NSGetExecutablePath /
+         * KERN_PROC_PATHNAME) hashes the real executable instead of a
+         * /proc/self/exe that does not exist there. */
+        char exe_path[POOL_INTEGRITY_SELF_PATH_MAX];
+
+        if (pool_integrity_exec_path(exe_path, sizeof(exe_path)) == 0 &&
+            pool_integrity_hash_file(exe_path, hex) == 0) {
+            POOL_INTEGRITY_ALERT("%s: self sha256=%s (%s)", tool_name, hex,
+                                 pin_present ? "pinned" : "pin=ABSENT");
+            /* Same rule as the _WIN32 branch: absent pin means "report, do not
+             * refuse". */
+            if (pin_present && pool_integrity_hex_cmp(hex, expected) != 0) {
+                POOL_INTEGRITY_ALERT(
+                    "%s: SELF-INTEGRITY FAILED: binary hash does not match "
+                    "the pinned digest — refusing to run (RT-U01)",
+                    tool_name);
+                return -1;
+            }
+            if (pin_present)
+                POOL_INTEGRITY_ALERT("%s: self-integrity verified", tool_name);
+        } else if (strict_on) {
             POOL_INTEGRITY_ALERT(
-                "%s: SELF-INTEGRITY FAILED: binary hash does not match "
-                "the pinned digest — refusing to run (RT-U01)",
-                tool_name);
+                "%s: cannot hash executable — refusing to run "
+                "(POOL_STRICT_INTEGRITY=1)", tool_name);
             return -1;
         }
-        if (pin_present)
-            POOL_INTEGRITY_ALERT("%s: self-integrity verified", tool_name);
-    } else if (strict_on) {
-        POOL_INTEGRITY_ALERT(
-            "%s: cannot hash /proc/self/exe — refusing to run "
-            "(POOL_STRICT_INTEGRITY=1)", tool_name);
-        return -1;
     }
 #endif
 

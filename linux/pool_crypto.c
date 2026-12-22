@@ -1020,10 +1020,16 @@ int pool_crypto_derive_keys(struct pool_crypto_state *cs)
      * in both directions, so an outbound and an inbound packet at the
      * same seq can no longer meet at one (key, nonce) pair. */
 
-    /* Initialize CSPRNG sequence number (RT-C06: health-tested) */
+    /* Initialize CSPRNG sequence number (RT-C06: health-tested). P01: the
+     * start is masked into the low 62 bits so the counter stays clear of the
+     * 2^63 send-path limit (POOL_SEQ_LIMIT) for the whole key epoch; an
+     * unmasked draw could begin just below 2^63 and reach the limit after a
+     * handful of packets. windows/driver/pool_km_crypto.c applies the same
+     * mask (POOL_KM_SEQ_INIT_MASK). */
     ret = pool_crypto_rng((uint8_t *)&cs->local_seq, sizeof(cs->local_seq));
     if (ret)
         return ret;
+    cs->local_seq &= POOL_SEQ_INIT_MASK;
     cs->remote_seq = 0;
     cs->packets_since_rekey = 0;
     cs->last_rekey_jiffies = jiffies;

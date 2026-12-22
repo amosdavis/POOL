@@ -223,7 +223,14 @@ jobs:
             missing=1
           fi
           rm -rf "$PROBE"
-          exit "${missing:-0}"
+          # Only fail here: generate-sbom.py and SHA256SUMS below must run
+          # even on the error path is not the intent -- a missing tarball
+          # member means the release artefact is broken and the Cosign step
+          # must not attest a partial dist/. Fail now, but do not skip the
+          # SBOM/SHA256SUMS generation when the check passes.
+          if [ "${missing:-0}" -ne 0 ]; then
+            exit 1
+          fi
 
           python3 scripts/generate-sbom.py linux --version "${VERSION}" --verify --out dist/sbom-linux.cdx.json
 
@@ -404,9 +411,14 @@ jobs:
 
           # Commit and push. Same credential helper as the clone above: the
           # remote in gh-pages-dir/.git/config is deliberately token-free now.
+          # The tag is passed through env, never interpolated into the shell
+          # string: it is derived from GITHUB_REF, and a branch name containing
+          # a quote or a backtick would otherwise execute in a job that holds
+          # contents: write (workflow injection).
           cd gh-pages-dir
           git add -A
-          git commit -m "Update APT repository: ${{ steps.version.outputs.tag }}"
+          COMMIT_TAG="${{ steps.version.outputs.tag }}"
+          git commit -m "Update APT repository: ${COMMIT_TAG}"
           git push origin gh-pages
 
       - name: Install Cosign

@@ -10,7 +10,7 @@ daemon communicating via a Unix domain socket at `/var/run/pool.sock`.
 
 | Component | File | Purpose |
 |-----------|------|---------|
-| Platform layer | `pool_darwin_platform.c` | CommonCrypto/OpenSSL, BSD sockets, pthreads |
+| Platform layer | `pool_darwin_platform.c` | OpenSSL EVP, BSD sockets, pthreads |
 | Daemon | `pool_darwin_daemon.c` | Daemon with Unix socket control interface |
 | launchd plist | `com.pool.protocol.plist` | macOS service definition |
 
@@ -22,20 +22,15 @@ daemon communicating via a Unix domain socket at `/var/run/pool.sock`.
 clang -O2 -Wall -Wextra \
     pool_darwin_daemon.c pool_darwin_platform.c \
     -I../common \
+    -lcrypto \
     -framework Security -framework CoreFoundation \
     -o poold
 ```
 
-**Note:** For production use on macOS, link against libsodium for proper
-ChaCha20-Poly1305 support:
-
-```sh
-brew install libsodium
-clang -O2 pool_darwin_daemon.c pool_darwin_platform.c \
-    -I../common -I/opt/homebrew/include \
-    -L/opt/homebrew/lib -lsodium \
-    -framework Security -o poold
-```
+OpenSSL provides ChaCha20-Poly1305, X25519, HMAC-SHA256 and the RNG on every
+platform (D01/D02); there is no libsodium fallback and no placeholder AEAD.
+If your OpenSSL is not on the default search path, add `-I`/`-L` for it (see
+[Crypto Backend](#crypto-backend) below).
 
 ### FreeBSD
 
@@ -106,19 +101,42 @@ the same command protocol as the Linux and Windows versions:
 
 ## Crypto Backend
 
-### macOS
-- **X25519**: CommonCrypto (with SHA-256 fallback)
-- **ChaCha20-Poly1305**: Requires libsodium (CommonCrypto placeholder included)
-- **HMAC-SHA256**: `CCHmac` with `kCCHmacAlgSHA256`
-- **HKDF**: Software implementation using HMAC-SHA256
-- **RNG**: `CCRandomGenerateBytes`
+POOL has one cipher suite and no negotiation (D01/D02): ChaCha20-Poly1305
+and X25519 on every platform, implemented with **OpenSSL's EVP API**.
+CommonCrypto is used only where it is sufficient — HMAC-SHA256 and the RNG
+on macOS. There is no libsodium dependency and no placeholder AEAD; build
+with `-lcrypto` on every target.
 
-### FreeBSD/OpenBSD
+### macOS
+- **X25519**: OpenSSL EVP (`EVP_PKEY_X25519`)
+- **ChaCha20-Poly1305**: OpenSSL EVP (`EVP_chacha20_poly1305`)
+- **HMAC-SHA256**: `CCHmac` with `kCCHmacAlgSHA256`
+- **HKDF**: software HKDF-SHA256 over HMAC-SHA256 (RFC 5869)
+- **RNG**: `CCRandomGenerateBytes`, with the continuous health tests
+  (repetition count and adaptive proportion) the engine applies to every
+  draw; a rejected draw fails key generation closed
+
+### FreeBSD/OpenBSD/NetBSD/DragonFly
 - **X25519**: OpenSSL `EVP_PKEY_X25519`
 - **ChaCha20-Poly1305**: OpenSSL `EVP_chacha20_poly1305`
 - **HMAC-SHA256**: OpenSSL `HMAC`
-- **HKDF**: Software implementation using HMAC-SHA256
+- **HKDF**: software HKDF-SHA256 over HMAC-SHA256
 - **RNG**: OpenSSL `RAND_bytes`
+
+### Building against OpenSSL
+
+macOS needs OpenSSL (Homebrew's `openssl@3`, or LibreSSL) and links
+`-lcrypto`:
+
+```sh
+brew install openssl@3
+clang -O2 -Wall -Wextra \
+    pool_darwin_daemon.c pool_darwin_platform.c \
+    -I../common -I/opt/homebrew/include \
+    -L/opt/homebrew/lib -lcrypto \
+    -framework Security -framework CoreFoundation \
+    -o poold
+```
 
 ## Minimum Requirements
 

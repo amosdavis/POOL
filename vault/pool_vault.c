@@ -506,10 +506,13 @@ static int cmd_push(const char *peer_ip, const char *local_path,
             break;
         }
         sent += n;
+        /* A 0-byte file leaves the loop immediately (read() returns 0), so
+         * this division can only run with st.st_size > 0; the guard keeps a
+         * future reader of this loop honest rather than printing inf/nan. */
         printf("\r  %llu / %llu bytes (%.0f%%)",
                (unsigned long long)sent,
                (unsigned long long)st.st_size,
-               100.0 * sent / st.st_size);
+               st.st_size > 0 ? 100.0 * sent / st.st_size : 100.0);
         fflush(stdout);
     }
 
@@ -807,6 +810,18 @@ static int cmd_serve(const char *directory)
                 len = msg.path_len;
                 if (pool_recv(infos[i].index, path, &len) < 0)
                     continue;
+                /* The module delivers a message's bytes only as the peer
+                 * sends them, so a short receive leaves len < path_len and
+                 * path[] partially uninitialized. A short path_len is not a
+                 * path anyone can have meant; refuse it rather than act on
+                 * whatever the tail of the buffer happened to hold. */
+                if (len == 0 || len != msg.path_len) {
+                    struct vault_msg err_resp;
+                    memset(&err_resp, 0, sizeof(err_resp));
+                    err_resp.cmd = VAULT_CMD_ERR;
+                    pool_send(infos[i].index, &err_resp, sizeof(err_resp));
+                    continue;
+                }
                 path[len] = '\0';
 
                 /* U01: reject directory traversal and absolute paths */

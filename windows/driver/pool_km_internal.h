@@ -126,7 +126,7 @@
 #define POOL_KM_REKEY_SERVER_SEC  3540
 #define POOL_KM_REKEY_CLIENT_PKTS ((uint64_t)POOL_REKEY_PACKETS / 2)
 #define POOL_KM_REKEY_SERVER_PKTS ((uint64_t)POOL_REKEY_PACKETS / 2 + POOL_REKEY_PACKETS / 8)
-#define POOL_KM_REKEY_PAYLOAD     (POOL_KEY_SIZE + 4) /* new key + be32 epoch */
+#define POOL_KM_REKEY_PAYLOAD     (8 + POOL_KEY_SIZE) /* be64 epoch + new key */
 
 /* recv_packet: authenticated but discarded (replay, stale, plaintext) */
 #define POOL_KM_RX_DROP        1
@@ -411,13 +411,32 @@ typedef struct _POOL_KM_RX_ITEM {
 
 /* ---- Fragment reassembly slot (P04; pool_data.c S03/S04) ---- */
 
+/*
+ * Round-5: one covered half-open byte range [off, off + len). A slot keeps
+ * a sorted, merged set of these and a message is complete only when they
+ * cover EVERY byte of [0, total_len) -- completion is coverage, never the
+ * LAST_FRAG flag (linux/pool_data.c's Round-5 H1, same semantics).
+ */
+struct pool_km_frag_range {
+    uint32_t off;
+    uint32_t len;
+};
+
+/* A slot tracks at most this many disjoint covered ranges (linux:
+ * POOL_FRAG_RANGES_MAX). Over TCP the fragments of a message arrive in
+ * order, so the set stays small; the cap bounds what a peer can make us
+ * hold per in-flight message. */
+#define POOL_KM_FRAG_RANGES_MAX 64
+
 struct pool_km_frag {
     uint8_t  *data;       /* NULL: slot free */
     uint32_t  msg_id;
     uint32_t  total_len;
-    uint32_t  received;   /* fragments must arrive in order (TCP) */
+    uint32_t  received;   /* covered bytes, never above total_len */
     uint64_t  start_ns;
     uint8_t   channel;
+    struct pool_km_frag_range ranges[POOL_KM_FRAG_RANGES_MAX];
+    uint32_t  nranges;    /* disjoint covered ranges, sorted by off */
 };
 
 /* ---- Anti-replay window (N02) ---- */
@@ -505,8 +524,8 @@ typedef struct _POOL_KM_SESSION {
     struct pool_km_replay rk_alt_win;
     uint64_t last_rekey_ns;
     uint64_t pkts_since_rekey;   /* sent + received */
-    uint32_t rekey_epoch_tx;
-    uint32_t rekey_epoch_rx;
+    uint64_t rekey_epoch_tx;
+    uint64_t rekey_epoch_rx;
     uint64_t rk_since_ns;        /* when rk_old/rk_alt/rk_pending began */
 
     /* T2 (RT-S02): a second copy of crypto.local_seq (send_lock) */

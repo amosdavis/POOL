@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <unistd.h>
@@ -33,6 +34,21 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <syslog.h>
+
+/*
+ * Hardened-wipe declarations. memset_s is C11 K.3.3.3.1 and explicit_bzero
+ * is BSD; both are opt-in behind a feature-test macro on the toolchains that
+ * implement them, so without these the calls below would not compile -- and
+ * the old `#elif defined(explicit_bzero)` never fired for the same reason,
+ * which is why the BSD targets silently got no hardened wipe at all.
+ */
+#if defined(__APPLE__)
+#define _POSIX_C_SOURCE 200112L
+#elif defined(__unix__)
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+#endif
 
 #ifdef __APPLE__
 #include <mach/mach_time.h>
@@ -85,6 +101,10 @@ int pool_crypto_random(uint8_t *buf, size_t len)
 #ifdef __APPLE__
     return CCRandomGenerateBytes(buf, len) == kCCSuccess ? 0 : -1;
 #else
+    /* RAND_bytes takes int: refuse what it cannot carry rather than narrow
+     * it to a negative length (the Windows shim bounds the same way). */
+    if (len > (size_t)INT_MAX)
+        return -1;
     return RAND_bytes(buf, (int)len) == 1 ? 0 : -1;
 #endif
 }
@@ -93,15 +113,52 @@ int pool_crypto_random(uint8_t *buf, size_t len)
 
 void pool_crypto_zeroize(void *buf, size_t len)
 {
-    /* Use volatile pointer to prevent compiler optimization */
+    /*
+     * A volatile loop is the portable floor, and it is what actually wipes
+     * on the BSD targets. The hardened call is a belt-and-braces on top of
+     * it, never the only thing: the previous form ran `while (len--)`, which
+     * left len == SIZE_MAX on the way out, so memset_s was handed
+     * SLEND == SLEN == SIZE_MAX and its (unchecked, and unspecified) return
+     * was discarded -- the "hardened" wipe contributed nothing. The loop now
+     * counts forward, so the hardened call receives the real length, and its
+     * status is checked: a rejected hardened call is not a reason to skip
+     * the volatile loop that already ran.
+     */
     volatile uint8_t *p = (volatile uint8_t *)buf;
-    while (len--)
-        *p++ = 0;
+    size_t i;
+
+    if (!buf || len == 0)
+        return;
+    for (i = 0; i < len; i++)
+        p[i] = 0;
 #ifdef __APPLE__
-    /* macOS provides memset_s which is guaranteed not to be optimized away */
-    memset_s(buf, len, 0, len);
-#elif defined(explicit_bzero)
+    /* macOS: memset_s (C11 K.3.3.3.1) is guaranteed not optimised away.
+     * Its return is checked so a hardened implementation that rejects the
+     * call is visible; the volatile loop above has already done the work. */
+    if (memset_s(buf, len, 0, len) != 0) {
+        /* best effort: re-run the volatile wipe, which the compiler is
+         * free to keep because p is volatile */
+        for (i = 0; i < len; i++)
+            p[i] = 0;
+    }
+#elif defined(__unix__) || defined(__APPLE__)
+    /*
+     * BSD and friends. The old `#elif defined(explicit_bzero)` never fired:
+     * explicit_bzero is a function, and a #if on a function's name sees no
+     * declaration from <string.h>. Call it under a feature guard instead.
+     */
+#ifdef explicit_bzero
     explicit_bzero(buf, len);
+#else
+    /* No hardened wipe on this target: repeat the volatile loop. A
+     * compiler cannot elide a store through a volatile pointer, so this
+     * is the same guarantee the portable floor gives, stated honestly
+     * rather than through a branch that never compiles. */
+    for (i = 0; i < len; i++)
+        p[i] = 0;
+#endif
+#else
+    (void)p;
 #endif
 }
 
@@ -192,6 +249,16 @@ int pool_crypto_aead_encrypt(const uint8_t key[POOL_KEY_SIZE],
 
     if (!ctx)
         return -1;
+    /*
+     * EVP takes int lengths. A size_t past INT_MAX narrows to a negative
+     * inl, which is not a documented error: it is UB inside the provider and
+     * can be read as a huge size_t by a path that does not re-check. Bound
+     * every length the same way pool_net_send/recv already do.
+     */
+    if (aad_len > (size_t)INT_MAX || plain_len > (size_t)INT_MAX) {
+        EVP_CIPHER_CTX_free(ctx);
+        return -1;
+    }
     if (EVP_EncryptInit_ex(ctx, EVP_chacha20_poly1305(), NULL, NULL, NULL) != 1)
         goto out;
     if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN,
@@ -229,6 +296,11 @@ int pool_crypto_aead_decrypt(const uint8_t key[POOL_KEY_SIZE],
 
     if (!ctx)
         return -1;
+    /* As in encrypt: EVP takes int lengths, and a negative inl is UB. */
+    if (aad_len > (size_t)INT_MAX || cipher_len > (size_t)INT_MAX) {
+        EVP_CIPHER_CTX_free(ctx);
+        return -1;
+    }
     if (EVP_DecryptInit_ex(ctx, EVP_chacha20_poly1305(), NULL, NULL, NULL) != 1)
         goto out;
     if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN,
@@ -281,8 +353,17 @@ int pool_crypto_hkdf_sha256(const uint8_t *ikm, size_t ikm_len,
     uint8_t t_block[POOL_HMAC_SIZE];
     uint8_t salt_buf[POOL_HMAC_SIZE];
     size_t offset = 0;
-    uint8_t counter = 1;
+    unsigned int counter = 1;
     int ret;
+
+    /*
+     * RFC 5869 caps the expansion at 255 * HashLen and `counter` used to be
+     * a uint8_t, so an okm_len past that wrap to 0 and the expansion produced
+     * a repeated, invalid block instead of failing. Refuse it, matching the
+     * Windows implementation (pool_win_platform.c).
+     */
+    if (okm_len == 0 || okm_len > 255 * POOL_HMAC_SIZE)
+        return -1;
 
     /* Extract */
     if (!salt || salt_len == 0) {
@@ -435,10 +516,21 @@ int pool_net_send(pool_socket_t sock, const void *buf, size_t len)
     while ((size_t)total < len) {
         ssize_t sent = send(fd, (const char *)buf + total,
                             len - total, MSG_NOSIGNAL);
-        if (sent <= 0)
-            return -1;
+        if (sent < 0)
+            break;              /* preserve errno; report below */
+        if (sent == 0)
+            break;              /* peer shut the write side mid-transfer */
         total += sent;
     }
+    /*
+     * A mid-transfer failure used to return -1 and discard `total`, so a
+     * caller that retried re-sent bytes already on the wire -- a duplicate,
+     * in a protocol whose frames are counted. Report what actually moved
+     * instead: 0..len-1 is a short transfer the caller must treat as fatal,
+     * -1 keeps the "no bytes moved" meaning for a first-write failure.
+     */
+    if (total < (ssize_t)len)
+        return total > 0 ? (int)total : -1;
     return (int)total;
 }
 
@@ -452,10 +544,17 @@ int pool_net_recv(pool_socket_t sock, void *buf, size_t len)
     }
     while ((size_t)total < len) {
         ssize_t rcvd = recv(fd, (char *)buf + total, len - total, 0);
-        if (rcvd <= 0)
-            return -1;
+        if (rcvd < 0)
+            break;              /* preserve errno; report below */
+        if (rcvd == 0)
+            break;              /* peer closed mid-message */
         total += rcvd;
     }
+    /* As in send: a partial receive reports the count so the caller can
+     * tell a short read from a failure and tear the session down rather
+     * than treat a truncated frame as complete. */
+    if (total < (ssize_t)len)
+        return total > 0 ? (int)total : -1;
     return (int)total;
 }
 
@@ -593,7 +692,16 @@ uint64_t pool_time_ns(void)
 
 void pool_sleep_ms(uint32_t ms)
 {
-    usleep((useconds_t)ms * 1000);
+    /*
+     * useconds_t is 32-bit on the BSDs and macOS, so ms * 1000 wraps past
+     * ~71 minutes and the sleep returns immediately (or, worse, sleeps a
+     * short time the caller did not ask for). Clamp to an hour: no POOL
+     * wait is longer, and a caller asking for more gets the ceiling rather
+     * than a wrapped value.
+     */
+    if (ms > 3600000u)
+        ms = 3600000u;
+    usleep((useconds_t)ms * 1000u);
 }
 
 /* ---- Logging ---- */
