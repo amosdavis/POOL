@@ -54,6 +54,22 @@ static void bridge_tcp_nodelay(int fd)
 #define BRIDGE_BUF_SIZE   POOL_MAX_PAYLOAD
 #define MAX_BRIDGES       256
 
+/*
+ * The EMSGSIZE clamp in pool_to_tcp_thread() trusts this invariant: the
+ * module only ever reports an out-length equal to what we asked for, and
+ * that is what makes a clamped forward read initialized bytes at worst.
+ * A divergence between the module's cap and BRIDGE_BUF_SIZE would silently
+ * forward uninitialized pool_buf contents, so make the invariant a compile
+ * error instead of a comment.
+ */
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(BRIDGE_BUF_SIZE >= POOL_MAX_PAYLOAD,
+               "BRIDGE_BUF_SIZE must be at least POOL_MAX_PAYLOAD");
+#elif defined(__GNUC__)
+typedef char pool_bridge_buf_size_assert[(BRIDGE_BUF_SIZE >= POOL_MAX_PAYLOAD) ? 1 : -1]
+    __attribute__((unused));
+#endif
+
 static volatile int running = 1;
 static uint8_t g_pool_version = POOL_VERSION;  /* POOL protocol version for outbound connections */
 static int g_max_bridges = MAX_BRIDGES;        /* configurable active bridge cap (1..MAX_BRIDGES) */
@@ -108,6 +124,11 @@ static void *pool_to_tcp_thread(void *arg)
             shutdown(bc->tcp_fd, SHUT_RDWR);
         return NULL;
     }
+    /* Zeroed once at allocation: the module's POOL_IOC_RECV never writes
+     * fewer than the bytes it reports, so every forwarded byte is
+     * initialized by construction; the memset is a belt that also zeroes
+     * the buffer any future out-of-band read would touch. */
+    memset(pool_buf, 0, BRIDGE_BUF_SIZE);
 
     while (running && bc->active && !bc->closing) {
         memset(&rreq, 0, sizeof(rreq));
@@ -623,6 +644,13 @@ static int resolve_addr(const char *host, struct sockaddr_storage *out)
         }
     }
 
+    /* `out` is a caller sockaddr_storage; bound the copy against its real
+     * size so a resolver reporting a longer address than the destination
+     * can hold cannot overflow it. */
+    if (res->ai_addrlen > sizeof(*out)) {
+        freeaddrinfo(res);
+        return -1;
+    }
     memcpy(out, res->ai_addr, res->ai_addrlen);
     freeaddrinfo(res);
     return 0;

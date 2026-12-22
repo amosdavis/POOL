@@ -132,6 +132,38 @@ static int parse_idx(const char *s, uint32_t *out)
     return 0;
 }
 
+/* A strict base-10 uint64 argument for `identity new` (--org/--segment):
+ * digits, nothing after them, in range. Base 0 would also read "0x10" as 16
+ * and "010" as 8, and a NULL endptr reads "12x" as 12 and "" as 0 -- the
+ * operator would mint an address whose org/segment fields differ from what
+ * was typed, silently. Same shape as parse_port/parse_idx, so every numeric
+ * argument in this tool is parsed the same way. `what` names the argument in
+ * the complaint. */
+static int parse_u64(const char *s, const char *what, uint64_t *out)
+{
+    char *end;
+    unsigned long long v;
+
+    if (!*s) {
+        fprintf(stderr, "%s is empty; expected a number 0..18446744073709551615\n",
+                what);
+        return -1;
+    }
+    errno = 0;
+    v = strtoull(s, &end, 10);
+    if (end == s || *end != '\0') {
+        fprintf(stderr, "%s must be a number 0..18446744073709551615, not \"%s\"\n",
+                what, s);
+        return -1;
+    }
+    if (errno == ERANGE) {
+        fprintf(stderr, "%s is out of range: \"%s\"\n", what, s);
+        return -1;
+    }
+    *out = (uint64_t)v;
+    return 0;
+}
+
 static void cmd_listen(int argc, char **argv)
 {
     /* Initialised, not merely "about to be assigned": parse_port writes
@@ -504,6 +536,18 @@ static int read_all(const char *path, uint8_t *buf, size_t cap, size_t *len)
         if (r == 0)
             break;
         got += (size_t)r;
+        /*
+         * Oversize probe, both directions. A file growing between two
+         * reads can jump `got` past `cap` (got = cap-1, r = 2), so the
+         * probe may not sit behind `got == cap` alone: `got > cap` is
+         * already too big and is refused outright, and at exactly `cap`
+         * the one-byte probe below still says whether there is more.
+         */
+        if (got > cap) {
+            close(fd);
+            errno = EFBIG;
+            return -1;
+        }
         if (got == cap) {
             uint8_t extra;
 
@@ -580,7 +624,20 @@ static int write_secret(const char *path, const uint8_t *p, size_t n,
         return -1;
     }
     if (!exclusive && pool_rename_replace(tmp, path) < 0) {
-        unlink(tmp);
+        /*
+         * The temp name is predictable (path + ".tmp"), so the cleanup
+         * unlink is not provably aimed at our own file: between our close
+         * and this rename another writer in a shared directory can claim
+         * the name, and the unlink would then delete the file that
+         * replaced ours. Only our own handle can tell the two apart:
+         * compare the directory entry's identity against the open handle
+         * (GetFileInformationByHandleEx FileIdBothDirectoryInformation on
+         * Windows, fstatat/openat + fstat on POSIX) and unlink only on a
+         * match. Until then, leave it: a stale .tmp is a mess, an unlink
+         * of a stranger's file is damage -- and the EEXIST retry above
+         * already sweeps stale temps before the next attempt. The rename
+         * failure is reported to the caller either way.
+         */
         return -1;
     }
     return 0;
@@ -598,7 +655,7 @@ static int ensure_private_dir(const char *file_path)
     while (len > 0 && dir[len - 1] != '/' && dir[len - 1] != '\\')
         len--;
     if (len == 0)
-        return 0;
+        return 0;   /* no directory part: a bare file name in the cwd */
     dir[len] = '\0';
     for (p = dir + 1; *p; p++) {
         if (*p == '/' || *p == '\\') {
@@ -702,7 +759,8 @@ static int ident_read(const char *path, struct ident_file *id)
         goto out;
     }
     id->kel_len = pool_get_be32(buf + 8);
-    if (id->kel_len == 0 || id->kel_len > POOL_KEL_MAX_LEN ||
+    if (id->kel_len == 0 || id->kel_len % POOL_KEL_EVENT_LEN ||
+        id->kel_len > POOL_KEL_MAX_LEN ||
         len != POOL_IDENT_HDR + (size_t)id->kel_len) {
         fprintf(stderr, "%s: bad key event log length\n", path);
         goto out;
@@ -914,7 +972,7 @@ static int cmd_identity(int argc, char **argv)
                 return 1;
             }
             errno = 0;
-            sec_v = strtoul(s_sec, &end, 0);
+            sec_v = strtoul(s_sec, &end, 10);
             if (end == s_sec || *end != '\0' || errno == ERANGE ||
                 sec_v > (unsigned long)POOL_ADDR_SEC_MAX) {
                 fprintf(stderr, "--sec must be 0..%d, not \"%s\"\n",
@@ -923,8 +981,17 @@ static int cmd_identity(int argc, char **argv)
             }
             sec_i = (int)sec_v;
         }
-        uint64_t org = strtoull(s_org ? s_org : "0", NULL, 0);
-        uint64_t seg = strtoull(s_seg ? s_seg : "0", NULL, 0);
+        /* --org/--segment were the last strtoull(NULL endptr, base 0) left in
+         * the tool: "--org" (missing value), "--org ''" and "--org 12x" all
+         * parsed to 0 and minted an address whose org/segment fields differ
+         * from what the operator typed, and "0x10"/"010" parsed in bases the
+         * sibling arguments do not accept. Same strict base-10 shape as
+         * parse_port/parse_idx now. */
+        uint64_t org = 0, seg = 0;
+
+        if (parse_u64(s_org ? s_org : "0", "--org", &org) < 0 ||
+            parse_u64(s_seg ? s_seg : "0", "--segment", &seg) < 0)
+            return 1;
         uint8_t ev[POOL_KEL_EVENT_LEN], modifier[16], aid[32];
         unsigned long long tries = 0;
 

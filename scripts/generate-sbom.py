@@ -206,7 +206,11 @@ def parse_pe_imports(path: Path) -> list[str]:
     if len(data) < 64 or data[0:2] != b"MZ":
         return []
     e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
-    if e_lfanew + 24 > len(data) or data[e_lfanew : e_lfanew + 4] != b"PE\x00\x00":
+    # Validate the offset before touching it: a hostile PE with e_lfanew past
+    # EOF makes the signature slice below come up empty, the != b"PE\x00\x00"
+    # guard passes vacuously, and struct.unpack_from at the bad offset raises
+    # an uncaught struct.error.
+    if e_lfanew == 0 or e_lfanew + 24 > len(data) or data[e_lfanew : e_lfanew + 4] != b"PE\x00\x00":
         return []
 
     coff_off = e_lfanew + 4

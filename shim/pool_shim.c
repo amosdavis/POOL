@@ -844,6 +844,14 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
         int i;
         char *flat;
 
+        /* A negative msg_iovlen would skip the sum loop below, let a total
+         * of 0 through, and fail as a spurious EINVAL from the module on a
+         * legitimate empty send. Reject the count itself instead. */
+        if (msg->msg_iovlen < 0) {
+            errno = EINVAL;
+            return -1;
+        }
+
         for (i = 0; i < (int)msg->msg_iovlen; i++)
             total += msg->msg_iov[i].iov_len;
 
@@ -895,6 +903,15 @@ ssize_t recvmsg(int fd, struct msghdr *msg, int flags)
         int i;
         char *flat;
 
+        /* A negative msg_iovlen would skip the sum loop below and let a
+         * total of 0 through to recv(), which the module answers with a
+         * spurious EINVAL for a legitimate empty receive. Reject the
+         * count itself instead. */
+        if (msg->msg_iovlen < 0) {
+            errno = EINVAL;
+            return -1;
+        }
+
         for (i = 0; i < (int)msg->msg_iovlen; i++)
             total += msg->msg_iov[i].iov_len;
 
@@ -941,6 +958,14 @@ ssize_t writev(int fd, const struct iovec *iov, int iovcnt)
         int i;
         char *flat;
 
+        /* A negative iovcnt would skip the sum loop below and let a total
+         * of 0 through, failing as a spurious EINVAL from the module on a
+         * legitimate empty send. Reject the count itself instead. */
+        if (iovcnt < 0) {
+            errno = EINVAL;
+            return -1;
+        }
+
         for (i = 0; i < iovcnt; i++)
             total += iov[i].iov_len;
 
@@ -982,6 +1007,14 @@ ssize_t readv(int fd, const struct iovec *iov, int iovcnt)
         int i;
         char *flat;
         ssize_t ret;
+
+        /* A negative iovcnt would skip the sum loop below and let a total
+         * of 0 through, failing as a spurious EINVAL from the module on a
+         * legitimate empty read. Reject the count itself instead. */
+        if (iovcnt < 0) {
+            errno = EINVAL;
+            return -1;
+        }
 
         for (i = 0; i < iovcnt; i++)
             total += iov[i].iov_len;

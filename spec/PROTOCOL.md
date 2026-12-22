@@ -79,7 +79,7 @@ All POOL packets share a common header. Multi-byte fields are big-endian (networ
 | 0x3 | DATA | Encrypted application data |
 | 0x4 | ACK | Pure acknowledgment |
 | 0x5 | HEARTBEAT | Keepalive with embedded telemetry |
-| 0x6 | REKEY | Session key rotation |
+| 0x6 | REKEY | Session key rotation (payload: be64 epoch ‖ 32-byte X25519 key, §13.6) |
 | 0x7 | CLOSE | Graceful authenticated close |
 | 0x8 | CONFIG | Configuration change announcement |
 | 0x9 | ROLLBACK | Atomic rollback to previous configuration |
@@ -240,11 +240,18 @@ client asked for.
 - Automatic REKEY every 2^32 packets or 1 hour (whichever first)
 - New ephemeral ECDH exchange within encrypted session
 - Old keys zeroed from memory immediately after rotation
+- Each REKEY carries a monotonically increasing epoch as a big-endian
+  64-bit prefix, followed by the initiator's 32-byte X25519 key
+  (`be64(epoch) || pubkey`); receivers refuse a REKEY whose epoch is not
+  strictly greater than the last accepted one (§13.6)
 
 #### 4.5 Sequence Numbers
 - Initial sequence number: output of CSPRNG (cryptographically secure),
-  masked below 2^62 on Windows so the counter stays clear of 2^63
-  (`POOL_KM_SEQ_INIT_MASK`, `windows/driver/pool_km_crypto.c:138-140`)
+  masked below 2^62 on both engines so the counter stays clear of 2^63
+  (`POOL_KM_SEQ_INIT_MASK`, `windows/driver/pool_km_crypto.c:138-140`;
+  mirrored on the Linux engine at `linux/pool_crypto.c`, whose
+  `pool_crypto_derive_keys()` applies the same mask and whose send path
+  stops at the 2^63 limit §13.1 sets)
 - Subsequent: the counter increments by one per packet
   (`pool_crypto_next_seq()`, `linux/pool_crypto.c:1223-1235`)
 - Unpredictable to external observers, prevents prediction attacks
@@ -316,6 +323,11 @@ key C, and organization and segment are zero.
 - DISCOVER packets probe the path MTU using binary search
 - No "silent drops" — every fragment requires HMAC verification
 - Fragment reassembly with cryptographic ordering (no misordering attacks)
+- A reassembled message is complete only when the slots tracked for it
+  cover every byte of the announced total: reassembly MUST track received
+  byte coverage per slot (not merely a LAST_FRAG flag), MUST reject
+  zero-length fragments, MUST NOT treat LAST_FRAG as completing a message
+  with holes, and MUST cap received bytes at the announced total (§13.4)
 - Minimum MTU: 512 bytes (header + minimum payload)
 - MTU re-probed every 60 seconds and on any packet loss detection
 - PMTU cached per-session with graceful degradation
@@ -417,6 +429,7 @@ Error categories:
 | 0x08 | JOURNAL_FULL | Journal storage exhausted |
 | 0x09 | OVERLOAD | Node is overloaded (backpressure signal), or its peer sent past its credit (§14.5) |
 | 0x0A | VERSION_MISMATCH | Protocol version incompatible |
+| 0x0B | SESSION_FULL | No session slot available for the requested session |
 
 ### 11. Security Vulnerability Response
 
@@ -551,6 +564,11 @@ Implementations MUST enforce:
 - Maximum 5-second timeout per incomplete fragment sequence
 - LRU eviction when all fragment slots are occupied
 - Total fragment buffer memory capped at 16 × MTU per peer
+- Full byte-coverage completion: a slot completes a message only when the
+  bytes received across its fragments cover every byte of the announced
+  total. Zero-length fragments MUST be rejected, LAST_FRAG alone MUST NOT
+  complete a message with holes, and the received count MUST be capped at
+  the announced total so a peer cannot drive reassembly past it.
 
 The timeout MUST fire while the peer is silent. An implementation that only
 checks for expired sequences once a packet arrives lets an idle peer hold a
@@ -577,6 +595,20 @@ lexicographically lower session_id MUST proceed as the rekey initiator.
 The other peer MUST abort its rekey attempt and process the received
 REKEY as a responder. Each rekey MUST include a monotonically increasing
 epoch number to disambiguate key material.
+
+**Wire format:** the REKEY payload is a big-endian 64-bit epoch followed
+by the initiator's 32-byte X25519 public key (`be64(epoch) || pubkey`,
+40 bytes). Receivers MUST refuse a REKEY whose epoch is not strictly
+greater than the last accepted one for the session, so a replayed or
+stale REKEY can never roll a session back to an older key epoch.
+
+**Tie-break:** when both peers initiate REKEY at the same time, the peer
+with the lexicographically lower session_id proceeds as initiator; the
+other peer MUST abort its own attempt and process the received REKEY as a
+responder. The epoch check above is what makes a simultaneous-initiation
+collision recoverable rather than fatal: whichever REKEY arrives first
+installs its epoch, and the loser's REKEY (if it carries a non-greater
+epoch) is refused instead of double-installing key material.
 
 **Rationale:** Without deterministic tie-breaking, both peers may use
 inconsistent key material for intermediate packets.

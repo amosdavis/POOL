@@ -14,8 +14,6 @@
 #include <linux/wait.h>
 #include <linux/jiffies.h>
 #include <linux/math64.h>
-#include <linux/bitops.h>
-#include <linux/sort.h>
 
 #include "pool_internal.h"
 
@@ -56,84 +54,150 @@ static int pool_credit_charge(struct pool_session *sess, uint8_t ch,
  * truncated or zero-filled messages -- spec 6 broken by an authenticated
  * peer -- and `received` could wrap its u32 on enough overlaps.
  *
- * Every slot now records WHICH bytes arrived, as a bitmap of the message's
- * own offsets, and a message is complete only when every byte of
- * [0, total_len) is set. LAST_FRAG no longer gates completion: the sender
- * keeps setting it and it still means "this is the last fragment", but a
- * receiver must not deliver on it alone.
+ * Every slot now records WHICH bytes arrived, as a sorted, merged set of
+ * half-open byte ranges, and a message is complete only when those ranges
+ * cover EVERY byte of [0, total_len). LAST_FRAG no longer gates
+ * completion: the sender keeps setting it and it still means "this is the
+ * last fragment", but a receiver must not deliver on it alone.
  *
- * total_len travels as be16, so a message is at most 65535 bytes and the
- * bitmap is at most 1024 x u64 = 8 KiB, allocated once with the buffer and
- * freed with it. `received` counts only bytes that were NOT already set,
- * so it is a true covered count by construction: it can never exceed
- * total_len, can never wrap, and credit can be returned for the part of a
- * fragment that repeated bytes already held.
+ * total_len travels as be16, so a message is at most 65535 bytes. A slot
+ * tracks at most POOL_FRAG_RANGES_MAX disjoint ranges; a peer fragmenting
+ * a message into single bytes to exhaust the tracking is refused rather
+ * than tracked unboundedly (the slot is dropped, its credit returned).
+ *
+ * `received` counts only bytes that were NOT already covered, so it is a
+ * true covered count by construction: it can never exceed total_len, can
+ * never wrap, and credit can be returned for the part of a fragment that
+ * repeated bytes already held.
+ *
+ * The range type and POOL_FRAG_RANGES_MAX live in pool_internal.h, beside
+ * the pool_frag_buf that holds them, so there is exactly one definition.
  */
-#define POOL_COV_WORDS(total)  (((total) + 63) / 64)
 
-/* Grow the bitmap to cover `total` bytes; 0 on success, -ENOMEM otherwise */
-static int pool_frag_cov_grow(struct pool_frag_buf *fb, uint32_t total)
+static int pool_frag_range_cmp(const void *a, const void *b)
 {
-    unsigned int words = POOL_COV_WORDS(total);
-    uint64_t *next;
+    const struct pool_frag_range *ra = a, *rb = b;
 
-    if (fb->cov)
-        return 0;   /* allocated for total_len, fixed for the slot's life */
-
-    next = kvcalloc(words, sizeof(*next), GFP_KERNEL);
-    if (!next)
-        return -ENOMEM;
-    fb->cov = next;
-    fb->cov_words = words;
+    if (ra->off != rb->off)
+        return ra->off < rb->off ? -1 : 1;
+    if (ra->len != rb->len)
+        return ra->len < rb->len ? -1 : 1;
     return 0;
 }
 
-/* Mark [off, off + len) covered; returns the bytes NOT already covered
- * (0 when the fragment repeated bytes this slot already held). The caller
- * has already grown the bitmap to total_len. */
-static uint32_t pool_frag_cov_mark(struct pool_frag_buf *fb, uint32_t off,
-                                   uint32_t len)
+/* Insertion sort, in place, by offset then length. The set is small (a
+ * message is at most 65535 bytes and each fragment adds at most one range,
+ * and the caller refuses a slot past POOL_FRAG_RANGES_MAX), and the set is
+ * re-sorted after every add anyway -- so an O(n^2) sort over at most 64
+ * elements costs less than the lib sort() call would, and needs no <linux/
+ * sort.h>. This mirrors windows/driver/pool_km_session.c's
+ * pool_km_frag_ranges_merge(), which writes its own insertion sort for the
+ * same no-libc reason. */
+static void pool_frag_ranges_isort(struct pool_frag_range *r,
+                                   unsigned int n)
 {
-    uint64_t first_bit = off, last_bit = (uint64_t)off + len;
-    uint32_t added = 0;
-    uint64_t word;
-    unsigned int w;
+    unsigned int i, j;
 
-    for (w = (unsigned int)(first_bit >> 6); w <= (unsigned int)((last_bit - 1) >> 6); w++) {
-        uint64_t lo = first_bit > (uint64_t)w * 64 ? first_bit - (uint64_t)w * 64 : 0;
-        uint64_t hi = last_bit < (uint64_t)(w + 1) * 64
-                      ? last_bit - (uint64_t)w * 64 : 64;
-        uint64_t mask = ((hi >= 64 ? ~0ULL : (1ULL << hi) - 1) &
-                         ~((1ULL << lo) - 1));
+    for (i = 1; i < n; i++) {
+        struct pool_frag_range v = r[i];
 
-        word = fb->cov[w];
-        if ((word & mask) == mask)
-            continue;                       /* already covered */
-        added += (uint32_t)hweight64(mask & ~word);
-        fb->cov[w] = word | mask;
+        j = i;
+        while (j > 0 && pool_frag_range_cmp(&r[j - 1], &v) > 0) {
+            r[j] = r[j - 1];
+            j--;
+        }
+        r[j] = v;
     }
-    return added;
 }
 
-/* 1 when every bit of [0, total) is set. The tail word is masked so bits
- * past the message's own length never count toward completion. */
-static int pool_frag_cov_complete(const struct pool_frag_buf *fb,
-                                  uint32_t total)
+/* Sort and merge, in place; returns the number of disjoint ranges kept.
+ * Adjacent ranges (off == prev end) are merged too, so the set stays
+ * canonical and the completion check only has to walk it once. */
+static unsigned int pool_frag_ranges_merge(struct pool_frag_range *r,
+                                           unsigned int n)
 {
-    unsigned int full = (unsigned int)(total / 64);
-    unsigned int w;
+    unsigned int i, out = 0;
 
-    for (w = 0; w < full; w++)
-        if (fb->cov[w] != ~0ULL)
-            return 0;
-    if (total % 64) {
-        uint64_t tail = (total % 64) == 63 ? ~0ULL
-                                           : ((1ULL << (total % 64)) - 1);
+    if (n < 2)
+        return n;
+    pool_frag_ranges_isort(r, n);
+    out = 1;
+    for (i = 1; i < n; i++) {
+        uint64_t prev_end = (uint64_t)r[out - 1].off + r[out - 1].len;
+        uint64_t this_end = (uint64_t)r[i].off + r[i].len;
 
-        if ((fb->cov[full] & tail) != tail)
-            return 0;
+        if (r[i].off <= prev_end) {
+            /* Overlapping or adjacent: extend the kept range. */
+            if (this_end > prev_end)
+                r[out - 1].len = (uint32_t)(this_end - r[out - 1].off);
+        } else {
+            r[out++] = r[i];
+        }
     }
-    return 1;
+    return out;
+}
+
+/* 1 when the merged ranges cover every byte of [0, total). */
+static int pool_frag_ranges_complete(const struct pool_frag_range *r,
+                                     unsigned int n, uint32_t total)
+{
+    uint64_t covered = 0;
+    unsigned int i;
+
+    for (i = 0; i < n; i++) {
+        if (r[i].off > covered)
+            return 0;   /* a gap before the first range or between two */
+        covered = (uint64_t)r[i].off + r[i].len;
+        if (covered >= total)
+            return 1;
+    }
+    return covered >= total;
+}
+
+/* Add [off, off + len) to the set and merge; returns the bytes NOT already
+ * covered (0 when the fragment repeated bytes this slot already held).
+ * The array must have room for n+1 entries; the caller has already checked
+ * fb->nranges < POOL_FRAG_RANGES_MAX. */
+static uint32_t pool_frag_ranges_add(struct pool_frag_buf *fb, uint32_t off,
+                                     uint32_t len)
+{
+    struct pool_frag_range *r = fb->ranges;
+    unsigned int n = fb->nranges, i, w = 0, added = 0;
+    uint64_t f_off = off, f_end = (uint64_t)off + len;
+    uint64_t new_off = f_off, new_end = f_end;
+
+    /* One pass over the existing ranges, in offset order (the set is kept
+     * sorted and disjoint). Every range that touches or overlaps the new
+     * one is absorbed into the span [new_off, new_end); the rest are
+     * copied through untouched. The bytes the new fragment adds are the
+     * span's length minus the part of the span that was already covered,
+     * and the covered part inside the span is exactly the sum of the
+     * absorbed ranges' lengths -- they are disjoint (merge invariant) and
+     * they lie wholly inside the span, so no byte is counted twice. */
+    for (i = 0; i < n; i++) {
+        uint64_t i_off = r[i].off, i_end = (uint64_t)r[i].off + r[i].len;
+
+        if (i_end < new_off || i_off > new_end) {
+            if (w != i)
+                r[w] = r[i];
+            w++;
+            continue;
+        }
+        if (i_off < new_off)
+            new_off = i_off;
+        if (i_end > new_end)
+            new_end = i_end;
+        added += (uint32_t)(i_end - i_off);   /* already covered inside span */
+    }
+    r[w].off = (uint32_t)new_off;
+    r[w].len = (uint32_t)(new_end - new_off);
+    w++;
+    fb->nranges = w;
+
+    /* The span's length minus what was already covered inside it is the
+     * number of bytes this fragment actually contributes. */
+    added = (uint32_t)((new_end - new_off) - added);
+    return added;
 }
 
 /*
@@ -434,9 +498,7 @@ int pool_data_handle_fragment(struct pool_session *sess,
         return -EINVAL;
     }
 
-    added = pool_frag_ranges_add(fb->ranges, &fb->nranges, frag_offset,
-                                 data_len);
-    pool_frag_ranges_merge(fb->ranges, fb->nranges);
+    added = pool_frag_ranges_add(fb, frag_offset, data_len);
     fb->received += added;
     /* The invariant the old code could not keep: covered bytes never pass
      * the message's own length, so `received` cannot wrap and a peer
@@ -646,7 +708,11 @@ static int pool_credit_grant(struct pool_credit_state *cr, uint8_t ch,
     pool_credit_spare(cr, &sm, &sb);
     hm0 = pool_credit_rx_held_msgs(c);
     hb0 = pool_credit_rx_held_bytes(c);
-    pool_credit_rx_grant(c, wm, wb, sm, sb);
+    /* budget_bytes is this channel's share of the session budget (wb, the
+     * window cap pool_credit_rx_window() already bounded at the share): the
+     * grant must never push max_bytes past it, or the Windows rx queue --
+     * bounded at exactly POOL_RX_SESS_MAX_BYTES -- could not hold it. */
+    pool_credit_rx_grant(c, wm, wb, sm, sb, wb);
     pool_credit_reheld(cr, c, hm0, hb0);
     if (!every &&
         !pool_credit_rx_should_tell(c, wm, wb, c->got_msgs == c->used_msgs))

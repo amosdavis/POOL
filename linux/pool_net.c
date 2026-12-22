@@ -138,6 +138,25 @@ int pool_net_send_packet_locked(struct pool_session *sess, uint8_t type,
     /* C04: the threshold is reported here and acted on by the sender that
      * owns the rekey trigger (pool_telemetry.c's heartbeat). */
     seq = pool_crypto_next_seq(&sess->crypto, &rekey_due);
+    /*
+     * P01 (spec 13.1): the counter must never reach 2^63. pool_crypto_next_seq
+     * has already incremented local_seq by the time it returns, so at this
+     * point local_seq is the sequence number this packet WOULD carry. Refuse
+     * rather than send a sequence at or past POOL_SEQ_LIMIT: advancing the
+     * counter past 2^63 would set the top bit of the AEAD nonce's sequence
+     * field and reuse a (key, nonce) pair under this key epoch. The heartbeat
+     * rekey (POOL_REKEY_PACKETS / POOL_REKEY_SEC) keeps the counter far below
+     * the limit in practice, so this is the fail-closed backstop rather than
+     * the normal path; windows/driver/pool_km_session.c refuses the send at
+     * the same bound (local_seq >= POOL_KM_SEQ_LIMIT). The shadow counter is
+     * NOT touched, so RT-S02 stays exact.
+     */
+    if (sess->crypto.local_seq > POOL_SEQ_LIMIT) {
+        pr_crit("POOL: session %d sequence reached 2^63 — refusing to send\n",
+                (int)(sess - pool.sessions));
+        sess->crypto_compromised = 1;
+        return -EOVERFLOW;
+    }
     if (rekey_due)
         pr_info_ratelimited("POOL: rekey threshold reached (%u packets)\n",
                             sess->crypto.packets_since_rekey);

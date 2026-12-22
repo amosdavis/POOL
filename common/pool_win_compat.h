@@ -854,6 +854,25 @@ static int pool_win_km_ioctl(HANDLE h, unsigned long req, va_list ap)
                 int32_t km_res = kout->result;
                 if (copy_len > want)
                     copy_len = want;
+                /*
+                 * The driver and the service both implement "never cut
+                 * short": a message bigger than `want` stays queued and
+                 * comes back as POOL_WIN_ERR_MSGSIZE with its size (the
+                 * kout->result < 0 branch above). A success reply that
+                 * carries more than the caller's buffer is a contract
+                 * violation -- the old code clamped to `want` and returned
+                 * success, silently truncating the message and overwriting
+                 * rreq->len with the truncated length, destroying the
+                 * "size needed" value the EMSGSIZE contract exists to
+                 * deliver. Refuse instead: nothing is copied, rreq->len is
+                 * left untouched, and the reply's own length is reported
+                 * back as the error the caller's buffer could not carry.
+                 */
+                if (kout->len > want) {
+                    free(out_buf);
+                    rreq->len = kout->len;
+                    return pool_win_set_errno(POOL_WIN_ERR_MSGSIZE);
+                }
                 if (copy_len > 0)
                     memcpy((void *)(uintptr_t)rreq->data_ptr,
                            out_buf + sizeof(struct pool_km_recv_out), copy_len);

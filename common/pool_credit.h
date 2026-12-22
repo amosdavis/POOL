@@ -76,12 +76,24 @@ void pool_credit_rx_init(struct pool_credit_rx *rx);
  * sent_* instead of got_*: for any state where the sender's totals match
  * what the receiver has counted, tx_fits(c, len) is 1 exactly when
  * rx_take(c, len) returns 0. A message that fits must therefore never be
- * refused on the far side. Both carry a `total <= max` term before the
+ * refused on the far side. Both carry a `total < max` term before the
  * subtraction so a past-the-limit state refuses instead of underflowing
  * the uint64_t difference into a false pass; that term is unreachable
- * today (limits only rise and totals only grow, so a total never passes
- * its limit) but is the only thing that would keep the two in agreement
- * if it ever were.
+ * today through fits/charge/raise (limits only rise and totals only grow,
+ * so a total never passes its limit) but is the only thing that would keep
+ * the two in agreement if it ever were.
+ *
+ * The mirror is exact, comparison for comparison: `sent_msgs < max_msgs`
+ * against `got_msgs < max_msgs`, `sent_bytes <= max_bytes` against
+ * `got_bytes <= max_bytes`, and the same subtraction bound. The older
+ * rx_take() read its message term as `>=` while tx_fits() read `<=`, so a
+ * channel sitting at got == max -- reachable: the Linux LRU fragment-
+ * eviction path charges pool_credit_used() after take(), and a rekey that
+ * re-inits tx while rx keeps its totals leaves the drained channel there
+ * -- refused a compliant peer's first maximum-size message that tx_fits()
+ * had already passed. One message, one fatal "credit-overrun". The two
+ * tests are now literally the same predicate; if one changes, the other
+ * must change with it.
  */
 int  pool_credit_tx_fits(const struct pool_credit_tx *c, uint32_t len);
 void pool_credit_tx_charge(struct pool_credit_tx *c, uint32_t len);
@@ -108,11 +120,21 @@ void pool_credit_rx_window(const struct pool_credit_rx *c,
                            uint64_t share_msgs, uint64_t share_bytes,
                            uint64_t *win_msgs, uint64_t *win_bytes);
 /* Raises the limits of a subscribed channel toward win (its window) using
- * at most spare more of the caller's budget than the channel holds now.
- * Never lowers a limit. */
+ * at most spare more of the caller's budget than the channel holds now, and
+ * never past budget_bytes -- the caller's whole session share. `spare` alone
+ * does not bound the result: it is the budget less what is held now, and a
+ * channel that was UNSUBSCRIBEd while its credit was already granted holds
+ * only its raw counters, so spare can be large while max_bytes is still
+ * granted. Without the budget term the new limit could pass budget_bytes by
+ * up to the floor (65,534 bytes), which the Windows engine's rx queue --
+ * bounded at exactly POOL_RX_SESS_MAX_BYTES -- cannot hold: a peer sending
+ * within its granted credit would hit the enqueue failure that comment
+ * calls impossible. Never lowers a limit. The clamp may never pull
+ * max_bytes below used + FLOOR either: spec 14.3 promises a subscribed
+ * channel at least one more maximum message even at zero spare. */
 void pool_credit_rx_grant(struct pool_credit_rx *c, uint64_t win_msgs,
                           uint64_t win_bytes, uint64_t spare_msgs,
-                          uint64_t spare_bytes);
+                          uint64_t spare_bytes, uint64_t budget_bytes);
 /* 1 if the peer should hear this channel's limits now (14.4): they grew
  * by half a window, or everything has been delivered (drained) and the
  * peer is close to the end of what it was told. */

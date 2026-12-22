@@ -130,6 +130,15 @@ int pool_credit_tx_raise(struct pool_credit_tx *c, uint64_t max_msgs,
 
 int pool_credit_rx_take(struct pool_credit_rx *c, uint32_t len)
 {
+    /* The exact mirror of pool_credit_tx_fits(), comparison for
+     * comparison: tx_fits() reads sent_msgs < max_msgs, sent_bytes <=
+     * max_bytes, len <= max_bytes - sent_bytes; this reads got_* for
+     * sent_*. The older message term here read `>=` against tx_fits()'s
+     * `<=`, so the two disagreed at exactly got == max -- the drained-
+     * channel state the LRU-eviction and rekey paths leave behind -- and
+     * refused a compliant peer's first maximum-size message that
+     * tx_fits() had passed, which linux/pool_session.c treats as fatal
+     * ("credit-overrun"). */
     if (c->got_msgs >= c->max_msgs || c->got_bytes > c->max_bytes ||
         (uint64_t)len > c->max_bytes - c->got_bytes)
         return -1;
@@ -175,7 +184,7 @@ void pool_credit_rx_window(const struct pool_credit_rx *c,
 
 void pool_credit_rx_grant(struct pool_credit_rx *c, uint64_t win_msgs,
                           uint64_t win_bytes, uint64_t spare_msgs,
-                          uint64_t spare_bytes)
+                          uint64_t spare_bytes, uint64_t budget_bytes)
 {
     uint64_t target;
 
@@ -187,8 +196,41 @@ void pool_credit_rx_grant(struct pool_credit_rx *c, uint64_t win_msgs,
         c->max_msgs = c->used_msgs + target;
     target = pc_min(pc_max(win_bytes, POOL_CREDIT_FLOOR_BYTES),
                     pool_credit_rx_held_bytes(c) + spare_bytes);
-    if (c->used_bytes + target > c->max_bytes)
-        c->max_bytes = c->used_bytes + target;
+    /*
+     * spare alone does not bound the new limit: it is the budget less what
+     * is held now, and a channel that was UNSUBSCRIBEd while its credit was
+     * already granted holds only its raw counters (the floor no longer
+     * applies), so held_bytes + spare can still leave used + target past
+     * the session share -- up to 65,534 bytes past POOL_RX_SESS_MAX_BYTES,
+     * which the Windows rx queue, bounded at exactly that share, cannot
+     * hold. Re-clamp to the budget the caller passed -- but ONLY while the
+     * channel is within its budget. A channel the application has been
+     * reading from has used_bytes past its share, and a busy channel's
+     * cumulative delivered bytes run far beyond it (a 4 MB share can carry
+     * hundreds of MB over a session); clamping there would pin max_bytes at
+     * used + FLOOR and stall the peer, which is the opposite of the grant's
+     * job. The window (max - used) is already bounded by target above (via
+     * held + spare), so the rx queue cannot be overrun even when the cap is
+     * skipped. The clamp may never pull max_bytes below used + FLOOR (nor
+     * below the limit it already had): spec 14.3 promises a subscribed
+     * channel at least one more maximum message even at zero spare, and
+     * "never lowers a limit" is this function's own contract.
+     */
+    if (c->used_bytes + target > c->max_bytes) {
+        uint64_t cap_b = c->used_bytes + target;
+        uint64_t floor_b = c->used_bytes + POOL_CREDIT_FLOOR_BYTES;
+
+        /* Only cap while the channel is within its budget: used + FLOOR must
+         * fit under budget_bytes for the cap to be meaningful. Past that the
+         * channel has outgrown its share and the window is bounded by target. */
+        if (cap_b > budget_bytes && floor_b <= budget_bytes) {
+            cap_b = budget_bytes;
+            if (cap_b < c->max_bytes)
+                cap_b = c->max_bytes;
+        }
+        if (cap_b > c->max_bytes)
+            c->max_bytes = cap_b;
+    }
 }
 
 int pool_credit_rx_should_tell(const struct pool_credit_rx *c,

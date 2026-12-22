@@ -98,18 +98,22 @@ static void test_receiver(void)
     CHECK(pool_credit_rx_held_bytes(&c) == POOL_CREDIT_FLOOR_BYTES, "held: the floor while subscribed");
     CHECK(pool_credit_rx_held_msgs(&rx[9]) == 0, "nothing held for an unsubscribed channel");
 
-    /* No budget to spare: the floor still lets one more maximum message in */
-    pool_credit_rx_grant(&c, 512, 4u << 20, 0, 0);
+    /* No budget to spare: the floor still lets one more maximum message in.
+     * budget_bytes is the channel's share of the session budget; here it is
+     * set above the window so the basic grant semantics are exercised without
+     * the share clamp biting (the share clamp is what test_simulation and
+     * test_subscribe_busy pin down). */
+    pool_credit_rx_grant(&c, 512, 4u << 20, 0, 0, 8u << 20);
     CHECK(c.max_msgs == 2 && c.max_bytes == 2 * 65535ull, "14.3: floor grant once drained");
     /* With budget, up to the window */
-    pool_credit_rx_grant(&c, 512, 4u << 20, 1000, 8u << 20);
+    pool_credit_rx_grant(&c, 512, 4u << 20, 1000, 8u << 20, 8u << 20);
     CHECK(c.max_bytes - c.used_bytes == (4u << 20), "grant fills the window");
     CHECK(c.max_msgs - c.used_msgs == 512, "message window");
-    pool_credit_rx_grant(&c, 512, 1u << 20, 1000, 8u << 20);
+    pool_credit_rx_grant(&c, 512, 1u << 20, 1000, 8u << 20, 8u << 20);
     CHECK(c.max_bytes - c.used_bytes == (4u << 20), "a smaller window never lowers a limit");
 
     rx[5].subscribed = 0;
-    pool_credit_rx_grant(&rx[5], 512, 1u << 20, 1000, 1u << 20);
+    pool_credit_rx_grant(&rx[5], 512, 1u << 20, 1000, 1u << 20, 8u << 20);
     CHECK(rx[5].max_bytes == 0, "no grants on unsubscribed channels");
 }
 
@@ -238,7 +242,7 @@ static void policy_grant(int ch)
         n += rx[i].subscribed;
     pool_credit_rx_window(&rx[ch], 512ull / (n + 1), (4ull << 20) / (n + 1), &wm, &wb);
     pool_credit_rx_grant(&rx[ch], wm, wb, hm < 512 ? 512 - hm : 0,
-                         hb < (4ull << 20) ? (4ull << 20) - hb : 0);
+                         hb < (4ull << 20) ? (4ull << 20) - hb : 0, wb);
 }
 
 static void test_subscribe_busy(void)
@@ -301,7 +305,7 @@ static void sim_consume(int ch, uint32_t len)
     hb = held_b(); hm = held_m();
     sb = hb < SB ? SB - hb : 0;
     sm = hm < SM ? SM - hm : 0;
-    pool_credit_rx_grant(&rx[ch], SM / SIM_CH, SB / SIM_CH, sm, sb);
+    pool_credit_rx_grant(&rx[ch], SM / SIM_CH, SB / SIM_CH, sm, sb, SB / SIM_CH);
     CHECK(held_b() <= SB && held_m() <= SM, "never holds more than the budget");
     drained = rx[ch].got_msgs == rx[ch].used_msgs;
     if (pool_credit_rx_should_tell(&rx[ch], SM / SIM_CH, SB / SIM_CH, drained)) {
@@ -325,7 +329,7 @@ static void test_simulation(void)
         uint64_t hb, hm;
         rx[ch].subscribed = 1;      /* subscribe: grant from spare and tell */
         hb = held_b(); hm = held_m();
-        pool_credit_rx_grant(&rx[ch], SM / SIM_CH, SB / SIM_CH, SM - hm, SB - hb);
+        pool_credit_rx_grant(&rx[ch], SM / SIM_CH, SB / SIM_CH, SM - hm, SB - hb, SB / SIM_CH);
         pool_credit_rx_tell(&rx[ch], (uint8_t)ch, &e);
         pool_credit_tx_raise(&tx[ch], e.max_msgs, e.max_bytes);
     }

@@ -24,6 +24,7 @@
 #include <linux/kernel.h>
 #include <linux/slab.h>
 #include <linux/jiffies.h>
+#include <linux/ktime.h>
 #include <crypto/hash.h>
 
 #include "pool_internal.h"

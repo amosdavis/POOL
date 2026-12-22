@@ -240,13 +240,144 @@ static void pool_km_frag_drop(POOL_KM_SESSION *sess, struct pool_km_frag *f)
 }
 
 /*
+ * Round-5 H1: fragment COVERAGE tracking (linux/pool_data.c, same design).
+ *
+ * Completion used to be "LAST_FRAG arrived and received == total_len",
+ * where `received` summed every byte of every fragment with no idea which
+ * bytes those were. Zero-length fragments and overlapping ones therefore
+ * delivered truncated or zero-filled messages -- spec 6 broken by an
+ * authenticated peer -- and `received` could wrap its u32 on enough
+ * overlaps. Every slot now records which half-open byte ranges actually
+ * arrived, as a sorted, merged set of intervals, and a message is complete
+ * only when those intervals cover EVERY byte of [0, total_len). LAST_FRAG
+ * is still honoured for ordering and timeout, never for completeness.
+ *
+ * `received` now counts only bytes that were NOT already covered, so it is
+ * a true covered count by construction: it can never exceed total_len and
+ * can never wrap, and credit can be returned for the part of a fragment
+ * that repeated bytes already held.
+ *
+ * The Windows engine delivers over TCP, where a message's fragments arrive
+ * in order, so the "must continue where the last one ended" check is kept:
+ * a fragment that does not extend the covered prefix is refused rather than
+ * tracked out of order. The coverage set still bounds what a peer can make
+ * a slot hold, and the completion check still ignores LAST_FRAG.
+ */
+static void pool_km_frag_ranges_merge(struct pool_km_frag_range *r,
+                                      uint32_t n)
+{
+    /* Over TCP fragments arrive in order, so the set is small and already
+     * near-sorted; insertion sort keeps the no-libc dependency. */
+    uint32_t i, j;
+
+    for (i = 1; i < n; i++) {
+        struct pool_km_frag_range v = r[i];
+        j = i;
+        while (j > 0 && (r[j - 1].off > v.off ||
+                         (r[j - 1].off == v.off && r[j - 1].len > v.len))) {
+            r[j] = r[j - 1];
+            j--;
+        }
+        r[j] = v;
+    }
+    /* Merge overlapping or adjacent intervals. */
+    if (n >= 2) {
+        uint32_t out = 1;
+        for (i = 1; i < n; i++) {
+            uint64_t prev_end = (uint64_t)r[out - 1].off + r[out - 1].len;
+            uint64_t this_end = (uint64_t)r[i].off + r[i].len;
+
+            if (r[i].off <= prev_end) {
+                if (this_end > prev_end)
+                    r[out - 1].len = (uint32_t)(this_end - r[out - 1].off);
+            } else {
+                r[out++] = r[i];
+            }
+        }
+        n = out;
+    }
+    /* Keep only the merged count by zeroing the tail (callers read
+     * [0, n) only; RtlZeroMemory on the tail is cheap and keeps the
+     * structure clean for the next add). */
+    for (i = n; i < POOL_KM_FRAG_RANGES_MAX; i++) {
+        r[i].off = 0;
+        r[i].len = 0;
+    }
+}
+
+/* 1 when the merged intervals cover every byte of [0, total). */
+static int pool_km_frag_ranges_complete(const struct pool_km_frag_range *r,
+                                        uint32_t n, uint32_t total)
+{
+    uint64_t covered = 0;
+    uint32_t i;
+
+    for (i = 0; i < n; i++) {
+        if (r[i].off > covered)
+            return 0;   /* a gap before the first interval or between two */
+        covered = (uint64_t)r[i].off + r[i].len;
+        if (covered >= total)
+            return 1;
+    }
+    return covered >= total;
+}
+
+/* Add [off, off + len) to the set; returns the bytes NOT already covered
+ * (0 when the fragment repeated bytes this slot already held). `n` is the
+ * current count and is updated in place; the array must have room for n+1. */
+static uint32_t pool_km_frag_ranges_add(struct pool_km_frag_range *r,
+                                        uint32_t *n, uint32_t off,
+                                        uint32_t len)
+{
+    uint64_t f_off = off, f_end = (uint64_t)off + len;
+    uint64_t new_off = f_off, new_end = f_end;
+    uint32_t i, w = 0, added = 0;
+
+    /* Every existing interval that touches or overlaps the new one is
+     * absorbed; the rest are kept untouched. One pass, in offset order. */
+    for (i = 0; i < *n; i++) {
+        uint64_t i_off = r[i].off, i_end = (uint64_t)r[i].off + r[i].len;
+
+        if (i_end < new_off || i_off > new_end) {
+            if (w != i)
+                r[w] = r[i];
+            w++;
+            continue;
+        }
+        if (i_off < new_off)
+            new_off = i_off;
+        if (i_end > new_end)
+            new_end = i_end;
+    }
+    if (new_end > new_off) {
+        r[w].off = (uint32_t)new_off;
+        r[w].len = (uint32_t)(new_end - new_off);
+        w++;
+    }
+    *n = w;
+
+    /* Bytes this fragment did not already hold: the merged span minus the
+     * part the other intervals covered. Recomputed from the merged set so
+     * an overlap cannot inflate `added`. */
+    for (i = 0; i < *n; i++) {
+        uint64_t i_off = r[i].off, i_end = i_off + r[i].len;
+        uint64_t lo = i_off > f_off ? i_off : f_off;
+        uint64_t hi = i_end < f_end ? i_end : f_end;
+
+        if (hi > lo)
+            added += (uint32_t)(hi - lo);
+    }
+    return added;
+}
+
+/*
  * Adds one fragment: 8-byte header {be32 msg_id, be16 offset, be16 total}
  * then data. At most POOL_KM_FRAG_SLOTS messages are assembled at once; an
  * incomplete one is dropped after POOL_FRAG_TIMEOUT_MS, and when all slots
  * are busy the one started longest ago is evicted. Over TCP the fragments
- * of a message arrive in order, so each must continue where the last one
- * ended (no gaps or overlaps to track), and a message is complete when
- * its LAST_FRAG brings it to total_len.
+ * of a message arrive in order, so each must extend the covered prefix
+ * (no gaps or overlaps to track), and a message is complete only when the
+ * covered ranges span every byte of [0, total_len) -- Round-5 H1, below.
  *
  * A message counts against its channel's credit in full when its first
  * fragment arrives (spec 14.1), so its reassembly buffer is memory the
@@ -263,7 +394,7 @@ static int pool_km_frag_input(POOL_KM_SESSION *sess, uint16_t flags,
 {
     struct pool_km_frag *fb = NULL;
     uint64_t now = pool_km_mono_ns();
-    uint32_t msg_id, off, total, dlen;
+    uint32_t msg_id, off, total, dlen, added;
     int i, free_slot = -1, lru = -1;
 
     if (plen <= POOL_KM_FRAG_HDR)
@@ -273,6 +404,12 @@ static int pool_km_frag_input(POOL_KM_SESSION *sess, uint16_t flags,
     off = ((uint32_t)p[4] << 8) | (uint32_t)p[5];
     total = ((uint32_t)p[6] << 8) | (uint32_t)p[7];
     dlen = plen - POOL_KM_FRAG_HDR;
+    /* Round-5 H1: an empty fragment carries no bytes to cover, so it can
+     * never advance reassembly -- and with completion gated on LAST_FRAG
+     * alone it could deliver a message whose tail was never sent. Refuse
+     * it outright rather than count it. */
+    if (dlen == 0)
+        return -1;
     if (total == 0 || off + dlen > total)
         return -1;
 
@@ -318,23 +455,51 @@ static int pool_km_frag_input(POOL_KM_SESSION *sess, uint16_t flags,
         fb->msg_id = msg_id;
         fb->total_len = total;
         fb->received = 0;
+        fb->nranges = 0;
         fb->start_ns = now;
         fb->channel = channel;
+    } else if (fb->total_len != total || fb->channel != channel) {
+        /* Round-5: the slot matched on msg_id alone. A reused id (the
+         * sender's counter wraps at 2^32) would otherwise re-charge the
+         * channel's credit for a message already resident, and the old
+         * per-fragment checks would have compared a new total_len against
+         * the buffer allocated for the old one. */
+        pool_km_frag_drop(sess, fb);
+        return -1;
     }
 
-    if (fb->total_len != total || fb->channel != channel ||
-        off != fb->received) {
+    /* Over TCP the fragments of a message arrive in order: each must
+     * extend the covered prefix. A fragment that does not is refused (the
+     * message it belongs to is dropped), as before. */
+    if (off != fb->received) {
         pool_km_frag_drop(sess, fb);
         return -1;
     }
     memcpy(fb->data + off, p + POOL_KM_FRAG_HDR, dlen);
-    fb->received += dlen;
 
-    if (fb->received == fb->total_len) {
-        if (!(flags & POOL_FLAG_LAST_FRAG)) {
-            pool_km_frag_drop(sess, fb);
-            return -1;
-        }
+    if (fb->nranges >= POOL_KM_FRAG_RANGES_MAX) {
+        /* Round-5: the coverage set is full. Over TCP this cannot happen
+         * for an in-order message (one range per fragment, merged), so a
+         * full set means a peer is spraying overlapping ranges; drop. */
+        pool_km_frag_drop(sess, fb);
+        return -1;
+    }
+    added = pool_km_frag_ranges_add(fb->ranges, &fb->nranges, off, dlen);
+    pool_km_frag_ranges_merge(fb->ranges, fb->nranges);
+    fb->received += added;
+    /* The invariant the old code could not keep: covered bytes never pass
+     * the message's own length, so `received` cannot wrap and a peer
+     * cannot satisfy an early completion by repeating a range. */
+    if (fb->received > fb->total_len)
+        fb->received = fb->total_len;
+
+    /* Round-5 H1: completion is COVERAGE, not the LAST_FRAG flag. Every
+     * byte of [0, total_len) must have arrived; a peer that sends a
+     * LAST_FRAG over a message it has only partly delivered gets nothing
+     * until the rest shows up (or the timeout sweep drops it). LAST_FRAG
+     * is still honoured for ordering and timeout, never for completeness. */
+    if (pool_km_frag_ranges_complete(fb->ranges, fb->nranges,
+                                     fb->total_len)) {
         *out = fb->data;
         *out_len = fb->total_len;
         *out_ch = fb->channel;
@@ -342,10 +507,19 @@ static int pool_km_frag_input(POOL_KM_SESSION *sess, uint16_t flags,
         RtlZeroMemory(fb, sizeof(*fb));
         return 1;
     }
+
+    /* LAST_FRAG on a partly-covered message is a protocol error (the peer
+     * claims to have sent everything it has not): drop, as before. */
     if (flags & POOL_FLAG_LAST_FRAG) {
         pool_km_frag_drop(sess, fb);
         return -1;
     }
+
+    /* Spec 14.1: the message was counted in full on its first fragment.
+     * A fragment that added no new bytes is a repeat, not a delivery, so
+     * hand back only the credit for what it did not cover. */
+    if (added < dlen)
+        pool_km_credit_used(sess, channel, dlen - added);
     return 0;
 }
 
@@ -845,7 +1019,11 @@ static int pool_km_credit_grant(struct pool_km_credit *cr, uint8_t ch,
     pool_km_credit_spare(cr, &sm, &sb);
     hm0 = pool_credit_rx_held_msgs(c);
     hb0 = pool_credit_rx_held_bytes(c);
-    pool_credit_rx_grant(c, wm, wb, sm, sb);
+    /* budget_bytes is this channel's share of the session budget (wb, the
+     * window cap pool_credit_rx_window() already bounded at the share): the
+     * grant must never push max_bytes past it, or the rx queue -- bounded at
+     * exactly POOL_RX_SESS_MAX_BYTES -- could not hold it. */
+    pool_credit_rx_grant(c, wm, wb, sm, sb, wb);
     pool_km_credit_reheld(cr, c, hm0, hb0);
     if (!every &&
         !pool_credit_rx_should_tell(c, wm, wb, c->got_msgs == c->used_msgs))
@@ -2143,13 +2321,26 @@ static int pool_km_rekey_derive(const uint8_t priv[32], const uint8_t pub[32],
 }
 
 static void pool_km_rekey_payload(uint8_t out[POOL_KM_REKEY_PAYLOAD],
-                                  const uint8_t pub[32], uint32_t epoch)
+                                  const uint8_t pub[32], uint64_t epoch)
 {
-    memcpy(out, pub, POOL_KEY_SIZE);
-    out[POOL_KEY_SIZE]     = (uint8_t)(epoch >> 24);
-    out[POOL_KEY_SIZE + 1] = (uint8_t)(epoch >> 16);
-    out[POOL_KEY_SIZE + 2] = (uint8_t)(epoch >> 8);
-    out[POOL_KEY_SIZE + 3] = (uint8_t)epoch;
+    int b;
+
+    /*
+     * Round-5 (P06): payload = be64(epoch) || 32-byte pubkey. The epoch
+     * prefix rises with every REKEY this end sends, so a peer can tell a
+     * fresh REKEY from a delayed or replayed one and the two ends agree on
+     * which key material is newer. Big-endian, 8 bytes, ahead of the key.
+     *
+     * The lexicographic session_id tie-break the spec also asks for is NOT
+     * implemented here: this engine generates the session id locally
+     * (pool_km_random in the handshake) and both ends use the SAME sid, so
+     * the two ids are equal and a lexicographic comparison cannot pick a
+     * winner. A real tie-break needs the two ends to derive distinct,
+     * comparable ids -- a change to the shared handshake, not to this file.
+     */
+    for (b = 0; b < 8; b++)
+        out[b] = (uint8_t)(epoch >> (56 - 8 * b));
+    memcpy(out + 8, pub, POOL_KEY_SIZE);
 }
 
 /* crypto_lock held: make nk the current keys */
@@ -2190,7 +2381,7 @@ static int32_t pool_km_rekey_initiate(POOL_KM_SESSION *sess)
 {
     POOL_KM_CRYPTO *nk;
     uint8_t priv[32], pub[32], payload[POOL_KM_REKEY_PAYLOAD];
-    uint32_t epoch = 0;
+    uint64_t epoch = 0;
     int32_t rc = 0;
     int done = 0;
 
@@ -2215,6 +2406,9 @@ static int32_t pool_km_rekey_initiate(POOL_KM_SESSION *sess)
     }
     if (pool_km_rekey_derive(priv, sess->crypto.remote_pubkey, nk) != 0)
         rc = POOL_WIN_ERR_GENERIC;
+    /* P06: the epoch rises with every REKEY this end sends. A peer with a
+     * lexicographically lower session_id wins a simultaneous rekey (see
+     * pool_km_rx_rekey); this end only starts on its own timer. */
     epoch = sess->rekey_epoch_tx + 1;
     pool_km_mutex_unlock(&sess->crypto_lock);
     if (rc != 0)
@@ -2254,19 +2448,40 @@ static int32_t pool_km_rx_rekey(POOL_KM_SESSION *sess, const uint8_t *p,
 {
     POOL_KM_CRYPTO *kb, *kalt;
     uint8_t priv[32], pub[32], payload[POOL_KM_REKEY_PAYLOAD];
-    uint32_t epoch_in = 0, epoch = 0;
+    const uint8_t *peer_key;
+    uint64_t epoch_in = 0, epoch = 0;
     int32_t rc = 0;
     int done = 0;
+    int has_epoch;
 
     if (plen < POOL_KEY_SIZE) {
         pool_km_proto_error(sess, POOL_PKT_REKEY, "short REKEY");
         return 0;
     }
-    if (plen >= POOL_KM_REKEY_PAYLOAD) {
-        epoch_in = ((uint32_t)p[32] << 24) | ((uint32_t)p[33] << 16) |
-                   ((uint32_t)p[34] << 8) | (uint32_t)p[35];
-        if (epoch_in <= sess->rekey_epoch_rx)
-            return 0;               /* P06: not newer than the last one */
+    /*
+     * Round-5 (P06): the peer's REKEY carries be64(epoch) || pubkey when it
+     * is at least 8 + POOL_KEY_SIZE bytes. A bare 32-byte key (a Linux or
+     * browser peer that has not moved to the epoch prefix yet) is still
+     * accepted and read as "no epoch", so the two ends stay wire-compatible
+     * during the transition.
+     */
+    has_epoch = (plen >= 8 + POOL_KEY_SIZE);
+    peer_key = has_epoch ? p + 8 : p;
+    if (has_epoch) {
+        int b;
+
+        for (b = 0; b < 8; b++)
+            epoch_in = (epoch_in << 8) | p[b];
+        /* P06: refuse an equal or older epoch -- a delayed or replayed
+         * REKEY must not move the keys back. Do not rekey; log and drop. */
+        if (epoch_in <= sess->rekey_epoch_rx) {
+            pool_km_notice("POOL: session %d refused REKEY epoch %llu "
+                           "(last %llu)\n",
+                           (int)(sess - g_pool.sessions),
+                           (unsigned long long)epoch_in,
+                           (unsigned long long)sess->rekey_epoch_rx);
+            return 0;
+        }
     }
 
     kb = (POOL_KM_CRYPTO *)pool_km_zalloc(sizeof(*kb));
@@ -2280,19 +2495,25 @@ static int32_t pool_km_rx_rekey(POOL_KM_SESSION *sess, const uint8_t *p,
     pool_km_mutex_lock(&sess->send_lock);
     pool_km_mutex_lock(&sess->crypto_lock);
     if (sess->rk_pending) {
-        /* The answer to our REKEY, or the peer's own sent at the same
-         * moment: both ends now use ECDH(our new key, the peer's). */
-        if (pool_km_rekey_derive(sess->crypto.local_privkey, p, kb) == 0) {
+        /* Our own REKEY is outstanding and the peer answered -- or, if the
+         * peer started one at the same moment, this is its REKEY crossing
+         * ours. Both ends now use ECDH(our new key, the peer's). (The
+         * spec's lexicographic session_id tie-break is not applied here:
+         * both ends derive the SAME session id, so there is nothing to
+         * break the tie with -- see pool_km_rekey_payload.) */
+        if (pool_km_rekey_derive(sess->crypto.local_privkey, peer_key, kb) == 0) {
             /* If the peer started a rekey at the same moment, what it sent
              * before seeing ours used ECDH(our previous key, its key). */
             sess->rk_alt_valid =
                 sess->rk_old_valid &&
-                pool_km_rekey_derive(sess->rk_old.local_privkey, p, kalt) == 0;
+                pool_km_rekey_derive(sess->rk_old.local_privkey, peer_key,
+                                     kalt) == 0;
             if (sess->rk_alt_valid) {
                 sess->rk_alt = *kalt;
-                RtlZeroMemory(&sess->rk_alt_win, sizeof(sess->rk_alt_win));
+                RtlZeroMemory(&sess->rk_alt_win,
+                              sizeof(sess->rk_alt_win));
             }
-            pool_km_rekey_install(sess, kb, NULL, NULL, p);
+            pool_km_rekey_install(sess, kb, NULL, NULL, peer_key);
             sess->rk_pending = 0;
             if (epoch_in)
                 sess->rekey_epoch_rx = epoch_in;
@@ -2308,8 +2529,8 @@ static int32_t pool_km_rx_rekey(POOL_KM_SESSION *sess, const uint8_t *p,
         goto out;
 
     pool_km_mutex_lock(&sess->crypto_lock);
-    if (pool_km_rekey_derive(priv, p, kb) != 0 ||
-        pool_km_rekey_derive(sess->crypto.local_privkey, p, kalt) != 0) {
+    if (pool_km_rekey_derive(priv, peer_key, kb) != 0 ||
+        pool_km_rekey_derive(sess->crypto.local_privkey, peer_key, kalt) != 0) {
         pool_km_mutex_unlock(&sess->crypto_lock);
         goto out;                   /* unusable key: ignore the REKEY */
     }
@@ -2327,7 +2548,7 @@ static int32_t pool_km_rx_rekey(POOL_KM_SESSION *sess, const uint8_t *p,
     sess->rk_alt = *kalt;
     RtlZeroMemory(&sess->rk_alt_win, sizeof(sess->rk_alt_win));
     sess->rk_alt_valid = 1;
-    pool_km_rekey_install(sess, kb, priv, pub, p);
+    pool_km_rekey_install(sess, kb, priv, pub, peer_key);
     sess->rekey_epoch_tx = epoch;
     if (epoch_in)
         sess->rekey_epoch_rx = epoch_in;

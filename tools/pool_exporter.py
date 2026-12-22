@@ -34,6 +34,12 @@ PORT_MAX = 65535
 # daemon thread, killing collection while the HTTP server keeps serving
 # stale (or never-collected) metrics with no error visible to the operator.
 MIN_INTERVAL = 1
+# An unbounded --interval is accepted by argparse (type=int) but silently
+# stops the collector from doing anything useful: a 2**62-second interval is
+# an effective "never collect again", and the HTTP server keeps serving the
+# first collection forever. Cap it at 24 hours, which covers every sane
+# monitoring cadence an operator would plausibly set.
+MAX_INTERVAL = 86400
 # Loopback, not the empty string. /metrics carries peer addresses, byte and
 # packet counters, session states, MTU and RTT, and there is no auth on the
 # endpoint, so binding "" (every interface) hands all of it to anyone who can
@@ -237,6 +243,29 @@ def collect_metrics():
         metrics["total_bytes_recv"] = sum(s["bytes_recv"] for s in sessions)
 
 
+def _label(v):
+    """Escape a Prometheus label value.
+
+    Label values are delimited by double quotes, so a `"` inside a value
+    would end the value early and let the rest of the string be parsed as
+    new labels -- label injection into the scrape. A backslash would escape
+    the closing quote, and a literal newline would break the exposition
+    line. The parser deliberately keeps peer_addr/state/idx verbatim from
+    /proc (the kernel's own format could change, or a vendored kernel could
+    differ), so the escaping has to happen here at render time.
+
+    Escaping: `\\` -> `\\\\`, `"` -> `\\"`, newline -> `\\n`. A tab is left
+    alone (it cannot terminate a quoted value; smoke.py pins the rendered
+    bytes for the repo's hostile input, which carries a literal backslash-t
+    and expects the backslash doubled).
+    """
+    s = str(v)
+    s = s.replace("\\", "\\\\")
+    s = s.replace('"', '\\"')
+    s = s.replace("\n", "\\n")
+    return s
+
+
 def format_prometheus():
     """Format metrics as Prometheus text exposition."""
     lines = []
@@ -276,7 +305,9 @@ def format_prometheus():
         # Per-session metrics
         tel_by_idx = metrics.get("telemetry_by_idx", {})
         for sess in metrics.get("sessions", []):
-            labels = f'idx="{sess["idx"]}",peer="{sess["peer_addr"]}",state="{sess["state"]}"'
+            labels = (f'idx="{_label(sess["idx"])}",'
+                      f'peer="{_label(sess["peer_addr"])}",'
+                      f'state="{_label(sess["state"])}"')
 
             # RTT comes from /proc/pool/telemetry (per ESTABLISHED session,
             # keyed by idx). Sessions with no telemetry row -- not
@@ -326,7 +357,7 @@ def format_prometheus():
         lines.append("")
 
         for row in metrics.get("telemetry", []):
-            idx_label = f'idx="{row["idx"]}"'
+            idx_label = f'idx="{_label(row["idx"])}"'
             for series, key, help_text in (
                 ("pool_session_rtt_us", "rtt_us",
                  "Session RTT in microseconds"),
@@ -510,9 +541,10 @@ def _self_test():
     assert "pool_bytes_sent_total 12345720" in out
 
     # --- argument validation -------------------------------------------------
-    # Bad --port / --interval values must be rejected up front (exit 2 via
-    # parser.error), not deferred to a bind() OverflowError or a collector
-    # thread that dies on the first sleep().
+    # Bad --port / --interval / --address values must be rejected up front
+    # (exit 2 via parser.error), not deferred to a bind() OverflowError, a
+    # collector thread that dies on the first sleep(), or a raw socket
+    # traceback after the collector has started.
     for bad_argv, label in (
         (["--port", "0"], "port 0 (ephemeral-port ambush)"),
         (["--port", "65536"], "port above 65535"),
@@ -520,11 +552,15 @@ def _self_test():
         (["--interval", "0"], "zero interval (busy loop)"),
         (["--interval", "-1"], "negative interval (dead collector)"),
         (["--interval", "-999999"], "deeply negative interval"),
+        (["--interval", "86401"], "interval above the cap (never collects)"),
+        (["--address", ""], "empty address (binds every interface)"),
+        (["--address", "   "], "whitespace address (same)"),
     ):
         bad_parser = argparse.ArgumentParser(exit_on_error=False)
         bad_parser.add_argument("--port", type=int, default=DEFAULT_PORT)
         bad_parser.add_argument("--interval", type=int,
                                 default=DEFAULT_INTERVAL)
+        bad_parser.add_argument("--address", default=DEFAULT_ADDRESS)
         bad_args = bad_parser.parse_args(bad_argv)
         try:
             validate_args(bad_parser, bad_args)
@@ -537,17 +573,27 @@ def _self_test():
     ok_parser = argparse.ArgumentParser()
     ok_parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     ok_parser.add_argument("--interval", type=int, default=DEFAULT_INTERVAL)
+    ok_parser.add_argument("--address", default=DEFAULT_ADDRESS)
     validate_args(ok_parser, ok_parser.parse_args(
         ["--port", "1", "--interval", "1"]))
     validate_args(ok_parser, ok_parser.parse_args(
-        ["--port", "65535", "--interval", "3600"]))
+        ["--port", "65535", "--interval", str(MAX_INTERVAL)]))
+
+    # --- label escaping -------------------------------------------------------
+    # A hostile kernel row (peer_addr carrying a quote or a backslash) must
+    # not be able to inject labels into the scrape: _label() escapes \, "
+    # and newline before interpolation.
+    assert _label('a"b') == 'a\\"b'
+    assert _label('a\\b') == 'a\\\\b'
+    assert _label('a\nb') == 'a\\nb'
+    assert _label('2001:db8::1') == '2001:db8::1'  # tame values pass through
 
     print("SELF-TEST PASS")
     return 0
 
 
 def validate_args(parser, args):
-    """Range-check the integer arguments argparse cannot constrain.
+    """Range-check the arguments argparse cannot constrain.
 
     argparse's type=int accepts any integer; the invalid ones are only
     caught deep inside socket.bind() (as an OverflowError traceback for
@@ -555,6 +601,11 @@ def validate_args(parser, args):
     kills collection for a negative interval, or a busy-loop for 0). Reject
     them here, before anything starts, so a bad flag exits with the parser's
     clean usage error instead of a traceback or a silently dead collector.
+
+    --address is validated too: an empty string would re-bind every
+    interface (the unauthenticated exposure DEFAULT_ADDRESS was written to
+    prevent), and an unparseable one would die as a raw socket.gaierror
+    traceback after the collector thread has already started.
     """
     if not PORT_MIN <= args.port <= PORT_MAX:
         parser.error(
@@ -566,6 +617,18 @@ def validate_args(parser, args):
             f"--interval must be at least {MIN_INTERVAL} second "
             f"(got {args.interval}); 0 would busy-loop the collector and "
             f"negative values kill it"
+        )
+    if args.interval > MAX_INTERVAL:
+        parser.error(
+            f"--interval must be at most {MAX_INTERVAL} seconds "
+            f"(got {args.interval}); a longer interval is an effective "
+            f"\"never collect again\""
+        )
+    if not args.address or not args.address.strip():
+        parser.error(
+            "--address must not be empty; an empty address re-binds every "
+            "interface, which serves unauthenticated metrics to the whole "
+            "network"
         )
 
 
@@ -610,7 +673,13 @@ def main():
     t = threading.Thread(target=collector_loop, args=(args.interval,), daemon=True)
     t.start()
 
-    server = http.server.HTTPServer((args.address, args.port), MetricsHandler)
+    # A bad address or a busy port would otherwise die as a raw traceback
+    # after the collector thread has already started (same class as the
+    # pre-round-4 --port bug): surface it as a clean usage error instead.
+    try:
+        server = http.server.HTTPServer((args.address, args.port), MetricsHandler)
+    except OSError as e:
+        parser.error(f"cannot bind {args.address}:{args.port}: {e}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
