@@ -75,6 +75,7 @@ declare -a MAPPING=(
                                         # a framework adapter (see below)
   "tests/vectors/hs2_vectors.h:frame" # generated vectors (tests/vectors/gen-hs2-vectors.mjs)
   "linux/pool.h:interface"
+  "linux/pool_sockopt.h:interface"
   "linux/poolctl.c:interface"
   "linux/poold.c:container"
   "linux/pool_main.c:container"
@@ -102,6 +103,7 @@ declare -a MAPPING=(
   "shim:framework"
   "relay:framework"
   "vault:framework"
+  "nginx:framework"
 )
 # Every other .c under linux/ defaults to "component".
 default_layer_for_linux_c="component"
@@ -125,6 +127,7 @@ declare -A PORTS=(
 # "public contract" stay distinguishable in the model.
 declare -A PUBLIC_CONTRACT=(
   [linux/pool.h]=1
+  [linux/pool_sockopt.h]=1
 )
 
 # Canonicalise a repo-relative path: collapse "." and ".." lexically and

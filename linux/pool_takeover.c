@@ -58,6 +58,7 @@
 #endif
 
 #include "pool_internal.h"
+#include "pool_sockopt.h"
 
 static bool pool_tko_on = true;
 module_param_named(takeover, pool_tko_on, bool, 0644);
@@ -1047,6 +1048,23 @@ static int pool_tko_getsockopt(struct sock *sk, int level, int optname,
     struct pool_tko *t = NULL;
     int ret;
 
+    if (level == SOL_TCP && optname == TCP_POOL_VERSION) {
+        int len, version = 0;
+
+        t = pool_tko_get(sk);
+        if (t && READ_ONCE(t->state) == POOL_TKO_POOL && !pool_tko_ended(t))
+            version = POOL_VERSION;
+        if (get_user(len, optlen))
+            ret = -EFAULT;
+        else if (len < (int)sizeof(version))
+            ret = -EINVAL;
+        else if (copy_to_user(optval, &version, sizeof(version)) ||
+                 put_user((int)sizeof(version), optlen))
+            ret = -EFAULT;
+        else
+            ret = 0;
+        goto out;
+    }
     if (level == SOL_TCP && optname == TCP_ZEROCOPY_RECEIVE)
         t = pool_tko_get(sk);
     if (t && READ_ONCE(t->state) >= POOL_TKO_HS) {
@@ -1057,6 +1075,7 @@ static int pool_tko_getsockopt(struct sock *sk, int level, int optname,
         ret = sk->sk_prot_creator->getsockopt(sk, level, optname, optval,
                                               optlen);
     }
+out:
     if (t)
         pool_tko_put(t);
     pool_tko_leave(held);

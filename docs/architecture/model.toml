@@ -47,6 +47,7 @@ frame      = { rank = 4, description = "Foundational primitives: state machine, 
 # "component" (see scripts/check-architecture.sh layer_of()). linux/Kbuild
 # and linux/Makefile are "framework" in the linter via explicit entries.
 "linux/pool.h"             = "interface"
+"linux/pool_sockopt.h"     = "interface"
 "linux/poolctl.c"          = "interface"
 "linux/poold.c"            = "container"
 "linux/pool_main.c"        = "container"
@@ -79,6 +80,7 @@ frame      = { rank = 4, description = "Foundational primitives: state machine, 
 "shim"                     = "framework"
 "relay"                    = "framework"
 "vault"                    = "framework"
+"nginx"                    = "framework"
 
 # Permitted inward dependency edges. An edge "A -> B" means a file in layer A
 # may #include / call / link against a file in layer B. Outward edges are
