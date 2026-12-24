@@ -108,6 +108,21 @@ void pool_mtu_handle_discover(struct pool_session *sess,
      */
     probe_mtu = get_unaligned_be16(payload);
 
+    /*
+     * Bind the probe to its packet. The sender pads the payload to
+     * probe_mtu - header - tag (pool_mtu_send_probe), and the binary
+     * search only ever probes [POOL_MIN_MTU, POOL_DEFAULT_MTU], so a
+     * probe_mtu outside that range, or one whose implied payload length
+     * does not match plen exactly, is not a probe at all — accepting it
+     * on the two payload bytes alone would let a peer move sess->mtu
+     * (and echo arbitrary payloads back) with a packet that never
+     * measured anything.
+     */
+    if (probe_mtu < POOL_MIN_MTU || probe_mtu > POOL_DEFAULT_MTU ||
+        (uint32_t)plen != (uint32_t)probe_mtu -
+                           POOL_HEADER_SIZE - POOL_TAG_SIZE)
+        return;
+
     if (flags & POOL_FLAG_REQUIRE_ACK) {
         /*
          * This is a probe request — echo it back as an ACK.

@@ -42,13 +42,13 @@ static int pool_release(struct inode *inode, struct file *filp)
 static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
     /* IOC-01: everything that changes node or session state, and
-     * SET_IDENTITY. HSKEY and SESSIONS are reads and stay open; so does
-     * CLOSE_SESS, which only retires this module's own session and whose
-     * takeover slots answer -EBUSY anyway. The device is 0640 root:pool
-     * (pool_devnode), so an unprivileged process reaches none of it
-     * without a group membership an operator granted deliberately. */
-    bool admin = cmd != POOL_IOC_HSKEY && cmd != POOL_IOC_SESSIONS &&
-                 cmd != POOL_IOC_CLOSE_SESS;
+     * SET_IDENTITY. HSKEY and SESSIONS are reads and stay open.
+     * CLOSE_SESS retires any session by index, so it is admin-gated
+     * like SEND/RECV/CHANNEL rather than left to the device mode: the
+     * device is 0640 root:pool, so an unprivileged process reaches none
+     * of it without a group membership an operator granted deliberately,
+     * and a group member should not be able to close every session. */
+    bool admin = cmd != POOL_IOC_HSKEY && cmd != POOL_IOC_SESSIONS;
     int ret = 0;
 
     /* M03: Prevent ioctl during module unload */

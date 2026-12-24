@@ -179,8 +179,22 @@ static void shim_init(void)
     env = getenv("POOL_SHIM_FALLBACK");
     shim_fallback = (env && atoi(env)) ? 1 : 0;
 
+    /* Reject a non-bool flag, a truncated/invalid port, and a port outside
+     * 1..65535 instead of truncating through (uint16_t)atoi() — atoi("99999")
+     * or atoi("-1") used to silently become a plausible wrong port. */
     env = getenv("POOL_SHIM_LISTEN_PORT");
-    if (env) shim_listen_port = (uint16_t)atoi(env);
+    if (env) {
+        char *end;
+        long v;
+        errno = 0;
+        v = strtol(env, &end, 10);
+        if (!*env || *end != '\0' || errno == ERANGE || v < 1 || v > 65535) {
+            SHIM_LOG("POOL_SHIM_LISTEN_PORT \"%s\" is not a port in 1..65535; "
+                     "keeping default %d", env, (int)shim_listen_port);
+        } else {
+            shim_listen_port = (uint16_t)v;
+        }
+    }
 
     env = getenv("POOL_SHIM_PORTS");
     if (env) {
@@ -190,7 +204,17 @@ static void shim_init(void)
         buf[sizeof(buf) - 1] = '\0';
         tok = strtok(buf, ",");
         while (tok && shim_port_count < POOL_SHIM_MAX_PORTS) {
-            shim_intercept_ports[shim_port_count++] = (uint16_t)atoi(tok);
+            char *end;
+            long v;
+            errno = 0;
+            v = strtol(tok, &end, 10);
+            if (*tok && *end == '\0' && errno != ERANGE &&
+                v >= 1 && v <= 65535) {
+                shim_intercept_ports[shim_port_count++] = (uint16_t)v;
+            } else {
+                SHIM_LOG("POOL_SHIM_PORTS: ignoring \"%s\" (not a port in "
+                         "1..65535)", tok);
+            }
             tok = strtok(NULL, ",");
         }
     }
@@ -304,8 +328,13 @@ static int validate_session(struct pool_shim_fd *sf)
     struct timespec ts;
     uint64_t now;
     uint32_t i;
+    int idx, pfd;
 
-    if (sf->session_idx < 0 || sf->pool_fd < 0)
+    pthread_mutex_lock(&shim_lock);
+    idx = sf->session_idx;
+    pfd = sf->pool_fd;
+    pthread_mutex_unlock(&shim_lock);
+    if (idx < 0 || pfd < 0)
         return 0;
 
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -317,10 +346,13 @@ static int validate_session(struct pool_shim_fd *sf)
     memset(&list, 0, sizeof(list));
     list.max_sessions = POOL_MAX_SESSIONS;
     list.info_ptr = (uint64_t)(unsigned long)infos;
-    if (ioctl(sf->pool_fd, POOL_IOC_SESSIONS, &list) < 0) {
+    if (ioctl(pfd, POOL_IOC_SESSIONS, &list) < 0) {
         SHIM_LOG("session validation failed (ioctl error), marking stale fd=%d",
                  sf->real_fd);
-        sf->session_idx = -1;
+        pthread_mutex_lock(&shim_lock);
+        if (sf->active && sf->session_idx == idx)
+            sf->session_idx = -1;
+        pthread_mutex_unlock(&shim_lock);
         return 0;
     }
 
@@ -333,18 +365,25 @@ static int validate_session(struct pool_shim_fd *sf)
         list.count = POOL_MAX_SESSIONS;
 
     for (i = 0; i < list.count; i++) {
-        if ((int)infos[i].index == sf->session_idx &&
+        if ((int)infos[i].index == idx &&
             infos[i].state == POOL_STATE_ESTABLISHED) {
-            sf->last_validate = now;
+            pthread_mutex_lock(&shim_lock);
+            if (sf->active && sf->session_idx == idx)
+                sf->last_validate = now;
+            pthread_mutex_unlock(&shim_lock);
             return 1;
         }
     }
 
     SHIM_LOG("stale session detected (session_idx=%d), falling back for fd=%d",
-             sf->session_idx, sf->real_fd);
-    sf->session_idx = -1;
-    if (shim_fallback)
-        sf->fallback_tcp = 1;
+             idx, sf->real_fd);
+    pthread_mutex_lock(&shim_lock);
+    if (sf->active && sf->session_idx == idx) {
+        sf->session_idx = -1;
+        if (shim_fallback)
+            sf->fallback_tcp = 1;
+    }
+    pthread_mutex_unlock(&shim_lock);
     return 0;
 }
 
@@ -397,14 +436,26 @@ int connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
     if (!sf || !addr)
         return real_connect(fd, addr, addrlen);
 
-    /* Extract address into unified 128-bit format */
+    /* addrlen bounds the header read below: a caller that passes a short
+     * addrlen (a truncated sockaddr_in6 in an AF_INET6 header, say) must
+     * not have its tail read past the buffer it supplied. */
     if (addr->sa_family == AF_INET) {
-        struct sockaddr_in *sin = (struct sockaddr_in *)addr;
+        struct sockaddr_in *sin;
+        if (addrlen < (socklen_t)sizeof(struct sockaddr_in)) {
+            errno = EINVAL;
+            return -1;
+        }
+        sin = (struct sockaddr_in *)addr;
         pool_ipv4_to_mapped(ntohl(sin->sin_addr.s_addr), dest_addr);
         dest_port = ntohs(sin->sin_port);
         af = AF_INET;
     } else if (addr->sa_family == AF_INET6) {
-        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)addr;
+        struct sockaddr_in6 *sin6;
+        if (addrlen < (socklen_t)sizeof(struct sockaddr_in6)) {
+            errno = EINVAL;
+            return -1;
+        }
+        sin6 = (struct sockaddr_in6 *)addr;
         memcpy(dest_addr, &sin6->sin6_addr, 16);
         dest_port = ntohs(sin6->sin6_port);
         if (pool_addr_is_v4mapped(dest_addr))
@@ -538,9 +589,14 @@ static int shim_accept(int fd, struct sockaddr *addr, socklen_t *addrlen,
 
     shim_init();
     if (!shim_required_ok) {
-        if (real_accept4)
-            return real_accept4(fd, addr, addrlen, flags);
-        return real_accept(fd, addr, addrlen);
+        if (!real_accept4) {
+            if (addrlen && *addrlen < (socklen_t)sizeof(struct sockaddr)) {
+                errno = EINVAL;
+                return -1;
+            }
+            return real_accept(fd, addr, addrlen);
+        }
+        return real_accept4(fd, addr, addrlen, flags);
     }
     sf = get_shim(fd);
 
@@ -550,6 +606,8 @@ static int shim_accept(int fd, struct sockaddr *addr, socklen_t *addrlen,
         struct pool_session_info infos[POOL_MAX_SESSIONS];
         uint32_t i;
         int found_session = -1;
+        struct pool_session_info found_info;
+        memset(&found_info, 0, sizeof(found_info));
 
         /* Poll for new POOL sessions */
         memset(&list, 0, sizeof(list));
@@ -576,6 +634,7 @@ static int shim_accept(int fd, struct sockaddr *addr, socklen_t *addrlen,
                     pthread_mutex_unlock(&shim_lock);
                     if (!already_managed) {
                         found_session = (int)infos[i].index;
+                        found_info = infos[i];
                         break;
                     }
                 }
@@ -583,8 +642,10 @@ static int shim_accept(int fd, struct sockaddr *addr, socklen_t *addrlen,
         }
 
         if (found_session >= 0) {
-            /* Create a synthetic socket FD for the POOL session */
-            int sock_af = (infos[i].addr_family == AF_INET6) ?
+            /* Use the snapshot taken in the search loop, not infos[i]:
+             * i is out of scope by this point and the array is no longer
+             * guaranteed to hold what the search matched. */
+            int sock_af = (found_info.addr_family == AF_INET6) ?
                           AF_INET6 : AF_INET;
             int syn_fd = real_socket(sock_af, SOCK_STREAM, 0);
             if (syn_fd >= 0 && syn_fd < POOL_SHIM_MAX_FDS) {
@@ -594,9 +655,9 @@ static int shim_accept(int fd, struct sockaddr *addr, socklen_t *addrlen,
                 shim_fds[syn_fd].real_fd = syn_fd;
                 shim_fds[syn_fd].pool_fd = sf->pool_fd;
                 shim_fds[syn_fd].session_idx = found_session;
-                memcpy(shim_fds[syn_fd].peer_addr, infos[i].peer_addr, 16);
-                shim_fds[syn_fd].peer_port = infos[i].peer_port;
-                shim_fds[syn_fd].addr_family = infos[i].addr_family;
+                memcpy(shim_fds[syn_fd].peer_addr, found_info.peer_addr, 16);
+                shim_fds[syn_fd].peer_port = found_info.peer_port;
+                shim_fds[syn_fd].addr_family = found_info.addr_family;
                 pthread_mutex_unlock(&shim_lock);
 
                 if (addr && addrlen) {
@@ -605,16 +666,16 @@ static int shim_accept(int fd, struct sockaddr *addr, socklen_t *addrlen,
                         struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)addr;
                         memset(sin6, 0, sizeof(*sin6));
                         sin6->sin6_family = AF_INET6;
-                        memcpy(&sin6->sin6_addr, infos[i].peer_addr, 16);
-                        sin6->sin6_port = htons(infos[i].peer_port);
+                        memcpy(&sin6->sin6_addr, found_info.peer_addr, 16);
+                        sin6->sin6_port = htons(found_info.peer_port);
                         *addrlen = sizeof(struct sockaddr_in6);
                     } else if (*addrlen >= sizeof(struct sockaddr_in)) {
                         struct sockaddr_in *sin = (struct sockaddr_in *)addr;
                         memset(sin, 0, sizeof(*sin));
                         sin->sin_family = AF_INET;
                         sin->sin_addr.s_addr = htonl(
-                            pool_mapped_to_ipv4(infos[i].peer_addr));
-                        sin->sin_port = htons(infos[i].peer_port);
+                            pool_mapped_to_ipv4(found_info.peer_addr));
+                        sin->sin_port = htons(found_info.peer_port);
                         *addrlen = sizeof(struct sockaddr_in);
                     }
                 }
@@ -682,53 +743,67 @@ ssize_t send(int fd, const void *buf, size_t len, int flags)
     if (!shim_required_ok)
         return real_send(fd, buf, len, flags);
     sf = get_shim(fd);
-
     if (!sf || sf->session_idx < 0 || sf->fallback_tcp)
         return real_send(fd, buf, len, flags);
 
     if (!validate_session(sf))
         return real_send(fd, buf, len, flags);
 
-    memset(&req, 0, sizeof(req));
-    req.session_idx = sf->session_idx;
-    req.channel = 0;
-    /* Spec 14.1: a send waits for the peer's credit. A non-blocking
-     * socket gets EAGAIN instead, as from a full TCP send buffer. */
-    if (sf->nonblocking || (flags & MSG_DONTWAIT))
-        req.flags = POOL_SEND_NONBLOCK;
-    /*
-     * Reject a length the request cannot carry instead of truncating it.
-     * req.len is uint32_t and the module caps a send at POOL_MAX_PAYLOAD,
-     * so a size_t past that would otherwise go on the wire as len mod 2^32
-     * while send() returned the full (ssize_t)len -- a silent short write
-     * the caller believes completed. POOL_MAX_PAYLOAD is the bound both the
-     * request field and the module honour.
-     */
-    if (len > POOL_MAX_PAYLOAD) {
-        errno = EMSGSIZE;
-        return -1;
-    }
-    req.len = (uint32_t)len;
-    req.data_ptr = (uint64_t)(unsigned long)buf;
-
-    while (ioctl(sf->pool_fd, POOL_IOC_SEND, &req) < 0) {
-        /* No credit from the peer yet is not a POOL failure, so it never
-         * falls back to TCP. A blocking send goes on waiting, as a TCP
-         * send does while the peer reads nothing. */
-        if (errno == ETIMEDOUT && !req.flags)
-            continue;
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            sf->send_retry_ms = shim_now_ms() + 10;
-            return -1;
-        }
-        if (errno == EINTR)
-            return -1;
-        if (shim_fallback && !sf->fallback_tcp) {
-            SHIM_LOG("POOL send failed, falling back to TCP for fd=%d", fd);
-            sf->fallback_tcp = 1;
+    /* Re-fetch under the lock: validate_session() may have cleared the
+     * session, and a concurrent close() may have recycled the slot. */
+    {
+        int idx, pfd, nonblk;
+        pthread_mutex_lock(&shim_lock);
+        if (!sf->active) {
+            pthread_mutex_unlock(&shim_lock);
             return real_send(fd, buf, len, flags);
         }
-        return -1;
+        idx = sf->session_idx;
+        pfd = sf->pool_fd;
+        nonblk = sf->nonblocking;
+        pthread_mutex_unlock(&shim_lock);
+        if (idx < 0 || pfd < 0)
+            return real_send(fd, buf, len, flags);
+
+        memset(&req, 0, sizeof(req));
+        req.session_idx = idx;
+        req.channel = 0;
+        if (nonblk || (flags & MSG_DONTWAIT))
+            req.flags = POOL_SEND_NONBLOCK;
+        /* Spec 14.1: a send waits for the peer's credit. A non-blocking
+         * socket gets EAGAIN instead, as from a full TCP send buffer. */
+        /* Reject a length the request cannot carry instead of truncating
+         * it: req.len is uint32_t and the module caps a send at
+         * POOL_MAX_PAYLOAD, so a size_t past that would otherwise go on
+         * the wire as len mod 2^32 while send() returned the full len. */
+        if (len > POOL_MAX_PAYLOAD) {
+            errno = EMSGSIZE;
+            return -1;
+        }
+        req.len = (uint32_t)len;
+        req.data_ptr = (uint64_t)(unsigned long)buf;
+
+        while (ioctl(pfd, POOL_IOC_SEND, &req) < 0) {
+            if (errno == ETIMEDOUT && !req.flags)
+                continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                pthread_mutex_lock(&shim_lock);
+                if (sf->active)
+                    sf->send_retry_ms = shim_now_ms() + 10;
+                pthread_mutex_unlock(&shim_lock);
+                return -1;
+            }
+            if (errno == EINTR)
+                return -1;
+            if (shim_fallback) {
+                pthread_mutex_lock(&shim_lock);
+                if (sf->active)
+                    sf->fallback_tcp = 1;
+                pthread_mutex_unlock(&shim_lock);
+                return real_send(fd, buf, len, flags);
+            }
+            return -1;
+        }
     }
 
     return (ssize_t)len;
@@ -750,49 +825,70 @@ ssize_t recv(int fd, void *buf, size_t len, int flags)
     if (!validate_session(sf))
         return real_recv(fd, buf, len, flags);
 
-    memset(&req, 0, sizeof(req));
-    req.session_idx = sf->session_idx;
-    req.channel = 0;
-    if (sf->nonblocking || (flags & MSG_DONTWAIT))
-        req.flags = POOL_SEND_NONBLOCK;
-    /* Same bound as send(): req.len is uint32_t and the module caps a receive
-     * at POOL_MAX_PAYLOAD, so a size_t past that would truncate and return a
-     * lying ssize_t. */
-    if (len > POOL_MAX_PAYLOAD) {
-        errno = EMSGSIZE;
-        return -1;
-    }
-    req.len = (uint32_t)len;
-    req.data_ptr = (uint64_t)(unsigned long)buf;
-
-    /* POOL_IOC_RECV times out after 5 s while idle (or returns -EAGAIN at once
-     * when POOL_SEND_NONBLOCK is set); an idle connection is still alive, so
-     * blocking callers keep waiting and non-blocking callers get EAGAIN
-     * instead of falling back to unencrypted TCP. */
-    while (ioctl(sf->pool_fd, POOL_IOC_RECV, &req) < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            if (sf->nonblocking || (flags & MSG_DONTWAIT)) {
-                errno = EAGAIN;
-                return -1;
-            }
-            continue;
-        }
-        if (errno == ETIMEDOUT) {
-            if (sf->nonblocking || (flags & MSG_DONTWAIT)) {
-                errno = EAGAIN;
-                return -1;
-            }
-            continue;
-        }
-        if (errno == EINTR)
-            return -1;
-        if (errno == ECONNRESET || errno == ENOTCONN)
-            return 0;
-        if (shim_fallback && !sf->fallback_tcp) {
-            sf->fallback_tcp = 1;
+    /* Re-fetch under the lock: validate_session() may have cleared the
+     * session, and a concurrent close() may have recycled the slot. */
+    {
+        int idx, pfd, nonblk;
+        pthread_mutex_lock(&shim_lock);
+        if (!sf->active) {
+            pthread_mutex_unlock(&shim_lock);
             return real_recv(fd, buf, len, flags);
         }
-        return -1;
+        idx = sf->session_idx;
+        pfd = sf->pool_fd;
+        nonblk = sf->nonblocking;
+        pthread_mutex_unlock(&shim_lock);
+        if (idx < 0 || pfd < 0)
+            return real_recv(fd, buf, len, flags);
+
+        memset(&req, 0, sizeof(req));
+        req.session_idx = idx;
+        req.channel = 0;
+        if (nonblk || (flags & MSG_DONTWAIT))
+            req.flags = POOL_SEND_NONBLOCK;
+        /* Same bound as send(): req.len is uint32_t and the module caps a
+         * receive at POOL_MAX_PAYLOAD, so a size_t past that would
+         * truncate and return a lying ssize_t. */
+        if (len > POOL_MAX_PAYLOAD) {
+            errno = EMSGSIZE;
+            return -1;
+        }
+        req.len = (uint32_t)len;
+        req.data_ptr = (uint64_t)(unsigned long)buf;
+
+        /* POOL_IOC_RECV times out after 5 s while idle (or returns
+         * -EAGAIN at once when POOL_SEND_NONBLOCK is set); an idle
+         * connection is still alive, so blocking callers keep waiting
+         * and non-blocking callers get EAGAIN instead of falling back
+         * to unencrypted TCP. */
+        while (ioctl(pfd, POOL_IOC_RECV, &req) < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (nonblk || (flags & MSG_DONTWAIT)) {
+                    errno = EAGAIN;
+                    return -1;
+                }
+                continue;
+            }
+            if (errno == ETIMEDOUT) {
+                if (nonblk || (flags & MSG_DONTWAIT)) {
+                    errno = EAGAIN;
+                    return -1;
+                }
+                continue;
+            }
+            if (errno == EINTR)
+                return -1;
+            if (errno == ECONNRESET || errno == ENOTCONN)
+                return 0;
+            if (shim_fallback) {
+                pthread_mutex_lock(&shim_lock);
+                if (sf->active)
+                    sf->fallback_tcp = 1;
+                pthread_mutex_unlock(&shim_lock);
+                return real_recv(fd, buf, len, flags);
+            }
+            return -1;
+        }
     }
 
     return (ssize_t)req.len;
@@ -830,6 +926,55 @@ ssize_t read(int fd, void *buf, size_t count)
 
 /* ---- sendmsg/recvmsg/writev/readv interception ---- */
 
+/*
+ * Sum an iovec's lengths, refusing anything the POOL transport could not
+ * carry. Two distinct hazards, both previously papered over by the
+ * POOL_MAX_PAYLOAD check after the loop:
+ *
+ *  - The count itself: msg_iovlen is size_t and iovcnt is int, so a
+ *    msg_iovlen past IOV_MAX (or an iovcnt past it) walked off the end of
+ *    the caller's array before any bound was consulted, and a negative
+ *    iovcnt silently skipped the sum. Reject the count first.
+ *  - The sum: each iov_len is caller-supplied size_t. On a 32-bit build a
+ *    sum near 2^32 wraps, and malloc(wrapped total) followed by memcpys of
+ *    the UNWRAPPED lengths is a heap overflow. Check before adding.
+ *
+ * Returns the total, or -1 with errno set (EINVAL for a bad count, EMSGSIZE
+ * for an over-large or overflowing total). IOV_MAX is not defined on every
+ * libc this file is built against (it is a sys/uio.h constant on Linux and
+ * BSD, absent on MinGW), so bound by UIO_MAXIOV when present and otherwise
+ * by a conservative 1024, which matches Linux's IOV_MAX.
+ */
+#ifndef IOV_MAX
+#ifdef UIO_MAXIOV
+#define IOV_MAX UIO_MAXIOV
+#else
+#define IOV_MAX 1024
+#endif
+#endif
+
+static ssize_t iov_total(const struct iovec *iov, size_t cnt)
+{
+    size_t total = 0;
+    size_t i;
+
+    if (cnt > (size_t)IOV_MAX) {
+        errno = EINVAL;
+        return -1;
+    }
+    for (i = 0; i < cnt; i++) {
+        /* total <= POOL_MAX_PAYLOAD by induction, so this subtraction
+         * cannot underflow, and it catches both a wrapped sum and a
+         * total past the transport's cap in one test. */
+        if (iov[i].iov_len > POOL_MAX_PAYLOAD - total) {
+            errno = EMSGSIZE;
+            return -1;
+        }
+        total += iov[i].iov_len;
+    }
+    return (ssize_t)total;
+}
+
 ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
 {
     struct pool_shim_fd *sf;
@@ -840,39 +985,25 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
 
     if (sf && sf->session_idx >= 0 && !sf->fallback_tcp && msg) {
         /* Flatten the iovec into a single buffer and send via POOL */
-        size_t total = 0;
-        int i;
+        ssize_t total_ss;
+        size_t total;
+        size_t i;
         char *flat;
 
-        /* msg_iovlen is size_t, so it is never negative; the count itself
-         * needs no sign check. What a hostile msg_iovlen CAN do is make the
-         * sum loop below run far past the array and wrap `total` -- the
-         * POOL_MAX_PAYLOAD bound after it refuses any total the transport
-         * could not carry, which is what keeps a wrapped sum from reaching
-         * malloc(). */
-        for (i = 0; i < (int)msg->msg_iovlen; i++)
-            total += msg->msg_iov[i].iov_len;
-
-        /*
-         * Guard the iovec sum before it reaches malloc(). The lengths are
-         * caller-supplied size_t values; on a 32-bit build (where this
-         * LD_PRELOAD shim actually runs) a sum near 2^32 wraps, and
-         * malloc(wrapped total) would be followed by memcpys of the
-         * UNWRAPPED lengths — a heap overflow. Reject anything the POOL
-         * transport could not carry anyway: the module caps a send at
-         * POOL_MAX_PAYLOAD, so a total past that can never complete on
-         * this path.
-         */
-        if (total > POOL_MAX_PAYLOAD) {
-            errno = EMSGSIZE;
+        if (!msg->msg_iov && msg->msg_iovlen > 0) {
+            errno = EINVAL;
             return -1;
         }
+        total_ss = iov_total(msg->msg_iov, msg->msg_iovlen);
+        if (total_ss < 0)
+            return -1;
+        total = (size_t)total_ss;
 
-        flat = malloc(total);
+        flat = malloc(total ? total : 1);
         if (!flat) { errno = ENOMEM; return -1; }
 
         size_t off = 0;
-        for (i = 0; i < (int)msg->msg_iovlen; i++) {
+        for (i = 0; i < msg->msg_iovlen; i++) {
             memcpy(flat + off, msg->msg_iov[i].iov_base,
                    msg->msg_iov[i].iov_len);
             off += msg->msg_iov[i].iov_len;
@@ -897,30 +1028,27 @@ ssize_t recvmsg(int fd, struct msghdr *msg, int flags)
 
     if (sf && sf->session_idx >= 0 && !sf->fallback_tcp && msg) {
         /* Receive into a flat buffer, then scatter to iovec */
-        size_t total = 0;
-        int i;
+        ssize_t total_ss;
+        size_t total;
+        size_t i;
         char *flat;
 
-        /* msg_iovlen is size_t (never negative); the POOL_MAX_PAYLOAD bound
-         * after the sum loop is what refuses a wrapped or oversized total.
-         * See the matching note in sendmsg(). */
-        for (i = 0; i < (int)msg->msg_iovlen; i++)
-            total += msg->msg_iov[i].iov_len;
-
-        /* Same iovec-sum guard as sendmsg(): a wrapped 32-bit sum would
-         * malloc a small buffer and then recv() `total` bytes into it. */
-        if (total > POOL_MAX_PAYLOAD) {
-            errno = EMSGSIZE;
+        if (!msg->msg_iov && msg->msg_iovlen > 0) {
+            errno = EINVAL;
             return -1;
         }
+        total_ss = iov_total(msg->msg_iov, msg->msg_iovlen);
+        if (total_ss < 0)
+            return -1;
+        total = (size_t)total_ss;
 
-        flat = malloc(total);
+        flat = malloc(total ? total : 1);
         if (!flat) { errno = ENOMEM; return -1; }
 
         ret = recv(fd, flat, total, flags);
         if (ret > 0) {
             size_t off = 0;
-            for (i = 0; i < (int)msg->msg_iovlen && off < (size_t)ret; i++) {
+            for (i = 0; i < msg->msg_iovlen && off < (size_t)ret; i++) {
                 size_t chunk = msg->msg_iov[i].iov_len;
                 if (chunk > (size_t)ret - off)
                     chunk = (size_t)ret - off;
@@ -946,34 +1074,29 @@ ssize_t writev(int fd, const struct iovec *iov, int iovcnt)
     sf = get_shim(fd);
 
     if (sf && sf->session_idx >= 0 && !sf->fallback_tcp) {
-        size_t total = 0;
-        int i;
+        ssize_t total_ss;
+        size_t total;
+        size_t i;
         char *flat;
 
-        /* A negative iovcnt would skip the sum loop below and let a total
-         * of 0 through, failing as a spurious EINVAL from the module on a
-         * legitimate empty send. Reject the count itself instead. */
         if (iovcnt < 0) {
             errno = EINVAL;
             return -1;
         }
-
-        for (i = 0; i < iovcnt; i++)
-            total += iov[i].iov_len;
-
-        /* Same iovec-sum guard as sendmsg(): a wrapped 32-bit sum would
-         * malloc a small buffer and then memcpy the unwrapped lengths
-         * into it. */
-        if (total > POOL_MAX_PAYLOAD) {
-            errno = EMSGSIZE;
+        if (!iov && iovcnt > 0) {
+            errno = EINVAL;
             return -1;
         }
+        total_ss = iov_total(iov, (size_t)iovcnt);
+        if (total_ss < 0)
+            return -1;
+        total = (size_t)total_ss;
 
-        flat = malloc(total);
+        flat = malloc(total ? total : 1);
         if (!flat) { errno = ENOMEM; return -1; }
 
         size_t off = 0;
-        for (i = 0; i < iovcnt; i++) {
+        for (i = 0; i < (size_t)iovcnt; i++) {
             memcpy(flat + off, iov[i].iov_base, iov[i].iov_len);
             off += iov[i].iov_len;
         }
@@ -995,36 +1118,32 @@ ssize_t readv(int fd, const struct iovec *iov, int iovcnt)
     sf = get_shim(fd);
 
     if (sf && sf->session_idx >= 0 && !sf->fallback_tcp) {
-        size_t total = 0;
-        int i;
+        ssize_t total_ss;
+        size_t total;
+        size_t i;
         char *flat;
         ssize_t ret;
 
-        /* A negative iovcnt would skip the sum loop below and let a total
-         * of 0 through, failing as a spurious EINVAL from the module on a
-         * legitimate empty read. Reject the count itself instead. */
         if (iovcnt < 0) {
             errno = EINVAL;
             return -1;
         }
-
-        for (i = 0; i < iovcnt; i++)
-            total += iov[i].iov_len;
-
-        /* Same iovec-sum guard as writev(): a wrapped 32-bit sum would
-         * malloc a small buffer and then recv() `total` bytes into it. */
-        if (total > POOL_MAX_PAYLOAD) {
-            errno = EMSGSIZE;
+        if (!iov && iovcnt > 0) {
+            errno = EINVAL;
             return -1;
         }
+        total_ss = iov_total(iov, (size_t)iovcnt);
+        if (total_ss < 0)
+            return -1;
+        total = (size_t)total_ss;
 
-        flat = malloc(total);
+        flat = malloc(total ? total : 1);
         if (!flat) { errno = ENOMEM; return -1; }
 
         ret = recv(fd, flat, total, 0);
         if (ret > 0) {
             size_t off = 0;
-            for (i = 0; i < iovcnt && off < (size_t)ret; i++) {
+            for (i = 0; i < (size_t)iovcnt && off < (size_t)ret; i++) {
                 size_t chunk = iov[i].iov_len;
                 if (chunk > (size_t)ret - off)
                     chunk = (size_t)ret - off;
@@ -1189,21 +1308,35 @@ int close(int fd)
     sf = get_shim(fd);
 
     if (sf) {
+        int pfd, idx, is_listener;
+        /* Re-verify under the lock and snapshot the fields: get_shim()
+         * checked `active` without the lock, and another thread's close()
+         * could have recycled this slot (memset + a new session) between
+         * the check and the ioctl below. Acting on the stale snapshot
+         * would close the new session's pool_fd. */
         pthread_mutex_lock(&shim_lock);
-        if (sf->session_idx >= 0 && sf->pool_fd >= 0) {
-            uint32_t idx = sf->session_idx;
-            ioctl(sf->pool_fd, POOL_IOC_CLOSE_SESS, &idx);
-            SHIM_LOG("closed POOL session %d for fd=%d", idx, fd);
+        if (!sf->active) {
+            pthread_mutex_unlock(&shim_lock);
+            goto real_close_only;
         }
-        if (sf->is_listener && sf->pool_fd >= 0) {
-            ioctl(sf->pool_fd, POOL_IOC_STOP);
+        pfd = sf->pool_fd;
+        idx = sf->session_idx;
+        is_listener = sf->is_listener;
+        if (pfd >= 0) {
+            if (idx >= 0) {
+                uint32_t uidx = (uint32_t)idx;
+                ioctl(pfd, POOL_IOC_CLOSE_SESS, &uidx);
+                SHIM_LOG("closed POOL session %d for fd=%d", idx, fd);
+            }
+            if (is_listener)
+                ioctl(pfd, POOL_IOC_STOP);
+            real_close(pfd);
         }
-        if (sf->pool_fd >= 0)
-            real_close(sf->pool_fd);
         sf->active = 0;
         pthread_mutex_unlock(&shim_lock);
     }
 
+real_close_only:
     return real_close(fd);
 }
 
@@ -1269,12 +1402,24 @@ int shutdown(int fd, int how)
     shim_init();
     sf = get_shim(fd);
 
-    if (sf && sf->session_idx >= 0 && sf->pool_fd >= 0) {
-        uint32_t idx = sf->session_idx;
-        ioctl(sf->pool_fd, POOL_IOC_CLOSE_SESS, &idx);
-        SHIM_LOG("shutdown POOL session %d for fd=%d", idx, fd);
+    if (sf) {
+        int pfd, idx;
+        pthread_mutex_lock(&shim_lock);
+        if (!sf->active) {
+            pthread_mutex_unlock(&shim_lock);
+            goto real_shutdown_only;
+        }
+        pfd = sf->pool_fd;
+        idx = sf->session_idx;
+        pthread_mutex_unlock(&shim_lock);
+        if (idx >= 0 && pfd >= 0) {
+            uint32_t uidx = (uint32_t)idx;
+            ioctl(pfd, POOL_IOC_CLOSE_SESS, &uidx);
+            SHIM_LOG("shutdown POOL session %d for fd=%d", idx, fd);
+        }
     }
 
+real_shutdown_only:
     return real_shutdown(fd, how);
 }
 

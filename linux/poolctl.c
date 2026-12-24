@@ -784,7 +784,8 @@ out:
     return ret;
 }
 
-static int ident_write(const char *path, const struct ident_file *id)
+static int ident_write(const char *path, const struct ident_file *id,
+                       int exclusive)
 {
     static uint8_t buf[POOL_IDENT_HDR + POOL_KEL_MAX_LEN];
     size_t n = POOL_IDENT_HDR + id->kel_len;
@@ -799,7 +800,7 @@ static int ident_write(const char *path, const struct ident_file *id)
     pool_put_be32(buf + 8, id->kel_len);
     memcpy(buf + 16, id->seed, 32);
     memcpy(buf + POOL_IDENT_HDR, id->kel, id->kel_len);
-    ret = write_secret(path, buf, n, 0);
+    ret = write_secret(path, buf, n, exclusive);
     if (ret < 0)
         fprintf(stderr, "Cannot write %s: %s\n", path, strerror(errno));
     wipe(buf, sizeof(buf));
@@ -1037,7 +1038,10 @@ static int cmd_identity(int argc, char **argv)
             fprintf(stderr, "Internal error: new key event log does not verify\n");
             goto new_out;
         }
-        if (ident_write(path, &id) < 0)
+        /* exclusive=1: the access() check above is advisory only — a
+         * concurrent `identity new` (or a planted file) between it and the
+         * write must fail on EEXIST here, not be silently replaced. */
+        if (ident_write(path, &id, 1) < 0)
             goto new_out;
         printf("New identity written to %s (%llu tries)\n", path, tries);
         ident_print(&id);
@@ -1106,7 +1110,7 @@ new_out:
             fprintf(stderr, "Internal error: rotated key event log does not verify\n");
             goto rot_out;
         }
-        if (ident_write(path, &id) < 0)
+        if (ident_write(path, &id, 0) < 0)
             goto rot_out;
         printf("Rotated to key event %llu; the address is unchanged.\n",
                (unsigned long long)id.st.sn);

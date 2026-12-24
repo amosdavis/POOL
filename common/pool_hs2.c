@@ -56,6 +56,13 @@ int pool_hs2_chal_parse(uint8_t version, const uint8_t *p, size_t len,
     /* The KEM key sits between the fixed part and the KEL chunk, so the
      * fixed part is simply longer in v3 and every offset inside it —
      * including the two reserved-byte checks below — is unchanged. */
+    /* Pin the version: only POOL_VERSION (v2 layout) and
+     * POOL_VERSION_PQC (KEM layout) exist. Any other value must be
+     * rejected here rather than silently parsed as the v2 layout —
+     * is_pq() is false for it, so the old code accepted a malformed
+     * or future-version CHALLENGE under the wrong layout. */
+    if (version != POOL_VERSION && version != POOL_VERSION_PQC)
+        return -1;
     size_t fixed = pool_hs2_is_pq(version) ? POOL_HS2_CHAL_FIXED_V3
                                            : POOL_HS2_CHAL_FIXED;
 
@@ -118,6 +125,10 @@ size_t pool_hs2_chal_build(uint8_t version, uint8_t *p, size_t cap,
 int pool_hs2_resp_parse(uint8_t version, const uint8_t *p, size_t len,
                         struct pool_hs2_resp *m)
 {
+    /* Pin the version, as pool_hs2_chal_parse() does: an unknown
+     * version is not a v2 RESPONSE. */
+    if (version != POOL_VERSION && version != POOL_VERSION_PQC)
+        return -1;
     int pq = pool_hs2_is_pq(version);
     /* The ciphertext goes in after `proof` and before the node identity
      * block, so every offset in that block shifts by the same amount. */

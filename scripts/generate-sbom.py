@@ -830,6 +830,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    if args.version and not re.fullmatch(r"[0-9A-Za-z.+_-]+", args.version):
+        parser.error(
+            f"--version must match ^[0-9A-Za-z.+_-]+$ (got {args.version!r})"
+        )
+    if ".." in Path(args.out).parts:
+        parser.error(
+            f"--out must not contain '..' path components (got {args.out!r})"
+        )
+
     if args.platform == "mingw-libs":
         bom = collect_mingw_libs(verify=args.verify)
     elif not args.version:

@@ -331,14 +331,18 @@ int pool_crypto_hmac_sha256(const uint8_t *key_data, size_t key_len,
                             const uint8_t *data, size_t data_len,
                             uint8_t out[POOL_HMAC_SIZE])
 {
+        if (key_len > (size_t)INT_MAX || data_len > (size_t)INT_MAX)
+            return -1;
 #ifdef __APPLE__
-    CCHmac(kCCHmacAlgSHA256, key_data, key_len, data, data_len, out);
-    return 0;
+        CCHmac(kCCHmacAlgSHA256, key_data, (CC_LONG)key_len,
+               data, (CC_LONG)data_len, out);
+        return 0;
 #else
-    unsigned int len = POOL_HMAC_SIZE;
-    if (!HMAC(EVP_sha256(), key_data, (int)key_len, data, data_len, out, &len))
-        return -1;
-    return 0;
+        unsigned int len = POOL_HMAC_SIZE;
+        if (!HMAC(EVP_sha256(), key_data, (int)key_len, data,
+                  (int)data_len, out, &len))
+            return -1;
+        return 0;
 #endif
 }
 

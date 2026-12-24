@@ -507,19 +507,22 @@ int pool_sysinfo_init(void)
         return -ENOMEM;
     }
 
-    pool.proc_status = proc_create("status", 0444, pool.proc_dir,
+    /* 0440, not 0444: these pages carry peer addresses, journal entries
+     * and the PCR chain head. root (and the pool group, via the 0640
+     * device convention) can read them; unprivileged processes cannot. */
+    pool.proc_status = proc_create("status", 0440, pool.proc_dir,
                                    &pool_proc_status_ops);
-    pool.proc_sessions = proc_create("sessions", 0444, pool.proc_dir,
+    pool.proc_sessions = proc_create("sessions", 0440, pool.proc_dir,
                                      &pool_proc_sessions_ops);
-    pool.proc_telemetry = proc_create("telemetry", 0444, pool.proc_dir,
+    pool.proc_telemetry = proc_create("telemetry", 0440, pool.proc_dir,
                                       &pool_proc_telemetry_ops);
-    pool.proc_journal = proc_create("journal", 0444, pool.proc_dir,
+    pool.proc_journal = proc_create("journal", 0440, pool.proc_dir,
                                     &pool_proc_journal_ops);
-    pool.proc_integrity = proc_create("integrity", 0444, pool.proc_dir,
+    pool.proc_integrity = proc_create("integrity", 0440, pool.proc_dir,
                                       &pool_proc_integrity_ops);
-    pool.proc_attestation = proc_create("attestation", 0444, pool.proc_dir,
+    pool.proc_attestation = proc_create("attestation", 0440, pool.proc_dir,
                                         &pool_proc_attestation_ops);
-    pool.proc_tpm_pcr = proc_create("tpm_pcr", 0444, pool.proc_dir,
+    pool.proc_tpm_pcr = proc_create("tpm_pcr", 0440, pool.proc_dir,
                                     &pool_proc_tpm_pcr_ops);
 
     pr_info("POOL: procfs created at /proc/pool/\n");

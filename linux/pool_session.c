@@ -303,6 +303,14 @@ void pool_session_free(struct pool_session *sess)
     sess->crypto_compromised = 0;
     sess->frag_enospc_count = 0;
     sess->rekey_epoch = 0;
+    /* A reused slot must not inherit the last tenant's pending challenge:
+     * the telemetry thread sends it only when the flag is clear, and the
+     * rx thread would verify a response against a nonce from a dead
+     * session. Wipe the nonce as well, not just the flag. */
+    sess->integrity_challenge_pending = 0;
+    memzero_explicit(sess->integrity_challenge,
+                     sizeof(sess->integrity_challenge));
+    sess->last_integrity_challenge = 0;
     pool_mtu_init_session(sess);
 }
 

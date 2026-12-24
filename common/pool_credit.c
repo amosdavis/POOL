@@ -11,6 +11,13 @@ static uint64_t pc_min(uint64_t a, uint64_t b) { return a < b ? a : b; }
 static uint64_t pc_max(uint64_t a, uint64_t b) { return a > b ? a : b; }
 static uint64_t pc_sub(uint64_t a, uint64_t b) { return a > b ? a - b : 0; }
 
+/* Saturating addition: a wrapped counter would read as near-zero and
+ * silently reopen credit that was already spent. */
+static uint64_t pc_add_sat(uint64_t a, uint64_t b)
+{
+    return b > ~(uint64_t)0 - a ? ~(uint64_t)0 : a + b;
+}
+
 static void pc_put64(uint8_t *p, uint64_t v)
 {
     int i;
@@ -108,8 +115,8 @@ int pool_credit_tx_fits(const struct pool_credit_tx *c, uint32_t len)
 
 void pool_credit_tx_charge(struct pool_credit_tx *c, uint32_t len)
 {
-    c->sent_msgs += 1;
-    c->sent_bytes += len;
+    c->sent_msgs = pc_add_sat(c->sent_msgs, 1);
+    c->sent_bytes = pc_add_sat(c->sent_bytes, len);
 }
 
 int pool_credit_tx_raise(struct pool_credit_tx *c, uint64_t max_msgs,
@@ -142,15 +149,15 @@ int pool_credit_rx_take(struct pool_credit_rx *c, uint32_t len)
     if (c->got_msgs >= c->max_msgs || c->got_bytes > c->max_bytes ||
         (uint64_t)len > c->max_bytes - c->got_bytes)
         return -1;
-    c->got_msgs += 1;
-    c->got_bytes += len;
+    c->got_msgs = pc_add_sat(c->got_msgs, 1);
+    c->got_bytes = pc_add_sat(c->got_bytes, len);
     return 0;
 }
 
 void pool_credit_rx_used(struct pool_credit_rx *c, uint32_t len)
 {
-    c->used_msgs += 1;
-    c->used_bytes += len;
+    c->used_msgs = pc_add_sat(c->used_msgs, 1);
+    c->used_bytes = pc_add_sat(c->used_bytes, len);
 }
 
 uint64_t pool_credit_rx_held_msgs(const struct pool_credit_rx *c)
@@ -191,11 +198,11 @@ void pool_credit_rx_grant(struct pool_credit_rx *c, uint64_t win_msgs,
     if (!c->subscribed)
         return;
     target = pc_min(pc_max(win_msgs, POOL_CREDIT_FLOOR_MSGS),
-                    pool_credit_rx_held_msgs(c) + spare_msgs);
-    if (c->used_msgs + target > c->max_msgs)
-        c->max_msgs = c->used_msgs + target;
+                    pc_add_sat(pool_credit_rx_held_msgs(c), spare_msgs));
+    if (pc_add_sat(c->used_msgs, target) > c->max_msgs)
+        c->max_msgs = pc_add_sat(c->used_msgs, target);
     target = pc_min(pc_max(win_bytes, POOL_CREDIT_FLOOR_BYTES),
-                    pool_credit_rx_held_bytes(c) + spare_bytes);
+                    pc_add_sat(pool_credit_rx_held_bytes(c), spare_bytes));
     /*
      * spare alone does not bound the new limit: it is the budget less what
      * is held now, and a channel that was UNSUBSCRIBEd while its credit was
@@ -216,9 +223,9 @@ void pool_credit_rx_grant(struct pool_credit_rx *c, uint64_t win_msgs,
      * channel at least one more maximum message even at zero spare, and
      * "never lowers a limit" is this function's own contract.
      */
-    if (c->used_bytes + target > c->max_bytes) {
-        uint64_t cap_b = c->used_bytes + target;
-        uint64_t floor_b = c->used_bytes + POOL_CREDIT_FLOOR_BYTES;
+    if (pc_add_sat(c->used_bytes, target) > c->max_bytes) {
+        uint64_t cap_b = pc_add_sat(c->used_bytes, target);
+        uint64_t floor_b = pc_add_sat(c->used_bytes, POOL_CREDIT_FLOOR_BYTES);
 
         /* Only cap while the channel is within its budget: used + FLOOR must
          * fit under budget_bytes for the cap to be meaningful. Past that the

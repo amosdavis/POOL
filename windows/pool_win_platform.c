@@ -785,10 +785,18 @@ int pool_net_send(pool_socket_t sock, const void *buf, size_t len)
     while ((size_t)total < len) {
         int sent = send(s, (const char *)buf + total,
                         (int)(len - total), 0);
-        if (sent <= 0)
-            return -1;
+        if (sent < 0)
+            break;              /* preserve the error; report below */
+        if (sent == 0)
+            break;              /* peer shut the write side mid-transfer */
         total += sent;
     }
+    /* Mirror pool_darwin_platform.c: a mid-transfer failure reports what
+     * actually moved (0..len-1) rather than -1, so a caller that retried
+     * on -1 would re-send bytes already on the wire. -1 keeps the
+     * "no bytes moved" meaning for a first-write failure. */
+    if ((size_t)total < len)
+        return total > 0 ? total : -1;
     return total;
 }
 
@@ -803,10 +811,14 @@ int pool_net_recv(pool_socket_t sock, void *buf, size_t len)
     while ((size_t)total < len) {
         int rcvd = recv(s, (char *)buf + total,
                         (int)(len - total), 0);
-        if (rcvd <= 0)
-            return -1;
+        if (rcvd < 0)
+            break;              /* preserve the error; report below */
+        if (rcvd == 0)
+            break;              /* peer closed mid-message */
         total += rcvd;
     }
+    if ((size_t)total < len)
+        return total > 0 ? total : -1;
     return total;
 }
 
@@ -844,14 +856,18 @@ typedef struct {
     volatile LONG should_stop;
 } pool_win_thread_t;
 
+/* Thread-local storage for "should stop" flag */
+static __thread pool_win_thread_t *tls_current_thread = NULL;
+
 static DWORD WINAPI pool_thread_wrapper(LPVOID param)
 {
     pool_win_thread_t *t = (pool_win_thread_t *)param;
-    return (DWORD)t->fn(t->arg);
+    DWORD ret;
+    tls_current_thread = t;
+    ret = (DWORD)t->fn(t->arg);
+    tls_current_thread = NULL;
+    return ret;
 }
-
-/* Thread-local storage for "should stop" flag */
-static __thread pool_win_thread_t *tls_current_thread = NULL;
 
 int pool_thread_create(pool_thread_t *thread, int (*fn)(void *), void *arg)
 {

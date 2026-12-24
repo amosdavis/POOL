@@ -50,9 +50,24 @@ static NTSTATUS pool_wsk_wait_irp(PIRP irp, PKEVENT ev, NTSTATUS call_st,
              * PASSIVE_LEVEL, and all eleven call sites inherit that — the
              * listen thread among them. The cancellation gets the same
              * deadline the IRP itself had; a provider still silent after it
-             * is one we have to give up on. */
+             * is one we have to give up on. The deadline is relative, so it
+             * must be recomputed: pli still points at the first, already
+             * expired, li, and reusing it would give the cancel no window
+             * at all. If the IRP lands inside that window its real status
+             * and information win over the timeout. */
+            LARGE_INTEGER cancel_li;
+            NTSTATUS cancel_st;
+
             IoCancelIrp(irp);
-            KeWaitForSingleObject(ev, Executive, KernelMode, FALSE, pli);
+            cancel_li.QuadPart = -(LONGLONG)timeout_ms * 10000LL;
+            cancel_st = KeWaitForSingleObject(ev, Executive, KernelMode,
+                                              FALSE, &cancel_li);
+            if (cancel_st != STATUS_TIMEOUT) {
+                final_st = irp->IoStatus.Status;
+                if (out_info)
+                    *out_info = irp->IoStatus.Information;
+                return final_st;
+            }
             if (out_info)
                 *out_info = 0;
             return STATUS_IO_TIMEOUT;

@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <limits.h>
 #ifndef _WIN32
 #include <sys/ioctl.h>
 #include <arpa/inet.h>
@@ -25,6 +26,26 @@
 
 #include "../common/pool_win_compat.h"
 #include "../linux/pool.h"
+
+/*
+ * Strict port parse: digits only, in range 1..65535, no trailing junk.
+ * atoi() would silently turn "99999" or "-1" into a plausible wrong port
+ * and "80x" into 80. Returns 0 and sets *out on success, -1 otherwise.
+ */
+static int parse_port(const char *s, uint16_t *out)
+{
+    char *end;
+    long v;
+
+    if (!s || !*s)
+        return -1;
+    errno = 0;
+    v = strtol(s, &end, 10);
+    if (end == s || *end != '\0' || errno == ERANGE || v < 1 || v > 65535)
+        return -1;
+    *out = (uint16_t)v;
+    return 0;
+}
 
 #ifdef _WIN32
 #define MIGRATE_CONF "C:\\ProgramData\\POOL\\migrate.conf"
@@ -138,7 +159,15 @@ static void cmd_test(const char *ip, const char *port_str)
         pool_ipv4_to_mapped(ntohl(s4->sin_addr.s_addr), req.peer_addr);
         req.addr_family = AF_INET;
     }
-    req.peer_port = (uint16_t)atoi(port_str);
+    uint16_t peer_port;
+
+    if (parse_port(port_str, &peer_port) < 0) {
+        printf("FAIL: port \"%s\" is not a port in 1..65535\n", port_str);
+        pool_dev_close(pool_fd);
+        freeaddrinfo(res);
+        return;
+    }
+    req.peer_port = peer_port;
     freeaddrinfo(res);
 
     ret = pool_dev_ioctl(pool_fd, POOL_IOC_CONNECT, &req);

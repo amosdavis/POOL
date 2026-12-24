@@ -87,12 +87,16 @@ static NTSTATUS PoolDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 
     /* W-C: the unloading flag alone never made this IRP safe — the engine
      * it calls into is torn down by PoolDriverUnload, so the dispatch is
-     * counted while it runs and unload waits for the count. */
+     * counted while it runs and unload waits for the count. The count is
+     * taken before the check (as PoolCreateClose hands its open_count back
+     * inline): a dispatch that finds the flag set still passes through
+     * complete: with the count held, so pool_irp_leave() never drives
+     * irp_users negative and hangs the unload wait. */
+    pool_irp_enter();
     if (InterlockedCompareExchange(&g_pool.unloading, 0, 0) != 0) {
         status = STATUS_DELETE_PENDING;
         goto complete;
     }
-    pool_irp_enter();
 
     switch (code) {
     case IOCTL_POOL_LISTEN: {
