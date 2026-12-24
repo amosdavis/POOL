@@ -380,7 +380,9 @@ struct pool_config {
 **Mechanism:**
 1. CONFIG packet proposes new configuration with `rollback_deadline`
 2. Peer applies new config **tentatively**
-3. If confirmation not received before deadline → automatic ROLLBACK
+3. If confirmation is not received before deadline → silence is treated as
+   confirmation, not failure (spec §13.7, P07). Only an explicit ROLLBACK
+   packet rolls a config back.
 4. Rollback restores exact previous state (config + prev_hash verified)
 5. All config changes are recorded in the change journal
 

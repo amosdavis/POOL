@@ -384,8 +384,11 @@ void pool_config_handle_config(struct pool_session *sess,
                      prev_config.version, proposed.version,
                      "config-apply", 12);
 
-    /* Send ACK to confirm receipt */
-    pool_net_send_packet(sess, POOL_PKT_ACK, POOL_FLAG_CONFIG_LOCK,
+    /* Send ACK to confirm receipt, and request confirmation of the
+     * tentative apply: the peer echoes POOL_FLAG_CONFIG_CONFIRM_REQ back
+     * in its own ACK, which is what pool_config_confirm() runs on. */
+    pool_net_send_packet(sess, POOL_PKT_ACK,
+                         POOL_FLAG_CONFIG_LOCK | POOL_FLAG_CONFIG_CONFIRM_REQ,
                          0, NULL, 0);
 }
 
@@ -465,27 +468,31 @@ void pool_config_check_deadline(struct pool_session *sess)
     if (now >= current_config.rollback_deadline_ns) {
         uint32_t expired = current_config.version;
 
-        pr_warn("POOL: config v%u deadline expired, auto-rollback\n",
+        pr_info("POOL: config v%u deadline expired, no CONFIRM — "
+                "silence treated as confirmation (P07, spec §13.7)\n",
                 expired);
         /*
-         * The rollback is performed under this same lock, not by
-         * unlocking and re-entering through handle_rollback: between the
-         * unlock and the re-lock, a CONFIRM could land and clear
-         * config_tentative, and the unconditional rollback would then
-         * restore the previous config anyway. The version captured
-         * above is re-checked inside the lock, and the restore itself
-         * is the same last_confirmed swap handle_rollback performs.
+         * Silence is confirmation, not failure: P07 forbids forcing a
+         * rollback by suppressing a single packet, so deadline expiry
+         * confirms the tentative config rather than rolling it back.
+         * The commit is performed under this same lock, not by unlocking
+         * and re-entering through pool_config_confirm(): that function
+         * takes config_lock itself, and the re-check below would race
+         * with a CONFIRM landing between the unlock and the re-lock.
+         * The version captured above is re-checked inside the lock, and
+         * the commit is the same three lines pool_config_confirm()
+         * performs, plus the telemetry/journal bookkeeping.
          */
         if (config_tentative &&
             current_config.version == expired &&
             current_config.rollback_deadline_ns <= now) {
-            memcpy(&current_config, &last_confirmed,
-                   sizeof(current_config));
             current_config.rollback_deadline_ns = 0;
+            last_confirmed = current_config;
             config_tentative = 0;
             sess->telemetry.config_version = current_config.version;
             pool_journal_add(POOL_JOURNAL_CONFIG, expired,
-                             current_config.version, "rollback", 8);
+                             current_config.version, "config-confirm",
+                             14);
         }
         mutex_unlock(&config_lock);
         return;

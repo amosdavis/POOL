@@ -93,6 +93,7 @@
 #define POOL_FLAG_CONFIG_LOCK   (1 << 8)
 #define POOL_FLAG_JOURNAL_SYNC  (1 << 9)
 #define POOL_FLAG_PARTIAL       (1 << 10)
+#define POOL_FLAG_CONFIG_CONFIRM_REQ (1 << 11)
 
 /* ---- Session States ---- */
 

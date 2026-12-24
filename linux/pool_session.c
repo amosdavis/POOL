@@ -652,7 +652,15 @@ static int pool_rx_thread_fn(void *data)
             break;
         }
         case POOL_PKT_ACK:
-            /* ACK already processed in recv_packet (RTT update) */
+            /* ACK already processed in recv_packet (RTT update).
+             * POOL_FLAG_CONFIG_CONFIRM_REQ is the peer's confirmation of
+             * a tentative config it applied on our CONFIG: confirming is
+             * idempotent — pool_config_confirm() no-ops when no tentative
+             * config is active — and safe from this rx thread, as it takes
+             * only config_lock and sends nothing (config_lock > send_lock
+             * ordering is preserved). */
+            if (be16_to_cpu(hdr.flags) & POOL_FLAG_CONFIG_CONFIRM_REQ)
+                pool_config_confirm(sess);
             break;
 
         case POOL_PKT_HEARTBEAT: {
