@@ -380,7 +380,9 @@ struct pool_config {
 **Mechanism:**
 1. CONFIG packet proposes new configuration with `rollback_deadline`
 2. Peer applies new config **tentatively**
-3. If confirmation not received before deadline → automatic ROLLBACK
+3. If confirmation is not received before deadline → silence is treated as
+   confirmation, not failure (spec §13.7, P07). Only an explicit ROLLBACK
+   packet rolls a config back.
 4. Rollback restores exact previous state (config + prev_hash verified)
 5. All config changes are recorded in the change journal
 
@@ -399,9 +401,19 @@ struct pool_journal_entry {
     uint8_t  change_hash[32];
     uint16_t change_type;      // CONNECT, DISCONNECT, CONFIG, REKEY, ERROR, etc.
     uint16_t detail_length;
-    uint8_t  detail[];         // Serialized change details
+    uint8_t  detail[64];       // Serialized change details, bounded by
+                               // POOL_JOURNAL_DETAIL_MAX (64 bytes)
 };
 ```
+
+Each entry's `change_hash` is
+`SHA-256([prev change_hash (32 bytes, only when this is not the first
+entry)] ‖ timestamp (8 bytes, LE) ‖ change_type (2, LE) ‖
+config_version_before (4, LE) ‖ config_version_after (4, LE) ‖
+detail_length (2, LE) ‖ detail)`, so the chain is recomputable from
+the exported journal rows (`/proc/pool/journal` on Linux). If the
+hashing transform is unavailable the entry is stamped with 32 bytes of
+`0xA5` and the chain is flagged degraded rather than left zeroed.
 
 Journals are synchronized between peers via JOURNAL packets and provide:
 - Complete audit trail (compliance: SOX, PCI-DSS, HIPAA)

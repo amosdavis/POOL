@@ -14,7 +14,14 @@
  *   - Relays with score > 1.0 get priority queuing at other relays
  *   - Relays with score < 0.5 get deprioritized (but never blocked)
  *   - Score is exchanged via POOL telemetry heartbeat (built-in, no extra protocol)
- *   - Score is signed with the node's X25519 key (unforgeable)
+ *   - A score is accepted only from a peer on an established, mutually
+ *     authenticated POOL session, and only when its counters have not
+ *     gone backwards since the last report from that peer. The session
+ *     authenticates the sender; the monotonic counters are the evidence.
+ *     There is no node-key signature on a score: the relay has no secret
+ *     key material of its own, and the spec/OPERATORS.md claim that
+ *     scores are signed with a node's X25519 key is not what this
+ *     daemon does (see the SCORE branch in cmd_start()).
  *
  * Why operators deploy this:
  *   - POOL telemetry gives them visibility they don't get from TCP
@@ -22,7 +29,10 @@
  *   - Relay nodes see aggregate traffic patterns useful for capacity planning
  *   - Priority routing means their own traffic gets better service
  *   - No cost to relay — just spare bandwidth that would be idle anyway
- *   - Signed reputation means no gaming the system
+ *   - Reputation over authenticated sessions means a peer cannot
+ *     impersonate another relay's counters, and a peer's counters
+ *     cannot go backwards — but a peer can still overstate its own, so
+ *     the score is a courtesy, not proof
  *
  * Usage:
  *   pool_relay start                   Start relaying
@@ -107,6 +117,13 @@ struct relay_peer {
     uint64_t bytes_relayed_for;
     uint64_t bytes_they_relayed;
     double   generosity_score;       /* contributed/consumed ratio */
+    /* Last counters accepted from this peer in a RELAY_MSG_SCORE, kept so
+     * the next report can be checked for monotonicity. A relay's counters
+     * only grow, so a report below either of these is a replay or a lie,
+     * and is refused (see the SCORE branch in cmd_start()). Persisted in
+     * struct relay_state, so the check survives a restart. */
+    uint64_t last_contributed;
+    uint64_t last_consumed;
     uint64_t last_seen;              /* time_t */
     int      active;
 };
@@ -173,7 +190,7 @@ struct relay_msg {
  * a future peer) without trusting this process to have hashed it honestly. */
 
 #define RELAY_STATE_MAGIC   0x504F4F4C52535431ULL /* "POOLRST1" */
-#define RELAY_STATE_VERSION 2u
+#define RELAY_STATE_VERSION 3u
 
 struct relay_state_hdr {
     uint64_t magic;
@@ -191,6 +208,16 @@ static void update_score(void)
         state.my_generosity_score = 10.0; /* pure contributor */
     else
         state.my_generosity_score = 1.0;  /* neutral */
+
+    /* Defensive clamp: the branches above cannot leave the score outside
+     * [0.0, 10.0] (a ratio of two non-negative counters is >= 0.0, and the
+     * only constant the two other branches set is 10.0 or 1.0), but the
+     * score is printed and persisted, so say the bound once here rather
+     * than trusting every caller to. */
+    if (state.my_generosity_score < 0.0)
+        state.my_generosity_score = 0.0;
+    if (state.my_generosity_score > 10.0)
+        state.my_generosity_score = 10.0;
 }
 
 static void state_digest(uint8_t digest[32])
@@ -635,7 +662,8 @@ static int cmd_start(void)
     printf("Incentive model:\n");
     printf("  • Relay traffic for others → earn generosity score\n");
     printf("  • Higher score → priority routing through other relays\n");
-    printf("  • Score is signed by your node key (unforgeable)\n");
+    printf("  • Score is accepted only over authenticated POOL sessions,\n");
+    printf("    with counters that cannot go backwards\n");
     printf("  • Built-in POOL telemetry provides network visibility\n\n");
 
     if (!drain_buf)
@@ -789,17 +817,74 @@ static int cmd_start(void)
                                   infos[i].peer_addr, infos[i].index,
                                   fwd_buf, (uint32_t)sizeof(fwd_buf));
             } else if (msg.type == RELAY_MSG_SCORE) {
-                /* Peer sharing their score */
+                /*
+                 * Peer sharing their score.
+                 *
+                 * There is no signature on this message, and there is no
+                 * way for the relay to verify one: the daemon holds no
+                 * secret key material — POOL_IOC_HSKEY returns a public
+                 * key, and no ioctl signs with the node's key — so the
+                 * earlier claim that a score is "signed with the node's
+                 * X25519 key (unforgeable)" was false. What actually
+                 * authenticates the sender is the session this message
+                 * arrived on: cmd_start() only dispatches messages from
+                 * sessions in POOL_STATE_ESTABLISHED, i.e. sessions whose
+                 * X25519 key exchange and HKDF-derived authenticated
+                 * encryption have completed, and find_peer() below binds
+                 * the counters to the peer_addr that session was
+                 * established with. A peer therefore cannot forge another
+                 * relay's score, but it can overstate its own — the
+                 * counters are the peer's own claim, which is why the
+                 * monotonic check below is the only defence, and why
+                 * OPERATORS.md's bilateral verification (each side
+                 * keeping its own record of what it forwarded for the
+                 * other) is what catches a one-off lie.
+                 *
+                 * Monotonicity: a relay's counters only grow, so a report
+                 * whose bytes_contributed or bytes_consumed is below the
+                 * last accepted report from this peer is a replay of an
+                 * older, more favourable SCORE or a lie, and is refused
+                 * rather than averaged in. A first report from a peer
+                 * (last_* both zero, as add_peer() zeroes the entry)
+                 * is accepted as-is: there is nothing to be backwards
+                 * from.
+                 */
                 pthread_mutex_lock(&state_lock);
                 {
                     struct relay_peer *p = find_peer(infos[i].peer_addr);
                     if (p) {
-                        if (msg.bytes_consumed > 0)
-                            p->generosity_score =
-                                (double)msg.bytes_contributed / msg.bytes_consumed;
-                        else
-                            p->generosity_score = 10.0;
-                        p->last_seen = time(NULL);
+                        if (msg.bytes_contributed < p->last_contributed ||
+                            msg.bytes_consumed < p->last_consumed) {
+                            fprintf(stderr,
+                                "Relay: score from %s went backwards "
+                                "(contributed %llu < %llu, consumed "
+                                "%llu < %llu) — refused\n",
+                                relay_peer_str(infos[i].peer_addr),
+                                (unsigned long long)msg.bytes_contributed,
+                                (unsigned long long)p->last_contributed,
+                                (unsigned long long)msg.bytes_consumed,
+                                (unsigned long long)p->last_consumed);
+                        } else {
+                            if (msg.bytes_consumed > 0)
+                                p->generosity_score =
+                                    (double)msg.bytes_contributed /
+                                    msg.bytes_consumed;
+                            else
+                                p->generosity_score = 10.0;
+                            /* Defensive clamp, same bound as
+                             * update_score(): the ratio of two
+                             * non-negative counters is >= 0.0 and
+                             * 10.0 is the only constant set, but
+                             * the score is printed and persisted,
+                             * so say the bound once here too. */
+                            if (p->generosity_score < 0.0)
+                                p->generosity_score = 0.0;
+                            if (p->generosity_score > 10.0)
+                                p->generosity_score = 10.0;
+                            p->last_contributed = msg.bytes_contributed;
+                            p->last_consumed = msg.bytes_consumed;
+                            p->last_seen = time(NULL);
+                        }
                     }
                 }
                 pthread_mutex_unlock(&state_lock);
@@ -1055,7 +1140,8 @@ static void usage(void)
         "  • Per-flow telemetry (RTT, jitter, loss) built into POOL\n"
         "  • Network visibility not available from TCP\n"
         "  • Priority routing for your own traffic\n"
-        "  • Signed reputation prevents gaming\n\n"
+        "  • Scores are accepted only over authenticated POOL\n"
+        "    sessions, with counters that cannot go backwards\n\n"
         "Commands:\n"
         "  pool_relay start               Start relaying\n"
         "  pool_relay status              Show stats and reputation\n"

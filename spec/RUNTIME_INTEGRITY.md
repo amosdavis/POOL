@@ -1239,13 +1239,19 @@ proof speaks for itself.
 **Implementation requirements:**
 
 1. **Journal chain integrity (implemented):** `pool_journal_add()` chains
-   entries — each entry's hash covers the prior entry's hash, forming a
-   Merkle chain (linux/pool_journal.c:72-93: `SHA-256(prev_hash ‖ timestamp ‖
-   change_type ‖ detail)`). Any modification to a past entry invalidates all
-   subsequent hashes. When the shash is unavailable the entry is not silently
-   zeroed: it is stamped `0xA5` and `journal_degraded` is raised
-   (:100-116), so a chain that stopped being hashed says so.
-   See §2.3, RT-A02.
+   entries — each entry's hash is
+   `SHA-256([prev_hash (32 bytes, only when count > 0)] ‖ timestamp (8
+   bytes, LE) ‖ change_type (2, LE) ‖ config_ver_before (4, LE) ‖
+   config_ver_after (4, LE) ‖ detail_length (2, LE) ‖ detail)`, the
+   fixed little-endian encoding of the stored fields, so a verifier can
+   recompute every entry from the exported `/proc/pool/journal` rows.
+   The detail bytes are stored in the entry (bounded by
+   `POOL_JOURNAL_DETAIL_MAX`, 64 bytes) and hashed from the stored copy,
+   and `pool_journal_verify()` re-walks the chain with the same hash
+   helper. Any modification to a past entry invalidates all subsequent
+   hashes. When the shash is unavailable the entry is not silently
+   zeroed: it is stamped `0xA5` and `journal_degraded` is raised, so a
+   chain that stopped being hashed says so. See §2.3, RT-A02.
 2. **Key derivation verification:** After HKDF derives session keys, both
    peers independently derive the same keys from the same shared secret and
    exchange a proof (e.g., HMAC of a fixed label under the derived key).

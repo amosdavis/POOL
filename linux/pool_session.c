@@ -95,6 +95,38 @@ void pool_session_cleanup(void)
  */
 static void pool_session_stop_rx(struct pool_session *sess);
 
+/*
+ * Clear every peer_sess_idx that points at sess, and sess's own pointer
+ * back. Runs under sessions_lock: pool_hs_install writes these pointers
+ * unlocked, and the old unlocked scan here raced those writes (and a
+ * freed slot's own peer_sess_idx was read by the symmetric test while
+ * another free could be clearing the same slot). Taking sessions_lock
+ * for just this scan serializes the peer-pointer fixups with each
+ * other; it does not hold the lock across any send or stop.
+ *
+ * This is only a fixup, not a guarantee: the rx hot path reads
+ * peer_sess_idx unlocked (see the relay comment in pool_rx_thread_fn),
+ * and a slot freed and reused in the window between that read and the
+ * relay still misdirects. The lock here bounds the window to the
+ * fixup itself, it does not close it. In the reclaim/close paths the
+ * caller's sess->lock is held for the whole free; on the hs_install
+ * failure path it is not, but the slot was just allocated, so its
+ * peer_sess_idx is still the -1 alloc set and cannot change here. */
+static void pool_session_free_fixup_peers(struct pool_session *sess)
+{
+    int i;
+    int sess_idx = sess - pool.sessions;
+
+    mutex_lock(&pool.sessions_lock);
+    for (i = 0; i < POOL_MAX_SESSIONS; i++) {
+        if (i != sess_idx && pool.sessions[i].active &&
+            pool.sessions[i].peer_sess_idx == sess_idx)
+            pool.sessions[i].peer_sess_idx = -1;
+    }
+    mutex_unlock(&pool.sessions_lock);
+    sess->peer_sess_idx = -1;
+}
+
 static struct pool_session *pool_session_reclaim(void)
 {
     int i;
@@ -153,54 +185,62 @@ struct pool_session *pool_session_alloc(void)
         return NULL;
     }
 
-    mutex_lock(&pool.sessions_lock);
-    for (i = 0; i < POOL_MAX_SESSIONS; i++) {
-        if (!pool.sessions[i].active) {
-            pool.sessions[i].active = 1;
-            pool.sessions[i].state = POOL_STATE_IDLE;
-            pool.sessions[i].peer_sess_idx = -1;
-            /* N02/L1-02: an empty anti-replay window for the new slot */
-            memset(&pool.sessions[i].rx_replay, 0,
-                   sizeof(pool.sessions[i].rx_replay));
-            pool.sessions[i].expected_remote_seq = 0;
-            mutex_unlock(&pool.sessions_lock);
-            return &pool.sessions[i];
-        }
-    }
-
     /*
-     * Every slot is taken. Take back the ones whose sessions have already
-     * ended — otherwise a suite that opens and closes sessions never sees a
-     * slot come free again. pool_session_reclaim frees at most one, so keep
-     * calling it until nothing is left to free: a full table used to drain a
-     * single slot per refused connect, and a BDD run that opens a couple of
-     * hundred sessions logged "session limit reached" on every one of them
-     * long after the sessions that filled the table were gone.
+     * Scan for a free slot under sessions_lock. The lock is dropped
+     * before any reclaim: pool_session_reclaim() -> pool_session_stop_rx()
+     * blocks in kthread_stop() waiting for the rx thread to notice the
+     * shutdown, and holding sessions_lock across it stalled every
+     * sessions_lock holder (IOC_SESSIONS, the heartbeat sweep, every
+     * other pool_session_alloc) behind one dead session's exit latency.
+     * The reclaim itself self-guards (trylock + freeing flag, see
+     * pool_session_reclaim), so reclaiming unlocked is safe: a slot
+     * freed and reused between the scan and the reclaim re-checks
+     * active/state/freeing under sess->lock and is skipped. After the
+     * reclaim loop, rescan under the lock and only then claim a slot.
      */
-    while (pool_session_reclaim())
-        ;
+    for (;;) {
+        int made_progress = 0;
 
-    for (i = 0; i < POOL_MAX_SESSIONS; i++) {
-        if (!pool.sessions[i].active) {
-            pool.sessions[i].active = 1;
-            pool.sessions[i].state = POOL_STATE_IDLE;
-            pool.sessions[i].peer_sess_idx = -1;
-            /* N02/L1-02: an empty anti-replay window for the new slot. The
-             * loop above already does this; a slot taken here goes through
-             * pool_session_reclaim() -> pool_session_free(), which resets
-             * them too, but the two loops must not be allowed to drift
-             * apart — this one runs on the path that reclaims, and a
-             * sequence number left over from the last tenant would let the
-             * new session accept the peer's first packet as a duplicate. */
-            memset(&pool.sessions[i].rx_replay, 0,
-                   sizeof(pool.sessions[i].rx_replay));
-            pool.sessions[i].expected_remote_seq = 0;
-            mutex_unlock(&pool.sessions_lock);
-            return &pool.sessions[i];
+        mutex_lock(&pool.sessions_lock);
+        for (i = 0; i < POOL_MAX_SESSIONS; i++) {
+            if (!pool.sessions[i].active) {
+                pool.sessions[i].active = 1;
+                pool.sessions[i].state = POOL_STATE_IDLE;
+                pool.sessions[i].peer_sess_idx = -1;
+                /* N02/L1-02: an empty anti-replay window for the new slot.
+                 * A slot taken after a reclaim goes through
+                 * pool_session_reclaim() -> pool_session_free(), which
+                 * resets them too, but the two paths must not be allowed
+                 * to drift apart — a sequence number left over from the
+                 * last tenant would let the new session accept the peer's
+                 * first packet as a duplicate. */
+                memset(&pool.sessions[i].rx_replay, 0,
+                       sizeof(pool.sessions[i].rx_replay));
+                pool.sessions[i].expected_remote_seq = 0;
+                mutex_unlock(&pool.sessions_lock);
+                return &pool.sessions[i];
+            }
         }
+        mutex_unlock(&pool.sessions_lock);
+
+        /*
+         * Every slot is taken. Take back the ones whose sessions have
+         * already ended — otherwise a suite that opens and closes
+         * sessions never sees a slot come free again. pool_session_reclaim
+         * frees at most one, so keep calling it until nothing is left to
+         * free: a full table used to drain a single slot per refused
+         * connect, and a BDD run that opens a couple of hundred sessions
+         * logged "session limit reached" on every one of them long after
+         * the sessions that filled the table were gone. If a reclaim made
+         * progress, loop back and rescan; if none did, the table is
+         * genuinely full.
+         */
+        while (pool_session_reclaim())
+            made_progress = 1;
+        if (!made_progress)
+            break;
     }
 
-    mutex_unlock(&pool.sessions_lock);
     pr_warn("POOL: session limit reached (%d)\n", POOL_MAX_SESSIONS);
     return NULL;
 }
@@ -253,28 +293,13 @@ void pool_session_free(struct pool_session *sess)
     spin_unlock(&sess->rx_lock);
 
     /* If this session had a loopback peer, clear the peer's pointer to us
-     * so its rx thread doesn't queue on a slot that is about to be reused. */
-    if (sess->peer_sess_idx >= 0) {
-        struct pool_session *peer = &pool.sessions[sess->peer_sess_idx];
-        int sess_idx = sess - pool.sessions;
-        if (peer->peer_sess_idx == sess_idx)
-            peer->peer_sess_idx = -1;
-    }
-
-    /* Also scan for any OTHER session that points at us, and clear it.
-     * (Defensive: the peer link should be symmetric, but a stale pointer
-     * here would send data to a reused slot.) */
-    {
-        int i;
-        int sess_idx = sess - pool.sessions;
-        for (i = 0; i < POOL_MAX_SESSIONS; i++) {
-            if (i != sess_idx && pool.sessions[i].active &&
-                pool.sessions[i].peer_sess_idx == sess_idx) {
-                pool.sessions[i].peer_sess_idx = -1;
-                break;
-            }
-        }
-    }
+     * so its rx thread doesn't queue on a slot that is about to be reused.
+     * The peer-pointer fixup runs under sessions_lock (see
+     * pool_session_free_fixup_peers): pool_hs_install writes these
+     * pointers unlocked, and this scan reads them concurrently. The scan
+     * runs unconditionally, as before: a stale pointer from another
+     * session is possible even when our own pointer is already -1. */
+    pool_session_free_fixup_peers(sess);
 
     sess->takeover = NULL;
     sess->peer_closed = 0;
@@ -627,7 +652,15 @@ static int pool_rx_thread_fn(void *data)
             break;
         }
         case POOL_PKT_ACK:
-            /* ACK already processed in recv_packet (RTT update) */
+            /* ACK already processed in recv_packet (RTT update).
+             * POOL_FLAG_CONFIG_CONFIRM_REQ is the peer's confirmation of
+             * a tentative config it applied on our CONFIG: confirming is
+             * idempotent — pool_config_confirm() no-ops when no tentative
+             * config is active — and safe from this rx thread, as it takes
+             * only config_lock and sends nothing (config_lock > send_lock
+             * ordering is preserved). */
+            if (be16_to_cpu(hdr.flags) & POOL_FLAG_CONFIG_CONFIRM_REQ)
+                pool_config_confirm(sess);
             break;
 
         case POOL_PKT_HEARTBEAT: {

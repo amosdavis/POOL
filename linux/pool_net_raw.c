@@ -119,7 +119,9 @@ static int pool_raw_listen_thread_fn(void *data)
         ret = kernel_recvmsg(pool.raw_sock, &msg, &iov, 1,
                              POOL_RAW_MAX_PKT, 0);
         if (ret < 0) {
-            if (ret == -EAGAIN || kthread_should_stop())
+            if (ret == -EAGAIN)
+                continue;
+            if (kthread_should_stop())
                 break;
             msleep(10);
             continue;
@@ -246,7 +248,22 @@ int pool_net_raw_init(void)
         return ret;
     }
 
-    /* Set IP_HDRINCL = 0 so kernel adds IP header for us */
+    /* Set IP_HDRINCL = 0 so kernel adds IP header for us. That is the
+     * default, so nothing is set for it; only the receive timeout below is
+     * a real setsockopt. */
+
+    /* Bound the listener's receive with SO_RCVTIMEO, the same 1 s wake the
+     * session rx threads and the discover thread use: with a blocking
+     * kernel_recvmsg and no timeout, kthread_stop() parks in
+     * pool_net_raw_stop_listen() until the next datagram arrives, which on
+     * an idle socket never happens. The -EAGAIN branch in
+     * pool_raw_listen_thread_fn() continues (rather than breaking), so the
+     * loop re-tests kthread_should_stop() every second and the thread
+     * exits within <=1 s. This socket is shared with
+     * pool_net_raw_send/recv, so it is timed out, not shut down, on stop.
+     */
+    pool_net_set_sock_rcvtimeo(pool.raw_sock, 1);
+
     pr_info("POOL: raw IP protocol 253 socket created\n");
     return 0;
 }

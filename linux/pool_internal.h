@@ -501,6 +501,9 @@ struct pool_journal_dto {
     uint16_t   change_type;
     uint32_t   config_ver_before;
     uint32_t   config_ver_after;
+    uint8_t    change_hash[32];
+    uint16_t   detail_length;
+    uint8_t    detail[POOL_JOURNAL_DETAIL_MAX];
 };
 
 /* Snapshot getters — implemented in pool_sysinfo.c. */
@@ -711,6 +714,10 @@ void pool_journal_head(uint8_t out[32]);   /* T7: Merkle chain head */
 /* MISC-01: non-zero once an entry could not be hashed, so the published
  * chain head is a sentinel rather than a commitment (RT-A02). */
 int pool_journal_degraded(void);
+/* Recompute every stored hash with pool_journal_add()'s helper. 0 when
+ * the chain recomputes cleanly, -EPROTO on the first mismatch (bad_idx
+ * set to its index, when non-NULL), -EIO when rehashing is impossible. */
+int pool_journal_verify(int *bad_idx);
 
 /* pool_config.c */
 void pool_config_init(void);

@@ -192,8 +192,24 @@ TELEM_FLAGS := -std=gnu11 -Wall -Wextra -Werror \
 test_telemetry: test_telemetry.c ../../linux/pool_telemetry.c kstub.h
 	$(CC) $(CFLAGS) $(TELEM_FLAGS) $(LDFLAGS) -o $@ test_telemetry.c
 
+# The journal chain: pool_journal_add() and pool_journal_verify() in
+# linux/pool_journal.c. Same arrangement as test_telemetry.c -- the unit is
+# INCLUDEd, so the static pool_journal_hash() helper is the real one -- and
+# the same reason: kstub.h's crypto API is a no-op (crypto_alloc_shash()
+# returns NULL, final() leaves the output untouched) and its kzalloc()
+# returns (void *)n, so the test shadows those entry points with a real
+# SHA-256 backend over common/pool_integrity.h, exactly as it shadows
+# ktime_get_real_ns(). The journal code calls the same names.
+JOURNAL_FLAGS := -std=gnu11 -Wall -Wextra -Werror \
+	       -Wno-unused-function -Wno-unused-parameter -Wno-comment \
+	       -Wno-array-bounds \
+	       -include kstub.h -I../../linux -Ikstub -I../../common
+
+test_journal: test_journal.c ../../linux/pool_journal.c kstub.h
+	$(CC) $(CFLAGS) $(JOURNAL_FLAGS) $(LDFLAGS) -o $@ test_journal.c
+
 check: test_v2_identity test_credit test_replay test_pqc test_wfp_ports \
-       test_wfp_anyport test_tko_verdict test_telemetry
+       test_wfp_anyport test_tko_verdict test_telemetry test_journal
 	./test_v2_identity
 	./test_credit
 	./test_replay
@@ -202,6 +218,7 @@ check: test_v2_identity test_credit test_replay test_pqc test_wfp_ports \
 	./test_wfp_anyport
 	./test_tko_verdict
 	./test_telemetry
+	./test_journal
 
 # Syntax-check the module's translation units against kstub.h, the approximated
 # kernel API in this directory, plus kstub/ as the include root its <linux/*.h>
@@ -251,4 +268,5 @@ clean:
 	      test_wfp_ports test_wfp_ports.exe \
 	      test_wfp_anyport test_wfp_anyport.exe \
 	      test_tko_verdict test_tko_verdict.exe \
-	      test_telemetry test_telemetry.exe platform_hooks.o
+	      test_telemetry test_telemetry.exe \
+	      test_journal test_journal.exe platform_hooks.o

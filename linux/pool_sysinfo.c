@@ -95,6 +95,13 @@ int pool_journal_snapshot(int idx, struct pool_journal_dto *out)
     out->change_type = pool.journal[idx].change_type;
     out->config_ver_before = pool.journal[idx].config_ver_before;
     out->config_ver_after = pool.journal[idx].config_ver_after;
+    /* Hash and detail under the same lock hold as the scalar fields, so a
+     * snapshot never pairs one entry's fields with another's. */
+    memcpy(out->change_hash, pool.journal[idx].change_hash, 32);
+    out->detail_length = pool.journal[idx].detail_length;
+    if (out->detail_length > POOL_JOURNAL_DETAIL_MAX)
+        out->detail_length = POOL_JOURNAL_DETAIL_MAX;
+    memcpy(out->detail, pool.journal[idx].detail, out->detail_length);
     mutex_unlock(&pool.journal_lock);
     return 0;
 }
@@ -267,11 +274,11 @@ static const struct proc_ops pool_proc_telemetry_ops = {
 
 static int pool_proc_journal_show(struct seq_file *m, void *v)
 {
-    int i;
+    int i, j;
     struct pool_status_dto st;
     struct pool_journal_dto e;
     uint8_t head[32];
-    int degraded;
+    int degraded, bad_idx, verify_rc;
     static const char *change_names[] = {
         "NONE", "CONNECT", "DISCONNECT", "CONFIG", "REKEY", "ERROR", "DATA"
     };
@@ -288,18 +295,50 @@ static int pool_proc_journal_show(struct seq_file *m, void *v)
         seq_printf(m, "%02x", head[i]);
     seq_printf(m, "%s\n", degraded ? "  [DEGRADED: not hashed]" : "");
 
-    seq_printf(m, "%-4s %-20s %-12s %-6s %-6s\n",
-               "IDX", "TIMESTAMP", "TYPE", "V_BEF", "V_AFT");
+    /* Self-check (Tenet T5): recompute the chain from the stored rows.
+     * Self-verification inside the modifiable domain proves nothing by
+     * itself, but a mismatch localises accidental corruption; the
+     * external check recomputes from the HASH/DETAIL columns below. */
+    verify_rc = pool_journal_verify(&bad_idx);
+    if (verify_rc == 0)
+        seq_printf(m, "Verify: OK\n");
+    else if (verify_rc == -EPROTO)
+        seq_printf(m, "Verify: MISMATCH at %d\n", bad_idx);
+    else
+        seq_printf(m, "Verify: UNAVAILABLE\n");
+
+    seq_printf(m, "%-4s %-20s %-12s %-6s %-6s %-64s %-19s\n",
+               "IDX", "TIMESTAMP", "TYPE", "V_BEF", "V_AFT", "HASH", "DETAIL");
 
     pool_status_snapshot(&st);
     for (i = 0; i < st.journal_count; i++) {
         const char *tname;
+        int printable;
         if (pool_journal_snapshot(i, &e) != 0)
             break;
         tname = (e.change_type < 7) ? change_names[e.change_type] : "UNKNOWN";
-        seq_printf(m, "%-4d %-20llu %-12s %-6u %-6u\n",
-                   e.idx, e.timestamp, tname,
-                   e.config_ver_before, e.config_ver_after);
+
+        /* Printable detail reads as text; anything else as hex, so a
+         * binary detail cannot inject control bytes into the page. */
+        printable = (e.detail_length > 0);
+        for (j = 0; j < e.detail_length && printable; j++) {
+            if (e.detail[j] < 0x20 || e.detail[j] > 0x7e)
+                printable = 0;
+        }
+        seq_printf(m, "%-4d %-20llu %-12s %-6u %-6u ", e.idx, e.timestamp,
+                   tname, e.config_ver_before, e.config_ver_after);
+        for (j = 0; j < 32; j++)
+            seq_printf(m, "%02x", e.change_hash[j]);
+        seq_printf(m, " ");
+        if (e.detail_length == 0) {
+            seq_printf(m, "-");
+        } else if (printable) {
+            seq_printf(m, "%.*s", (int)e.detail_length, e.detail);
+        } else {
+            for (j = 0; j < e.detail_length; j++)
+                seq_printf(m, "%02x", e.detail[j]);
+        }
+        seq_printf(m, "\n");
     }
     return 0;
 }

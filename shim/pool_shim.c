@@ -12,8 +12,11 @@
  *   POOL_SHIM_ENABLE=1      Enable the shim (default: 1)
  *   POOL_SHIM_PORTS=80,443  Only intercept these destination ports (default: all)
  *   POOL_SHIM_LOG=1         Enable debug logging to stderr
- *   POOL_SHIM_LISTEN_PORT=9253  POOL listener port (default: 9253)
  *   POOL_SHIM_FALLBACK=1    Fall back to TCP if POOL fails (default: 0)
+ *
+ * The shim dials and binds the application's actual port: the port is the
+ * TCP destination / listener beneath POOL (see docs/linux-any-port.md), and
+ * POOL sessions themselves are not port-addressed on the wire.
  */
 
 #define _GNU_SOURCE
@@ -93,7 +96,6 @@ static pthread_mutex_t shim_lock = PTHREAD_MUTEX_INITIALIZER;
 static int shim_enabled = -1; /* -1 = uninitialized */
 static int shim_log = 0;
 static int shim_fallback = 0;
-static uint16_t shim_listen_port = POOL_LISTEN_PORT;
 static uint16_t shim_intercept_ports[POOL_SHIM_MAX_PORTS];
 static int shim_port_count = 0; /* 0 = intercept all ports */
 static int shim_initialized = 0;
@@ -178,23 +180,6 @@ static void shim_init(void)
 
     env = getenv("POOL_SHIM_FALLBACK");
     shim_fallback = (env && atoi(env)) ? 1 : 0;
-
-    /* Reject a non-bool flag, a truncated/invalid port, and a port outside
-     * 1..65535 instead of truncating through (uint16_t)atoi() — atoi("99999")
-     * or atoi("-1") used to silently become a plausible wrong port. */
-    env = getenv("POOL_SHIM_LISTEN_PORT");
-    if (env) {
-        char *end;
-        long v;
-        errno = 0;
-        v = strtol(env, &end, 10);
-        if (!*env || *end != '\0' || errno == ERANGE || v < 1 || v > 65535) {
-            SHIM_LOG("POOL_SHIM_LISTEN_PORT \"%s\" is not a port in 1..65535; "
-                     "keeping default %d", env, (int)shim_listen_port);
-        } else {
-            shim_listen_port = (uint16_t)v;
-        }
-    }
 
     env = getenv("POOL_SHIM_PORTS");
     if (env) {
@@ -489,7 +474,7 @@ int connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
     memset(&req, 0, sizeof(req));
     memcpy(req.peer_addr, dest_addr, 16);
     req.addr_family = af;
-    req.peer_port = shim_listen_port;
+    req.peer_port = dest_port;
 
     ret = ioctl(pool_fd, POOL_IOC_CONNECT, &req);
     if (ret < 0) {
@@ -562,7 +547,7 @@ int listen(int fd, int backlog)
     if (sf && should_intercept_port(sf->bind_port)) {
         int pool_fd = open_pool_dev();
         if (pool_fd >= 0) {
-            uint16_t port = shim_listen_port;
+            uint16_t port = sf->bind_port;
             if (ioctl(pool_fd, POOL_IOC_LISTEN, &port) >= 0) {
                 sf->pool_fd = pool_fd;
                 sf->is_listener = 1;

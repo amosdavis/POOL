@@ -65,8 +65,8 @@ const (
 	relayStateHdrSize = 48 /* sizeof(struct relay_state_hdr): 8 + 4 + 4 + 32 */
 
 	/* sizeof(struct relay_state) on both platforms: my_addr[16], four uint64
-	   counters, RELAY_MAX_PEERS peers of 64 bytes, an int and a double. */
-	relayStateBodySize = 16 + 4*8 + 128*64 + 4 + 8
+	   counters, RELAY_MAX_PEERS peers of 80 bytes, an int and a double. */
+	relayStateBodySize = 16 + 4*8 + 128*80 + 4 + 8
 
 	/* hdr then my_addr[16], then the two counters the score is derived from.
 	   Neither needs padding: both are 8-byte aligned and both follow 16 bytes
@@ -139,7 +139,7 @@ func decodeCounters(data []byte) relayCounters {
 // step writes is one load_state() discards.
 const (
 	relayStateMagic   = 0x504F4F4C52535431 /* "POOLRST1" */
-	relayStateVersion = 2
+	relayStateVersion = 3
 )
 
 /* relayStateHeaderAccepted reports whether load_state() would keep this file's

@@ -143,6 +143,7 @@ static inline int pool_addr_is_v4mapped(const uint8_t addr[16])
 #define POOL_FLAG_CONFIG_LOCK   (1 << 8)
 #define POOL_FLAG_JOURNAL_SYNC  (1 << 9)
 #define POOL_FLAG_PARTIAL       (1 << 10)
+#define POOL_FLAG_CONFIG_CONFIRM_REQ (1 << 11)
 
 /* ---- On-wire packet header (80 bytes) ---- */
 
@@ -185,6 +186,20 @@ struct pool_telemetry {
 
 /* ---- Journal entry ---- */
 
+/*
+ * POOL_JOURNAL_DETAIL_MAX is the storage bound for journal detail bytes:
+ * the inline detail[] below is this many bytes, pool_journal_add() clamps
+ * detail_len to it before either storing or hashing (so the stored length
+ * and the hashed length are the same number by construction), and the
+ * chain hash covers exactly those stored bytes. Every caller passes a
+ * short literal today (max 19 bytes), so 64 is 3x headroom; the ring is
+ * 1024 entries, so this is ~116 bytes per entry, ~119 KiB total. The old
+ * 0xFFFF ceiling was a fiction: the flexible array it implied was never
+ * allocated, so a detail that long was hashed and then discarded, and
+ * nothing could recompute the chain from what was kept.
+ */
+#define POOL_JOURNAL_DETAIL_MAX 64
+
 struct pool_journal_entry {
     uint64_t timestamp;
     uint32_t config_ver_before;
@@ -192,7 +207,7 @@ struct pool_journal_entry {
     uint8_t  change_hash[32];
     uint16_t change_type;
     uint16_t detail_length;
-    /* detail[] follows */
+    uint8_t  detail[POOL_JOURNAL_DETAIL_MAX];
 } __attribute__((packed));
 
 /* Journal change types */

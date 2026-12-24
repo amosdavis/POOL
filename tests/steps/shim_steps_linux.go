@@ -290,7 +290,35 @@ func (s *shimCtx) libpoolShimSoIsLoaded() error {
 			return fmt.Errorf("shim not found at %s and no source at %s", shimPath, src)
 		}
 		s.shimSourceOnly = true
-		return nil
+		return shimSourceUsesAppPort(src)
+	}
+	return nil
+}
+
+/*
+shimSourceUsesAppPort pins the regression that the shim used to rewrite
+
+	every connect() peer_port and every listen() port to one process-wide
+	POOL_SHIM_LISTEN_PORT, discarding the application's actual port. The port
+	selects the TCP listener beneath POOL; sessions are not port-addressed
+	on the wire, so the shim must pass the app's dest_port / bind_port
+	through, and the retired knob must stay retired.
+*/
+func shimSourceUsesAppPort(src string) error {
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return fmt.Errorf("shim source-only fallback: cannot read %s: %w", src, err)
+	}
+	text := string(data)
+	if strings.Contains(text, "POOL_SHIM_LISTEN_PORT") || strings.Contains(text, "shim_listen_port") {
+		return fmt.Errorf("shim source %s still references POOL_SHIM_LISTEN_PORT / shim_listen_port: "+
+			"the port-rewrite knob was retired; connect() and listen() must use the app's port", src)
+	}
+	if !strings.Contains(text, "req.peer_port = dest_port;") {
+		return fmt.Errorf("shim source %s: connect() must set req.peer_port = dest_port (the app's destination port)", src)
+	}
+	if !strings.Contains(text, "uint16_t port = sf->bind_port;") {
+		return fmt.Errorf("shim source %s: listen() must call POOL_IOC_LISTEN with sf->bind_port (the app's bind port)", src)
 	}
 	return nil
 }
@@ -331,8 +359,7 @@ s.close()
 `, addr, strconv.Itoa(port))
 		cmd.Env = append(os.Environ(),
 			"LD_PRELOAD="+shimPath,
-			"POOL_SHIM_PATH="+shimPath,
-			"POOL_SHIM_LISTEN_PORT="+strconv.Itoa(port))
+			"POOL_SHIM_PATH="+shimPath)
 		stdin, err := cmd.StdinPipe()
 		if err != nil {
 			s.LastError = err

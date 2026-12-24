@@ -82,6 +82,11 @@ struct pool_peer_exchange {
 static struct pool_peer peer_table[POOL_MAX_PEERS];
 static struct mutex peer_lock;
 
+/* Global pre-lookup gate for announce processing: the last announce
+ * accepted for table lookup, under peer_lock. See
+ * discover_global_rate_ok(). */
+static uint64_t discover_last_accept_ns;
+
 /*
  * The discovery thread and its socket. discover_lock serializes starting and
  * stopping them, and the module holds a reference to the thread's task, so
@@ -95,12 +100,46 @@ void pool_discover_init(void)
 {
     memset(peer_table, 0, sizeof(peer_table));
     mutex_init(&peer_lock);
+    discover_last_accept_ns = 0;
     mcast_sock = NULL;
     discover_thread = NULL;
 }
 
-/* N06: Find or create a peer entry with LRU eviction when table is full */
-static struct pool_peer *peer_find_or_create(uint32_t ip, uint16_t port)
+/*
+ * Global announce rate limit, applied BEFORE peer_find_or_create().
+ *
+ * The per-(ip,port) 100 ms gate below is keyed on the tuple used for
+ * lookup, so a flood varying either field never trips it — and because
+ * the check ran after the lookup, each distinct tuple still created a
+ * fresh entry and the table churned at wire rate. This gate caps total
+ * announce processing at one per 1/32 s (32/s) regardless of source:
+ * enough for a LAN of real peers (each announces every 30 s), far below
+ * what a flood needs to fill the 256-entry table. It is a minimum
+ * inter-arrival interval, not a burst bucket, so a genuine burst of
+ * announces from different peers within one interval is thinned rather
+ * than dropped wholesale — each peer's next 30 s announce still lands,
+ * and the per-peer gate keeps last_seen fresh for the ones that pass.
+ *
+ * Returns 1 and stamps the acceptance when the announce may proceed.
+ * Caller must hold peer_lock.
+ */
+static int discover_global_rate_ok(uint64_t now)
+{
+    if (discover_last_accept_ns &&
+        now - discover_last_accept_ns < 31250000ULL) { /* 1/32 s */
+        return 0;
+    }
+    discover_last_accept_ns = now;
+    return 1;
+}
+
+/* N06: Find or create a peer entry with LRU eviction when table is full.
+ * *created is set to 1 when a fresh (zeroed) slot is handed out — a
+ * free slot or an evicted one — and 0 when an existing entry matched.
+ * Callers use it to tell a first-seen identity from one that must not
+ * be overwritten. */
+static struct pool_peer *peer_find_or_create(uint32_t ip, uint16_t port,
+                                             int *created)
 {
     int i, free_slot = -1;
     int oldest_slot = -1;
@@ -108,8 +147,10 @@ static struct pool_peer *peer_find_or_create(uint32_t ip, uint16_t port)
 
     for (i = 0; i < POOL_MAX_PEERS; i++) {
         if (peer_table[i].active && peer_table[i].ip == ip &&
-            peer_table[i].port == port)
+            peer_table[i].port == port) {
+            *created = 0;
             return &peer_table[i];
+        }
         if (!peer_table[i].active && free_slot < 0)
             free_slot = i;
         /* Track oldest non-static peer for LRU eviction */
@@ -135,6 +176,7 @@ static struct pool_peer *peer_find_or_create(uint32_t ip, uint16_t port)
     peer_table[free_slot].ip = ip;
     peer_table[free_slot].port = port;
     peer_table[free_slot].active = 1;
+    *created = 1;
     return &peer_table[free_slot];
 }
 
@@ -206,6 +248,7 @@ static void pool_discover_handle_announce(const struct pool_announce *ann,
     struct pool_peer *peer;
     uint64_t now;
     uint16_t port = be16_to_cpu(ann->listen_port);
+    int created = 0;
 
     if (ann->version != POOL_VERSION)
         return;
@@ -219,29 +262,57 @@ static void pool_discover_handle_announce(const struct pool_announce *ann,
      * peer's identity. We verify that src_ip is consistent with the
      * announced address. Full authentication happens at session setup
      * via X25519 handshake — discovery only establishes candidates.
-     * Rate-limit announce processing to prevent table churn.
      *
-     * L1-07: the limit is per peer and is applied after the lookup, so a
-     * chatty source can no longer keep the rest of the table from being
-     * marked seen — peer_expire_stale() then retires only the peers that
-     * really have gone quiet.
+     * An announce must not change *who* a (ip, port) is, only that it
+     * was seen: an existing entry's pubkey/addr are never overwritten.
+     * The table is keyed on the UDP source and the announced port, so a
+     * spoofed-source announce would otherwise rewrite a real peer's
+     * identity and build_exchange() would propagate the forgery to
+     * every established session. A peer whose key rotates keeps its
+     * first-seen pubkey until it is re-learned from a fresh slot —
+     * acceptable, because the handshake is authoritative.
+     *
+     * Static entries (source == 2, from peers.conf) are never touched
+     * except for last_seen_ns: no loader writes source == 2 today, but
+     * the guard is here so a future one cannot be demoted to evictable
+     * or re-keyed by unauthenticated traffic.
+     *
+     * Rate limiting: the global pre-lookup gate caps total announce
+     * processing (discover_global_rate_ok) so a flood of distinct
+     * tuples cannot churn the table; the per-peer 100 ms gate below
+     * (L1-07) stays for freshness marking.
      */
     now = ktime_get_ns();
 
     mutex_lock(&peer_lock);
-    peer = peer_find_or_create(src_ip, port);
+    if (!discover_global_rate_ok(now)) {
+        mutex_unlock(&peer_lock);
+        return;
+    }
+    peer = peer_find_or_create(src_ip, port, &created);
     if (peer) {
-        if (peer->last_announce_ns &&
-            now - peer->last_announce_ns < 100000000ULL) { /* 100ms min */
-            mutex_unlock(&peer_lock);
-            return;
+        if (peer->source == 2) {
+            /* Static: never overwrite pubkey/addr, never demote. */
+            peer->last_seen_ns = now;
+        } else {
+            if (peer->last_announce_ns &&
+                now - peer->last_announce_ns < 100000000ULL) { /* 100ms min */
+                mutex_unlock(&peer_lock);
+                return;
+            }
+            peer->last_announce_ns = now;
+            if (created) {
+                /* Fresh slot: this is the first identity the (ip, port)
+                 * has ever been seen with. Existing entries are never
+                 * re-keyed, whatever an announce now claims. */
+                memcpy(peer->pubkey, ann->pubkey, POOL_KEY_SIZE);
+                memcpy(peer->addr, ann->addr, POOL_ADDR_SIZE);
+            }
+            peer->last_seen_ns = now;
+            /* source stays as learned: 0 for multicast, 1 for exchange.
+             * An announce does not demote a learned entry. */
+            pr_info("POOL: discovered peer %pI4h:%d\n", &src_ip, port);
         }
-        peer->last_announce_ns = now;
-        memcpy(peer->pubkey, ann->pubkey, POOL_KEY_SIZE);
-        memcpy(peer->addr, ann->addr, POOL_ADDR_SIZE);
-        peer->last_seen_ns = now;
-        peer->source = 0;  /* multicast */
-        pr_info("POOL: discovered peer %pI4h:%d\n", &src_ip, port);
     }
     mutex_unlock(&peer_lock);
 }
@@ -267,11 +338,25 @@ void pool_discover_handle_exchange(struct pool_session *sess,
     for (i = 0; i < count && i < POOL_MAX_PEERS; i++) {
         uint32_t ip = be32_to_cpu(pex->peers[i].ip);
         uint16_t port = be16_to_cpu(pex->peers[i].port);
-        struct pool_peer *peer = peer_find_or_create(ip, port);
+        struct pool_peer *peer;
+        int created = 0;
+
+        peer = peer_find_or_create(ip, port, &created);
         if (peer) {
-            memcpy(peer->pubkey, pex->peers[i].pubkey, POOL_KEY_SIZE);
-            peer->last_seen_ns = ktime_get_ns();
-            peer->source = 1;  /* exchange */
+            /* An exchange is a hint, not an assertion: never overwrite a
+             * pubkey an entry already carries, never demote its source,
+             * and never touch a static (source == 2) entry at all. The
+             * pubkey is only filled in on a fresh slot — or, defensively,
+             * on a slot still carrying the zeroed key. */
+            if (peer->source == 2) {
+                peer->last_seen_ns = ktime_get_ns();
+            } else {
+                if (created || pool_is_zero(peer->pubkey, POOL_KEY_SIZE))
+                    memcpy(peer->pubkey, pex->peers[i].pubkey, POOL_KEY_SIZE);
+                peer->last_seen_ns = ktime_get_ns();
+                if (created)
+                    peer->source = 1;  /* exchange */
+            }
         }
     }
     mutex_unlock(&peer_lock);
