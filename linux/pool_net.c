@@ -521,7 +521,9 @@ static int pool_listen_thread_fn(void *data)
     while (!kthread_should_stop()) {
         ret = kernel_accept(pool.listen_sock, &new_sock, 0);
         if (ret < 0) {
-            if (ret == -EAGAIN || kthread_should_stop())
+            if (ret == -EAGAIN)
+                continue;
+            if (kthread_should_stop())
                 break;
             msleep(100);
             continue;
@@ -619,6 +621,18 @@ int pool_net_listen(uint16_t port)
 
     pool_net_set_keepalive(pool.listen_sock);
 
+    /* Bound kernel_accept() with SO_RCVTIMEO, the same 1 s wake the session
+     * rx threads and the discover thread use. Accept honours the socket's
+     * receive timeout: sock_accept() -> inet_accept() -> inet_csk_accept()
+     * waits with sock_rcvtimeo(sock, MSG_DONTWAIT), so an idle listener
+     * answers -EAGAIN every second instead of parking in kernel_accept
+     * forever. Without it, kthread_stop() in pool_net_stop_listen_locked()
+     * waits until the next connection arrives. The -EAGAIN branch in
+     * pool_listen_thread_fn() continues (rather than breaking), so the loop
+     * re-tests kthread_should_stop() and exits within <=1 s; the shutdown
+     * before kthread_stop() there is the belt to this brace. */
+    pool_net_set_sock_rcvtimeo(pool.listen_sock, 1);
+
     memset(&addr6, 0, sizeof(addr6));
     addr6.sin6_family = AF_INET6;
     addr6.sin6_addr = in6addr_any;
@@ -690,6 +704,23 @@ out_unlock:
 static void pool_net_stop_listen_locked(void)
 {
     pool_net_raw_stop_listen();
+
+    /* Shut the listener down BEFORE kthread_stop(): a thread parked in
+     * kernel_accept() is not woken by kthread_stop() (the stop flag is
+     * only tested between accepts), and waiting for kthread_stop() to
+     * return before the shutdown is what hung rmmod / poolctl stop /
+     * re-LISTEN. The SO_RCVTIMEO on the listener bounds that wait to
+     * <=1 s on its own; the shutdown makes it immediate. Safe here:
+     * pool.listen_sock is module-global, used only by
+     * pool_listen_thread_fn(), and this function holds pool_listen_lock
+     * with no other listener thread running. The socket is released only
+     * after the thread has exited, so the thread never touches a
+     * released socket. */
+    if (pool.listen_sock) {
+        kernel_sock_shutdown(pool.listen_sock, SHUT_RDWR);
+        pool.listening = 0;
+    }
+
     if (pool.listen_thread) {
         kthread_stop(pool.listen_thread);
         /* Drops the reference taken just after kthread_run() above. After
@@ -700,11 +731,9 @@ static void pool_net_stop_listen_locked(void)
     /* No new handshakes now; unblock the ones still on the workqueue */
     pool_session_hs_abort_all();
     if (pool.listen_sock) {
-        kernel_sock_shutdown(pool.listen_sock, SHUT_RDWR);
         sock_release(pool.listen_sock);
         pool.listen_sock = NULL;
     }
-    pool.listening = 0;
 }
 
 void pool_net_stop_listen(void)

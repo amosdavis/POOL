@@ -140,7 +140,7 @@ without rewriting it.
 | C1 | `poolctl` | interface | `linux/poolctl.c` | CLI: `identity`, `listen`, `connect`, `sessions`, `send`, `close`, `stop`. Owns the identity-custody sequence (§6.4). |
 | C2 | `poold` | container | `linux/poold.c` | Listener daemon: opens `/dev/pool`, issues `POOL_IOC_LISTEN`, keeps the module active. |
 | C3 | `pool_test` | component | `linux/pool_test.c` | Traffic generator and benchmark client (the 500 MB run in the README). |
-| C4 | `libpool_shim.so` | framework | `shim/pool_shim.c` | `LD_PRELOAD` interception of `socket()`/`connect()`. Env: `POOL_SHIM_ENABLE`, `POOL_SHIM_PORTS`, `POOL_SHIM_LOG`, `POOL_SHIM_LISTEN_PORT`, `POOL_SHIM_FALLBACK`. Caps: 65536 fds, 64 ports. |
+| C4 | `libpool_shim.so` | framework | `shim/pool_shim.c` | `LD_PRELOAD` interception of `socket()`/`connect()`. Env: `POOL_SHIM_ENABLE`, `POOL_SHIM_PORTS`, `POOL_SHIM_LOG`, `POOL_SHIM_FALLBACK`. Caps: 65536 fds, 64 ports. |
 | C5 | `pool_bridge` | framework | `bridge/pool_bridge.c` | TCP↔POOL gateway: `tcp2pool` and `pool2tcp`, `--pool-version N` (default 4). Lets a plain TCP client reach a POOL peer. |
 | C6 | `pool_migrate` | framework | `bridge/pool_migrate.c` | Drives a fleet from TCP to POOL incrementally. |
 | C7 | `pool_vault` | framework | `vault/pool_vault.c` | Credential/file store over POOL. Dispatch implements `serve`, `push`, `pull`, `status`; the usage banner also advertises `sync` and `peers`, which have no command function. The "killer application" that makes POOL worth turning on. |
