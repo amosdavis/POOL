@@ -867,8 +867,24 @@ int pool_crypto_ecdh(const uint8_t *privkey, const uint8_t *peer_pubkey,
                              crypto_req_done, &wait);
 
     ret = crypto_wait_req(crypto_kpp_compute_shared_secret(req), &wait);
-    if (ret == 0)
-        memcpy(shared_secret, out_buf, POOL_KEY_SIZE);
+    if (ret == 0) {
+        /* A low-order peer key makes the KPP answer an all-zero
+         * shared secret, the same failure the lib-curve25519 branch
+         * above rejects. Test it in constant time before copying,
+         * and fail the exchange rather than hand callers a secret
+         * anyone can compute. */
+        unsigned char diff = 0;
+        int i;
+
+        for (i = 0; i < POOL_KEY_SIZE; i++)
+            diff |= out_buf[i];
+        if (diff == 0) {
+            pr_err("POOL: curve25519 ECDH produced low-order point\n");
+            ret = -EINVAL;
+        } else {
+            memcpy(shared_secret, out_buf, POOL_KEY_SIZE);
+        }
+    }
 
     kfree(peer_copy);
     kfree(out_buf);

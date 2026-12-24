@@ -573,12 +573,26 @@ int pool_ed25519_verify(const uint8_t pk[POOL_ED25519_PK_SIZE],
 {
     uint8_t sm[64 + POOL_ED25519_MAX_MSG];
     uint8_t m[64 + POOL_ED25519_MAX_MSG];
+    uint8_t eight[32] = { 8 };
+    uint8_t pk8[32], identity[32] = { 1 };
     uint64_t mlen = 0;
+    gf p[4], q[4];
     int rc;
 
     if (len > POOL_ED25519_MAX_MSG)
         return -1;
     if (!tn_sc_canonical(sig + 32))
+        return -1;
+    /* Reject small-order keys: every point of the cofactor-8 group
+     * (the identity, order-2 and order-8 points) maps to the identity
+     * under [8]. tn_unpackneg() alone accepts them, and a signature
+     * against a small-order A carries no information about the
+     * signer's secret, so accept only keys of prime order. */
+    if (tn_unpackneg(q, pk))
+        return -1;
+    tn_scalarmult(p, q, eight);
+    tn_pack(pk8, p);
+    if (tn_vn(pk8, identity, 32) == 0)
         return -1;
     memcpy(sm, sig, 64);
     if (len)

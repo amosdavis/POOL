@@ -132,6 +132,28 @@ def parse_sessions(source=None):
             )
             continue
         row = dict(zip(SESSION_COLUMNS, fields))
+        # Validate idx and port as non-negative integers here. idx is the
+        # key format_prometheus() looks telemetry up by and port is a peer
+        # port; both used to pass through as bare strings, so a negative or
+        # non-numeric value only blew up at render time and killed the
+        # whole scrape. Skip the row instead of carrying it.
+        try:
+            idx_val = int(row["idx"])
+            port_val = int(row["port"])
+        except ValueError:
+            print(
+                f"pool_exporter: {PROC_SESSIONS} line {lineno}: "
+                f"non-numeric idx/port; skipping.",
+                file=sys.stderr,
+            )
+            continue
+        if idx_val < 0 or port_val < 0:
+            print(
+                f"pool_exporter: {PROC_SESSIONS} line {lineno}: "
+                f"negative idx/port; skipping.",
+                file=sys.stderr,
+            )
+            continue
         # /proc/pool/sessions exposes BYTES in SENT/RECV and packet counts
         # only for the sent direction. The kernel exposes no received-packet
         # count anywhere, so there is deliberately no packets_recv here --
@@ -314,7 +336,11 @@ def format_prometheus():
             # ESTABLISHED, or telemetry unavailable -- emit nothing rather
             # than a misleading 0; the old constant-0 line existed only
             # because the telemetry parser was broken.
-            tel = tel_by_idx.get(int(sess["idx"]))
+            tel = None
+            try:
+                tel = tel_by_idx.get(int(sess["idx"]))
+            except (ValueError, TypeError):
+                tel = None
             if tel is not None:
                 lines.append(
                     "# HELP pool_session_rtt_microseconds Session RTT"
@@ -468,6 +494,17 @@ def _self_test():
     bad = parse_sessions(SELF_TEST_SESSIONS_BAD_ARITY.splitlines())
     assert bad == [], f"bad-arity session row should be skipped, got {bad}"
 
+    # Negative / non-numeric idx or port must be skipped (with a warning),
+    # not carried through as strings for format_prometheus() to choke on.
+    neg = parse_sessions([
+        "IDX  PEER  PORT  STATE  SENT  RECV  PKTS_SENT  REKEYS",
+        "-1   2001:db8::1  4433  ESTABLISHED  1  2  3  0",
+        "4    2001:db8::1  -4433 ESTABLISHED  1  2  3  0",
+        "5    2001:db8::1  abc   ESTABLISHED  1  2  3  0",
+        "6    2001:db8::1  4433  ESTABLISHED  1  2  3  0",
+    ])
+    assert len(neg) == 1 and neg[0]["idx"] == "6", f"bad idx/port rows not skipped: {neg}"
+
     # --- telemetry parser ---------------------------------------------------
     tel = parse_telemetry(SELF_TEST_TELEMETRY_TEXT.splitlines())
     assert len(tel) == 2, f"expected 2 telemetry rows, got {len(tel)}"
@@ -555,6 +592,9 @@ def _self_test():
         (["--interval", "86401"], "interval above the cap (never collects)"),
         (["--address", ""], "empty address (binds every interface)"),
         (["--address", "   "], "whitespace address (same)"),
+        (["--address", "0.0.0.0"], "non-loopback address without --allow-remote"),
+        (["--address", "::"], "wildcard IPv6 without --allow-remote"),
+        (["--address", "192.168.1.10"], "non-loopback address without --allow-remote"),
     ):
         bad_parser = argparse.ArgumentParser(exit_on_error=False)
         bad_parser.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -574,10 +614,16 @@ def _self_test():
     ok_parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     ok_parser.add_argument("--interval", type=int, default=DEFAULT_INTERVAL)
     ok_parser.add_argument("--address", default=DEFAULT_ADDRESS)
+    ok_parser.add_argument("--allow-remote", action="store_true")
     validate_args(ok_parser, ok_parser.parse_args(
         ["--port", "1", "--interval", "1"]))
     validate_args(ok_parser, ok_parser.parse_args(
         ["--port", "65535", "--interval", str(MAX_INTERVAL)]))
+    # Loopback and --allow-remote non-loopback values must pass.
+    validate_args(ok_parser, ok_parser.parse_args(["--address", "::1"]))
+    validate_args(ok_parser, ok_parser.parse_args(["--address", "localhost"]))
+    validate_args(ok_parser, ok_parser.parse_args(
+        ["--address", "0.0.0.0", "--allow-remote"]))
 
     # --- label escaping -------------------------------------------------------
     # A hostile kernel row (peer_addr carrying a quote or a backslash) must
@@ -630,6 +676,25 @@ def validate_args(parser, args):
             "interface, which serves unauthenticated metrics to the whole "
             "network"
         )
+    # Non-loopback addresses are refused without an explicit --allow-remote:
+    # the endpoint has no auth, and a mistyped --address would otherwise
+    # quietly serve peer addresses, counters and session states to anyone
+    # who can route to the host. Loopback literals are fine on their own.
+    if args.address.strip() not in ("127.0.0.1", "::1", "localhost") \
+            and not getattr(args, "allow_remote", False):
+        parser.error(
+            f"--address {args.address!r} is not loopback; refusing to bind "
+            "an unauthenticated metrics endpoint to a remote interface. "
+            "Pass --allow-remote if remote scrapes are intended"
+        )
+    if args.address.strip() not in ("127.0.0.1", "::1", "localhost") \
+            and getattr(args, "allow_remote", False):
+        print(
+            f"WARNING: --allow-remote set; binding unauthenticated metrics "
+            f"to {args.address}:{args.port}. Anyone who can reach this "
+            "endpoint can read peer addresses, counters and session states.",
+            file=sys.stderr,
+        )
 
 
 def main():
@@ -657,6 +722,13 @@ def main():
         action="store_true",
         help="Run the format self-test (no /proc needed) and exit",
     )
+    parser.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="Allow binding --address to a non-loopback interface. The "
+             "/metrics endpoint has no authentication, so only enable this "
+             "on networks where remote scrapes are intended",
+    )
     args = parser.parse_args()
 
     if args.self_test:
@@ -677,7 +749,7 @@ def main():
     # after the collector thread has already started (same class as the
     # pre-round-4 --port bug): surface it as a clean usage error instead.
     try:
-        server = http.server.HTTPServer((args.address, args.port), MetricsHandler)
+        server = http.server.ThreadingHTTPServer((args.address, args.port), MetricsHandler)
     except OSError as e:
         parser.error(f"cannot bind {args.address}:{args.port}: {e}")
     try:

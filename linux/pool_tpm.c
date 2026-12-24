@@ -216,16 +216,27 @@ void pool_tpm_extend(const uint8_t *data, size_t len)
         pool_pcr_extend_count++;
     }
 
-    mutex_unlock(&pool_pcr_mutex);
-
-    if (ret) {
-        pr_warn_ratelimited("POOL: TPM extend failed (%d)\n", ret);
-    } else {
+    /*
+     * T3: mirror the measurement into the hardware TPM while still holding
+     * pool_pcr_mutex. The extend used to happen after the unlock, so two
+     * concurrent extends could commit the software chain in one order and
+     * the hardware chain in the other, and the two chains diverged.
+     * pool_tpm_hw_extend() may sleep (GFP_KERNEL allocation, blocking TPM
+     * ioctl), which is exactly what a mutex is for: pool_pcr_mutex is a
+     * DEFINE_MUTEX, not a spinlock, and no caller takes it from atomic
+     * context. The hash, the chain commit and the hardware mirror all
+     * happen in this one critical section, so they cannot interleave
+     * with another extend.
+     */
+    if (!ret) {
 #if IS_ENABLED(CONFIG_TCG_TPM)
-        /* T3: mirror the measurement into the hardware TPM when present */
         pool_tpm_hw_extend(new_pcr);
 #endif
     }
+    mutex_unlock(&pool_pcr_mutex);
+
+    if (ret)
+        pr_warn_ratelimited("POOL: TPM extend failed (%d)\n", ret);
 
     crypto_free_shash(sha256);
 }

@@ -36,10 +36,31 @@
 #include <poll.h>
 #endif
 #include <fcntl.h>
+#include <limits.h>
 
 #include "../common/pool_win_compat.h"
 #include "../linux/pool.h"
 #include "../common/pool_integrity.h"
+
+/*
+ * Strict port parse: digits only, in range 1..65535, no trailing junk.
+ * atoi() would silently turn "99999" or "-1" into a plausible wrong port
+ * and "80x" into 80. Returns 0 and sets *out on success, -1 otherwise.
+ */
+static int parse_port(const char *s, uint16_t *out)
+{
+    char *end;
+    long v;
+
+    if (!s || !*s)
+        return -1;
+    errno = 0;
+    v = strtol(s, &end, 10);
+    if (end == s || *end != '\0' || errno == ERANGE || v < 1 || v > 65535)
+        return -1;
+    *out = (uint16_t)v;
+    return 0;
+}
 
 /* Nagle off on the bridge's TCP side, as the kernel module does on the POOL
  * side: the bridge forwards each message as it arrives, and holding a small
@@ -722,15 +743,26 @@ int main(int argc, char **argv)
     if (argc < 4) { usage(); return 1; }
 
     if (strcmp(argv[1], "tcp2pool") == 0) {
-        uint16_t tcp_port = (uint16_t)atoi(argv[2]);
-        uint16_t pool_port = (argc > 4 && argv[4][0] != '-')
-                                 ? (uint16_t)atoi(argv[4])
-                                 : POOL_LISTEN_PORT;
+        uint16_t tcp_port, pool_port;
+        if (parse_port(argv[2], &tcp_port) < 0) {
+            fprintf(stderr, "pool_bridge: tcp_port must be 1..65535, not \"%s\"\n",
+                    argv[2]);
+            return 1;
+        }
+        if (argc > 4 && argv[4][0] != '-') {
+            if (parse_port(argv[4], &pool_port) < 0) {
+                fprintf(stderr, "pool_bridge: pool_port must be 1..65535, not \"%s\"\n",
+                        argv[4]);
+                return 1;
+            }
+        } else {
+            pool_port = POOL_LISTEN_PORT;
+        }
         if (resolve_addr(argv[3], &dest_addr) < 0) return 1;
         return run_tcp_to_pool(tcp_port, &dest_addr, pool_port);
     }
     else if (strcmp(argv[1], "pool2tcp") == 0) {
-        uint16_t pool_port = (uint16_t)atoi(argv[2]);
+        uint16_t pool_port, tcp_port;
         /* tcp_port has no sensible default — unlike tcp2pool's pool_port,
          * which falls back to the module's listen port, this is the port of an
          * arbitrary TCP service. `if (argc < 4)` above only proved argv[3] is
@@ -743,7 +775,16 @@ int main(int argc, char **argv)
             usage();
             return 1;
         }
-        uint16_t tcp_port = (uint16_t)atoi(argv[4]);
+        if (parse_port(argv[2], &pool_port) < 0) {
+            fprintf(stderr, "pool_bridge: pool_port must be 1..65535, not \"%s\"\n",
+                    argv[2]);
+            return 1;
+        }
+        if (parse_port(argv[4], &tcp_port) < 0) {
+            fprintf(stderr, "pool_bridge: tcp_port must be 1..65535, not \"%s\"\n",
+                    argv[4]);
+            return 1;
+        }
         if (resolve_addr(argv[3], &dest_addr) < 0) return 1;
         return run_pool_to_tcp(pool_port, &dest_addr, tcp_port);
     }

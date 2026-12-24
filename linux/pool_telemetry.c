@@ -5,19 +5,15 @@
  *   - Per-session RTT, jitter, loss, throughput tracking
  *   - Periodic HEARTBEAT packets with embedded telemetry
  *
- * SESS-02: lock order of the heartbeat sweep. sessions_lock is the outer
- * lock of the sweep and is taken before every other lock below:
- *
- *   sessions_lock > journal_lock > pool_pcr_mutex
- *   sessions_lock > { send_lock > crypto_lock }
- *   sessions_lock > credit_lock
- *
- * It is released before the beat sleep, so no lock is held while the sweep
- * sleeps. The order cannot invert: pool_session_alloc() takes sessions_lock
- * and nothing else, and pool_session_free() (which clears s->active) runs
- * without sessions_lock, so the slot cannot change hands between the
- * active/state check and the writes under the lock.
- */
+ * SESS-02: lock order of the heartbeat sweep. The sweep snapshots the
+ * established sessions under sessions_lock, then drops the lock before
+ * any send, so the sends (send_lock, crypto_lock), the credit grants
+ * (credit_lock) and the journal/PCR work below it take no lock that
+ * sessions_lock was holding. No lock is held while the sweep sleeps.
+ * The snapshot is re-checked before each session is used, because
+ * pool_session_free() clears s->active without sessions_lock and
+ * pool_session_alloc() can hand a freed slot to a new session while the
+ * sweep works unlocked. */
 
 #include <linux/kthread.h>
 #include <linux/delay.h>
@@ -241,18 +237,38 @@ static int pool_heartbeat_fn(void *data)
             }
         }
 
-        /* SESS-02: one sessions_lock for the whole sweep. pool_session_alloc
-         * hands the same slot to a new session at any time, and only under
-         * this lock, so a slot cannot be recycled between the check below
-         * and the writes. */
+        /* Snapshot the established sessions under sessions_lock, then drop
+         * the lock before any send. The sweep used to hold the lock across
+         * the whole loop, so a send parked in kernel_sendmsg (a peer that
+         * stops reading, on a ksock with no SO_SNDTIMEO) blocked every
+         * session_alloc/close behind it. The snapshot is a plain array of
+         * pointers into pool.sessions[]: a slot can be freed and reused
+         * underneath, so each entry is re-checked (active/state/freeing)
+         * before use, and the telemetry writes are guarded by the same
+         * re-check. The array is fixed-size: no allocation can fail here. */
+        struct pool_session *snap[POOL_MAX_SESSIONS];
+        int n_snap = 0;
+        int j;
+
         mutex_lock(&pool.sessions_lock);
         for (i = 0; i < POOL_MAX_SESSIONS; i++) {
             struct pool_session *s = &pool.sessions[i];
-            /* SESS-02: active and state are read here, under the lock, so
-             * every write below belongs to the same session that passed
-             * this check. pool_session_alloc() cannot hand this slot to a
-             * new session while we hold sessions_lock. */
-            if (!s->active || s->state != POOL_STATE_ESTABLISHED)
+
+            if (s->active && s->state == POOL_STATE_ESTABLISHED &&
+                !s->freeing)
+                snap[n_snap++] = s;
+        }
+        mutex_unlock(&pool.sessions_lock);
+
+        for (j = 0; j < n_snap; j++) {
+            struct pool_session *s = snap[j];
+
+            /* Re-check: pool_session_free() clears active/state/freeing
+             * without sessions_lock, and pool_session_alloc() can hand a
+             * freed slot to a new session while we work unlocked. Skip
+             * anything that is no longer the session we snapshotted. */
+            if (!s->active || s->freeing ||
+                s->state != POOL_STATE_ESTABLISHED)
                 continue;
 
             /* Send heartbeat with our telemetry */
@@ -316,7 +332,6 @@ static int pool_heartbeat_fn(void *data)
                 pool_session_rekey(s);
             }
         }
-        mutex_unlock(&pool.sessions_lock);
 
         /*
          * Sleep until the next beat, interruptibly. msleep() here was the

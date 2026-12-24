@@ -48,6 +48,7 @@
 #include <linux/uio.h>
 #include <linux/workqueue.h>
 #include <linux/sockios.h>
+#include <linux/sockptr.h>
 #include <asm/ioctls.h>
 #include <linux/tracepoint.h>
 #include <net/sock.h>
@@ -566,6 +567,22 @@ static int pool_tko_k_release(struct socket *ks)
     return 0;
 }
 
+/* The ksock's send timeout, mirroring pool_net.c's POOL_SEND_TIMEOUT_SEC
+ * (file-static there, so this file keeps its own copy). pool_net_set_sndtimeo
+ * is static to pool_net.c for the same reason. Without it a peer that stops
+ * reading parks the ksock's kernel_sendmsg forever, and the heartbeat
+ * sweep (pool_telemetry.c) waits on send_lock behind it. */
+static void pool_tko_set_sndtimeo(struct socket *sock, int seconds)
+{
+    struct __kernel_sock_timeval tv;
+    sockptr_t optval;
+
+    tv.tv_sec = seconds;
+    tv.tv_usec = 0;
+    optval = KERNEL_SOCKPTR(&tv);
+    sock_setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO_NEW, optval, sizeof(tv));
+}
+
 static int pool_tko_ksock(struct pool_tko *t, struct socket **out)
 {
     struct sock *sk = t->sk;
@@ -622,6 +639,10 @@ static void pool_tko_work_fn(struct work_struct *w)
     idx = pool_tko_ksock(t, &ks);
     if (!idx) {
         pool_net_set_nodelay(ks);            /* as on 9253: Nagle off */
+        /* Bound the ksock's sends (POOL_SEND_TIMEOUT_SEC in pool_net.c):
+         * a peer that stops reading must not park the module's sends
+         * forever. */
+        pool_tko_set_sndtimeo(ks, 10);
         idx = pool_session_accept_now(ks);   /* owns ks */
     }
 

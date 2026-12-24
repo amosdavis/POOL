@@ -369,8 +369,12 @@ static void handle_ctrl_command(const struct pool_ctrl_msg *cmd,
         for (i = 0; i < POOL_MAX_BSD_SESSIONS; i++) {
             if (!g_sessions[i].active)
                 continue;
-            if (memcmp(g_sessions[i].session_id, cmd->data,
-                       POOL_SESSION_ID_SIZE) == 0) {
+            uint8_t diff = 0;
+            size_t k;
+            for (k = 0; k < POOL_SESSION_ID_SIZE; k++)
+                diff |= (uint8_t)(g_sessions[i].session_id[k] ^
+                                  cmd->data[k]);
+            if (diff == 0) {
                 /* Detach under the lock; close(2) below, outside it. */
                 victim = free_session_locked(&g_sessions[i]);
                 resp->result = 0;

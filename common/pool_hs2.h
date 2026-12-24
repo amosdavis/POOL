@@ -133,10 +133,13 @@ struct pool_hs2_resp {
 
 /* ---- payload codecs: parse returns 0 or a negative value ----
  *
- * `version` selects the layout: POOL_VERSION_PQC adds the KEM material, any
- * other value is the v2 layout.  Callers have it already — a received
- * packet carries it in the header's upper nibble, and an outgoing one is
- * written by the version this endpoint pinned.
+ * `version` selects the layout: POOL_VERSION_PQC adds the KEM material,
+ * POOL_VERSION is the v2 layout.  The parse functions pin the version
+ * and reject any other value; the build functions use the same
+ * is_pq() selection, so an unknown version builds a v2 layout (which
+ * the receiver will then refuse).  Callers have the version already —
+ * a received packet carries it in the header's upper nibble, and an
+ * outgoing one is written by the version this endpoint pinned.
  */
 int    pool_hs2_init_parse(const uint8_t *p, size_t len, struct pool_hs2_init *m);
 /* Writes exactly len bytes (len >= POOL_HS2_INIT_MIN), zero padded. */

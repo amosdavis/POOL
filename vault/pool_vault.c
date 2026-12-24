@@ -47,6 +47,13 @@
 #define VAULT_PORT      9253
 #define VAULT_BUF_SIZE  32768
 #define VAULT_MAX_PATH  4096
+/* PUT (and GET) sizes are carried in a uint32_t, so a peer can announce up
+ * to 4 GiB. That is not a bound a serve directory should accept: a single
+ * hostile session could fill the disk with a file no one asked for, and
+ * the receive loop would happily write it all. 64 MiB is far above any
+ * plausible vaulted file and still leaves the serve loop able to refuse
+ * early, before the first byte lands. */
+#define VAULT_MAX_FILE  (64ULL * 1024 * 1024)
 
 /*
  * O_NOFOLLOW, and the errno a refused symlink raises.
@@ -234,6 +241,35 @@ static int vault_mkdir_parents(const char *fullpath)
             continue;
 #endif
         tmp[i] = '\0';
+        /*
+         * A pre-existing component must be a real directory, not a
+         * symlink: mkdir's EEXIST says nothing about what is already
+         * there, and a symlink planted inside the serve directory would
+         * have the following open() walk out of it to anywhere on the
+         * filesystem. Refuse before creating anything underneath it.
+         * POSIX lstat() does not follow the final component; on Windows
+         * there is no lstat, and pool_stat follows links, so the check
+         * is POSIX-only (the honest limitation, as with O_NOFOLLOW).
+         */
+#ifndef _WIN32
+        {
+            struct stat lst;
+            if (lstat(tmp, &lst) == 0) {
+                if (!S_ISDIR(lst.st_mode)) {
+                    saved_errno = ELOOP;
+                    tmp[i] = orig;
+                    break;
+                }
+                tmp[i] = orig;
+                continue;
+            }
+            if (errno != ENOENT) {
+                saved_errno = errno;
+                tmp[i] = orig;
+                break;
+            }
+        }
+#endif
         if (pool_mkdir(tmp, 0755) < 0 && errno != EEXIST) {
             saved_errno = errno;
             tmp[i] = orig;
@@ -870,7 +906,8 @@ static int cmd_serve(const char *directory)
                 }
 
                 if (stat(fullpath, &st) < 0 ||
-                    (fd = open(fullpath, O_RDONLY | POOL_OPEN_BINARY)) < 0) {
+                    (fd = open(fullpath, O_RDONLY | O_NOFOLLOW |
+                               POOL_OPEN_BINARY)) < 0) {
                     memset(&resp, 0, sizeof(resp));
                     resp.cmd = VAULT_CMD_ERR;
                     pool_send(infos[i].index, &resp, sizeof(resp));
@@ -938,6 +975,19 @@ static int cmd_serve(const char *directory)
                 int fd = -1;
                 int open_err = 0;
                 uint32_t remaining = msg.data_len;
+
+                /* Refuse an oversized announcement before touching the
+                 * filesystem, then drain the payload so the sender is not
+                 * left blocked on flow-control credit. */
+                if (msg.data_len > VAULT_MAX_FILE) {
+                    struct vault_msg err_resp;
+                    memset(&err_resp, 0, sizeof(err_resp));
+                    err_resp.cmd = VAULT_CMD_ERR;
+                    pool_send(infos[i].index, &err_resp, sizeof(err_resp));
+                    vault_drain_payload(infos[i].index, buf, sizeof(buf),
+                                        remaining);
+                    continue;
+                }
 
                 if (vault_fullpath(fullpath, sizeof(fullpath),
                                    directory, path) < 0) {

@@ -360,6 +360,46 @@ static void test_simulation(void)
     CHECK(stalls == 0, "14.3: a drained channel always takes one more maximum message");
 }
 
+static void test_saturation(void)
+{
+    struct pool_credit_tx c;
+    struct pool_credit_rx r;
+
+    /* Counters must saturate at UINT64_MAX, never wrap: a wrapped
+     * counter would read as near-zero and reopen spent credit. */
+    memset(&c, 0, sizeof(c));
+    c.sent_msgs = UINT64_MAX;
+    c.sent_bytes = UINT64_MAX;
+    pool_credit_tx_charge(&c, 1);
+    CHECK(c.sent_msgs == UINT64_MAX && c.sent_bytes == UINT64_MAX,
+          "tx_charge saturates at UINT64_MAX");
+    c.max_msgs = UINT64_MAX;
+    c.max_bytes = UINT64_MAX;
+    CHECK(!pool_credit_tx_fits(&c, 1), "a saturated sender fits nothing");
+
+    memset(&r, 0, sizeof(r));
+    r.got_msgs = UINT64_MAX;
+    r.got_bytes = UINT64_MAX;
+    CHECK(pool_credit_rx_take(&r, 1) < 0, "rx_take refuses at UINT64_MAX");
+    CHECK(r.got_msgs == UINT64_MAX && r.got_bytes == UINT64_MAX,
+          "rx_take leaves saturated counters untouched");
+
+    r.used_msgs = UINT64_MAX;
+    r.used_bytes = UINT64_MAX;
+    pool_credit_rx_used(&r, 65535);
+    CHECK(r.used_msgs == UINT64_MAX && r.used_bytes == UINT64_MAX,
+          "rx_used saturates at UINT64_MAX");
+
+    /* Grants against saturated counters must not wrap either. */
+    memset(&r, 0, sizeof(r));
+    r.subscribed = 1;
+    r.used_msgs = UINT64_MAX;
+    r.used_bytes = UINT64_MAX;
+    pool_credit_rx_grant(&r, 512, 1u << 20, 1000, 1u << 20, 8u << 20);
+    CHECK(r.max_msgs == UINT64_MAX && r.max_bytes == UINT64_MAX,
+          "rx_grant saturates max_* instead of wrapping");
+}
+
 int main(void)
 {
     test_start();
@@ -370,6 +410,7 @@ int main(void)
     test_window();
     test_subscribe_busy();
     test_simulation();
+    test_saturation();
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

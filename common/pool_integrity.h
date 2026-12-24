@@ -328,8 +328,6 @@ static void pool_integrity_hex(const uint8_t digest[32], char out[65])
 /* Case-insensitive comparison of two 64-char hex digests. Returns 0 on match. */
 static POOL_INTEGRITY_UNUSED int pool_integrity_hex_cmp(const char *a, const char *b)
 {
-    int i;
-
     /* Both callers reach this only after reporting "pin=ABSENT", i.e. with
      * expected == NULL, so strlen(NULL) was the first thing that ran. That
      * made every unpinned build of every tool crash on startup rather than
@@ -340,10 +338,18 @@ static POOL_INTEGRITY_UNUSED int pool_integrity_hex_cmp(const char *a, const cha
         return -1;
     if (strlen(a) != 64 || strlen(b) != 64)
         return -1;
-    for (i = 0; i < 64; i++)
-        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i]))
-            return -1;
-    return 0;
+    /* Constant-time: fold every character's difference into `diff`
+     * and decide only after the full pass, so the running time does
+     * not reveal the length of the common prefix. */
+    {
+        unsigned char diff = 0;
+        int i;
+
+        for (i = 0; i < 64; i++)
+            diff |= (unsigned char)(tolower((unsigned char)a[i]) ^
+                                    tolower((unsigned char)b[i]));
+        return diff ? -1 : 0;
+    }
 }
 
 /* SHA-256 a file. Returns 0 on success, -1 if the file cannot be read. */

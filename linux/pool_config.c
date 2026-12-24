@@ -127,27 +127,22 @@ static uint32_t pool_cfg_clamp(uint32_t val, uint32_t lo, uint32_t hi,
     return v;
 }
 
-/* The 64-bit form of the same clamp, for the CONFIG timestamp and deadline. */
-static uint64_t pool_cfg_clamp64(uint64_t val, uint64_t lo, uint64_t hi,
-                                 const char *what)
-{
-    uint64_t v = val;
-
-    if (v < lo)
-        v = lo;
-    else if (v > hi)
-        v = hi;
-    if (v != val)
-        pr_warn_ratelimited("POOL: CONFIG %s %llu out of range [%llu, %llu] — clamped\n",
-                            what, val, lo, hi);
-    return v;
-}
-
 /*
  * S05: Global config is shared across all sessions. Protect with a
  * mutex to prevent concurrent modification races.
  */
 static struct pool_runtime_config current_config;
+/*
+ * The last CONFIRMED configuration — the only target a rollback may
+ * restore. It is updated in exactly one place, pool_config_confirm(),
+ * and never by handle_config: saving "whatever is current" as the
+ * rollback target made a second tentative config launder the first one,
+ * so a rollback after two unconfirmed applies restored the first
+ * unconfirmed config and cleared config_tentative, leaving it in force
+ * forever. prev_config (below) keeps the immediately preceding config
+ * for the journal's before/after versions and for hash verification.
+ */
+static struct pool_runtime_config last_confirmed;
 static struct pool_runtime_config prev_config;
 static int config_tentative;  /* 1 if a tentative config is active */
 static DEFINE_MUTEX(config_lock);
@@ -160,8 +155,15 @@ static DEFINE_MUTEX(config_lock);
  * config; one that sends a huge value gets no rollback at all, defeating
  * the P11/spec guarantee. 0 means "no deadline" — pool_config_confirm()
  * uses exactly that.
+ *
+ * Round 6: 0 was also the floor of the clamp, and the expiry test only
+ * fired when deadline > 0, so a deadline of 0 — or of any instant already
+ * past — never expired at all. A deadline is now validated, not clamped,
+ * and must lie strictly in the future and no more than 24 hours out:
+ * long enough for any confirmation round-trip, short enough that a
+ * tentative config cannot sit unconfirmed for the life of the module.
  */
-#define POOL_CFG_DEADLINE_MAX  KTIME_MAX
+#define POOL_CFG_DEADLINE_MAX  (24ULL * 3600ULL * 1000000000ULL) /* 24 h */
 
 void pool_config_init(void)
 {
@@ -174,6 +176,9 @@ void pool_config_init(void)
     current_config.mtu_min = POOL_MIN_MTU;
     current_config.mtu_max = POOL_DEFAULT_MTU;
     current_config.timestamp = ktime_get_ns();
+    /* The initial config is the first confirmed one: it is what the
+     * first tentative config rolls back to. */
+    last_confirmed = current_config;
     config_tentative = 0;
 }
 
@@ -195,20 +200,60 @@ static void config_to_payload(const struct pool_runtime_config *cfg,
     pl->mtu_max = cpu_to_be16(cfg->mtu_max);
 }
 
-static void payload_to_config(const struct pool_config_payload *pl,
-                              struct pool_runtime_config *cfg)
+/*
+ * Parse one CONFIG payload into `cfg`.
+ *
+ * Returns 0 when the payload is usable, -EINVAL when a peer-controlled
+ * field is out of range. The version fields and the rollback deadline
+ * are rejected rather than clamped (round 6): clamping a version of
+ * 0xFFFFFFFF down to 1<<24 still let a peer park the global at the
+ * ceiling and reject every later CONFIG, and clamping a deadline to
+ * 0 made it never expire (pool_config_check_deadline only fired when
+ * deadline > 0). The other fields keep the MISC-02 clamp — overruling
+ * a peer's puzzle difficulty or heartbeat is safe; overruling its
+ * version or deadline changes what the config MEANS, so the whole
+ * proposal is refused instead.
+ *
+ * The deadline is checked against now here, under no lock (ktime_get_ns
+ * needs none), so a peer that sends an instant already past — or one
+ * more than 24 h out, which would defeat auto-rollback — is refused
+ * before anything is stored.
+ */
+static int payload_to_config(const struct pool_config_payload *pl,
+                             struct pool_runtime_config *cfg)
 {
     uint32_t mtu_min, mtu_max;
+    uint32_t version = be32_to_cpu(pl->version);
+    uint32_t prev_version = be32_to_cpu(pl->prev_version);
+    uint64_t deadline = be64_to_cpu(pl->rollback_deadline_ns);
+    uint64_t now = ktime_get_ns();
+
+    if (version < POOL_CFG_VERSION_MIN || version > POOL_CFG_VERSION_MAX) {
+        pr_warn_ratelimited("POOL: CONFIG version %u out of range [%u, %u] — rejected\n",
+                            version, POOL_CFG_VERSION_MIN,
+                            POOL_CFG_VERSION_MAX);
+        return -EINVAL;
+    }
+    if (prev_version < POOL_CFG_VERSION_MIN ||
+        prev_version > POOL_CFG_VERSION_MAX) {
+        pr_warn_ratelimited("POOL: CONFIG prev_version %u out of range [%u, %u] — rejected\n",
+                            prev_version, POOL_CFG_VERSION_MIN,
+                            POOL_CFG_VERSION_MAX);
+        return -EINVAL;
+    }
+    if (deadline <= now || deadline > now + POOL_CFG_DEADLINE_MAX) {
+        pr_warn_ratelimited("POOL: CONFIG rollback_deadline_ns %llu not in (now, now + %llu] — rejected\n",
+                            deadline, POOL_CFG_DEADLINE_MAX);
+        return -EINVAL;
+    }
 
     /* MISC-02: bound the peer-controlled fields before storing them.
      * These reach current_config, which every session reads. The two
      * version fields are peer-controlled too and were stored raw; the
      * ceiling on them is what stops one peer's version from pinning the
      * global for the life of the module. */
-    cfg->version = pool_cfg_clamp(be32_to_cpu(pl->version),
-        POOL_CFG_VERSION_MIN, POOL_CFG_VERSION_MAX, "version");
-    cfg->prev_version = pool_cfg_clamp(be32_to_cpu(pl->prev_version),
-        POOL_CFG_VERSION_MIN, POOL_CFG_VERSION_MAX, "prev_version");
+    cfg->version = version;
+    cfg->prev_version = prev_version;
     memcpy(cfg->config_hash, pl->config_hash, POOL_HMAC_SIZE);
     memcpy(cfg->prev_hash, pl->prev_hash, POOL_HMAC_SIZE);
     /*
@@ -222,9 +267,7 @@ static void payload_to_config(const struct pool_config_payload *pl,
      * the deadline bounded like every other field.
      */
     cfg->timestamp = be64_to_cpu(pl->timestamp);
-    cfg->rollback_deadline_ns =
-        pool_cfg_clamp64(be64_to_cpu(pl->rollback_deadline_ns),
-                         0, POOL_CFG_DEADLINE_MAX, "rollback_deadline_ns");
+    cfg->rollback_deadline_ns = deadline;
     cfg->puzzle_difficulty = (uint8_t)pool_cfg_clamp(pl->puzzle_difficulty,
         POOL_CFG_PUZZLE_MIN, POOL_CFG_PUZZLE_MAX, "puzzle_difficulty");
     cfg->heartbeat_sec = (uint16_t)pool_cfg_clamp(
@@ -247,6 +290,30 @@ static void payload_to_config(const struct pool_config_payload *pl,
     }
     cfg->mtu_min = (uint16_t)mtu_min;
     cfg->mtu_max = (uint16_t)mtu_max;
+    return 0;
+}
+
+/*
+ * Verify that a rollback target's hashes line up with the config being
+ * rolled back from. config_hash / prev_hash are the wire hashes of the
+ * config that was applied and of the one it replaced (PROTOCOL.md §8).
+ * The comparison is constant-time, like every other hash check in this
+ * module. A mismatch means the peer's view of the chain does not match
+ * ours, so the rollback is refused rather than restoring a config the
+ * peer never actually proposed.
+ *
+ * Only the hashes the payload carried can be checked: the local
+ * current_config and prev_config hashes are what we stored from the
+ * CONFIG that applied, so a peer whose prev_hash does not equal the
+ * hash of the config it claims to be rolling back from is lying about
+ * the chain.
+ */
+static int config_hashes_match(const struct pool_config_payload *pl,
+                               const struct pool_runtime_config *cur)
+{
+    return !crypto_memneq(pl->config_hash, cur->config_hash,
+                          POOL_HMAC_SIZE) &&
+           !crypto_memneq(pl->prev_hash, cur->prev_hash, POOL_HMAC_SIZE);
 }
 
 void pool_config_handle_config(struct pool_session *sess,
@@ -265,7 +332,10 @@ void pool_config_handle_config(struct pool_session *sess,
     }
 
     memcpy(&pl, payload, sizeof(pl));
-    payload_to_config(&pl, &proposed);
+    if (payload_to_config(&pl, &proposed)) {
+        pr_warn("POOL: CONFIG rejected: payload out of range\n");
+        return;
+    }
 
     /* MISC-02: the bounds are applied before the lock, so the lock only
      * guards the swap of current_config. pool_config_handle_rollback() and
@@ -290,7 +360,11 @@ void pool_config_handle_config(struct pool_session *sess,
         return;
     }
 
-    /* Save current as previous */
+    /* Save current as previous (journal before/after and hash
+     * verification only — NOT the rollback target: last_confirmed is
+     * the only target a rollback may restore, and it only moves on
+     * CONFIRM, so an unconfirmed apply cannot launder a previous
+     * tentative config into "the previous one"). */
     memcpy(&prev_config, &current_config, sizeof(prev_config));
 
     /* Apply tentatively */
@@ -318,6 +392,17 @@ void pool_config_handle_config(struct pool_session *sess,
 void pool_config_handle_rollback(struct pool_session *sess,
                                  const uint8_t *payload, uint32_t plen)
 {
+    uint32_t from_version, to_version;
+    struct pool_config_payload pl;
+
+    /*
+     * A ROLLBACK that carries a payload names the config it is rolling
+     * back from. It is checked under the lock, against the config
+     * actually installed, before anything is restored: an unconditional
+     * rollback (or one verified against a stale snapshot read after an
+     * unlock) would let a peer roll back a config it never proposed.
+     * The deadline path calls this with no payload and skips the check.
+     */
     mutex_lock(&config_lock);
 
     if (!config_tentative) {
@@ -325,20 +410,36 @@ void pool_config_handle_rollback(struct pool_session *sess,
         mutex_unlock(&config_lock);
         return;
     }
+    if (payload && plen >= sizeof(pl)) {
+        memcpy(&pl, payload, sizeof(pl));
+        if (be32_to_cpu(pl.version) != current_config.version ||
+            !config_hashes_match(&pl, &current_config)) {
+            pr_warn("POOL: ROLLBACK rejected: names v%u (current v%u) or "
+                    "hash mismatch\n", be32_to_cpu(pl.version),
+                    current_config.version);
+            mutex_unlock(&config_lock);
+            return;
+        }
+    }
 
     pr_info("POOL: rolling back config v%u → v%u\n",
-            current_config.version, prev_config.version);
+            current_config.version, last_confirmed.version);
 
-    /* Restore previous configuration */
-    memcpy(&current_config, &prev_config, sizeof(current_config));
+    /* Restore the last CONFIRMED configuration — never prev_config,
+     * which may itself be an unconfirmed apply. */
+    from_version = current_config.version;
+    memcpy(&current_config, &last_confirmed, sizeof(current_config));
+    /* The restored config is confirmed by definition; its deadline is
+     * gone (last_confirmed was snapshotted with the deadline cleared). */
+    current_config.rollback_deadline_ns = 0;
     config_tentative = 0;
+    to_version = current_config.version;
 
     mutex_unlock(&config_lock);
 
-    sess->telemetry.config_version = current_config.version;
+    sess->telemetry.config_version = to_version;
 
-    pool_journal_add(POOL_JOURNAL_CONFIG,
-                     current_config.version + 1, current_config.version,
+    pool_journal_add(POOL_JOURNAL_CONFIG, from_version, to_version,
                      "rollback", 8);
 
     /* ACK the rollback */
@@ -357,12 +458,36 @@ void pool_config_check_deadline(struct pool_session *sess)
     }
 
     now = ktime_get_ns();
-    if (current_config.rollback_deadline_ns > 0 &&
-        now >= current_config.rollback_deadline_ns) {
+    /* A tentative config always has a deadline: payload_to_config
+     * rejects one that is not strictly in the future, so the deadline
+     * is never 0 here. The > 0 test that used to gate this is gone —
+     * it let a clamped-to-0 deadline never expire. */
+    if (now >= current_config.rollback_deadline_ns) {
+        uint32_t expired = current_config.version;
+
         pr_warn("POOL: config v%u deadline expired, auto-rollback\n",
-                current_config.version);
+                expired);
+        /*
+         * The rollback is performed under this same lock, not by
+         * unlocking and re-entering through handle_rollback: between the
+         * unlock and the re-lock, a CONFIRM could land and clear
+         * config_tentative, and the unconditional rollback would then
+         * restore the previous config anyway. The version captured
+         * above is re-checked inside the lock, and the restore itself
+         * is the same last_confirmed swap handle_rollback performs.
+         */
+        if (config_tentative &&
+            current_config.version == expired &&
+            current_config.rollback_deadline_ns <= now) {
+            memcpy(&current_config, &last_confirmed,
+                   sizeof(current_config));
+            current_config.rollback_deadline_ns = 0;
+            config_tentative = 0;
+            sess->telemetry.config_version = current_config.version;
+            pool_journal_add(POOL_JOURNAL_CONFIG, expired,
+                             current_config.version, "rollback", 8);
+        }
         mutex_unlock(&config_lock);
-        pool_config_handle_rollback(sess, NULL, 0);
         return;
     }
     mutex_unlock(&config_lock);
@@ -370,6 +495,8 @@ void pool_config_check_deadline(struct pool_session *sess)
 
 void pool_config_confirm(struct pool_session *sess)
 {
+    uint32_t confirmed;
+
     mutex_lock(&config_lock);
     if (!config_tentative) {
         pr_debug("POOL: config confirm but no tentative config\n");
@@ -377,17 +504,29 @@ void pool_config_confirm(struct pool_session *sess)
         return;
     }
 
-    config_tentative = 0;
+    /*
+     * CONFIRM is the one and only place last_confirmed moves. Clearing
+     * the deadline alone would leave the rollback target wherever it
+     * last was, so a CONFIRM followed by a ROLLBACK would restore a
+     * config that was never confirmed at all.
+     */
     current_config.rollback_deadline_ns = 0;
+    last_confirmed = current_config;
+    config_tentative = 0;
+    confirmed = current_config.version;
     mutex_unlock(&config_lock);
 
-    pr_info("POOL: config v%u confirmed\n", current_config.version);
-    pool_journal_add(POOL_JOURNAL_CONFIG,
-                     current_config.version, current_config.version,
+    pr_info("POOL: config v%u confirmed\n", confirmed);
+    pool_journal_add(POOL_JOURNAL_CONFIG, confirmed, confirmed,
                      "config-confirm", 14);
 }
 
 uint32_t pool_config_version(void)
 {
-    return current_config.version;
+    uint32_t version;
+
+    mutex_lock(&config_lock);
+    version = current_config.version;
+    mutex_unlock(&config_lock);
+    return version;
 }

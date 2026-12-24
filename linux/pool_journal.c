@@ -122,8 +122,6 @@ void pool_journal_add(uint16_t change_type, uint32_t ver_before,
         }
 unhashed:
         crypto_free_shash(sha);
-        /* T3: Extend PCR with this journal entry's hash */
-        pool_tpm_extend(e->change_hash, 32);
     }
 
     /*
@@ -132,6 +130,11 @@ unhashed:
      * "our chains agree" out of a journal that stopped being hashed.
      * journal_degraded makes the loss visible in procfs and syslog too;
      * the first occurrence warns, later ones stay quiet.
+     *
+     * The sentinel must be stamped BEFORE the PCR extend: the extend
+     * feeds e->change_hash into the TPM chain, and stamping after it fed
+     * the stale (zeroed) hash from a failed shash_init into the PCR
+     * instead of the sentinel the entry actually carries.
      */
     if (!hashed) {
         memset(e->change_hash, 0xA5, 32);
@@ -143,6 +146,12 @@ unhashed:
                                 "(T7 commitment is void from entry %d)\n",
                                 count);
     }
+
+    /* T3: Extend PCR with this journal entry's hash (only when a
+     * transform was allocated, as before; a failed alloc has no hash
+     * to extend, sentinel or otherwise). */
+    if (!IS_ERR(sha))
+        pool_tpm_extend(e->change_hash, 32);
 
     atomic_set(&pool.journal_count, count + 1);
     mutex_unlock(&pool.journal_lock);

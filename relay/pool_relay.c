@@ -362,7 +362,9 @@ static void retire_peers(const struct pool_session_info *infos, uint32_t n)
             continue;
         for (j = 0; j < n; j++) {
             if (infos[j].index == (uint32_t)p->session_idx &&
-                infos[j].state == POOL_STATE_ESTABLISHED) {
+                infos[j].state == POOL_STATE_ESTABLISHED &&
+                memcmp(infos[j].peer_addr, p->peer_addr,
+                       sizeof(p->peer_addr)) == 0) {
                 held = 1;
                 break;
             }

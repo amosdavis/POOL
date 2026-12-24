@@ -92,6 +92,32 @@ static void test_ed25519_rfc(const char *seed_h, const char *pk_h,
     CHECK(pool_ed25519_verify(pk, msg, mlen, bad) != 0, "non-canonical S rejected");
 }
 
+/* Small-order keys must not verify: [8]A == identity means A is in
+ * the cofactor-8 subgroup, and a signature against one leaks nothing
+ * about the signer's secret. The three encodings below are torsion
+ * points: the identity (y=1, x=0), the order-2 point (y=0), and the
+ * order-2 point (x=0, y=-1). */
+static void test_ed25519_small_order(void)
+{
+    static const uint8_t msg[] = "POOL small-order key check";
+    static const uint8_t sig[64] = { 0 };
+    uint8_t identity[32] = { 1 };
+    uint8_t order2[32] = { 0 };
+    uint8_t neg_one[32] = {
+        0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f
+    };
+
+    CHECK(pool_ed25519_verify(identity, msg, sizeof(msg) - 1, sig) != 0,
+          "identity key rejected");
+    CHECK(pool_ed25519_verify(order2, msg, sizeof(msg) - 1, sig) != 0,
+          "order-2 (all-zero) key rejected");
+    CHECK(pool_ed25519_verify(neg_one, msg, sizeof(msg) - 1, sig) != 0,
+          "order-2 (y=-1) key rejected");
+}
+
 /* ---- identity ---- */
 
 static uint8_t kel[POOL_KEL_MAX_LEN];
@@ -380,6 +406,11 @@ static void test_hs2(void)
     CHECK(pool_hs2_chal_parse(POOL_VERSION, buf, len - 1, &mc) != 0, "CHALLENGE chunk length checked");
     CHECK(pool_hs2_chal_parse(POOL_VERSION, buf, len, &mc) == 0 && mc.kem_pk == NULL,
           "a v2 CHALLENGE carries no KEM key");
+    /* Unknown versions are not v2: they are refused, not parsed as the
+     * v2 layout (is_pq() is false for them). */
+    CHECK(pool_hs2_chal_parse(2, buf, len, &mc) != 0, "unknown version 2 CHALLENGE refused");
+    CHECK(pool_hs2_chal_parse(0, buf, len, &mc) != 0, "version 0 CHALLENGE refused");
+    CHECK(pool_hs2_chal_parse(5, buf, len, &mc) != 0, "future version CHALLENGE refused");
 
     /* v3 CHALLENGE: the same fields plus the responder's KEM key, and the
      * KEL chunk still last, so a v3 message read as v2 fails its length
@@ -443,6 +474,8 @@ static void test_hs2(void)
     CHECK(pool_hs2_resp_parse(POOL_VERSION, buf, len, &mr) == 0 && mr.nonce == V_HS_NONCE &&
           mr.ts == V_HS_TS && memcmp(mr.proof, proof, 32) == 0, "RESPONSE parses");
     CHECK(pool_hs2_resp_parse(POOL_VERSION, buf, len + 4, &mr) != 0, "ephemeral RESPONSE has no identity tail");
+    CHECK(pool_hs2_resp_parse(2, buf, len, &mr) != 0, "unknown version 2 RESPONSE refused");
+    CHECK(pool_hs2_resp_parse(0, buf, len, &mr) != 0, "version 0 RESPONSE refused");
 
     /* v3 RESPONSE: the ciphertext goes in after the proof and before the
      * node identity block, which shifts that whole block by 1088.  As with
@@ -519,6 +552,7 @@ int main(void)
 {
     test_ed25519_rfc(V_RFC0_SEED, V_RFC0_PK, V_RFC0_MSG, V_RFC0_SIG);
     test_ed25519_rfc(V_RFC1_SEED, V_RFC1_PK, V_RFC1_MSG, V_RFC1_SIG);
+    test_ed25519_small_order();
     test_kel();
     test_kel_bounds();
     test_cert_and_addr();

@@ -75,9 +75,9 @@ function Get-PoolSecureBoot {
 
 function Get-PoolCertThumbprint([string]$Path) {
     # $null for a placeholder stub, a missing file, or anything unparseable.
-    # The caller passes that straight to Remove-PoolTestCerts, where $null
-    # matches nothing and so prunes the whole store -- which is the honest
-    # outcome for a certificate that cannot be identified.
+    # Remove-PoolTestCerts treats $null as "no keep exemption": it still only
+    # deletes certificates whose subject is the POOL test-signing subject,
+    # so a $null thumbprint can never prune the rest of the trust store.
     if (-not (Test-Path $Path)) { return $null }
     if ((Get-Item $Path).Length -le 32) { return $null }
     try {
@@ -87,18 +87,31 @@ function Get-PoolCertThumbprint([string]$Path) {
     }
 }
 
-# Matched by THUMBPRINT, never by subject. build-driver.ps1's subject is a
-# constant -- 'CN=POOL Protocol Kernel Driver (Test Signing)' -- while the
-# certificate under it is freshly minted on every CI run, so a subject match
-# would prune whichever release's certificate happened to be installed and keep
-# the other eleven. $null keeps nothing, which is what the uninstall path wants.
+# Matched by SUBJECT, never by anything else. build-driver.ps1 mints every
+# test certificate under one constant subject --
+# 'CN=POOL Protocol Kernel Driver (Test Signing)' -- so only a certificate
+# carrying that subject is ever a candidate for removal. A previous version
+# deleted every certificate in the store except one thumbprint, so a $null
+# KeepThumbprint (stub/missing/unparseable .cer, the repo default) wiped the
+# whole LocalMachine root and TrustedPublisher trust stores on uninstall.
+# Deleting by subject keeps the store intact while still pruning stale CI
+# certificates under the same subject, and the KeepThumbprint exemption keeps
+# the certificate that was just imported. When $KeepThumbprint is $null and
+# nothing matches the subject, nothing is removed and a warning says so.
 function Remove-PoolTestCerts([string]$KeepThumbprint) {
+    $poolTestSubject = 'CN=POOL Protocol Kernel Driver (Test Signing)'
+    $removed = 0
     foreach ($store in @('Cert:\LocalMachine\Root', 'Cert:\LocalMachine\TrustedPublisher')) {
         foreach ($cert in @(Get-ChildItem $store -ErrorAction SilentlyContinue)) {
-            if ($cert.Thumbprint -eq $KeepThumbprint) { continue }
+            if ($null -ne $KeepThumbprint -and $cert.Thumbprint -eq $KeepThumbprint) { continue }
+            if ($cert.Subject -ne $poolTestSubject) { continue }
             Remove-Item -Path $cert.PSPath -Force -ErrorAction SilentlyContinue
+            $removed++
             Write-Host "Removed a stale POOL test certificate ($($cert.Thumbprint)) from $store."
         }
+    }
+    if ($null -eq $KeepThumbprint -and $removed -eq 0) {
+        Write-Warning 'No POOL test certificate thumbprint could be determined and no certificate with the POOL test subject was found; nothing was removed.'
     }
 }
 
@@ -139,9 +152,9 @@ function Import-PoolTestCert([string]$Path) {
     # discards its private key, so each install would otherwise leave the last
     # release's certificate in the root store forever. This is a no-op in the
     # common case, where the certificate just imported is the only one there is.
-    # $thumb may be $null for an unparseable file, which then prunes everything
-    # -- including what was just imported -- and that is the honest outcome of
-    # not being able to identify it.
+    # $thumb may be $null for an unparseable file; Remove-PoolTestCerts then
+    # prunes only other certificates carrying the POOL test subject, never
+    # the rest of the store.
     Remove-PoolTestCerts $thumb
 }
 
@@ -220,9 +233,8 @@ if ($Uninstall) {
         Remove-Item -Path $SysDst -Force -ErrorAction SilentlyContinue
     }
     # Undo the import whatever installed it -- the MSI's -TrustAndStartOnly path
-    # included. $null keeps nothing, because nothing here is about to be trusted
-    # again, and the thumbprint of the certificate that was imported is the one
-    # about to go away with $CerSrc anyway.
+    # included. Subject-filtered removal keeps the rest of the trust store
+    # intact even when the thumbprint cannot be determined.
     Remove-PoolTestCerts (Get-PoolCertThumbprint $CerSrc)
     Write-Host 'POOLDriver uninstalled.'
     exit 0

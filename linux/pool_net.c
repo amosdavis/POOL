@@ -479,8 +479,20 @@ int pool_net_recv_packet(struct pool_session *sess,
 
         mutex_unlock(&sess->crypto_lock);
 
-        if (replay_seen)
-            return 0;
+        if (replay_seen) {
+            /*
+             * Discard, and say so with an error rather than returning 0:
+             * the rx thread (pool_session.c) pre-sets *payload_len to
+             * POOL_MAX_PAYLOAD + POOL_TAG_SIZE and only overwrites it on
+             * the success path below, so returning 0 here would dispatch
+             * this duplicate with a stale plen of 65551 — charging credit
+             * and kmalloc/memcpy'ing far past the decrypted length. The
+             * duplicate is not committed to the window above; -EBADMSG
+             * ends the session, as every other authenticated-packet
+             * refusal in this function does.
+             */
+            return -EBADMSG;
+        }
     }
 
     /* Update RTT from timestamp */
