@@ -363,7 +363,9 @@ func (k *kernelCtx) theSendReturnsErrorCode(errName string) error {
 	   fit under a tag). EBUSY is the 65th-session case: the server-side
 	   refusal sends POOL_ERR_OVERLOAD on the wire and pool_hs_close_errno
 	   maps that to -EBUSY (pool_session.c:1116, :1583), so the feature file
-	   asks for EBUSY, not ENOSPC. */
+	   asks for EBUSY, not ENOSPC. The session-limit scenario now asks for
+   EDQUOT: the per-uid quota refusal. EBUSY stays registered because it is
+   the errno the wire OVERLOAD close maps to when the global table refuses. */
 	switch errName {
 	case "ENOSPC":
 		expected = syscall.ENOSPC
@@ -387,6 +389,8 @@ func (k *kernelCtx) theSendReturnsErrorCode(errName string) error {
 		expected = syscall.ENOMEM
 	case "EBUSY":
 		expected = syscall.EBUSY
+	case "EDQUOT":
+		expected = syscall.EDQUOT
 	case "EPROTO":
 		expected = syscall.EPROTO
 	default:
@@ -670,8 +674,12 @@ func (k *kernelCtx) thePeerSendsTheFirstFragmentButNoSubsequentFragments() error
 
 func (k *kernelCtx) theFragmentBufferIsFreedAfterSeconds(seconds int) error {
 	/* Wait for the fragment timeout and verify via dmesg that the
-	   fragment timeout log message appeared. */
-	time.Sleep(time.Duration(seconds+1) * time.Second)
+	   fragment timeout log message appeared. The margin over the timeout
+	   is three seconds, not one: the receiver's rx thread checks its
+	   fragments on a wake of up to a second (the ARQ sleep bound on IP
+	   253, SO_RCVTIMEO on TCP), so the warning can land a full sweep
+	   cycle after the timeout itself expires. */
+	time.Sleep(time.Duration(seconds+3) * time.Second)
 	dm, derr := RunCommand("dmesg")
 	if derr == nil && strings.Contains(dm, "fragment timeout") {
 		return nil
@@ -1040,14 +1048,18 @@ func (k *kernelCtx) theListenerAcceptsConnectionsViaTCP() error {
 
 func (k *kernelCtx) theRawIPProtoListenerIsStartedOrSkippedGracefully() error {
 	/* In auto mode, raw listener may or may not start depending on
-	   CAP_NET_RAW availability. Check dmesg for the expected message. */
-	found, err := CheckDmesg("raw IP protocol 253")
+	   CAP_NET_RAW availability. Check dmesg for either outcome, in the
+	   words the module actually uses: "service %d listening on IP
+	   protocol 253" (pool_net.c) when the raw listener is up, or
+	   "IP 253 listener failed (%d); TCP only" when it is not. The old
+	   "raw IP protocol 253" / "using TCP transport only" phrasings match
+	   nothing the v5 module logs. */
+	found, err := CheckDmesg("listening on IP protocol 253")
 	if err != nil {
 		return nil /* dmesg not available */
 	}
 	if !found {
-		/* Also acceptable if it says "using TCP transport only" */
-		found2, _ := CheckDmesg("using TCP transport only")
+		found2, _ := CheckDmesg("IP 253 listener failed")
 		if !found2 {
 			return fmt.Errorf("no raw transport log message found in dmesg")
 		}

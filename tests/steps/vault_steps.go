@@ -407,7 +407,18 @@ func (v *vaultCtx) theVaultServeDirectoryIsReadOnly() error {
 }
 
 func (v *vaultCtx) iAttemptToPushAFileToTheVaultServer() error {
-	return v.iPushANByteTestFileToTheVaultServer(100)
+	/* A refused attempt: the payload does not matter, and routing it through
+	   iPushANByteTestFileToTheVaultServer would overwrite v.fileData -- the
+	   seeded file a later pull in the same scenario (4.9 pulls /shared.dat
+	   and compares byte-for-byte) is measured against. Give the attempt its
+	   own payload and leave v.fileData alone. */
+	data := make([]byte, 100)
+	rand.Read(data)
+	p := filepath.Join(os.TempDir(), "pool_vault_attempt_test.dat")
+	if err := os.WriteFile(p, data, 0644); err != nil {
+		return fmt.Errorf("cannot write attempt file: %w", err)
+	}
+	return v.push(p, "/incoming/test.dat")
 }
 
 func (v *vaultCtx) thePushFailsWithAPermissionError() error {

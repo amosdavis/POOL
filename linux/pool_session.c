@@ -1781,6 +1781,8 @@ static int pool_hs_install(struct pool_session *sess, struct socket *sock,
     if (own) {
         if (!own->persist &&
             pool_session_count_uid(own->uid) >= POOL_USER_SESSIONS_MAX) {
+            pr_warn_ratelimited("POOL: session limit reached (%d per user)\n",
+                                POOL_USER_SESSIONS_MAX);
             ret = -EDQUOT;
         } else {
             sess->owner = own->f;
