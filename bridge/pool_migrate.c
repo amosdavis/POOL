@@ -258,8 +258,10 @@ static int cmd_test(int argc, char **argv)
                                                        : "that address");
         else if (e == ECONNREFUSED)
             printf("  Nothing listens on service %u there\n", peer_port);
+#ifdef ENOKEY /* Linux errno; macOS/BSD builds skip the hint (as relay does) */
         else if (e == ENOKEY)
             printf("  No identity loaded here: run 'poolctl identity load'\n");
+#endif
         else if (e == EINVAL)
             printf("  That is not a well-formed POOL address\n");
         pool_dev_close(pool_fd);
