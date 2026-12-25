@@ -2972,14 +2972,19 @@ int pool_session_connect(const uint8_t peer_addr[16], uint8_t addr_family,
     if (!port)
         port = POOL_LISTEN_PORT;
     /* A user at its session limit is told before a handshake is spent;
-     * pool_hs_install checks again, under the lock */
+     * pool_hs_install checks again, under the lock. Both refusals warn
+     * (rate-limited: a client in a reconnect loop must not fill dmesg),
+     * so the operator can see why the connect was refused. */
     if (!persist) {
         mutex_lock(&pool.sessions_lock);
         ret = pool_session_count_uid(uid) >= POOL_USER_SESSIONS_MAX ?
               -EDQUOT : 0;
         mutex_unlock(&pool.sessions_lock);
-        if (ret)
+        if (ret) {
+            pr_warn_ratelimited("POOL: session limit reached (%d per user)\n",
+                                POOL_USER_SESSIONS_MAX);
             return ret;
+        }
     }
     /*
      * Mutual authentication has to know whom it authenticates. The server
