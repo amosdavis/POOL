@@ -50,17 +50,16 @@ ExecStarts exactly that path under
 .SH OPTIONS
 .TP
 .BI \-\-port " N"
-HTTP port to serve on. Default 9254.
+HTTP port to serve on. Default 9258.
 .PP
-Note the collision: 9254 is also
+Not 9254: that is
 .I RELAY_PORT
 .RI ( relay/pool_relay.c ),
-the port POOL relays talk to each other on. The two are unrelated — one is a TCP
-port for this exporter's HTTP endpoint, the other a POOL port carried in a POOL
-header — but on one host running both a relay and the exporter they do have to
-be told apart, because
+the service port
 .BR pool_relay (8)
-takes 9254 for POOL and the exporter takes 9254 for HTTP.
+listens on, and a POOL listener on TCP binds the TCP port of the same number.
+An exporter on 9254 and a relay on the same host would want the same TCP port,
+and whichever started second would fail.
 .TP
 .BI \-\-address " ADDR"
 Address to bind. Default
@@ -71,7 +70,7 @@ Loopback is the default on purpose. The endpoint has no authentication, and
 .B /metrics
 carries peer addresses, byte and packet counters, session states, MTU and RTT,
 so binding the empty string (every interface) hands all of it to anyone who can
-route to :9254. A scrape normally happens on the node itself. An operator who
+route to :9258. A scrape normally happens on the node itself. An operator who
 wants a remote Prometheus opts in explicitly with
 .B \-\-address\ ::
 or
@@ -95,7 +94,7 @@ There are no positional arguments, and every option is optional. The defaults
 above are what
 .B pool-exporter.service
 passes explicitly
-.RI ( \-\-address\ 127.0.0.1\ \-\-port\ 9254 ).
+.RI ( \-\-address\ 127.0.0.1\ \-\-port\ 9258 ).
 .SH ENDPOINTS
 .TP
 .B /metrics
@@ -143,18 +142,35 @@ Counter. Bytes received, summed over every session in the table.
 .B pool_telemetry_sessions
 Gauge. The number of sessions that have a telemetry row.
 .PP
-Per-session series.
-.I pool_session_rtt_microseconds
-carries
-.B idx, peer
+Per-session series. The three built from
+.I /proc/pool/sessions
+.RB ( pool_session_rtt_microseconds ,
+.B pool_session_rekeys
 and
-.B state
-labels; every other per-session series is keyed by
+.BR pool_session_packets_sent )
+carry
+.BR idx ", " peer ", " state ", " via
+(the transport,
+.B tcp
+or
+.BR ip253 )
+and
+.B svc
+(the service port the session was made for) labels; the ones built from
+.I /proc/pool/telemetry
+carry
 .B idx
-alone:
+and
+.BR via .
+Each metric name has one
+.B # HELP
+and one
+.B # TYPE
+line, before its first sample, as the text format requires; a family with no
+samples is left out.
 .TP
 .B pool_session_rekeys
-Counter. Packets since this session's last rekey.
+Counter. Rekeys this session has completed.
 .TP
 .B pool_session_packets_sent
 Counter. Sent packets for this session.
@@ -171,7 +187,12 @@ only.
 Gauge. Session jitter in microseconds.
 .TP
 .B pool_session_loss_ppm
-Gauge. Session packet loss in parts-per-million.
+Gauge. Session loss in parts-per-million. On IP 253 it is packets the
+receiver saw missing over packets expected; on TCP it is TCP's own
+retransmitted share of the segments it sent
+.RI ( tcpi_total_retrans " / " tcpi_segs_out ),
+since TCP hides loss from POOL. RTT, jitter and MTU are TCP's own figures on
+TCP too.
 .TP
 .B pool_session_throughput_mbps
 Gauge. Session throughput in Mbps.
@@ -181,13 +202,24 @@ Gauge. The session's current MTU.
 .TP
 .B pool_session_uptime_s
 Gauge. Session uptime in seconds.
+.TP
+.B pool_session_retransmits_total
+Counter. IP 253 packets this end sent again because no acknowledgement came.
+Always 0 on TCP, which retransmits on its own.
+.TP
+.B pool_session_bad_auth_total
+Counter. IP 253 datagrams dropped because they did not authenticate. Always 0
+on TCP.
 .PP
 .B pool_session_rtt_microseconds
 is emitted only for sessions that have a telemetry row. The kernel publishes
-telemetry for
+telemetry for established sessions alone, so a session mid-handshake or closing
+has no RTT to report and
+exports nothing rather than a misleading zero (the rows exist for
 .B ESTABLISHED
-sessions alone, so a session mid-handshake or closing has no RTT to report and
-exports nothing rather than a misleading zero. Sessions are joined to telemetry
+and
+.B REKEYING
+sessions). Sessions are joined to telemetry
 by their
 .IR idx ,
 never by position: the two files list different sets of sessions
@@ -222,8 +254,8 @@ carries
 .I packets_sent
 and not
 .IR packets_recv .
-So the exporter sees eight columns, seven of them session-level, and a
-"packets received" series would have nothing to be computed from.
+So the exporter sees eleven columns, none of them a received-packet count,
+and a "packets received" series would have nothing to be computed from.
 .PP
 That is a procfs limitation, not a missing counter.
 .I struct pool_session
@@ -241,10 +273,10 @@ copies it out at
 so a caller that goes through the ioctl rather than procfs already has the
 number, and
 .I pool_telemetry.c
-uses it as the denominator of the loss rate
+uses it in the IP 253 loss rate
 .RB ( packets_lost " / (" packets_recv " + " packets_lost ")" ).
 Reintroducing the series means
-adding a ninth column to
+adding a column to
 .I /proc/pool/sessions
 and a matching field to
 .IR pool_session_dto ,
@@ -292,8 +324,9 @@ and
 .I pool_proc_telemetry_show()
 line for line. It asserts that the header row is skipped, that a bad-arity row
 is skipped rather than mislabelled, that empty input is valid, that the RTT
-series carries a real value for an established session and is absent for the
-others, that the byte totals sum correctly, and that the
+series carries a real value for each session with a telemetry row and is absent
+for the others, that no metric name repeats its HELP or TYPE line, that the
+byte totals sum correctly, and that the
 .I packets_recv
 name is gone for good.
 .PP
@@ -329,17 +362,27 @@ The script
 in the source tree), installed mode 0755.
 .TP
 .I /proc/pool/sessions
-The session table: eight columns
-.IR IDX ", " PEER ", " PORT ", " STATE ", " SENT ", " RECV ", " PKTS_SENT " " REKEYS ,
+The session table: eleven columns
+.IR IDX ", " PEER ", " PORT ", " STATE ", " SENT ", " RECV ", " PKTS_SENT ", " REKEYS ", " VIA ", " SVC " " OWNER ,
 one row per active slot, with
 .I SENT
 and
 .I RECV
-in bytes. Read by this exporter.
+in bytes,
+.I REKEYS
+the rekeys completed,
+.I VIA
+the transport,
+.I SVC
+the service port and
+.I OWNER
+who holds the session
+.RB ( accept " (waiting to be accepted), " uid=N " (closes with its owner's file), " admin " (an admin's session that outlives its file), " node " (kept by the node with no file open), " socket " (a taken-over TCP connection), or " \- ).
+Read by this exporter.
 .TP
 .I /proc/pool/telemetry
-Per-established-session telemetry: seven columns
-.IR IDX ", " "RTT(us), " JITTER(us) ", " "LOSS(ppm), " THRU(Mbps) ", " MTU " " UPTIME(s).
+Per-established-session telemetry: ten columns
+.IR IDX ", " "RTT(us), " JITTER(us) ", " "LOSS(ppm), " THRU(Mbps) ", " MTU ", " "UPTIME(s), " VIA ", " RETX " " BAD\-AUTH .
 Read by this exporter.
 .TP
 .IR /proc/pool/status ", " journal ", " integrity ", " attestation ", " and ", " tpm_pcr

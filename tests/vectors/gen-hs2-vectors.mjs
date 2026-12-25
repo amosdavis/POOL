@@ -104,7 +104,7 @@ const ev2 = rot(2, eventDigest(ev1.subarray(0, 148)), k2, k3.pk);
 const kel = Buffer.concat([ev0, ev1, ev2]);
 const addrS = nodeAddr(aid, sec, org, seg);
 
-// ---- handshake ----
+// ---- handshake: the one v5 handshake, ML-KEM-768 included ----
 const s = xKey(fill(0x55)), e_c = xKey(fill(0x66)), c = xKey(fill(0x77)), e_s = xKey(fill(0x88));
 const certMsg = Buffer.concat([L('pool-v2-hscert'), aid, be64(2), s.pub]);
 const certSig = edSign(k2, certMsg);
@@ -113,15 +113,31 @@ const clientIp = Buffer.from('00000000000000000000ffff7f000001', 'hex');
 const ts = 1795000000123456789n;            // header timestamp, Unix ns
 const epoch = Number((ts / 1000000000n) / 300n);
 const difficulty = 16;
+const service = 9253;                       // the port the client asks for
 const secret = fill(0x99);
 const sessionId = Buffer.from('a0a1a2a3a4a5a6a7a8a9aaabacadaeaf', 'hex');
 
+// node:crypto has no KEM, so the key, the ciphertext and the secret are
+// derived from fixed labels instead of encapsulated: what is pinned here is
+// the wire layout and the key schedule, not the lattice, which has its own
+// FIPS 203 vectors in tests/unit/mlkem768_golden.h. 1184 and 1088 are both
+// multiples of 32.
+const expand = (label, bytes) => {
+  const out = [];
+  for (let i = 0; out.length * 32 < bytes; i++)
+    out.push(H(L(label), be32(i)));
+  return Buffer.concat(out).subarray(0, bytes);
+};
+const kemPk = expand('pool-vector-kem-pk', 1184);
+const kemCt = expand('pool-vector-kem-ct', 1088);
+
 const initPayload = Buffer.alloc(224);
 e_c.pub.copy(initPayload, 0); c.pub.copy(initPayload, 32); addrC.copy(initPayload, 64);
-initPayload.writeUInt32BE(0, 96);
+initPayload.writeUInt32BE(0, 96); initPayload.writeUInt16BE(service, 100);
 
 const seed = hmac(secret, L('pool-v2-seed'), clientIp, be64(ts), e_c.pub, c.pub, addrC, be16(difficulty), be32(epoch));
-const th0 = H(L('pool-v2-th0'), e_c.pub, c.pub, addrC, be64(ts), s.pub, addrS, be64(2), certSig, be16(difficulty), be32(epoch), clientIp);
+const th0 = H(L('pool-v2-th0'), e_c.pub, c.pub, addrC, be64(ts), s.pub, addrS, be64(2), certSig,
+              be16(difficulty), be32(epoch), be16(service), clientIp, kemPk);
 const es = dh(e_c, s.pub);
 const esServer = dh(s, e_c.pub);
 if (!es.equals(esServer)) throw new Error('es mismatch');
@@ -139,54 +155,27 @@ const proof = hmac(k1c, th1);
 const ee = dh(e_s, e_c.pub);
 const se = dh(e_s, c.pub);
 if (!ee.equals(dh(e_c, e_s.pub)) || !se.equals(dh(c, e_s.pub))) throw new Error('dh mismatch');
+const kemSs = H(L('pool-vector-kem-ss'), es, ss, ee, se);
 const th2 = H(L('pool-v2-th2'), th1, proof, e_s.pub, sessionId);
-const master = hkdf(th2, Buffer.concat([es, ss, ee, se]), 'pool-v2-master');
+const master = hkdf(th2, Buffer.concat([es, ss, ee, se, kemSs]), 'pool-v2-master');
 const kConfirm = hkdf(th2, master, 'pool-v2-confirm');
 const confirm = hmac(kConfirm, th2);
 
-// CHALLENGE carrying the first 424 bytes (two events) of the KEL
+// CHALLENGE: the fixed part, the responder's KEM key, then the first 424
+// bytes (two events) of the KEL
 const chunk = kel.subarray(0, 424);
-const chal = Buffer.alloc(220 + chunk.length);
+const chal = Buffer.alloc(220 + 1184 + chunk.length);
 s.pub.copy(chal, 0); addrS.copy(chal, 32); be64(2).copy(chal, 64); certSig.copy(chal, 72);
 chal.writeUInt16BE(difficulty, 136); chal.writeUInt32BE(epoch, 140); clientIp.copy(chal, 144);
 sealed.copy(chal, 160); chal.writeUInt32BE(kel.length, 208); chal.writeUInt32BE(0, 212);
-chal.writeUInt16BE(chunk.length, 216); chunk.copy(chal, 220);
+chal.writeUInt16BE(chunk.length, 216); kemPk.copy(chal, 220); chunk.copy(chal, 220 + 1184);
 
-const resp = Buffer.alloc(152);
+// RESPONSE (ephemeral client): the fixed part, then the KEM ciphertext
+const resp = Buffer.alloc(152 + 1088);
 e_c.pub.copy(resp, 0); c.pub.copy(resp, 32); addrC.copy(resp, 64); be64(ts).copy(resp, 96);
-resp.writeUInt32BE(epoch, 104); resp.writeUInt16BE(difficulty, 108); be64(nonce).copy(resp, 112); proof.copy(resp, 120);
+resp.writeUInt32BE(epoch, 104); resp.writeUInt16BE(difficulty, 108); resp.writeUInt16BE(service, 110);
+be64(nonce).copy(resp, 112); proof.copy(resp, 120); kemCt.copy(resp, 152);
 const ack = Buffer.concat([e_s.pub, confirm]);
-
-// v3: the CHALLENGE and RESPONSE carry ML-KEM-768 material and the KEM
-// secret joins the master derivation. node:crypto has no KEM, so the key,
-// the ciphertext and the secret are derived from the vectors above instead
-// of encapsulated -- what is pinned here is the wire layout and the key
-// schedule, not the lattice, and the lattice has its own FIPS 203 vectors
-// in tests/unit/mlkem768_golden.h. 1184 and 1088 are both multiples of 32.
-const expand = (label, bytes) => {
-  const out = [];
-  for (let i = 0; out.length * 32 < bytes; i++)
-    out.push(H(L(label), be32(i)));
-  return Buffer.concat(out).subarray(0, bytes);
-};
-const kemPk = expand('pool-v3-kem-pk', 1184);
-const kemCt = expand('pool-v3-kem-ct', 1088);
-const kemSs = H(L('pool-v3-kem-ss'), es, ss, ee, se);
-
-const th0V3 = H(L('pool-v2-th0'), e_c.pub, c.pub, addrC, be64(ts), s.pub, addrS,
-                be64(2), certSig, be16(difficulty), be32(epoch), clientIp, kemPk);
-const masterV3 = hkdf(th2, Buffer.concat([es, ss, ee, se, kemSs]), 'pool-v2-master');
-
-const chalV3 = Buffer.alloc(220 + 1184 + chunk.length);
-s.pub.copy(chalV3, 0); addrS.copy(chalV3, 32); be64(2).copy(chalV3, 64); certSig.copy(chalV3, 72);
-chalV3.writeUInt16BE(difficulty, 136); chalV3.writeUInt32BE(epoch, 140); clientIp.copy(chalV3, 144);
-sealed.copy(chalV3, 160); chalV3.writeUInt32BE(kel.length, 208); chalV3.writeUInt32BE(0, 212);
-chalV3.writeUInt16BE(chunk.length, 216); kemPk.copy(chalV3, 220); chunk.copy(chalV3, 220 + 1184);
-
-const respV3 = Buffer.alloc(152 + 1088);
-e_c.pub.copy(respV3, 0); c.pub.copy(respV3, 32); addrC.copy(respV3, 64); be64(ts).copy(respV3, 96);
-respV3.writeUInt32BE(epoch, 104); respV3.writeUInt16BE(difficulty, 108); be64(nonce).copy(respV3, 112);
-proof.copy(respV3, 120); kemCt.copy(respV3, 152);
 
 const v = {
   note: 'Generated by tests/vectors/gen-hs2-vectors.mjs from node:crypto. Do not edit by hand.',
@@ -202,16 +191,12 @@ const v = {
   handshake: {
     e_c_priv: hex(e_c.priv), e_c: hex(e_c.pub), c_priv: hex(c.priv), c: hex(c.pub), addr_c: hex(addrC),
     e_s_priv: hex(e_s.priv), e_s: hex(e_s.pub), secret: hex(secret), client_ip: hex(clientIp),
-    ts: ts.toString(), epoch, difficulty, session_id: hex(sessionId),
+    ts: ts.toString(), epoch, difficulty, service, session_id: hex(sessionId),
+    kem_pk: hex(kemPk), kem_ct: hex(kemCt), kem_ss: hex(kemSs),
     init: hex(initPayload), seed: hex(seed), th0: hex(th0), es: hex(es), k_seal: hex(kSeal), sealed: hex(sealed),
     nonce: nonce.toString(), th1: hex(th1), ss: hex(ss), proof: hex(proof), ee: hex(ee), se: hex(se),
     th2: hex(th2), master: hex(master), confirm: hex(confirm),
     challenge: hex(chal), response: hex(resp), ack: hex(ack),
-    /* v3: the same handshake with an ML-KEM-768 key in the CHALLENGE, a
-     * ciphertext in the RESPONSE and the KEM secret in the master HKDF. */
-    kem_pk: hex(kemPk), kem_ct: hex(kemCt), kem_ss: hex(kemSs),
-    th0_v3: hex(th0V3), master_v3: hex(masterV3),
-    challenge_v3: hex(chalV3), response_v3: hex(respV3),
   },
 };
 fs.writeFileSync(path.join(here, 'hs2-vectors.json'), JSON.stringify(v, null, 2) + '\n');

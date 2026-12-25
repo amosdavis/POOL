@@ -32,6 +32,60 @@
 #define POOL_CMD_HSKEY        9
 #define POOL_CMD_SET_IDENTITY 10
 #define POOL_CMD_CHANNEL      11
+/* v5 ioctl semantics (linux/pool.h, linux/pool_main.c). The numbers are
+ * the pipe's own: 11 was taken by CHANNEL before LISTEN_EX existed. */
+#define POOL_CMD_LISTEN_EX    12   /* struct pool_win_listen_req */
+#define POOL_CMD_PEERS        13   /* struct pool_win_peers_req */
+#define POOL_CMD_ACCEPT       14   /* struct pool_win_accept_req; result: index */
+#define POOL_CMD_UNLISTEN     15   /* uint16_t port (0: POOL_LISTEN_PORT) */
+/*
+ * The first command on a descriptor's anchor connection (pool_dev_open in
+ * common/pool_win_compat.h). The reply carries the descriptor's owner token
+ * (uint64_t); the service keeps the connection open and, when the client
+ * closes it (pool_dev_close, or the process exiting), closes what that
+ * descriptor owned: its non-persistent listeners and sessions, as a Linux
+ * /dev/pool file's release does. Every other command names its descriptor
+ * by that token in pool_pipe_cmd.owner.
+ */
+#define POOL_CMD_OPEN         16
+
+/* Linux ABI constants the Windows engine and service use (linux/pool.h is
+ * the ABI; common/pool_win_compat.h checks these agree with it) */
+#ifndef POOL_CONNECT_ANY_PEER
+#define POOL_CONNECT_ANY_PEER   0x01
+#define POOL_CONNECT_TCP        0x02
+#define POOL_CONNECT_RAW        0x04
+#define POOL_CONNECT_PERSIST    0x08
+#define POOL_CONNECT_FLAGS_ALL  0x0F
+#endif
+#ifndef POOL_LISTEN_EPHEMERAL
+#define POOL_LISTEN_EPHEMERAL   0x01
+#define POOL_LISTEN_ALLOWLIST   0x02
+#define POOL_LISTEN_PERSIST     0x04
+#define POOL_LISTEN_FLAGS_ALL   0x07
+#endif
+#ifndef POOL_ACCEPT_PERSIST
+#define POOL_ACCEPT_PERSIST     0x01
+#define POOL_ACCEPT_INTO        0x02
+#define POOL_ACCEPT_FLAGS_ALL   0x03
+#endif
+/* Windows transport only, never in linux/pool.h: the caller's descriptor is
+ * nonblocking (O_NONBLOCK on Linux), so ACCEPT takes a session that is
+ * there or fails with POOL_WIN_ERR_AGAIN at once */
+#define POOL_WIN_ACCEPT_NOWAIT  0x80000000u
+#ifndef POOL_PEERS_ADD
+#define POOL_PEERS_ADD          1
+#define POOL_PEERS_REMOVE       2
+#define POOL_PEERS_CLEAR        3
+#define POOL_PEERS_MAX          256
+#endif
+#ifndef POOL_MAX_LISTENERS
+#define POOL_MAX_LISTENERS      8
+#endif
+#ifndef POOL_ROLE_INITIATOR
+#define POOL_ROLE_INITIATOR     1
+#define POOL_ROLE_RESPONDER     2
+#endif
 
 /* POOL_CMD_CHANNEL / IOCTL_POOL_CHANNEL operations (POOL_CHAN_* on Linux):
  * only subscribed channels get receive credit (spec 14.3) */
@@ -60,14 +114,28 @@
 #define POOL_WIN_ERR_AGAIN     (-1009)
 /* session owned by an intercepted flow; userspace ioctls cannot drive it */
 #define POOL_WIN_ERR_BUSY      (-1010)
+/* v5 ioctl semantics: each maps to the errno Linux returns */
+#define POOL_WIN_ERR_DESTADDRREQ    (-1011)  /* CONNECT names no identity */
+#define POOL_WIN_ERR_ACCES          (-1012)  /* refused: identity, owner */
+#define POOL_WIN_ERR_PROTONOSUPPORT (-1013)  /* a version other than 5 */
+#define POOL_WIN_ERR_CONNREFUSED    (-1014)  /* nothing serves that port */
+#define POOL_WIN_ERR_PERM           (-1015)
+#define POOL_WIN_ERR_NOENT          (-1016)
+#define POOL_WIN_ERR_ADDRINUSE      (-1017)  /* another owner's port */
+#define POOL_WIN_ERR_BADF           (-1018)  /* not a POOL descriptor */
+#define POOL_WIN_ERR_OPNOTSUPP      (-1019)  /* IP protocol 253: not here */
 
 #pragma pack(push, 1)
 
 struct pool_pipe_cmd {
     uint32_t cmd;
     uint32_t len;
+    /* the descriptor's token from POOL_CMD_OPEN (0 only on OPEN itself) */
+    uint64_t owner;
     uint8_t  data[POOL_PIPE_MAX_DATA];
 };
+
+#define POOL_PIPE_CMD_HDR   16   /* cmd, len, owner */
 
 struct pool_pipe_resp {
     int32_t  result;
@@ -80,8 +148,33 @@ struct pool_win_connect_req {
     uint16_t peer_port;
     uint8_t  addr_family;
     uint8_t  pool_version;
-    uint8_t  reserved[4];
+    uint8_t  flags;          /* POOL_CONNECT_*, as struct pool_connect_req */
+    uint8_t  reserved[3];
     uint8_t  expect_addr[32];
+};
+
+/* POOL_CMD_LISTEN_EX / IOCTL_POOL_LISTEN_EX: struct pool_listen_req */
+struct pool_win_listen_req {
+    uint16_t port;
+    uint8_t  flags;          /* POOL_LISTEN_* */
+    uint8_t  reserved[5];
+};
+
+/* POOL_CMD_ACCEPT / IOCTL_POOL_ACCEPT: struct pool_accept_req, with the
+ * POOL_ACCEPT_INTO descriptor carried as what names it on this side: the
+ * owner token of its anchor (service) or its device handle (driver) */
+struct pool_win_accept_req {
+    uint16_t port;           /* 0: any listener the caller may take from */
+    uint16_t timeout_ms;     /* 0: POOL_ACCEPT_TIMEOUT_MS */
+    uint32_t flags;          /* POOL_ACCEPT_* */
+    uint64_t into;
+};
+
+/* POOL_CMD_PEERS / IOCTL_POOL_PEERS: struct pool_peers_req */
+struct pool_win_peers_req {
+    uint8_t  op;             /* POOL_PEERS_* */
+    uint8_t  reserved[7];
+    uint8_t  addr[32];
 };
 
 struct pool_win_channel_req {
@@ -159,6 +252,15 @@ struct pool_win_session_info {
     uint32_t config_version;
     uint32_t state_digest;
     uint64_t journal_head;
+    /* v5: who the peer proved to be, and whose the session is (the fields
+     * of struct pool_session_info, linux/pool.h) */
+    uint8_t  peer_node_addr[32];
+    uint64_t peer_kel_sn;
+    uint8_t  role;           /* POOL_ROLE_* */
+    uint8_t  transport;      /* POOL_TRANSPORT_TCP: the only one here */
+    uint16_t service_port;
+    uint8_t  owned;          /* the asking descriptor's */
+    uint8_t  reserved[3];
 };
 
 #pragma pack(pop)

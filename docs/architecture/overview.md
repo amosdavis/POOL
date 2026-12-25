@@ -55,7 +55,7 @@ could not resolve fails the job too.
 | Which ciphers, no-negotiation, fail-hard | `common/pool_crypto_policy.h` | frame (Entity) |
 | Session state machine | `common/pool_state.{h,c}` | frame (Entity) |
 | Wire format, packet types, error codes | `common/pool_proto.h`, `linux/pool.h` | interface |
-| Crypto dispatch (X25519/AEAD/HMAC/HKDF) | `linux/pool_crypto.c` | component (adapter to Entity policy) |
+| Crypto dispatch (X25519 / AEAD / HKDF, plus handshake HMAC) | `linux/pool_crypto.c` | component (adapter to Entity policy) |
 | Packet send/recv, anti-replay | `linux/pool_net.c` | component |
 | POOL on any TCP port a userspace listener owns ([docs](../linux-any-port.md)) | `linux/pool_takeover.c` | component |
 | Audit journal (Merkle-chained) | `linux/pool_journal.c` | component |
@@ -94,6 +94,6 @@ alone do not communicate.
   defined; [HTML edition](protocol-architecture.html)
 - `docs/architecture/model.toml` — typed layer model (machine-checked)
 - `docs/architecture/traceability.md` — tenet/failure-mode → BDD scenario map
-- `spec/PROTOCOL.md` — complete v1 protocol specification
+- `spec/PROTOCOL.md` — complete wire specification (version 5)
 - `spec/RUNTIME_INTEGRITY.md` — runtime integrity tenets and failure modes
 - `scripts/check-architecture.sh` — architecture drift linter (RT-X01)

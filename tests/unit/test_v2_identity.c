@@ -293,11 +293,11 @@ static void test_cert_and_addr(void)
 static void test_hs2(void)
 {
     uint8_t secret[32], ip[16], e_c[32], c[32], addr_c[32], s[32], addr_s[32];
-    uint8_t cert[64], seed[32], th0[32], es[32], k[32], th1[32], ss[32];
+    uint8_t cert[64], seed[32], th0[32], th0b[32], es[32], k[32], th1[32], ss[32];
     uint8_t proof[32], e_s[32], sid[16], th2[32], ee[32], se[32], master[32];
-    uint8_t th0_v3[32], master_v3[32], kem_ss[POOL_MLKEM768_SSBYTES];
+    uint8_t m2[32], kem_ss[POOL_MLKEM768_SSBYTES];
     uint8_t kem_pk[POOL_MLKEM768_PKBYTES], kem_ct[POOL_MLKEM768_CTBYTES];
-    uint8_t buf[2048], init[POOL_HS2_INIT_MIN];
+    uint8_t buf[4096], init[POOL_HS2_INIT_MIN];
     struct pool_hs2_init mi;
     struct pool_hs2_chal mc;
     struct pool_hs2_resp mr;
@@ -319,12 +319,31 @@ static void test_hs2(void)
     unhex(V_HS_SE, se, 32);
     unhex(V_HS_E_S, e_s, 32);
     unhex(V_HS_SESSION_ID, sid, 16);
+    /* The KEM values are derived, not encapsulated (node:crypto has no
+     * KEM), but they are published, so these are real vectors: an edit to
+     * the layout or the key schedule changes them. */
+    unhex(V_HS_KEM_PK, kem_pk, POOL_MLKEM768_PKBYTES);
+    unhex(V_HS_KEM_CT, kem_ct, POOL_MLKEM768_CTBYTES);
+    unhex(V_HS_KEM_SS, kem_ss, POOL_MLKEM768_SSBYTES);
 
     CHECK(pool_hs2_seed(secret, ip, V_HS_TS, e_c, c, addr_c, V_HS_DIFFICULTY,
                         V_HS_EPOCH, seed) == 0 && eqhex(seed, 32, V_HS_SEED), "seed");
     CHECK(pool_hs2_th0(e_c, c, addr_c, V_HS_TS, s, addr_s, 2, cert,
-                       V_HS_DIFFICULTY, V_HS_EPOCH, ip, NULL, th0) == 0 &&
-          eqhex(th0, 32, V_HS_TH0), "th0");
+                       V_HS_DIFFICULTY, V_HS_EPOCH, ip, V_HS_SERVICE, kem_pk,
+                       th0) == 0 && eqhex(th0, 32, V_HS_TH0), "th0");
+    CHECK(pool_hs2_th0(e_c, c, addr_c, V_HS_TS, s, addr_s, 2, cert,
+                       V_HS_DIFFICULTY, V_HS_EPOCH, ip, V_HS_SERVICE, NULL,
+                       th0b) != 0, "th0 refuses a handshake without the KEM key");
+    CHECK(pool_hs2_th0(e_c, c, addr_c, V_HS_TS, s, addr_s, 2, cert,
+                       V_HS_DIFFICULTY, V_HS_EPOCH, ip, V_HS_SERVICE + 1, kem_pk,
+                       th0b) == 0 && memcmp(th0b, th0, 32) != 0,
+          "the service is bound into th0");
+    kem_pk[0] ^= 0xFF;
+    CHECK(pool_hs2_th0(e_c, c, addr_c, V_HS_TS, s, addr_s, 2, cert,
+                       V_HS_DIFFICULTY, V_HS_EPOCH, ip, V_HS_SERVICE, kem_pk,
+                       th0b) == 0 && memcmp(th0b, th0, 32) != 0,
+          "the KEM key is bound into th0");
+    kem_pk[0] ^= 0xFF;
     CHECK(pool_hs2_seal_key(th0, es, k) == 0 && eqhex(k, 32, V_HS_K_SEAL), "seal key");
     CHECK(pool_hs2_puzzle_ok(seed, V_HS_NONCE, V_HS_DIFFICULTY), "puzzle solution");
     for (n = 0; n < V_HS_NONCE; n++)
@@ -336,55 +355,32 @@ static void test_hs2(void)
     CHECK(pool_hs2_th1(th0, seed, V_HS_NONCE, th1) == 0 && eqhex(th1, 32, V_HS_TH1), "th1");
     CHECK(pool_hs2_client_proof(th1, es, ss, proof) == 0 && eqhex(proof, 32, V_HS_PROOF), "client proof");
     CHECK(pool_hs2_th2(th1, proof, e_s, sid, th2) == 0 && eqhex(th2, 32, V_HS_TH2), "th2");
-    CHECK(pool_hs2_master(th2, es, ss, ee, se, NULL, master) == 0 &&
-          eqhex(master, 32, V_HS_MASTER), "master");
-    CHECK(pool_hs2_confirm(th2, master, k) == 0 && eqhex(k, 32, V_HS_CONFIRM), "confirm");
-
-    /*
-     * v3: the KEM key is bound into th0 and the KEM secret into the master
-     * derivation.  The KEM values themselves are derived, not encapsulated
-     * (node:crypto has no KEM), but they are published, so these are real
-     * vectors: an edit to the v3 layout or the v3 key schedule changes them.
-     */
-    unhex(V_HS_KEM_PK, kem_pk, POOL_MLKEM768_PKBYTES);
-    unhex(V_HS_KEM_CT, kem_ct, POOL_MLKEM768_CTBYTES);
-    unhex(V_HS_KEM_SS, kem_ss, POOL_MLKEM768_SSBYTES);
-
-    CHECK(pool_hs2_th0(e_c, c, addr_c, V_HS_TS, s, addr_s, 2, cert,
-                       V_HS_DIFFICULTY, V_HS_EPOCH, ip, kem_pk,
-                       th0_v3) == 0 &&
-          eqhex(th0_v3, 32, V_HS_TH0_V3), "v3 th0");
-    CHECK(pool_hs2_th0(e_c, c, addr_c, V_HS_TS, s, addr_s, 2, cert,
-                       V_HS_DIFFICULTY, V_HS_EPOCH, ip, NULL,
-                       th0) == 0 && !eqhex(th0, 32, V_HS_TH0_V3),
-          "v3 th0 is not the v2 th0");
-    kem_pk[0] ^= 0xFF;
-    CHECK(pool_hs2_th0(e_c, c, addr_c, V_HS_TS, s, addr_s, 2, cert,
-                       V_HS_DIFFICULTY, V_HS_EPOCH, ip, kem_pk,
-                       th0_v3) == 0 && memcmp(th0_v3, th0, 32) != 0,
-          "a different kem_pk gives a different th0");
-    kem_pk[0] ^= 0xFF;
-
-    CHECK(pool_hs2_master(th2, es, ss, ee, se, kem_ss, master_v3) == 0 &&
-          eqhex(master_v3, 32, V_HS_MASTER_V3), "v3 master");
-    CHECK(memcmp(master, master_v3, 32) != 0, "kem_ss actually reaches master");
     CHECK(pool_hs2_master(th2, es, ss, ee, se, kem_ss, master) == 0 &&
-          !memcmp(master, master_v3, 32), "master is a function");
-    memset(k, 0, sizeof(k));
-    CHECK(pool_hs2_confirm(th2, master_v3, k) == 0 && !eqhex(k, 32, V_HS_CONFIRM),
-          "confirm follows master");
+          eqhex(master, 32, V_HS_MASTER), "master");
+    CHECK(pool_hs2_master(th2, es, ss, ee, se, NULL, m2) != 0,
+          "master refuses to derive without the KEM secret");
+    kem_ss[0] ^= 1;
+    CHECK(pool_hs2_master(th2, es, ss, ee, se, kem_ss, m2) == 0 &&
+          memcmp(m2, master, 32) != 0, "the KEM secret reaches master");
+    kem_ss[0] ^= 1;
+    CHECK(pool_hs2_confirm(th2, master, k) == 0 && eqhex(k, 32, V_HS_CONFIRM), "confirm");
 
     /* INIT */
     len = unhex(V_HS_INIT, buf, sizeof(buf));
     CHECK(pool_hs2_init_parse(buf, len, &mi) == 0, "INIT parses");
     CHECK(memcmp(mi.e_c, e_c, 32) == 0 && memcmp(mi.addr_c, addr_c, 32) == 0 &&
-          mi.kel_offset == 0, "INIT fields");
+          mi.kel_offset == 0 && mi.service == V_HS_SERVICE, "INIT fields");
     CHECK(pool_hs2_init_build(init, sizeof(init), &mi) == 0 && memcmp(init, buf, len) == 0, "INIT builds");
+    buf[102] = 1;
+    CHECK(pool_hs2_init_parse(buf, len, &mi) != 0, "INIT reserved bytes must be zero");
+    buf[102] = 0;
     buf[200] = 1;
     CHECK(pool_hs2_init_parse(buf, len, &mi) != 0, "INIT padding must be zero");
     CHECK(pool_hs2_init_parse(buf, POOL_HS2_INIT_MIN - 1, &mi) != 0, "short INIT refused");
 
-    /* CHALLENGE */
+    /* CHALLENGE: the fixed part, the responder's KEM key, the KEL chunk.
+     * The chunk is `kel` rather than a pointer into buf because the
+     * builder writes the key into buf before it copies the chunk. */
     memset(&mc, 0, sizeof(mc));
     memcpy(mc.s, s, 32);
     memcpy(mc.addr_s, addr_s, 32);
@@ -398,65 +394,29 @@ static void test_hs2(void)
     mc.kel_offset = 0;
     mc.chunk_len = 2 * POOL_KEL_EVENT_LEN;
     mc.chunk = kel;
+    mc.kem_pk = kem_pk;
     len = pool_hs2_chal_build(POOL_VERSION, buf, sizeof(buf), &mc);
-    CHECK(len == POOL_HS2_CHAL_FIXED + 424 && eqhex(buf, len, V_HS_CHALLENGE), "CHALLENGE builds");
+    CHECK(len == POOL_HS2_CHAL_FIXED_PQ + 424 && eqhex(buf, len, V_HS_CHALLENGE),
+          "CHALLENGE builds");
+    CHECK(memcmp(buf + POOL_HS2_CHAL_FIXED, kem_pk, POOL_MLKEM768_PKBYTES) == 0,
+          "CHALLENGE carries the KEM key after the fixed part");
+    CHECK(pool_hs2_chal_build(POOL_VERSION - 1, buf + 2048, 2048, &mc) == 0 &&
+          pool_hs2_chal_build(POOL_VERSION + 1, buf + 2048, 2048, &mc) == 0,
+          "a CHALLENGE of another version is not built");
     memset(&mc, 0, sizeof(mc));
     CHECK(pool_hs2_chal_parse(POOL_VERSION, buf, len, &mc) == 0 && mc.kel_total == kel_len &&
-          mc.chunk_len == 424 && memcmp(mc.chunk, kel, 424) == 0, "CHALLENGE parses");
+          mc.chunk_len == 424 && memcmp(mc.chunk, kel, 424) == 0 &&
+          mc.kem_pk == buf + POOL_HS2_CHAL_FIXED, "CHALLENGE parses");
     CHECK(pool_hs2_chal_parse(POOL_VERSION, buf, len - 1, &mc) != 0, "CHALLENGE chunk length checked");
-    CHECK(pool_hs2_chal_parse(POOL_VERSION, buf, len, &mc) == 0 && mc.kem_pk == NULL,
-          "a v2 CHALLENGE carries no KEM key");
-    /* Unknown versions are not v2: they are refused, not parsed as the
-     * v2 layout (is_pq() is false for them). */
-    CHECK(pool_hs2_chal_parse(2, buf, len, &mc) != 0, "unknown version 2 CHALLENGE refused");
+    CHECK(pool_hs2_chal_parse(POOL_VERSION, buf, POOL_HS2_CHAL_FIXED + 424, &mc) != 0,
+          "a CHALLENGE without the KEM key is refused");
     CHECK(pool_hs2_chal_parse(0, buf, len, &mc) != 0, "version 0 CHALLENGE refused");
-    CHECK(pool_hs2_chal_parse(5, buf, len, &mc) != 0, "future version CHALLENGE refused");
-
-    /* v3 CHALLENGE: the same fields plus the responder's KEM key, and the
-     * KEL chunk still last, so a v3 message read as v2 fails its length
-     * check rather than misreading the key as a chunk.
-     *
-     * The v2 build is kept aside first: what the v3 layout owes the v2 one
-     * is that every byte before the insertion point is unchanged, and that
-     * is only checkable against a copy.  The chunk is `kel` rather than a
-     * pointer into buf because the builder writes the key into buf before
-     * it copies the chunk, and a chunk pointing into buf would then be
-     * read back after being overwritten. */
-    memcpy(init, buf, POOL_HS2_CHAL_FIXED);
-    memset(&mc, 0, sizeof(mc));
-    memcpy(mc.s, s, 32);
-    memcpy(mc.addr_s, addr_s, 32);
-    mc.cert_sn = 2;
-    memcpy(mc.cert_sig, cert, 64);
-    mc.difficulty = V_HS_DIFFICULTY;
-    mc.epoch = V_HS_EPOCH;
-    memcpy(mc.client_ip, ip, 16);
-    memcpy(mc.sealed, buf + 160, POOL_HS2_SEALED_LEN);
-    mc.kel_total = (uint32_t)kel_len;
-    mc.kel_offset = 0;
-    mc.chunk_len = 2 * POOL_KEL_EVENT_LEN;
-    mc.chunk = kel;
-    mc.kem_pk = kem_pk;
-    len = pool_hs2_chal_build(POOL_VERSION_PQC, buf, sizeof(buf), &mc);
-    CHECK(len == POOL_HS2_CHAL_FIXED_V3 + 424, "v3 CHALLENGE length");
-    CHECK(eqhex(buf, len, V_HS_CHALLENGE_V3), "v3 CHALLENGE matches the vector");
-    CHECK(memcmp(buf + POOL_HS2_CHAL_FIXED, kem_pk, POOL_MLKEM768_PKBYTES) == 0,
-          "v3 CHALLENGE carries the KEM key");
-    CHECK(memcmp(buf, init, POOL_HS2_CHAL_FIXED) == 0,
-          "the KEM key does not disturb the v2 prefix");
-    memset(&mc, 0, sizeof(mc));
-    CHECK(pool_hs2_chal_parse(POOL_VERSION_PQC, buf, len, &mc) == 0 &&
-          mc.kel_total == kel_len && mc.chunk_len == 424 &&
-          memcmp(mc.chunk, kel, 424) == 0 &&
-          mc.kem_pk == buf + POOL_HS2_CHAL_FIXED,
-          "v3 CHALLENGE parses");
-    CHECK(pool_hs2_chal_parse(POOL_VERSION_PQC, buf, len - 1, &mc) != 0,
-          "v3 CHALLENGE chunk length checked");
-    CHECK(pool_hs2_chal_parse(POOL_VERSION, buf, len, &mc) != 0,
-          "a v3 CHALLENGE is not a v2 CHALLENGE");
+    CHECK(pool_hs2_chal_parse(POOL_VERSION - 1, buf, len, &mc) != 0, "older version CHALLENGE refused");
+    CHECK(pool_hs2_chal_parse(POOL_VERSION + 1, buf, len, &mc) != 0, "future version CHALLENGE refused");
     mc.kem_pk = NULL;
-    CHECK(pool_hs2_chal_build(POOL_VERSION_PQC, buf, sizeof(buf), &mc) == 0,
-          "a v3 CHALLENGE with no KEM key is refused");
+    mc.chunk = kel;
+    CHECK(pool_hs2_chal_build(POOL_VERSION, buf, sizeof(buf), &mc) == 0,
+          "a CHALLENGE with no KEM key is not built");
 
     /* RESPONSE (ephemeral client) and ACK */
     memset(&mr, 0, sizeof(mr));
@@ -466,53 +426,31 @@ static void test_hs2(void)
     mr.ts = V_HS_TS;
     mr.epoch = V_HS_EPOCH;
     mr.difficulty = V_HS_DIFFICULTY;
+    mr.service = V_HS_SERVICE;
     mr.nonce = V_HS_NONCE;
     memcpy(mr.proof, proof, 32);
+    mr.kem_ct = kem_ct;
     len = pool_hs2_resp_build(POOL_VERSION, buf, sizeof(buf), &mr);
-    CHECK(len == POOL_HS2_RESP_BASE && eqhex(buf, len, V_HS_RESPONSE), "RESPONSE builds");
+    CHECK(len == POOL_HS2_RESP_BASE_PQ && eqhex(buf, len, V_HS_RESPONSE), "RESPONSE builds");
+    CHECK(memcmp(buf + POOL_HS2_RESP_BASE, kem_ct, POOL_MLKEM768_CTBYTES) == 0,
+          "RESPONSE carries the ciphertext after the proof");
     memset(&mr, 0, sizeof(mr));
     CHECK(pool_hs2_resp_parse(POOL_VERSION, buf, len, &mr) == 0 && mr.nonce == V_HS_NONCE &&
-          mr.ts == V_HS_TS && memcmp(mr.proof, proof, 32) == 0, "RESPONSE parses");
+          mr.ts == V_HS_TS && mr.service == V_HS_SERVICE &&
+          memcmp(mr.proof, proof, 32) == 0 && mr.kem_ct == buf + POOL_HS2_RESP_BASE,
+          "RESPONSE parses");
     CHECK(pool_hs2_resp_parse(POOL_VERSION, buf, len + 4, &mr) != 0, "ephemeral RESPONSE has no identity tail");
-    CHECK(pool_hs2_resp_parse(2, buf, len, &mr) != 0, "unknown version 2 RESPONSE refused");
+    CHECK(pool_hs2_resp_parse(POOL_VERSION, buf, POOL_HS2_RESP_BASE, &mr) != 0,
+          "a RESPONSE without the ciphertext is refused");
     CHECK(pool_hs2_resp_parse(0, buf, len, &mr) != 0, "version 0 RESPONSE refused");
+    CHECK(pool_hs2_resp_parse(POOL_VERSION - 1, buf, len, &mr) != 0, "older version RESPONSE refused");
+    mr.kem_ct = NULL;
+    CHECK(pool_hs2_resp_build(POOL_VERSION, buf + 2048, 2048, &mr) == 0,
+          "a RESPONSE with no ciphertext is not built");
 
-    /* v3 RESPONSE: the ciphertext goes in after the proof and before the
-     * node identity block, which shifts that whole block by 1088.  As with
-     * the CHALLENGE, the v2 build is kept aside to prove the shift is the
-     * only difference. */
-    memcpy(init, buf, POOL_HS2_RESP_BASE);
-    mr.kem_ct = kem_ct;
-    len = pool_hs2_resp_build(POOL_VERSION_PQC, buf, sizeof(buf), &mr);
-    CHECK(len == POOL_HS2_RESP_BASE_V3, "v3 ephemeral RESPONSE length");
-    CHECK(eqhex(buf, len, V_HS_RESPONSE_V3), "v3 ephemeral RESPONSE matches the vector");
-    CHECK(memcmp(buf + POOL_HS2_RESP_BASE, kem_ct, POOL_MLKEM768_CTBYTES) == 0,
-          "v3 RESPONSE carries the ciphertext");
-    CHECK(memcmp(buf, init, POOL_HS2_RESP_BASE) == 0,
-          "the ciphertext does not disturb the pre-proof bytes");
-    memset(&mr, 0, sizeof(mr));
-    CHECK(pool_hs2_resp_parse(POOL_VERSION_PQC, buf, len, &mr) == 0 &&
-          mr.nonce == V_HS_NONCE && mr.kem_ct == buf + POOL_HS2_RESP_BASE &&
-          memcmp(mr.kem_ct, kem_ct, POOL_MLKEM768_CTBYTES) == 0,
-          "v3 ephemeral RESPONSE parses");
-    CHECK(pool_hs2_resp_parse(POOL_VERSION, buf, len, &mr) != 0,
-          "a v3 RESPONSE is not a v2 RESPONSE");
-
-    /* Node-client RESPONSE round trip */
-    memcpy(mr.addr_c, addr_s, 32);
-    mr.cert_sn = 2;
-    memcpy(mr.cert_sig, cert, 64);
-    mr.kel = kel;
-    mr.kel_len = (uint16_t)kel_len;
-    len = pool_hs2_resp_build(POOL_VERSION, buf, sizeof(buf), &mr);
-    CHECK(len == POOL_HS2_RESP_ID_FIXED + kel_len, "node RESPONSE length");
-    memset(&mr, 0, sizeof(mr));
-    CHECK(pool_hs2_resp_parse(POOL_VERSION, buf, len, &mr) == 0 && mr.kel_len == kel_len &&
-          memcmp(mr.kel, kel, kel_len) == 0 && mr.cert_sn == 2, "node RESPONSE parses");
-
-    /* ... and the same at v3, where the identity tail is 1088 bytes later.
-     * mr.kel is reset to the vector rather than left pointing into buf,
-     * which the memset at the top of the builder has just overwritten. */
+    /* Node-client RESPONSE: the identity tail follows the ciphertext.
+     * mr.kel is the vector rather than a pointer into buf, which the
+     * builder's memset would overwrite. */
     memset(&mr, 0, sizeof(mr));
     memcpy(mr.e_c, e_c, 32);
     memcpy(mr.c, c, 32);
@@ -520,6 +458,7 @@ static void test_hs2(void)
     mr.ts = V_HS_TS;
     mr.epoch = V_HS_EPOCH;
     mr.difficulty = V_HS_DIFFICULTY;
+    mr.service = V_HS_SERVICE;
     mr.nonce = V_HS_NONCE;
     memcpy(mr.proof, proof, 32);
     mr.cert_sn = 2;
@@ -527,18 +466,18 @@ static void test_hs2(void)
     mr.kel = kel;
     mr.kel_len = (uint16_t)kel_len;
     mr.kem_ct = kem_ct;
-    len = pool_hs2_resp_build(POOL_VERSION_PQC, buf, sizeof(buf), &mr);
-    CHECK(len == POOL_HS2_RESP_ID_FIXED_V3 + kel_len, "v3 node RESPONSE length");
-    CHECK(pool_get_be16(buf + POOL_HS2_RESP_ID_FIXED_V3 - 4) == kel_len,
-          "the v3 KEL length field sits after the ciphertext");
+    len = pool_hs2_resp_build(POOL_VERSION, buf, sizeof(buf), &mr);
+    CHECK(len == POOL_HS2_RESP_ID_FIXED_PQ + kel_len, "node RESPONSE length");
+    CHECK(pool_get_be16(buf + POOL_HS2_RESP_ID_FIXED_PQ - 4) == kel_len,
+          "the KEL length field sits after the ciphertext");
     memset(&mr, 0, sizeof(mr));
-    CHECK(pool_hs2_resp_parse(POOL_VERSION_PQC, buf, len, &mr) == 0 &&
+    CHECK(pool_hs2_resp_parse(POOL_VERSION, buf, len, &mr) == 0 &&
           mr.kel_len == kel_len && memcmp(mr.kel, kel, kel_len) == 0 &&
           mr.cert_sn == 2 && mr.kem_ct == buf + POOL_HS2_RESP_BASE &&
           memcmp(mr.kem_ct, kem_ct, POOL_MLKEM768_CTBYTES) == 0,
-          "v3 node RESPONSE parses");
-    CHECK(pool_hs2_resp_parse(POOL_VERSION_PQC, buf, len - 1, &mr) != 0,
-          "v3 node RESPONSE KEL length checked");
+          "node RESPONSE parses");
+    CHECK(pool_hs2_resp_parse(POOL_VERSION, buf, len - 1, &mr) != 0,
+          "node RESPONSE KEL length checked");
 
     /* Epochs: current plus 600 s of grace (spec 13.2) */
     CHECK(pool_hs2_epoch_of(600) == 2, "epoch of 600 s");

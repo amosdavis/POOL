@@ -4,10 +4,10 @@ pool_exporter.py — Prometheus exporter for POOL metrics.
 
 Reads POOL kernel module telemetry from /proc/pool/sessions and
 /proc/pool/telemetry, then exposes it as Prometheus-compatible metrics
-on an HTTP endpoint (default :9254/metrics).
+on an HTTP endpoint (default :9258/metrics).
 
 Usage:
-    python3 pool_exporter.py [--port 9254] [--interval 5] [--address 127.0.0.1]
+    python3 pool_exporter.py [--port 9258] [--interval 5] [--address 127.0.0.1]
     python3 pool_exporter.py --self-test
 """
 
@@ -18,12 +18,15 @@ import sys
 import threading
 import time
 
-DEFAULT_PORT = 9254
+# Not 9254: a POOL listener on TCP binds a real TCP port for its service, and
+# 9254 is pool_relay's (9253 the node's), so the exporter's HTTP socket and a
+# relay on the same host would want the same port.
+DEFAULT_PORT = 9258
 DEFAULT_INTERVAL = 5
 # Port is parsed as a plain int, so argparse alone accepts any integer and
 # defers every bad one to socket.bind(): --port 70000 dies with a raw
 # OverflowError traceback, --port 0 silently takes an ephemeral port that
-# scrapers pointed at 9254 never find, and a busy port only surfaces as a
+# scrapers pointed at 9258 never find, and a busy port only surfaces as a
 # server_bind traceback after the collector thread has already started.
 # Reject the whole invalid range up front instead.
 PORT_MIN = 1
@@ -43,7 +46,7 @@ MAX_INTERVAL = 86400
 # Loopback, not the empty string. /metrics carries peer addresses, byte and
 # packet counters, session states, MTU and RTT, and there is no auth on the
 # endpoint, so binding "" (every interface) hands all of it to anyone who can
-# route to :9254. A scrape normally happens on the node itself; an operator
+# route to :9258. A scrape normally happens on the node itself; an operator
 # who wants a remote Prometheus opts in with --address.
 DEFAULT_ADDRESS = "127.0.0.1"
 
@@ -52,9 +55,11 @@ PROC_TELEMETRY = "/proc/pool/telemetry"
 
 # The kernel's /proc/pool/sessions column order, shared with
 # linux/pool_sysinfo.c's pool_proc_sessions_show(). The kernel prints
-#     IDX PEER PORT STATE SENT RECV PKTS_SENT REKEYS
-# i.e. eight fixed-width columns, where SENT/RECV are BYTES and the last column
-# is a rekey counter -- not RTT, which lives in /proc/pool/telemetry.
+#     IDX PEER PORT STATE SENT RECV PKTS_SENT REKEYS VIA SVC OWNER
+# i.e. eleven fixed-width columns, where SENT/RECV are BYTES, REKEYS counts
+# rekeys completed (RTT lives in /proc/pool/telemetry), VIA is the transport
+# (tcp or ip253), SVC the service port the session was made for, and OWNER
+# who holds it (accept, uid=N, admin, node, socket, -), never with a space.
 #
 # This table is the single place the exporter learns the layout, so a kernel
 # column change is a one-line edit here rather than a silent mislabel, and the
@@ -67,16 +72,21 @@ SESSION_COLUMNS = (
     "bytes_sent",  # 4  %-12llu
     "bytes_recv",  # 5  %-12llu
     "packets_sent",  # 6 %-12llu
-    "rekeys",      # 7  %-8u  packets since last rekey
+    "rekeys",      # 7  %-8u  rekeys completed
+    "transport",   # 8  %-6s  tcp | ip253
+    "service_port",  # 9 %-6u  the service the session was made for
+    "owner",       # 10 %-10s who holds the session
 )
 EXPECTED_SESSION_COLS = len(SESSION_COLUMNS)
 
 # The kernel's /proc/pool/telemetry layout, shared with
 # linux/pool_sysinfo.c's pool_proc_telemetry_show(). The kernel prints ONE
 # POSITIONAL header row --
-#     IDX RTT(us) JITTER(us) LOSS(ppm) THRU(Mbps) MTU UPTIME(s)
-# -- followed by one row per ESTABLISHED session with seven whitespace-
-# separated fields. There are no "key: value" lines in this file; the old
+#     IDX RTT(us) JITTER(us) LOSS(ppm) THRU(Mbps) MTU UPTIME(s) VIA RETX BAD-AUTH
+# -- followed by one row per ESTABLISHED session with ten whitespace-
+# separated fields. On TCP the RTT, jitter, loss and MTU are TCP's own
+# figures; RETX and BAD-AUTH count IP 253's resends and the datagrams it
+# dropped for failing authentication, and stay 0 on TCP. There are no "key: value" lines in this file; the old
 # colon-based parser never matched and silently exported nothing. Like
 # SESSION_COLUMNS, this table is the single place the exporter learns the
 # layout, and the arity check in parse_telemetry() names the mismatch instead
@@ -89,6 +99,9 @@ TELEMETRY_COLUMNS = (
     "thru_mbps",   # 4  %-12u   throughput_bps / 1000000
     "mtu",         # 5  %-6u    mtu_current
     "uptime_s",    # 6  %-12llu uptime_ns / 1000000000
+    "transport",   # 7  %-6s    tcp | ip253
+    "retransmits", # 8  %-10llu IP 253 packets sent again
+    "bad_auth",    # 9  %-10llu IP 253 datagrams that did not authenticate
 )
 EXPECTED_TELEMETRY_COLS = len(TELEMETRY_COLUMNS)
 
@@ -140,17 +153,18 @@ def parse_sessions(source=None):
         try:
             idx_val = int(row["idx"])
             port_val = int(row["port"])
+            svc_val = int(row["service_port"])
         except ValueError:
             print(
                 f"pool_exporter: {PROC_SESSIONS} line {lineno}: "
-                f"non-numeric idx/port; skipping.",
+                f"non-numeric idx/port/svc; skipping.",
                 file=sys.stderr,
             )
             continue
-        if idx_val < 0 or port_val < 0:
+        if idx_val < 0 or port_val < 0 or svc_val < 0:
             print(
                 f"pool_exporter: {PROC_SESSIONS} line {lineno}: "
-                f"negative idx/port; skipping.",
+                f"negative idx/port/svc; skipping.",
                 file=sys.stderr,
             )
             continue
@@ -170,6 +184,9 @@ def parse_sessions(source=None):
                 "bytes_sent": int(row["bytes_sent"]),
                 "bytes_recv": int(row["bytes_recv"]),
                 "rekeys": int(row["rekeys"]),
+                "transport": row["transport"],
+                "service_port": svc_val,
+                "owner": row["owner"],
             })
         except (ValueError, IndexError):
             print(
@@ -184,7 +201,7 @@ def parse_telemetry(source=None):
     """Parse /proc/pool/telemetry for per-session telemetry rows.
 
     Positional format: a header row beginning "IDX", then one row per
-    ESTABLISHED session with seven whitespace-separated fields (see
+    ESTABLISHED session with ten whitespace-separated fields (see
     TELEMETRY_COLUMNS). `source` may be any iterable of lines (or None to
     read the proc file), for the same testability reason as
     parse_sessions().
@@ -229,6 +246,9 @@ def parse_telemetry(source=None):
                 "thru_mbps": int(row["thru_mbps"]),
                 "mtu": int(row["mtu"]),
                 "uptime_s": int(row["uptime_s"]),
+                "transport": row["transport"],
+                "retransmits": int(row["retransmits"]),
+                "bad_auth": int(row["bad_auth"]),
             })
         except ValueError:
             print(
@@ -288,120 +308,110 @@ def _label(v):
     return s
 
 
+def _family(lines, name, kind, help_text, samples):
+    """One metric family: its HELP and TYPE once, then every sample.
+
+    The text format allows one HELP and one TYPE line per metric name, before
+    its first sample. They used to be repeated for every session, which a
+    strict scraper rejects as soon as two sessions exist -- the whole page,
+    not one series. A family with no samples is left out entirely.
+    """
+    if not samples:
+        return
+    lines.append(f"# HELP {name} {help_text}")
+    lines.append(f"# TYPE {name} {kind}")
+    for labels, value in samples:
+        lines.append(f"{name}{{{labels}}} {value}" if labels
+                     else f"{name} {value}")
+    lines.append("")
+
+
 def format_prometheus():
     """Format metrics as Prometheus text exposition."""
     lines = []
     with metrics_lock:
-        lines.append("# HELP pool_active_sessions Number of active POOL sessions")
-        lines.append("# TYPE pool_active_sessions gauge")
-        lines.append(f"pool_active_sessions {metrics.get('active_sessions', 0)}")
-        lines.append("")
-
-        lines.append("# HELP pool_packets_sent_total Total packets sent")
-        lines.append("# TYPE pool_packets_sent_total counter")
-        lines.append(
-            f"pool_packets_sent_total {metrics.get('total_packets_sent', 0)}"
-        )
-        lines.append("")
-
+        _family(lines, "pool_active_sessions", "gauge",
+                "Number of active POOL sessions",
+                [("", metrics.get("active_sessions", 0))])
+        _family(lines, "pool_packets_sent_total", "counter",
+                "Total packets sent",
+                [("", metrics.get("total_packets_sent", 0))])
         # Deliberately no pool_packets_recv_total (it used to carry the
         # sessions table's RECV value -- BYTES -- under a packet name):
         # the kernel counts received packets nowhere, so any "packets
         # received" series would mislabel bytes as packets. The byte
         # totals below are the honest export.
-
-        lines.append("# HELP pool_bytes_sent_total Total bytes sent")
-        lines.append("# TYPE pool_bytes_sent_total counter")
-        lines.append(
-            f"pool_bytes_sent_total {metrics.get('total_bytes_sent', 0)}"
-        )
-        lines.append("")
-
-        lines.append("# HELP pool_bytes_recv_total Total bytes received")
-        lines.append("# TYPE pool_bytes_recv_total counter")
-        lines.append(
-            f"pool_bytes_recv_total {metrics.get('total_bytes_recv', 0)}"
-        )
-        lines.append("")
+        _family(lines, "pool_bytes_sent_total", "counter",
+                "Total bytes sent",
+                [("", metrics.get("total_bytes_sent", 0))])
+        _family(lines, "pool_bytes_recv_total", "counter",
+                "Total bytes received",
+                [("", metrics.get("total_bytes_recv", 0))])
 
         # Per-session metrics
         tel_by_idx = metrics.get("telemetry_by_idx", {})
-        for sess in metrics.get("sessions", []):
-            labels = (f'idx="{_label(sess["idx"])}",'
-                      f'peer="{_label(sess["peer_addr"])}",'
-                      f'state="{_label(sess["state"])}"')
+        sessions = metrics.get("sessions", [])
 
-            # RTT comes from /proc/pool/telemetry (per ESTABLISHED session,
-            # keyed by idx). Sessions with no telemetry row -- not
-            # ESTABLISHED, or telemetry unavailable -- emit nothing rather
-            # than a misleading 0; the old constant-0 line existed only
-            # because the telemetry parser was broken.
-            tel = None
+        def sess_labels(sess):
+            return (f'idx="{_label(sess["idx"])}",'
+                    f'peer="{_label(sess["peer_addr"])}",'
+                    f'state="{_label(sess["state"])}",'
+                    f'via="{_label(sess["transport"])}",'
+                    f'svc="{_label(sess["service_port"])}"')
+
+        # RTT comes from /proc/pool/telemetry (per ESTABLISHED session,
+        # keyed by idx). Sessions with no telemetry row -- not ESTABLISHED,
+        # or telemetry unavailable -- emit nothing rather than a misleading
+        # 0; the old constant-0 line existed only because the telemetry
+        # parser was broken.
+        rtt = []
+        for sess in sessions:
             try:
                 tel = tel_by_idx.get(int(sess["idx"]))
             except (ValueError, TypeError):
                 tel = None
             if tel is not None:
-                lines.append(
-                    "# HELP pool_session_rtt_microseconds Session RTT"
-                )
-                lines.append("# TYPE pool_session_rtt_microseconds gauge")
-                lines.append(
-                    f"pool_session_rtt_microseconds{{{labels}}} {tel['rtt_us']}"
-                )
-                lines.append("")
+                rtt.append((sess_labels(sess), tel["rtt_us"]))
+        _family(lines, "pool_session_rtt_microseconds", "gauge",
+                "Session RTT", rtt)
+        _family(lines, "pool_session_rekeys", "counter",
+                "Rekeys the session has completed",
+                [(sess_labels(s), s["rekeys"]) for s in sessions])
+        _family(lines, "pool_session_packets_sent", "counter",
+                "Session packets sent",
+                [(sess_labels(s), s["packets_sent"]) for s in sessions])
+        # Deliberately no pool_session_packets_recv: the kernel counts
+        # received packets nowhere (the sessions table gives bytes only).
 
-            lines.append("# HELP pool_session_rekeys Packets since last rekey")
-            lines.append("# TYPE pool_session_rekeys counter")
-            lines.append(
-                f"pool_session_rekeys{{{labels}}} {sess['rekeys']}"
-            )
-            lines.append("")
-
-            lines.append(
-                "# HELP pool_session_packets_sent Session packets sent"
-            )
-            lines.append("# TYPE pool_session_packets_sent counter")
-            lines.append(
-                f"pool_session_packets_sent{{{labels}}} {sess['packets_sent']}"
-            )
-            lines.append("")
-
-            # Deliberately no pool_session_packets_recv: the kernel counts
-            # received packets nowhere (the sessions table gives bytes only).
-
-        # Telemetry metrics: one set of series per session row from
+        # Telemetry metrics: one series per session row from
         # /proc/pool/telemetry, carrying the positional columns the kernel
         # prints.
-        lines.append(
-            "# HELP pool_telemetry_sessions Sessions reporting telemetry"
-        )
-        lines.append("# TYPE pool_telemetry_sessions gauge")
-        lines.append(
-            f"pool_telemetry_sessions {metrics.get('telemetry_sessions', 0)}"
-        )
-        lines.append("")
-
-        for row in metrics.get("telemetry", []):
-            idx_label = f'idx="{_label(row["idx"])}"'
-            for series, key, help_text in (
-                ("pool_session_rtt_us", "rtt_us",
-                 "Session RTT in microseconds"),
-                ("pool_session_jitter_us", "jitter_us",
-                 "Session jitter in microseconds"),
-                ("pool_session_loss_ppm", "loss_ppm",
-                 "Session packet loss in parts-per-million"),
-                ("pool_session_throughput_mbps", "thru_mbps",
-                 "Session throughput in Mbps"),
-                ("pool_session_mtu", "mtu",
-                 "Session current MTU"),
-                ("pool_session_uptime_s", "uptime_s",
-                 "Session uptime in seconds"),
-            ):
-                lines.append(f"# HELP {series} {help_text}")
-                lines.append(f"# TYPE {series} gauge")
-                lines.append(f"{series}{{{idx_label}}} {row[key]}")
-                lines.append("")
+        _family(lines, "pool_telemetry_sessions", "gauge",
+                "Sessions reporting telemetry",
+                [("", metrics.get("telemetry_sessions", 0))])
+        rows = metrics.get("telemetry", [])
+        for series, key, kind, help_text in (
+            ("pool_session_rtt_us", "rtt_us", "gauge",
+             "Session RTT in microseconds (TCP's own estimate on TCP)"),
+            ("pool_session_jitter_us", "jitter_us", "gauge",
+             "Session jitter in microseconds"),
+            ("pool_session_loss_ppm", "loss_ppm", "gauge",
+             "Session loss in parts-per-million (TCP's retransmit share on TCP)"),
+            ("pool_session_throughput_mbps", "thru_mbps", "gauge",
+             "Session throughput in Mbps"),
+            ("pool_session_mtu", "mtu", "gauge",
+             "Session current MTU"),
+            ("pool_session_uptime_s", "uptime_s", "gauge",
+             "Session uptime in seconds"),
+            ("pool_session_retransmits_total", "retransmits", "counter",
+             "IP 253 packets this end sent again (0 on TCP)"),
+            ("pool_session_bad_auth_total", "bad_auth", "counter",
+             "IP 253 datagrams dropped for failing authentication (0 on TCP)"),
+        ):
+            _family(lines, series, kind, help_text,
+                    [(f'idx="{_label(r["idx"])}",'
+                      f'via="{_label(r["transport"])}"', r[key])
+                     for r in rows])
 
     return "\n".join(lines) + "\n"
 
@@ -446,26 +456,26 @@ def collector_loop(interval):
 # point: the exporter's column tables and the kernel must change together.
 
 SELF_TEST_SESSIONS_TEXT = """\
-IDX  PEER            PORT   STATE         SENT         RECV         PKTS_SENT    REKEYS
-1    2001:db8::1     4433   ESTABLISHED   12345678     87654321     15000        3
-2    2001:db8::2     4433   INIT_SENT     0            0            0            0
-3    2001:db8::3     4433   IDLE          42           0            1            0
+IDX  PEER            PORT   STATE         SENT         RECV         PKTS_SENT    REKEYS   VIA    SVC    OWNER
+1    2001:db8::1     4433   ESTABLISHED   12345678     87654321     15000        3        ip253  9253   uid=1000
+2    2001:db8::2     4433   INIT_SENT     0            0            0            0        tcp    9253   accept
+3    2001:db8::3     4433   REKEYING      42           0            1            0        tcp    9400   node
 """
 
 SELF_TEST_TELEMETRY_TEXT = """\
-IDX  RTT(us)      JITTER(us)   LOSS(ppm)    THRU(Mbps)   MTU    UPTIME(s)
-1    1234         56           250          78           1400   3600
-3    9999         100          0            0            1400   10
+IDX  RTT(us)      JITTER(us)   LOSS(ppm)    THRU(Mbps)   MTU    UPTIME(s)    VIA    RETX       BAD-AUTH
+1    1234         56           250          78           1400   3600         ip253  7          2
+3    9999         100          0            0            1400   10           tcp    0          0
 """
 
 SELF_TEST_SESSIONS_BAD_ARITY = """\
-IDX  PEER  PORT  STATE  SENT  RECV  PKTS_SENT  REKEYS
-1    2001:db8::1  4433  ESTABLISHED  1  2  3
+IDX  PEER  PORT  STATE  SENT  RECV  PKTS_SENT  REKEYS  VIA  SVC  OWNER
+1    2001:db8::1  4433  ESTABLISHED  1  2  3  tcp  9253
 """
 
 SELF_TEST_TELEMETRY_BAD_ARITY = """\
-IDX  RTT(us)  JITTER(us)  LOSS(ppm)  THRU(Mbps)  MTU  UPTIME(s)
-1    10       20          30         40          50   60   70
+IDX  RTT(us)  JITTER(us)  LOSS(ppm)  THRU(Mbps)  MTU  UPTIME(s)  VIA  RETX  BAD-AUTH
+1    10       20          30         40          50   60   tcp  0  0  70
 """
 
 
@@ -487,6 +497,10 @@ def _self_test():
     assert s0["bytes_recv"] == 87654321, s0
     assert s0["packets_sent"] == 15000, s0
     assert s0["rekeys"] == 3, s0
+    assert s0["transport"] == "ip253", s0
+    assert s0["service_port"] == 9253, s0
+    assert s0["owner"] == "uid=1000", s0
+    assert sessions[2]["owner"] == "node", sessions[2]
     assert "packets_recv" not in s0, \
         "kernel exposes no received-packet count; do not reintroduce it"
 
@@ -497,11 +511,12 @@ def _self_test():
     # Negative / non-numeric idx or port must be skipped (with a warning),
     # not carried through as strings for format_prometheus() to choke on.
     neg = parse_sessions([
-        "IDX  PEER  PORT  STATE  SENT  RECV  PKTS_SENT  REKEYS",
-        "-1   2001:db8::1  4433  ESTABLISHED  1  2  3  0",
-        "4    2001:db8::1  -4433 ESTABLISHED  1  2  3  0",
-        "5    2001:db8::1  abc   ESTABLISHED  1  2  3  0",
-        "6    2001:db8::1  4433  ESTABLISHED  1  2  3  0",
+        "IDX  PEER  PORT  STATE  SENT  RECV  PKTS_SENT  REKEYS  VIA  SVC  OWNER",
+        "-1   2001:db8::1  4433  ESTABLISHED  1  2  3  0  tcp  9253  -",
+        "4    2001:db8::1  -4433 ESTABLISHED  1  2  3  0  tcp  9253  -",
+        "5    2001:db8::1  abc   ESTABLISHED  1  2  3  0  tcp  9253  -",
+        "7    2001:db8::1  4433  ESTABLISHED  1  2  3  0  tcp  x     -",
+        "6    2001:db8::1  4433  ESTABLISHED  1  2  3  0  tcp  9253  -",
     ])
     assert len(neg) == 1 and neg[0]["idx"] == "6", f"bad idx/port rows not skipped: {neg}"
 
@@ -511,6 +526,7 @@ def _self_test():
     assert tel[0] == {
         "idx": 1, "rtt_us": 1234, "jitter_us": 56, "loss_ppm": 250,
         "thru_mbps": 78, "mtu": 1400, "uptime_s": 3600,
+        "transport": "ip253", "retransmits": 7, "bad_auth": 2,
     }, tel[0]
     assert tel[1]["idx"] == 3 and tel[1]["rtt_us"] == 9999, tel[1]
 
@@ -556,19 +572,35 @@ def _self_test():
 
     # Real RTT value for the session that has a telemetry row.
     assert 'pool_session_rtt_microseconds{idx="1",peer="2001:db8::1",' \
-        'state="ESTABLISHED"} 1234' in out, "RTT series missing or wrong value"
-    # No RTT series for sessions without a telemetry row (idx 2 and 3).
-    rtt_block = out.split("pool_session_rtt_microseconds")[1] \
-        .split("pool_session_rekeys")[0]
-    assert 'idx="2"' not in rtt_block, "RTT emitted for non-ESTABLISHED session"
-    assert 'idx="3"' not in rtt_block, "RTT emitted for session without telemetry"
-    # Per-session telemetry series present with idx labels.
-    assert 'pool_session_rtt_us{idx="1"} 1234' in out
-    assert 'pool_session_jitter_us{idx="1"} 56' in out
-    assert 'pool_session_loss_ppm{idx="1"} 250' in out
-    assert 'pool_session_throughput_mbps{idx="1"} 78' in out
-    assert 'pool_session_mtu{idx="1"} 1400' in out
-    assert 'pool_session_uptime_s{idx="1"} 3600' in out
+        'state="ESTABLISHED",via="ip253",svc="9253"} 1234' in out, \
+        "RTT series missing or wrong value"
+    # RTT for exactly the sessions with a telemetry row (1 and 3; the kernel
+    # prints rows only for ESTABLISHED and REKEYING), none for idx 2.
+    rtt_lines = [ln for ln in out.splitlines()
+                 if ln.startswith("pool_session_rtt_microseconds{")]
+    rtt_idx = sorted(ln.split('idx="')[1].split('"')[0] for ln in rtt_lines)
+    assert rtt_idx == ["1", "3"], f"RTT series for the wrong sessions: {rtt_lines}"
+    # Per-session telemetry series present with idx and transport labels.
+    assert 'pool_session_rtt_us{idx="1",via="ip253"} 1234' in out
+    assert 'pool_session_jitter_us{idx="1",via="ip253"} 56' in out
+    assert 'pool_session_loss_ppm{idx="1",via="ip253"} 250' in out
+    assert 'pool_session_throughput_mbps{idx="1",via="ip253"} 78' in out
+    assert 'pool_session_mtu{idx="1",via="ip253"} 1400' in out
+    assert 'pool_session_uptime_s{idx="1",via="ip253"} 3600' in out
+    assert 'pool_session_retransmits_total{idx="1",via="ip253"} 7' in out
+    assert 'pool_session_bad_auth_total{idx="3",via="tcp"} 0' in out
+    # One HELP and one TYPE per metric name: repeating them per session
+    # makes a strict scraper reject the whole page.
+    type_names = [ln.split()[2] for ln in out.splitlines()
+                  if ln.startswith("# TYPE ")]
+    assert len(type_names) == len(set(type_names)), \
+        f"a TYPE line repeats: {sorted(type_names)}"
+    help_names = [ln.split()[2] for ln in out.splitlines()
+                  if ln.startswith("# HELP ")]
+    assert len(help_names) == len(set(help_names)), "a HELP line repeats"
+    rekey_lines = [ln for ln in out.splitlines()
+                   if ln.startswith("pool_session_rekeys{")]
+    assert len(rekey_lines) == 3, rekey_lines
     assert 'pool_telemetry_sessions 2' in out
     # The mislabelled received-packets series must be gone for good.
     assert "packets_recv" not in out, \
@@ -702,7 +734,7 @@ def main():
         description="Prometheus exporter for POOL protocol metrics"
     )
     parser.add_argument(
-        "--port", type=int, default=DEFAULT_PORT, help="HTTP port (default: 9254)"
+        "--port", type=int, default=DEFAULT_PORT, help="HTTP port (default: 9258)"
     )
     parser.add_argument(
         "--address",

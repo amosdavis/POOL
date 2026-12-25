@@ -73,6 +73,7 @@ typedef int16_t  s16;
 typedef int32_t  s32;
 typedef int64_t  s64;
 typedef uint16_t __be16;
+typedef unsigned int __poll_t;   /* <linux/types.h>: what a .poll returns */
 typedef uint32_t __be32;
 typedef uint64_t __be64;
 typedef uint16_t __le16;
@@ -366,6 +367,7 @@ typedef unsigned int irqflags_t;
 #define pr_warn_ratelimited(...)  ((void)0)
 #define pr_err(...)           ((void)0)
 #define pr_err_ratelimited(...)   ((void)0)
+#define pr_debug_ratelimited(...) ((void)0)
 #define pr_crit(...)          ((void)0)
 #define pr_notice(...)        ((void)0)
 #define pr_cont(...)          ((void)0)
@@ -939,6 +941,7 @@ struct msghdr {
     socklen_t    msg_namelen;
     int          msg_flags;
     void        *msg_control;
+    size_t       msg_controllen;
     void        *msg_iter;
 };
 
@@ -1122,6 +1125,10 @@ struct tcp_sock {
     u16            rx_opt;
     struct list_head delivered_cache;
     unsigned long  total_retrans;
+    /* an owner's close waits for snd_una to reach write_seq
+     * (pool_session_tx_idle) */
+    u32            snd_una;
+    u32            write_seq;
 };
 
 /* inet_sock's inet_sport, which pool_tko_work_fn prints in its session log
@@ -1161,6 +1168,7 @@ struct sk_buff_head {
     struct sk_buff *next;
     struct sk_buff *prev;
     __u32           qlen;
+    struct spinlock lock;   /* IP 253's per-session queue takes it */
 };
 
 /* struct sock, real members now. pool_takeover.c reads and writes all of
@@ -1587,7 +1595,10 @@ struct class {
     char *name;
     char *(*devnode)(const struct device *, umode_t *);
 };
-struct file { void *private_data; void *f; unsigned int f_flags; };
+/* f_op: POOL_IOC_ACCEPT's POOL_ACCEPT_INTO checks the target is /dev/pool */
+struct file_operations;
+struct file { void *private_data; void *f; unsigned int f_flags;
+              const struct file_operations *f_op; };
 struct inode { int k; };
 struct dentry { int k; };
 struct seq_file { char *buf; size_t size; size_t from; size_t count;
@@ -1753,8 +1764,12 @@ static inline int capable(int cap) { (void)cap; return 1; }
 #endif
 
 #ifndef capable_rlimit
+#define CAP_NET_BIND_SERVICE 10
 #define CAP_NET_ADMIN 12
 #define CAP_NET_RAW   13
+#endif
+#ifndef ns_capable_noaudit
+#define ns_capable_noaudit(ns, cap) ((void)(ns), (void)(cap), 1)
 #endif
 
 /* ---- crypto API ---- */
@@ -2013,12 +2028,14 @@ static inline void proc_remove(struct proc_dir_entry *d) { (void)d; }
  * naming one that the kernel dropped is an error here rather than a silent
  * drop; `owner`, `open`, `release`, `unlocked_ioctl` and `compat_ioctl` are
  * the ones pool_main.c actually sets. */
+struct poll_table_struct;
 struct file_operations {
     struct module *owner;
     int  (*open)(struct inode *, struct file *);
     int  (*release)(struct inode *, struct file *);
     long (*unlocked_ioctl)(struct file *, unsigned int, unsigned long);
     long (*compat_ioctl)(struct file *, unsigned int, unsigned long);
+    __poll_t (*poll)(struct file *, struct poll_table_struct *);
 };
 
 /* Forward-declared here rather than used as an incomplete type inside the
@@ -2096,5 +2113,185 @@ static inline void *device_create(struct class *c, struct device *parent,
 static inline void device_destroy(struct class *c, int devid)
 { (void)c; (void)devid; }
 #endif
+
+/* ---- poll, file references, user words, and the helpers pool_arq.c and
+ * the TCP telemetry use (<linux/poll.h>, <linux/file.h>, <linux/uaccess.h>,
+ * <linux/list.h>, <linux/overflow.h>, <linux/minmax.h>, <linux/math64.h>,
+ * <net/tcp.h>) ---- */
+#ifndef EPOLLIN
+#define EPOLLIN      0x00000001u
+#define EPOLLPRI     0x00000002u
+#define EPOLLOUT     0x00000004u
+#define EPOLLERR     0x00000008u
+#define EPOLLHUP     0x00000010u
+#define EPOLLRDNORM  0x00000040u
+#endif
+typedef struct poll_table_struct { int _key; } poll_table;
+static inline void poll_wait(struct file *f, wait_queue_head_t *q, poll_table *p)
+{ (void)f; (void)q; (void)p; }
+
+static inline struct file *fget(unsigned int fd) { (void)fd; return NULL; }
+static inline void fput(struct file *f) { (void)f; }
+
+#ifndef get_user
+#define get_user(x, ptr) ({ (x) = *(ptr); 0; })
+#define put_user(x, ptr) ({ *(ptr) = (x); 0; })
+#endif
+
+static inline void kstub_list_splice(struct list_head *list,
+                                     struct list_head *prev,
+                                     struct list_head *next)
+{
+    struct list_head *first = list->next, *last = list->prev;
+
+    first->prev = prev;
+    prev->next = first;
+    last->next = next;
+    next->prev = last;
+}
+static inline void list_splice_init(struct list_head *list,
+                                    struct list_head *head)
+{
+    if (!list_empty(list)) {
+        kstub_list_splice(list, head, head->next);
+        list->next = list;
+        list->prev = list;
+    }
+}
+static inline int list_empty_careful(const struct list_head *h)
+{ return list_empty(h); }
+
+static inline void kfree_sensitive(const void *p) { (void)p; }
+#ifndef struct_size
+#define struct_size(p, member, n) \
+    (sizeof(*(p)) + sizeof((p)->member[0]) * (size_t)(n))
+#endif
+#ifndef clamp_t
+#define clamp_t(t, v, lo, hi) min_t(t, max_t(t, v, lo), hi)
+#endif
+#ifndef div_u64
+static inline uint64_t div_u64(uint64_t n, uint32_t d) { return d ? n / d : 0; }
+#endif
+
+/* The part of <uapi/linux/tcp.h>'s struct tcp_info the telemetry reads */
+struct tcp_info {
+    uint32_t tcpi_rtt, tcpi_rttvar, tcpi_pmtu, tcpi_total_retrans;
+    uint32_t tcpi_segs_out;
+};
+struct sock;
+static inline void tcp_get_info(struct sock *sk, struct tcp_info *ti)
+{ (void)sk; memset(ti, 0, sizeof(*ti)); }
+
+/* ---- IP protocol 253's raw sockets and per-session datagram queues
+ * (pool_net_raw.c, pool_session.c): <linux/ip.h>, <linux/socket.h>,
+ * <linux/skbuff.h>, <net/ip.h> ---- */
+#ifndef IPPROTO_RAW
+#define IPPROTO_RAW      255
+#endif
+#ifndef SO_SNDBUF
+#define SO_SNDBUF        7
+#define SO_RCVBUF        8
+#define SO_SNDBUFFORCE   32
+#define SO_RCVBUFFORCE   33
+#endif
+#ifndef IP_PMTUDISC_WANT
+#define IP_PMTUDISC_DONT 0
+#define IP_PMTUDISC_WANT 1
+#define IP_PMTUDISC_DO   2
+#endif
+#ifndef IPV6_DONTFRAG
+#define IPV6_DONTFRAG    62
+#endif
+#ifndef IP_DF
+#define IP_DF            0x4000
+#endif
+#ifndef __GFP_NOFAIL
+#define __GFP_NOFAIL     0x8000
+#endif
+#ifndef __aligned
+#define __aligned(x)     __attribute__((aligned(x)))
+#endif
+
+struct iphdr {
+    uint8_t  ihl:4, version:4;
+    uint8_t  tos;
+    __be16   tot_len, id, frag_off;
+    uint8_t  ttl, protocol;
+    uint16_t check;
+    __be32   saddr, daddr;
+};
+
+struct cmsghdr {
+    size_t cmsg_len;
+    int    cmsg_level;
+    int    cmsg_type;
+};
+#ifndef CMSG_ALIGN
+#define CMSG_ALIGN(len)  (((len) + sizeof(long) - 1) & ~(sizeof(long) - 1))
+#define CMSG_SPACE(len)  (CMSG_ALIGN(sizeof(struct cmsghdr)) + CMSG_ALIGN(len))
+#define CMSG_LEN(len)    (CMSG_ALIGN(sizeof(struct cmsghdr)) + (len))
+#define CMSG_DATA(c)     ((unsigned char *)(c) + CMSG_ALIGN(sizeof(struct cmsghdr)))
+#endif
+
+static inline int ip_sock_set_mtu_discover(struct sock *sk, int val)
+{ (void)sk; (void)val; return 0; }
+
+static inline void spin_lock_bh(struct spinlock *s) { s->locked = 1; }
+static inline void spin_unlock_bh(struct spinlock *s) { s->locked = 0; }
+
+#ifndef wait_event_killable_timeout
+#define wait_event_killable_timeout(wq, condition, timeout) \
+    wait_event_interruptible_timeout(wq, condition, timeout)
+#endif
+
+static inline void skb_queue_head_init(struct sk_buff_head *q)
+{
+    q->next = q->prev = (struct sk_buff *)q;
+    q->qlen = 0;
+    spin_lock_init(&q->lock);
+}
+static inline __u32 skb_queue_len(const struct sk_buff_head *q)
+{ return q->qlen; }
+static inline int skb_queue_empty_lockless(const struct sk_buff_head *q)
+{ return q->next == (const struct sk_buff *)q; }
+static inline void __skb_queue_tail(struct sk_buff_head *q, struct sk_buff *n)
+{
+    struct sk_buff *last = q->prev;
+
+    n->next = (struct sk_buff *)q;
+    n->prev = last;
+    last->next = n;
+    q->prev = n;
+    q->qlen++;
+}
+static inline struct sk_buff *skb_dequeue(struct sk_buff_head *q)
+{
+    struct sk_buff *s = q->next;
+
+    if (s == (struct sk_buff *)q)
+        return NULL;
+    q->next = s->next;
+    s->next->prev = (struct sk_buff *)q;
+    q->qlen--;
+    s->next = s->prev = NULL;
+    return s;
+}
+static inline void __skb_queue_purge(struct sk_buff_head *q)
+{
+    struct sk_buff *s;
+
+    while ((s = skb_dequeue(q)))
+        kfree_skb(s);
+}
+static inline void skb_queue_purge(struct sk_buff_head *q)
+{ __skb_queue_purge(q); }
+static inline struct sk_buff *alloc_skb(unsigned int size, int flags)
+{ (void)size; (void)flags; return NULL; }
+static inline void *skb_put_data(struct sk_buff *skb, const void *d,
+                                 unsigned int len)
+{ (void)skb; (void)d; (void)len; return NULL; }
+
+/* <linux/sprintf.h>: the hosted declaration is the same function */
+#include <stdio.h>
 
 #endif /* POOL_KSTUB_H */

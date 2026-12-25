@@ -3,8 +3,9 @@
  *
  * Usage:
  *   poolctl identity ...         - Create, show, rotate, load this node's identity
- *   poolctl listen <port>        - Start listening for connections
- *   poolctl connect <ip> <port> [address] - Connect to a remote POOL node
+ *   poolctl listen <port> [--ephemeral] [--allowlist] - Start listening
+ *   poolctl connect <ip> <port> <address|any> [--tcp|--raw] - Connect to a
+ *                                  remote POOL node that proves <address>
  *   poolctl status               - Show driver, interception, and session status
  *   poolctl sessions             - List active sessions
  *   poolctl send <idx> <data>    - Send data on session
@@ -170,20 +171,87 @@ static void cmd_listen(int argc, char **argv)
      * through a pointer, which no compiler is obliged to prove it does on the
      * zero-return path, and these tools build with -Werror. */
     uint16_t port = 0;
+    struct pool_listen_req lreq;
+    int i, rc;
 
     if (argc < 3) {
-        fprintf(stderr, "Usage: poolctl listen <port>\n");
+        fprintf(stderr, "Usage: poolctl listen <port> [--ephemeral] [--allowlist]\n");
         return;
     }
     if (parse_port(argv[2], "port", &port) < 0)
         return;
-    if (pool_dev_ioctl(pool_fd, POOL_IOC_LISTEN, &port) < 0) {
-        perror("POOL_IOC_LISTEN");
-        if (errno == ENOKEY)
+    memset(&lreq, 0, sizeof(lreq));
+    lreq.port = port;
+    for (i = 3; i < argc; i++) {
+        if (strcmp(argv[i], "--ephemeral") == 0) {
+            lreq.flags |= POOL_LISTEN_EPHEMERAL;
+        } else if (strcmp(argv[i], "--allowlist") == 0) {
+            lreq.flags |= POOL_LISTEN_ALLOWLIST;
+        } else {
+            fprintf(stderr, "Unknown listen option: %s\n", argv[i]);
+            return;
+        }
+    }
+    /* This command exits at once, so an operator's listener is made the
+     * node's, to last until 'poolctl stop'. Anyone else's closes with
+     * this command, which only shows the port could be had. */
+    lreq.flags |= POOL_LISTEN_PERSIST;
+    rc = pool_dev_ioctl(pool_fd, POOL_IOC_LISTEN_EX, &lreq);
+    if (rc < 0 && errno == EPERM) {
+        lreq.flags &= (uint8_t)~POOL_LISTEN_PERSIST;
+        rc = pool_dev_ioctl(pool_fd, POOL_IOC_LISTEN_EX, &lreq);
+        if (rc == 0)
+            fprintf(stderr, "Not an operator: this listener closes when "
+                            "poolctl exits\n");
+    }
+    if (rc < 0) {
+        int e = errno;
+
+        perror("POOL_IOC_LISTEN_EX");
+        if (e == ENOKEY)
             fprintf(stderr, "No identity loaded: run 'poolctl identity load' "
                             "(or 'poolctl identity new' first)\n");
+        else if (e == EADDRINUSE)
+            fprintf(stderr, "Another program listens on port %d\n", port);
+        else if (e == EACCES)
+            fprintf(stderr, "Ports below 1024 need CAP_NET_BIND_SERVICE\n");
+        else if (e == EDQUOT)
+            fprintf(stderr, "This user holds as many listeners as it may\n");
+        else if (e == ENOSPC)
+            fprintf(stderr, "Every listener slot (%d) is taken\n",
+                    POOL_MAX_LISTENERS);
     } else {
-        printf("Listening on port %d\n", port);
+        printf("Listening on port %d (IP protocol %d and TCP; admitting %s%s)\n",
+               port, POOL_IP_PROTO,
+               (lreq.flags & POOL_LISTEN_EPHEMERAL) ? "node and ephemeral clients"
+                                                    : "node clients",
+               (lreq.flags & POOL_LISTEN_ALLOWLIST) ? " on the allowlist" : "");
+    }
+}
+
+/* poolctl peers add|remove <pool-address> | clear: the listener's allowlist */
+static void cmd_peers(int argc, char **argv)
+{
+    struct pool_peers_req preq;
+    const char *op = argc > 2 ? argv[2] : "";
+
+    memset(&preq, 0, sizeof(preq));
+    if (strcmp(op, "add") == 0 || strcmp(op, "remove") == 0) {
+        if (argc < 4 || hex_decode(argv[3], preq.addr, POOL_ADDR_SIZE) < 0) {
+            fprintf(stderr, "Usage: poolctl peers %s <pool-address (64 hex digits)>\n", op);
+            return;
+        }
+        preq.op = op[0] == 'a' ? POOL_PEERS_ADD : POOL_PEERS_REMOVE;
+    } else if (strcmp(op, "clear") == 0) {
+        preq.op = POOL_PEERS_CLEAR;
+    } else {
+        fprintf(stderr, "Usage: poolctl peers add|remove <pool-address> | clear\n");
+        return;
+    }
+    if (pool_dev_ioctl(pool_fd, POOL_IOC_PEERS, &preq) < 0) {
+        perror("POOL_IOC_PEERS");
+        if (errno == ENOSPC)
+            fprintf(stderr, "The allowlist is full (%d addresses)\n", POOL_PEERS_MAX);
     }
 }
 
@@ -192,10 +260,10 @@ static void cmd_connect(int argc, char **argv)
     struct pool_connect_req req;
     struct addrinfo hints, *res;
     uint16_t port = 0;
-    int ret;
+    int ret, i;
 
     if (argc < 4) {
-        fprintf(stderr, "Usage: poolctl connect <ip|host> <port> [pool-address]\n");
+        fprintf(stderr, "Usage: poolctl connect <ip|host> <port> <pool-address|any> [--tcp|--raw]\n");
         return;
     }
     /* Before resolving the host: a bad port should cost nothing, and after the
@@ -224,20 +292,46 @@ static void cmd_connect(int argc, char **argv)
     }
     req.peer_port = port;
     freeaddrinfo(res);
-    /* Optional: the POOL address the peer must prove (64 hex digits) */
-    if (argc > 4 && hex_decode(argv[4], req.expect_addr, POOL_ADDR_SIZE) < 0) {
-        fprintf(stderr, "pool-address must be 64 hex digits\n");
-        return;
+    /* The POOL address the server must prove (64 hex digits), or "any" to
+     * accept whichever identity it proves and check it afterwards with
+     * 'poolctl sessions'. Without either the module refuses the connect:
+     * mutual authentication means knowing who the other end must be. */
+    for (i = 4; i < argc; i++) {
+        if (strcmp(argv[i], "--tcp") == 0) {
+            req.flags |= POOL_CONNECT_TCP;
+        } else if (strcmp(argv[i], "--raw") == 0) {
+            req.flags |= POOL_CONNECT_RAW;
+        } else if (strcmp(argv[i], "any") == 0) {
+            req.flags |= POOL_CONNECT_ANY_PEER;
+        } else if (hex_decode(argv[i], req.expect_addr, POOL_ADDR_SIZE) < 0) {
+            fprintf(stderr, "pool-address must be 64 hex digits (or 'any')\n");
+            return;
+        }
     }
 
+    /* An operator's session outlives this command, for the next poolctl
+     * to drive by index; anyone else's closes when poolctl exits */
+    req.flags |= POOL_CONNECT_PERSIST;
     ret = pool_dev_ioctl(pool_fd, POOL_IOC_CONNECT, &req);
+    if (ret < 0 && errno == EPERM) {
+        req.flags &= (uint8_t)~POOL_CONNECT_PERSIST;
+        ret = pool_dev_ioctl(pool_fd, POOL_IOC_CONNECT, &req);
+    }
     if (ret < 0) {
         perror("POOL_IOC_CONNECT");
         if (errno == ENOKEY)
             fprintf(stderr, "No identity loaded: run 'poolctl identity load'\n");
+        else if (errno == EDESTADDRREQ)
+            fprintf(stderr, "Name the server's POOL address, or 'any' to accept "
+                            "whichever identity it proves\n");
         else if (errno == EACCES)
-            fprintf(stderr, "The peer did not prove its identity%s\n",
-                    argc > 4 ? " (or is not that address)" : "");
+            fprintf(stderr, "The peer did not prove %s\n",
+                    (req.flags & POOL_CONNECT_ANY_PEER) ? "an identity"
+                                                        : "that address");
+        else if (errno == ECONNREFUSED)
+            fprintf(stderr, "Nothing listens on service %u there\n", port);
+        else if (errno == EDQUOT)
+            fprintf(stderr, "This user holds as many sessions as it may\n");
     } else {
         printf("Connected, session index: %d\n", ret);
     }
@@ -248,6 +342,7 @@ static void cmd_sessions(void)
     struct pool_session_list list;
     struct pool_session_info infos[POOL_MAX_SESSIONS];
     uint32_t i;
+    int j;
     static const char *state_names[] = {
         "IDLE", "INIT_SENT", "CHALLENGED", "ESTABLISHED", "REKEYING", "CLOSING"
     };
@@ -255,6 +350,7 @@ static void cmd_sessions(void)
     memset(&list, 0, sizeof(list));
     list.max_sessions = POOL_MAX_SESSIONS;
     list.info_ptr = (uint64_t)(uintptr_t)infos;
+    list.info_size = sizeof(infos[0]);
 
     if (pool_dev_ioctl(pool_fd, POOL_IOC_SESSIONS, &list) < 0) {
         perror("POOL_IOC_SESSIONS");
@@ -262,8 +358,9 @@ static void cmd_sessions(void)
     }
 
     printf("Active sessions: %u\n", list.count);
-    printf("%-4s %-40s %-6s %-12s %-12s %-12s %-10s\n",
-           "IDX", "PEER", "PORT", "STATE", "SENT", "RECV", "RTT(us)");
+    printf("%-4s %-40s %-6s %-12s %-12s %-12s %-10s %-5s %-4s %-6s %s\n",
+           "IDX", "PEER", "PORT", "STATE", "SENT", "RECV", "RTT(us)",
+           "VIA", "ROLE", "SVC", "PEER-ID");
     /* MISC-09: `list.count` is peer/module-supplied, so bound the loop by the
      * size of `infos` as well — pool_test.c already does. */
     for (i = 0; i < list.count && i < POOL_MAX_SESSIONS; i++) {
@@ -276,12 +373,22 @@ static void cmd_sessions(void)
         } else {
             inet_ntop(AF_INET6, s->peer_addr, addr_str, sizeof(addr_str));
         }
-        printf("%-4u %-40s %-6u %-12s %-12llu %-12llu %-10llu\n",
+        printf("%-4u %-40s %-6u %-12s %-12llu %-12llu %-10llu %-5s %-4s %-6u ",
                s->index, addr_str, s->peer_port,
                (s->state < 6) ? state_names[s->state] : "?",
                (unsigned long long)s->bytes_sent,
                (unsigned long long)s->bytes_recv,
-               (unsigned long long)(s->telemetry.rtt_ns / 1000));
+               (unsigned long long)(s->telemetry.rtt_ns / 1000),
+               s->transport == POOL_TRANSPORT_RAW ? "ip253" : "tcp",
+               s->role == POOL_ROLE_INITIATOR ? "out" : "in",
+               s->service_port);
+        /* the identity the handshake proved: what to trust, not peer_addr */
+        for (j = 0; j < POOL_ADDR_SIZE; j++)
+            printf("%02x", s->peer_node_addr[j]);
+        /* the address type byte says which kind of identity was proved */
+        printf(s->peer_node_addr[0] == POOL_ADDR_TYPE_NODE ? " (node, event %llu)\n"
+                                                           : " (ephemeral)\n",
+               (unsigned long long)s->peer_kel_sn);
     }
 }
 
@@ -294,6 +401,7 @@ static void cmd_status(void)
     memset(&list, 0, sizeof(list));
     list.max_sessions = POOL_MAX_SESSIONS;
     list.info_ptr = (uint64_t)(uintptr_t)infos;
+    list.info_size = sizeof(infos[0]);
     if (pool_dev_ioctl(pool_fd, POOL_IOC_SESSIONS, &list) == 0)
         sessions_ok = 1;
 
@@ -388,9 +496,11 @@ static void cmd_send(int argc, char **argv)
     }
     req.data_ptr = (uint64_t)(uintptr_t)argv[3];
 
-    if (pool_dev_ioctl(pool_fd, POOL_IOC_SEND, &req) < 0)
+    if (pool_dev_ioctl(pool_fd, POOL_IOC_SEND, &req) < 0) {
         perror("POOL_IOC_SEND");
-    else
+        if (errno == EACCES)
+            fprintf(stderr, "Session %u is not this user's\n", req.session_idx);
+    } else
         printf("Sent %u bytes on session %u\n", req.len, req.session_idx);
 }
 
@@ -408,18 +518,73 @@ static void cmd_close(int argc, char **argv)
      * word that had already parsed as 0. */
     if (parse_idx(argv[2], &idx) < 0)
         return;
-    if (pool_dev_ioctl(pool_fd, POOL_IOC_CLOSE_SESS, &idx) < 0)
+    if (pool_dev_ioctl(pool_fd, POOL_IOC_CLOSE_SESS, &idx) < 0) {
         perror("POOL_IOC_CLOSE_SESS");
-    else
+        if (errno == EACCES)
+            fprintf(stderr, "Session %u is not this user's\n", idx);
+    } else {
         printf("Session %u closed\n", idx);
+    }
 }
 
-static void cmd_stop(void)
+/* poolctl stop [port]: every listener, or the one on port */
+static void cmd_stop(int argc, char **argv)
 {
+    uint16_t port = 0;
+
+    if (argc > 2) {
+        if (parse_port(argv[2], "port", &port) < 0)
+            return;
+        if (pool_dev_ioctl(pool_fd, POOL_IOC_UNLISTEN, &port) < 0) {
+            perror("POOL_IOC_UNLISTEN");
+            if (errno == ENOENT)
+                fprintf(stderr, "Nothing listens on port %d\n", port);
+        } else {
+            printf("Listener on port %d stopped\n", port);
+        }
+        return;
+    }
     if (pool_dev_ioctl(pool_fd, POOL_IOC_STOP) < 0)
         perror("POOL_IOC_STOP");
     else
         printf("Listener stopped\n");
+}
+
+/* poolctl accept [port] [timeout_ms]: take the next session a listener
+ * accepted, so no other program takes it. An operator's (CAP_NET_ADMIN)
+ * session outlives this command and is driven by index; anyone else's
+ * closes when the command exits, so for them this only shows one came. */
+static void cmd_accept(int argc, char **argv)
+{
+    struct pool_accept_req areq;
+    uint64_t t = 0;
+    int rc;
+
+    memset(&areq, 0, sizeof(areq));
+    if (argc > 2 && parse_port(argv[2], "port", &areq.port) < 0)
+        return;
+    if (argc > 3) {
+        if (parse_u64(argv[3], "timeout_ms", &t) < 0)
+            return;
+        if (t == 0 || t > 65535) {
+            fprintf(stderr, "timeout_ms must be 1..65535\n");
+            return;
+        }
+        areq.timeout_ms = (uint16_t)t;
+    }
+    areq.flags = POOL_ACCEPT_PERSIST;
+    rc = pool_dev_ioctl(pool_fd, POOL_IOC_ACCEPT, &areq);
+    if (rc < 0 && errno == EPERM) {
+        areq.flags = 0;
+        rc = pool_dev_ioctl(pool_fd, POOL_IOC_ACCEPT, &areq);
+    }
+    if (rc < 0) {
+        perror("POOL_IOC_ACCEPT");
+        if (errno == EINVAL)
+            fprintf(stderr, "This program listens on no such port\n");
+        return;
+    }
+    printf("Accepted, session index: %u\n", areq.session_idx);
 }
 
 /* ---- v2 node identity: poolctl identity ... ----
@@ -1161,13 +1326,23 @@ static void usage(void)
         "\n"
         "Commands:\n"
         "  identity <command>         Node identity (run 'poolctl identity')\n"
-        "  listen <port>              Start listening\n"
-        "  connect <ip> <port> [addr] Connect to peer [that must prove addr]\n"
+        "  listen <port> [--ephemeral] [--allowlist]\n"
+        "                             Listen on IP protocol 253 and TCP <port>\n"
+        "  accept [port] [timeout_ms] Take the next session a listener accepted\n"
+        "  peers add|remove <addr> | clear\n"
+        "                             The listener's allowlist\n"
+        "  connect <ip> <port> <addr|any> [--tcp|--raw]\n"
+        "                             Connect to the peer that proves <addr>\n"
+        "                             (any: whichever identity it proves)\n"
         "  status                     Show driver, interception, and session status\n"
         "  sessions                   List sessions\n"
         "  send <idx> <data>          Send data\n"
         "  close <idx>                Close session\n"
-        "  stop                       Stop listener\n");
+        "  stop [port]                Stop every listener, or the one on <port>\n"
+        "\n"
+        "Operators (CAP_NET_ADMIN) may drive any session. Anyone else in the\n"
+        "device's group drives only the sessions its program made or took,\n"
+        "and they, with its listeners, close when that program exits.\n");
 }
 
 int main(int argc, char **argv)
@@ -1202,6 +1377,8 @@ int main(int argc, char **argv)
         cmd_listen(argc, argv);
     else if (strcmp(argv[1], "connect") == 0)
         cmd_connect(argc, argv);
+    else if (strcmp(argv[1], "peers") == 0)
+        cmd_peers(argc, argv);
     else if (strcmp(argv[1], "status") == 0)
         cmd_status();
     else if (strcmp(argv[1], "sessions") == 0)
@@ -1211,7 +1388,9 @@ int main(int argc, char **argv)
     else if (strcmp(argv[1], "close") == 0)
         cmd_close(argc, argv);
     else if (strcmp(argv[1], "stop") == 0)
-        cmd_stop();
+        cmd_stop(argc, argv);
+    else if (strcmp(argv[1], "accept") == 0)
+        cmd_accept(argc, argv);
     else {
         fprintf(stderr, "Unknown command: %s\n", argv[1]);
         usage();

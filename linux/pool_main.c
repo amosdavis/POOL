@@ -15,6 +15,8 @@
 #include <linux/version.h>
 #include <linux/crc32.h>
 #include <linux/capability.h>
+#include <linux/file.h>
+#include <linux/poll.h>
 
 #include "pool_internal.h"
 
@@ -34,82 +36,202 @@ static int pool_open(struct inode *inode, struct file *filp)
     return 0;
 }
 
+/* The file is gone: its listeners stop, and its sessions close (or, an
+ * admin's, go on orphaned) -- pool_session_release_file */
 static int pool_release(struct inode *inode, struct file *filp)
 {
+    pool_session_release_file(filp);
     return 0;
+}
+
+/* A listening descriptor, for poll/select/epoll (pool.h) */
+static __poll_t pool_poll(struct file *filp, poll_table *wait)
+{
+    poll_wait(filp, &pool.accept_wait, wait);
+    return pool_session_accept_poll(filp);
+}
+
+/*
+ * IOC-01: who may do what. The device is 0660 root:pool, so an
+ * unprivileged process reaches none of it without a group membership an
+ * operator granted deliberately. What changes the node -- its identity,
+ * its allowlist, stopping every listener -- needs CAP_NET_ADMIN. The rest
+ * is what a socket lets any process do with its own connections: CONNECT,
+ * LISTEN on a port of 1024 or above (below needs CAP_NET_BIND_SERVICE, as
+ * bind() does), ACCEPT from its own listeners, and SEND, RECV, CHANNEL and
+ * CLOSE_SESS on the sessions it made or took (pool_session_use). A group
+ * member therefore cannot read, write or close anyone else's session; a
+ * CAP_NET_ADMIN caller can drive any, as an operator. HSKEY and SESSIONS
+ * are reads and stay open.
+ */
+static bool pool_ioc_admin_only(unsigned int cmd)
+{
+    return cmd == POOL_IOC_STOP || cmd == POOL_IOC_SET_IDENTITY ||
+           cmd == POOL_IOC_PEERS;
 }
 
 static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
-    /* IOC-01: everything that changes node or session state, and
-     * SET_IDENTITY. HSKEY and SESSIONS are reads and stay open.
-     * CLOSE_SESS retires any session by index, so it is admin-gated
-     * like SEND/RECV/CHANNEL rather than left to the device mode: the
-     * device is 0640 root:pool, so an unprivileged process reaches none
-     * of it without a group membership an operator granted deliberately,
-     * and a group member should not be able to close every session. */
-    bool admin = cmd != POOL_IOC_HSKEY && cmd != POOL_IOC_SESSIONS;
+    uint8_t sid[POOL_SESSION_ID_SIZE];
+    bool admin;
     int ret = 0;
 
     /* M03: Prevent ioctl during module unload */
     if (!try_module_get(THIS_MODULE))
         return -ENODEV;
 
-    if (admin && !capable(CAP_NET_ADMIN)) {
+    if (pool_ioc_admin_only(cmd) && !capable(CAP_NET_ADMIN)) {
         module_put(THIS_MODULE);
         return -EPERM;
     }
+    /* An operator's override on sessions and listeners; asked without an
+     * audit record, since most callers are not one and need not be */
+    admin = ns_capable_noaudit(&init_user_ns, CAP_NET_ADMIN);
 
     switch (cmd) {
-    case POOL_IOC_LISTEN: {
-        uint16_t port;
-        if (copy_from_user(&port, (void __user *)arg, sizeof(port))) {
+    case POOL_IOC_LISTEN:
+    case POOL_IOC_LISTEN_EX: {
+        struct pool_listen_req lreq;
+
+        memset(&lreq, 0, sizeof(lreq));
+        if (cmd == POOL_IOC_LISTEN) {
+            /* The old form: a port, and the default policy (node
+             * identities only) */
+            if (copy_from_user(&lreq.port, (void __user *)arg,
+                               sizeof(lreq.port))) {
+                ret = -EFAULT; goto out_put;
+            }
+        } else if (copy_from_user(&lreq, (void __user *)arg, sizeof(lreq))) {
             ret = -EFAULT; goto out_put;
         }
-        /* v2: a node listens only with a verified identity loaded */
+        if (!pool_is_zero(lreq.reserved, sizeof(lreq.reserved)) ||
+            (lreq.flags & ~POOL_LISTEN_FLAGS_ALL)) {
+            ret = -EINVAL; goto out_put;
+        }
+        /* The old form always made an admin's listener the node's */
+        if (cmd == POOL_IOC_LISTEN && admin)
+            lreq.flags |= POOL_LISTEN_PERSIST;
+        if ((lreq.flags & POOL_LISTEN_PERSIST) && !admin) {
+            ret = -EPERM; goto out_put;
+        }
+        if (!lreq.port)
+            lreq.port = POOL_LISTEN_PORT;
+        /* The ports below 1024 are as privileged here as for bind() */
+        if (!admin && lreq.port < 1024 && !capable(CAP_NET_BIND_SERVICE)) {
+            ret = -EACCES; goto out_put;
+        }
+        /* a node listens only with a verified identity loaded */
         if (!pool_ident_loaded()) {
             ret = -ENOKEY; goto out_put;
         }
-        ret = pool_net_listen(port);
-        if (ret == 0)
+        /* The node's lasts until STOP; any other closes with this file */
+        ret = pool_net_listen(lreq.port, lreq.flags & ~POOL_LISTEN_PERSIST,
+                              (lreq.flags & POOL_LISTEN_PERSIST) ? NULL : filp,
+                              current_uid());
+        /* Discovery announces the node's listener, so only an admin's
+         * starts it */
+        if (ret == 0 && admin)
             pool_discover_start();
+        break;
+    }
+    case POOL_IOC_UNLISTEN: {
+        uint16_t uport;
+
+        if (copy_from_user(&uport, (void __user *)arg, sizeof(uport))) {
+            ret = -EFAULT; goto out_put;
+        }
+        ret = pool_session_unlisten(uport ? uport : POOL_LISTEN_PORT, filp,
+                                    admin);
+        /* Discovery announces only an admin's listener */
+        if (!ret && !pool.listen_port)
+            pool_discover_stop();
+        break;
+    }
+    case POOL_IOC_ACCEPT: {
+        struct pool_accept_req areq;
+        struct file *into = NULL;
+        unsigned int timeout_ms;
+
+        if (copy_from_user(&areq, (void __user *)arg, sizeof(areq))) {
+            ret = -EFAULT; goto out_put;
+        }
+        if (areq.flags & ~POOL_ACCEPT_FLAGS_ALL) {
+            ret = -EINVAL; goto out_put;
+        }
+        if ((areq.flags & POOL_ACCEPT_PERSIST) && !admin) {
+            ret = -EPERM; goto out_put;
+        }
+        /* The owner-to-be: one of the caller's own /dev/pool files. Only
+         * the pointer is kept, as for every owner; its release clears it. */
+        if (areq.flags & POOL_ACCEPT_INTO) {
+            into = fget(areq.into_fd);
+            if (!into) {
+                ret = -EBADF; goto out_put;
+            }
+            if (into->f_op != filp->f_op) {
+                fput(into);
+                ret = -EINVAL; goto out_put;
+            }
+        }
+        if (filp->f_flags & O_NONBLOCK)
+            timeout_ms = 0;
+        else
+            timeout_ms = areq.timeout_ms ? areq.timeout_ms
+                                         : POOL_ACCEPT_TIMEOUT_MS;
+        ret = pool_session_take(filp, into ? into : filp, admin,
+                                areq.flags & POOL_ACCEPT_PERSIST,
+                                current_uid(), areq.port, timeout_ms);
+        if (into)
+            fput(into);
+        if (ret < 0)
+            goto out_put;
+        areq.session_idx = ret;
+        ret = 0;
+        /* A caller that cannot be told the index still owns the session:
+         * it closes with the file */
+        if (copy_to_user((void __user *)arg, &areq, sizeof(areq)))
+            ret = -EFAULT;
+        break;
+    }
+    case POOL_IOC_PEERS: {
+        struct pool_peers_req preq;
+
+        if (copy_from_user(&preq, (void __user *)arg, sizeof(preq))) {
+            ret = -EFAULT; goto out_put;
+        }
+        if (!pool_is_zero(preq.reserved, sizeof(preq.reserved))) {
+            ret = -EINVAL; goto out_put;
+        }
+        ret = pool_admit_peers(&preq);
         break;
     }
     case POOL_IOC_CONNECT: {
         struct pool_connect_req req;
-        uint8_t want;
         if (copy_from_user(&req, (void __user *)arg, sizeof(req))) {
             ret = -EFAULT; goto out_put;
         }
-        /* D: Validate protocol version. One fixed suite per version, no
-         * negotiation: 0 means the default (4). Version 2 is no longer
-         * spoken (no flow control, spec 14); version 3 is v2's handshake
-         * plus ML-KEM-768 and is built.
-         *
-         * A requested version is either the module's default or the PQC
-         * one, and asking for PQC also requires the module to have a
-         * responder keypair -- KeyGen runs at load, and a module that
-         * failed it cannot answer v3 at all. */
-        if (req.pool_version == 0) {
-            want = POOL_VERSION;
-        } else if (req.pool_version == POOL_VERSION ||
-                   req.pool_version == POOL_VERSION_PQC) {
-            want = req.pool_version;
-        } else {
+        /* D: one version is spoken, POOL_VERSION (0 asks for it too). It
+         * is a fixed suite, never negotiated: X25519 with ML-KEM-768 in
+         * the handshake, per-direction ChaCha20-Poly1305 keys after. */
+        if (req.pool_version != 0 && req.pool_version != POOL_VERSION) {
             pr_warn("POOL: connect: unsupported version %u\n",
                     req.pool_version);
+            ret = -EPROTONOSUPPORT; goto out_put;
+        }
+        if ((req.flags & ~POOL_CONNECT_FLAGS_ALL) ||
+            !pool_is_zero(req.reserved, sizeof(req.reserved))) {
             ret = -EINVAL; goto out_put;
         }
-        if (want == POOL_VERSION_PQC && !pool_pqc_responder_ready()) {
-            pr_warn("POOL: connect: version %u needs ML-KEM-768, which this module has no responder key for\n",
-                    POOL_VERSION_PQC);
-            ret = -EPROTONOSUPPORT; goto out_put;
+        if ((req.flags & POOL_CONNECT_PERSIST) && !admin) {
+            ret = -EPERM; goto out_put;
         }
         if (!pool_ident_loaded()) {
             ret = -ENOKEY; goto out_put;
         }
         ret = pool_session_connect(req.peer_addr, req.addr_family,
-                                   req.peer_port, want, req.expect_addr);
+                                   req.peer_port, POOL_VERSION, req.flags,
+                                   req.expect_addr, filp, current_uid(),
+                                   req.flags & POOL_CONNECT_PERSIST);
         break;
     }
     case POOL_IOC_SEND: {
@@ -130,9 +252,13 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         if (req.session_idx >= POOL_MAX_SESSIONS) {
             ret = -EINVAL; goto out_put;
         }
-        if (pool.sessions[req.session_idx].takeover) {
-            ret = -EBUSY; goto out_put;   /* an application socket owns it */
-        }
+        /* Ours to send on (or an admin's). sid pins the session: the copy
+         * below can sleep, and a session that ends meanwhile is not
+         * followed into whichever session takes its slot next. */
+        ret = pool_session_use(&pool.sessions[req.session_idx], filp, admin,
+                               sid);
+        if (ret)
+            goto out_put;
         kdata = kvmalloc(req.len, GFP_KERNEL);
         if (!kdata) {
             ret = -ENOMEM; goto out_put;
@@ -141,7 +267,7 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
             kvfree(kdata);
             ret = -EFAULT; goto out_put;
         }
-        ret = pool_data_send(&pool.sessions[req.session_idx],
+        ret = pool_data_send(&pool.sessions[req.session_idx], sid,
                              req.channel, kdata, req.len, req.flags);
         kvfree(kdata);
         break;
@@ -162,9 +288,10 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         if (req.session_idx >= POOL_MAX_SESSIONS) {
             ret = -EINVAL; goto out_put;
         }
-        if (pool.sessions[req.session_idx].takeover) {
-            ret = -EBUSY; goto out_put;   /* an application socket owns it */
-        }
+        ret = pool_session_use(&pool.sessions[req.session_idx], filp, admin,
+                               sid);
+        if (ret)
+            goto out_put;
         /* timeout_ms == 0 means "use the default", which keeps every existing
          * caller's behaviour identical — they all memset the struct. The clamp
          * matters because the field is uint16_t: a caller computing a deadline
@@ -188,7 +315,7 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
             ret = -ENOMEM; goto out_put;
         }
         got = req.len;
-        ret = pool_data_recv(&pool.sessions[req.session_idx],
+        ret = pool_data_recv(&pool.sessions[req.session_idx], sid,
                              req.channel, kdata, &got, timeout_ms);
         if (ret == 0) {
             if (copy_to_user((void __user *)req.data_ptr, kdata, got)) {
@@ -207,7 +334,8 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
              * rather than the caller's buffer, so it is valid — report it
              * back so the application can retry with a bigger buffer. */
             req.len = got;
-            copy_to_user((void __user *)arg, &req, sizeof(req));
+            if (copy_to_user((void __user *)arg, &req, sizeof(req)))
+                ret = -EFAULT;
         }
         kvfree(kdata);
         break;
@@ -218,6 +346,11 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         uint32_t i, count = 0;
         if (copy_from_user(&list, (void __user *)arg, sizeof(list))) {
             ret = -EFAULT; goto out_put;
+        }
+        /* A caller built against another layout gets EINVAL, not an
+         * array written at the wrong stride */
+        if (list.info_size != sizeof(*infos) || list.reserved) {
+            ret = -EINVAL; goto out_put;
         }
         if (list.max_sessions > POOL_MAX_SESSIONS)
             list.max_sessions = POOL_MAX_SESSIONS;
@@ -244,9 +377,17 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
             infos[count].bytes_recv = s->bytes_recv;
             infos[count].packets_sent = s->packets_sent;
             infos[count].packets_recv = s->packets_recv;
-            infos[count].rekey_count = s->crypto.packets_since_rekey;
+            /* rekeys completed, not packets since the last one */
+            infos[count].rekey_count = s->telemetry.rekey_count;
             memcpy(&infos[count].telemetry, &s->telemetry,
                    sizeof(struct pool_telemetry));
+            memcpy(infos[count].peer_node_addr, s->peer_node_addr,
+                   POOL_ADDR_SIZE);
+            infos[count].peer_kel_sn = s->peer_kel_sn;
+            infos[count].role = s->role;
+            infos[count].transport = s->transport;
+            infos[count].service_port = s->service_port;
+            infos[count].owned = s->owner == filp;
             count++;
         }
         mutex_unlock(&pool.sessions_lock);
@@ -272,11 +413,17 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
             ret = -EINVAL; goto out_put;
         }
         /* TKO-10: as SEND and RECV, not the silent success SESSIONS
-         * skips — an application socket owns a takeover session */
-        if (pool.sessions[idx].takeover) {
-            ret = -EBUSY; goto out_put;
+         * skips — an application socket owns a takeover session (EBUSY).
+         * Someone else's session is EACCES; one already gone is the
+         * success it always was. Closed by its id, so a slot reused
+         * since the check is not the one closed. */
+        ret = pool_session_use(&pool.sessions[idx], filp, admin, sid);
+        if (ret == -ENOTCONN) {
+            ret = 0; goto out_put;
         }
-        pool_session_close(&pool.sessions[idx]);
+        if (ret)
+            goto out_put;
+        pool_session_close_owned(idx, sid);
         break;
     }
     case POOL_IOC_STOP:
@@ -333,22 +480,22 @@ static long pool_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
             ret = -EINVAL; goto out_put;
         }
         s = &pool.sessions[creq.session_idx];
-        if (s->takeover) {
-            ret = -EBUSY; goto out_put;   /* an application socket owns it */
-        }
-        if (!s->active) {
-            ret = -ENOENT; goto out_put;
-        }
+        ret = pool_session_use(s, filp, admin, sid);
+        if (ret == -ENOTCONN)
+            ret = -ENOENT;        /* as before: no such session */
+        if (ret)
+            goto out_put;
         /* Spec 14.3: subscribing grants the peer credit on the channel
          * (ENOSPC when the receive budget has no room); channel 0 stays
          * subscribed (EINVAL); ENOTCONN before ESTABLISHED */
         switch (creq.operation) {
         case POOL_CHAN_SUBSCRIBE:
         case POOL_CHAN_UNSUBSCRIBE:
-            ret = pool_credit_channel(s, creq.channel, creq.operation, NULL);
+            ret = pool_credit_channel(s, sid, creq.channel, creq.operation,
+                                      NULL);
             break;
         case POOL_CHAN_LIST:
-            cr = pool_credit_channel(s, 0, POOL_CHAN_LIST, subs);
+            cr = pool_credit_channel(s, sid, 0, POOL_CHAN_LIST, subs);
             if (cr < 0) {
                 ret = cr; goto out_put;
             }
@@ -376,10 +523,12 @@ out_put:
 }
 
 /* IOC-01: the mode the driver wants, rather than the 0600 devtmpfs would
- * give it. 0640 root:pool leaves it readable by any local process and
- * writable by root and the pool group, which is what a `poolctl sessions`
- * needs; returning NULL keeps the group so a distribution's udev rule can
- * still override both.
+ * give it. 0660: root and the device's group may open it read-write, and
+ * nobody else at all. devtmpfs makes the node root:root, so until an
+ * operator's udev rule names the group (linux/packaging/60-pool.rules makes
+ * it "pool") only root opens it; returning NULL leaves both for that rule.
+ * What a group member may then do is pool_ioctl's to decide: its own
+ * sessions and listeners, nothing that changes the node.
  *
  * Assigned to class->devnode (pool_init), NOT to cdev.devnode -- there is no
  * struct cdev here, the driver registers through register_chrdev() and lets
@@ -389,7 +538,7 @@ out_put:
 static char *pool_devnode(const struct device *dev, umode_t *mode)
 {
     if (mode)
-        *mode = 0640;
+        *mode = 0660;
     return NULL;
 }
 
@@ -451,6 +600,8 @@ struct pool_compat_session_list {
     uint32_t count;
     uint32_t max_sessions;
     uint32_t info_ptr;
+    uint32_t info_size;
+    uint32_t reserved;
 };
 
 struct pool_compat_channel_req {
@@ -553,6 +704,10 @@ static long pool_compat_ioctl(struct file *filp, unsigned int cmd,
             return -EFAULT;
         list.max_sessions = lreq.max_sessions;
         list.info_ptr = lreq.info_ptr;
+        /* A 32-bit caller's pool_session_info may not have the native
+         * layout; info_size is what lets the native handler refuse it */
+        list.info_size = lreq.info_size;
+        list.reserved = lreq.reserved;
         r = pool_ioctl(filp,
                        POOL_IOC_COMPAT_NUM(cmd, struct pool_session_list),
                        (unsigned long)&list);
@@ -626,6 +781,20 @@ static long pool_compat_ioctl(struct file *filp, unsigned int cmd,
             return -EFAULT;
         return r;
     }
+    case 11: /* LISTEN_EX: no pointer, fields <= 16 bits: same layout */
+        return pool_ioctl(filp,
+                          POOL_IOC_COMPAT_NUM(cmd, struct pool_listen_req),
+                          arg);
+    case 12: /* PEERS: no pointer, byte fields: same layout */
+        return pool_ioctl(filp,
+                          POOL_IOC_COMPAT_NUM(cmd, struct pool_peers_req),
+                          arg);
+    case 13: /* ACCEPT: no pointer, fields <= 32 bits: same layout */
+        return pool_ioctl(filp,
+                          POOL_IOC_COMPAT_NUM(cmd, struct pool_accept_req),
+                          arg);
+    case 14: /* UNLISTEN: a uint16_t */
+        return pool_ioctl(filp, POOL_IOC_COMPAT_NUM(cmd, uint16_t), arg);
     default:
         return -ENOTTY;
     }
@@ -637,6 +806,7 @@ static const struct file_operations pool_fops = {
     .owner = THIS_MODULE,
     .open = pool_open,
     .release = pool_release,
+    .poll = pool_poll,
     .unlocked_ioctl = pool_ioctl,
 #ifdef CONFIG_COMPAT
     .compat_ioctl = pool_compat_ioctl,
@@ -654,8 +824,14 @@ static int __init pool_init(void)
 
     memset(&pool, 0, sizeof(pool));
     mutex_init(&pool.sessions_lock);
-    pool_ident_init();   /* v2 identity + handshake tables (no identity yet) */
-    pool.transport_mode = POOL_TRANSPORT_AUTO;  /* try raw, fall back to TCP */
+    mutex_init(&pool.admit_lock);
+    spin_lock_init(&pool.listeners_lock);
+    init_waitqueue_head(&pool.accept_wait);
+    atomic_set(&pool.accept_seq, 0);
+    pool_net_raw_init();
+    pool_ident_init();   /* identity + handshake tables (no identity yet) */
+    /* AUTO: listen on IP 253 and TCP, connect over IP 253 first */
+    pool.transport_mode = POOL_TRANSPORT_AUTO;
 
     /* Register char device */
     pool.major = register_chrdev(0, POOL_DEV_NAME, &pool_fops);
@@ -677,7 +853,7 @@ static int __init pool_init(void)
     /* IOC-01: must be set BEFORE device_create() -- devtmpfs calls devnode()
      * while it creates the node, so anything assigned afterwards lands too
      * late to affect the mode of /dev/pool. */
-    pool.dev_class->devnode = pool_devnode;   /* IOC-01: 0640 root:pool */
+    pool.dev_class->devnode = pool_devnode;   /* IOC-01: 0660 (root:pool by udev) */
 
     pool.dev_device = device_create(pool.dev_class, NULL,
                                     MKDEV(pool.major, 0),
@@ -692,7 +868,10 @@ static int __init pool_init(void)
     if (ret)
         goto err_crypto;
 
-    /* T1: Compute CRC32 of module .text section for tamper detection (RT-C01) */
+    /* T1: CRC32 of the module .text section, so a later change can be
+     * reported (RT-C01). A change report, not tamper detection: the kernel
+     * patches module text itself, and the check runs in the text it covers
+     * (pool_telemetry.c) */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0)
     {
         struct module *mod = THIS_MODULE;
@@ -718,20 +897,17 @@ static int __init pool_init(void)
     }
 
     /*
-     * The responder's ML-KEM-768 keypair, for the v3 handshake. A failure
-     * here is not fatal to the module: v4 sessions do not use it, and a
-     * v3 connect is refused with -EPROTONOSUPPORT rather than answered
-     * with half a KEM.  kem_present is the record of which happened.
+     * The responder's ML-KEM-768 keypair. Every handshake of the one
+     * version spoken uses it, so a module that cannot make one cannot
+     * answer anybody and does not load.
      */
     ret = pool_pqc_keygen(pool.node_kem_pk, pool.node_kem_sk);
     if (ret) {
-        pool.kem_present = 0;
-        pr_warn("POOL: ML-KEM-768 keygen failed (%d); v3 handshakes unavailable\n",
-                ret);
-    } else {
-        pool.kem_present = 1;
-        pr_info("POOL: ML-KEM-768 responder key generated; v3 available\n");
+        pr_err("POOL: ML-KEM-768 keygen failed (%d), refusing to load\n",
+               ret);
+        goto err_keypair;
     }
+    pool.kem_present = 1;
 
     pool.wq = alloc_workqueue("pool_wq", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
     if (!pool.wq) {
@@ -759,7 +935,6 @@ static int __init pool_init(void)
     if (ret)
         goto err_sysinfo;
 
-    pool_config_init();
     pool_discover_init();
     pool_takeover_init();   /* POOL on any TCP port (pool_takeover.c) */
 
@@ -797,8 +972,9 @@ static void __exit pool_exit(void)
      * it loaded); stop watching new ones before anything else goes */
     pool_takeover_exit();
     pool_discover_stop();
+    /* Stops answering handshakes on both transports; the IP 253 sockets
+     * stay up until the sessions using them are gone (below) */
     pool_net_stop_listen();
-    pool_net_raw_cleanup();
 
     /*
      * M01: Close sessions BEFORE flushing workqueue. Flushing first
@@ -824,6 +1000,8 @@ static void __exit pool_exit(void)
     pool_tpm_cleanup();
     pool_journal_cleanup();
     pool_session_cleanup();
+    /* Every session is gone: nothing sends on the raw sockets any more */
+    pool_net_raw_cleanup();
 
     if (pool.wq)
         destroy_workqueue(pool.wq);

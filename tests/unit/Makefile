@@ -248,7 +248,7 @@ check: test_v2_identity test_credit test_replay test_pqc test_wfp_ports \
 # kstub.h's comment at its type block already says the kernel's typedefs win
 # over the hosted ones.
 KSTUB_DIR := ../../linux
-KSTUB_SRC := pool_main.c pool_crypto.c pool_net.c pool_net_raw.c pool_session.c \
+KSTUB_SRC := pool_main.c pool_crypto.c pool_net.c pool_net_raw.c pool_arq.c pool_session.c \
              pool_data.c pool_telemetry.c pool_sysinfo.c pool_journal.c \
              pool_mtu.c pool_config.c pool_discover.c pool_pqc.c pool_mlkem.c \
              pool_tpm.c pool_takeover.c

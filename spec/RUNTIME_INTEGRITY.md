@@ -45,7 +45,7 @@ execution." POOL's entire security model depends on this assumption:
 |---------------|---------------------|-----------|
 | Mandatory mutual authentication | X25519 ECDH executes correctly | Overlay on crypto path |
 | Always-on encryption | ChaCha20-Poly1305 encrypts faithfully | Key/nonce exfiltration via overlay |
-| HMAC on every packet | HMAC-SHA256 is computed and verified honestly | Verification overlaid to always pass |
+| Every packet authenticated | The AEAD tag (and the handshake's HMAC-SHA256 proofs) are computed and verified honestly | Verification overlaid to always pass |
 | Cryptographic sequence numbers | A CSPRNG draws an unpredictable start | CSPRNG output predictable, or the counter overlaid |
 | Crypto self-tests at load | Self-tests validate primitive correctness | Self-test results falsified |
 | SHA256-chained audit journal | Journal entries are immutable once written | Journal chain forged |
@@ -104,41 +104,44 @@ fixed port, a driver load, or a configuration value.
 - **Impact:** All crypto guarantees void. Self-tests passed at load time but
   the code that runs afterward is different.
 - **Existing mitigation (partial):** `pool_crypto_selftest_hmac()`,
-  `pool_crypto_selftest_aead()` and `pool_crypto_selftest_ed25519()` run at
-  `pool_crypto_init()` during module load (pool_crypto.c:245, :253, :270,
-  reached from pool_main.c:630). Module refuses to load if tests fail.
-  The same three are re-run continuously by `pool_crypto_runtime_selftest()`
-  (pool_crypto.c:289-309), which the telemetry thread calls every 12
-  heartbeats (~60 s) alongside `pool_crypto_spot_check()`
-  (pool_telemetry.c:99-111), so T1's "re-executable, not one-shot" is met.
+  `pool_crypto_selftest_hkdf()` (RFC 5869 TC1), `pool_crypto_selftest_aead()`
+  and `pool_crypto_selftest_ed25519()` run at `pool_crypto_init()` during
+  module load. Module refuses to load if tests fail. The same self-tests are
+  re-run continuously by `pool_crypto_runtime_selftest()`, which the
+  telemetry thread calls every 12 heartbeats (~60 s) alongside
+  `pool_crypto_spot_check()`, so T1's "re-executable, not one-shot" is met.
+  The heartbeat also re-reads the CRC32 of the module's `.text` and reports a
+  change (`/proc/pool/integrity`, the journal, the kernel log) without
+  refusing anything, for the reasons T1 gives. Whoever can write module text
+  can write these checks too, so neither stands against this attack by
+  itself: they catch a primitive that has broken, or a change made by
+  someone who did not know they were there.
 - **Gap:** The self-test *at load* still runs once. What re-runs is the
   check, not the load-time decision: a failure sets
   `integrity_compromised` and is reported in `/proc/pool/integrity`, but
   the module keeps serving.
 
-**RT-C02: HMAC verification overlaid to always return success**
+**RT-C02: AEAD-tag / handshake-proof verification overlaid to always return success**
 
-- **Component:** `pool_crypto.c` (`pool_crypto_hmac_verify()`); the packet
-  path that calls it is `pool_net.c`
-- **Attack:** Overlay the `crypto_memneq()` call at pool_crypto.c:1212 to
-  always return 0 (match), or overlay the branch that checks the return value.
+- **Component:** `pool_crypto.c` (`pool_crypto_open_packet()`, which opens
+  every session packet's ChaCha20-Poly1305 tag; version 5 has no per-packet
+  HMAC, the tag covers the header) and `pool_session.c` (the handshake's
+  HMAC-SHA256 proof and confirmation, compared with `crypto_memneq()`). The
+  packet path that calls the first is `pool_net.c` (`pool_net_open()`).
+- **Attack:** Overlay the tag check, the branch that reads its result, or a
+  handshake proof's `crypto_memneq()`, so that it always reports a match.
 - **Impact:** Packet injection, session hijacking, and replay attacks become
   trivial — the exact attacks POOL was designed to prevent.
-- **Existing mitigation (partial):** Uses `crypto_memneq()` for constant-time
-  comparison (timing attack resistant) — pool_crypto.c:1212. Anti-replay
-  window (64 packets): `pool_replay_check()` / `pool_replay_commit()` at
-  pool_net.c:241-268, a bitmap of the last 64 sequence numbers
-  (`struct pool_replay_window`, pool_internal.h:116-120).
-  **Two (key, nonce) pairs are never shared.** Both directions build the
-  nonce the same way — `hmac_key[0:4] || be64(seq)` — and that is correct
-  rather than a two-time-pad: the header carries the seq the AEAD used, so
-  an outbound and an inbound packet at the same seq cannot meet at one
-  (key, nonce) pair (`linux/pool_crypto.c:1063-1074`). No direction bit
-  and no per-direction key half were added: §13.1 of the protocol spec
-  fixes the nonce layout normatively, so XORing a constant into
-  `nonce[0:4]` breaks it word for word, and one ECDH shared secret gives
-  both ends the same key, so "c2s"/"s2c" halves would need a role
-  negotiation v1 does not have.
+- **Existing mitigation (partial):** Tag and proof comparisons are
+  constant-time (`crypto_memneq()`; the AEAD's own tag check runs inside the
+  kernel's rfc7539 implementation). Anti-replay window (64 packets) per
+  receiving key: `pool_replay_check()` / `pool_replay_commit()` in
+  `linux/pool_crypto.c`, consulted before the AEAD and committed only once
+  the packet opens. Each direction seals under its own key with its own nonce
+  prefix (spec §4.2, §13.1), so the two directions never share a (key, nonce)
+  pair, and a packet reflected back to its sender opens under neither of its
+  receiving keys. Version 4 shared one key and one prefix between the
+  directions; that is what version 5 replaced.
 - **Gap:** Constant-time comparison protects against timing attacks but not
   against overlaying the comparison result itself.
 
@@ -166,9 +169,10 @@ fixed port, a driver load, or a configuration value.
   unused header bits, or a covert memory location).
 - **Impact:** Confidentiality loss for all data encrypted under the leaked key.
   If the nonce is also leaked, decryption of captured ciphertext is trivial.
-- **Existing mitigation (partial):** Entropy-rich nonce construction (first 4
-  bytes from hmac_key, next 8 from sequence number — pool_crypto.c:1075 and
-  :1134, spec §13.1). Automatic rekeying limits exposure window.
+- **Existing mitigation (partial):** Nonce construction: a 4-byte prefix from
+  each traffic key's own derivation and the 8-byte sequence number (spec §4.2,
+  §13.1), with a separate key for each direction and each epoch. Automatic
+  rekeying limits exposure window.
 - **Gap:** Rekeying helps bound exposure but does not prevent exfiltration.
 
 **RT-C05: HKDF output replacement with attacker-known values**
@@ -176,19 +180,20 @@ fixed port, a driver load, or a configuration value.
 - **Component:** `pool_crypto.c` (`pool_crypto_hkdf()`)
 - **Attack:** Overlay the HKDF function to return attacker-chosen key material
   instead of properly derived keys.
-- **Impact:** All derived keys (the session AEAD key and the HMAC key) are
-  known to the attacker. Encryption and authentication are both compromised.
+- **Impact:** All derived keys (each epoch's two traffic keys and the
+  handshake's seal and proof keys) are known to the attacker. Encryption and
+  authentication are both compromised.
 - **Existing mitigation:** None. HKDF output is trusted without independent
   verification.
 - **Gap:** No cross-verification of derived key material.
-- **Note:** Two labels are derived per epoch, not three, on **every**
-  engine: `pool_crypto_derive_keys()` expands `"pool-session-key"` and
-  `"pool-hmac-key"` only (pool_crypto.c:950-997). The third expansion
-  (`"pool-seq-key"`) was removed from the implementations that carried it —
-  the kernel and the Windows driver
-  (`windows/driver/pool_km_crypto.c:113-129`, which now derives two keys
-  and records why at `:104-112`) — because the sequence number comes from
-  the CSPRNG (spec §4.5) and nothing read it.
+- **Note:** Each key epoch's chain secret is expanded under two labels,
+  `"pool v5 i2r"` and `"pool v5 r2i"`: one traffic key and nonce prefix per
+  direction (`pool_crypto_epoch_keys()`), and a rekey chains the secret under
+  `"pool v5 rekey"` (spec §4.2, §4.4). The `"pool-seq-key"` expansion of
+  earlier versions is gone: the sequence number comes from the CSPRNG (spec
+  §4.5), nothing read the key, and it was never on the wire. The HKDF
+  known-answer test (`pool_crypto_selftest_hkdf()`, RFC 5869 test case 1)
+  runs at load and with the runtime self-tests.
 
 **RT-C06: Random number generator compromise**
 
@@ -294,7 +299,8 @@ fixed port, a driver load, or a configuration value.
   POOL node with connection attempts at zero computational cost (SYN flood
   equivalent).
 - **Existing mitigation (partial):** Minimum puzzle difficulty of 16 bits
-  (spec §13.8). Puzzle solution verified via HMAC.
+  (spec §13.8). The puzzle seed is an HMAC-SHA256 the server recomputes from
+  the RESPONSE, and the solution is checked as SHA-256(seed || nonce) (spec §3).
 - **Gap:** Verification code itself can be bypassed via overlay.
 
 **RT-S05: State machine transition override**
@@ -368,16 +374,16 @@ fixed port, a driver load, or a configuration value.
 - **Impact:** Module loads even when crypto primitives are broken or overlaid.
   The self-test mechanism — POOL's first line of defense — is neutralized.
 - **Existing mitigation:** Self-tests return `-EACCES` on failure, preventing
-  module load. Module init checks at pool_main.c:630-632. The same three
-  are re-run every 12 heartbeats (~60 s) by `pool_crypto_runtime_selftest()`
-  (pool_telemetry.c:99-106, pool_crypto.c:289-309), which also runs
-  `pool_crypto_spot_check()` against different vectors (:107-111) and
-  re-verifies the module `.text` CRC32 (:112-129). Each failure sets
-  `pool.integrity_compromised` rather than being swallowed, so falsifying
-  the load-time result alone no longer hides a broken primitive for long.
+  module load. The same self-tests are re-run every 12 heartbeats (~60 s) by
+  `pool_crypto_runtime_selftest()` (pool_telemetry.c, pool_crypto.c), which
+  also runs `pool_crypto_spot_check()` against different vectors. Each
+  failure sets `pool.integrity_compromised` rather than being swallowed, so
+  falsifying the load-time result alone no longer hides a broken primitive
+  for long. (The `.text` CRC32 re-read in the same heartbeat reports a
+  change and refuses nothing: T1.)
 - **Gap:** Self-tests are a single point of failure. If overlaid, no backup
   verification exists — the spot-check at least uses different vectors, but
-  the runtime re-run is the same three functions, so an overlay on them
+  the runtime re-run is the same functions, so an overlay on them
   defeats both at once.
 
 **RT-A04: Telemetry data manipulation**
@@ -440,11 +446,11 @@ fixed port, a driver load, or a configuration value.
 **RT-U02: Bridge plaintext interception during re-encryption**
 
 - **Component:** `pool_bridge.c`
-- **Attack:** During v1↔v2 protocol bridging, traffic is decrypted from one
-  version and re-encrypted for the other. An overlay on the bridge process
-  captures the plaintext in the gap between decrypt and re-encrypt.
+- **Attack:** A bridge holds the plaintext of everything it carries:
+  `tcp2pool` and `pool2tcp` pass it between a TCP connection and a POOL
+  session. An overlay on the bridge process captures it there.
 - **Impact:** Complete confidentiality loss for all traffic traversing the
-  bridge, even though both endpoints are using full POOL encryption.
+  bridge; the POOL session protects only the path between the bridges.
 - **Existing mitigation (partial):** SECURITY.md §6.2 notes that "the bridge
   must be a trusted, hardened node." `pool_bridge` now runs
   `pool_integrity_selfcheck()` at startup (self-hash attestation to syslog,
@@ -895,7 +901,7 @@ decision mutex**
 - **Component:** `POOL_TKO_SNIFF_MS` (`linux/pool_takeover.c:83`), the
   `first_jiffies` latch and its deadline test in `pool_tko_settle()`
   (`:392-398`), `pool_tko_wait_bytes()` (`:320-341`), `TKO-12` (`:358-364`)
-- **Attack:** Split the 80-byte INIT across two segments, or delay the second
+- **Attack:** Split the 48-byte INIT header across two segments, or delay the second
   by more than 250 ms — a lossy path, a congested middlebox, a client whose
   scheduler stalled between the two writes.
 - **Impact:** A POOL client is decided plain TCP by timing alone, and its
@@ -917,7 +923,7 @@ decision mutex**
   `close()`, and the sniff bound is what makes the hold finite — dropping the
   mutex around `lock_sock()` would let a second thread decide twice.
 - **Gap:** 250 ms is a hardcoded constant justified by a comment about what
-  POOL clients do — *"POOL clients write the 80-byte header in one write (one
+  POOL clients do — *"POOL clients write the 48-byte header in one write (one
   segment), so this only bounds what a stream starting with '@' waits"*
   (`:80-82`). That is an assumption about the peer's userspace, not a
   protocol property, and it is not a module parameter. A client that writes
@@ -1117,8 +1123,17 @@ and runtime execution. A one-time check is necessary but insufficient.
 1. **Periodic `.text` section checksumming:** At module init, compute a CRC32
    or SHA256 hash of the module's `.text` (code) section and store it.
    Periodically (e.g., every 60 seconds in the heartbeat thread) re-hash the
-   `.text` section and compare. If the hash differs, log a critical alert and
-   refuse to process new packets.
+   `.text` section and compare. If the hash differs, report it: log it once
+   per new value, journal it and show it in `/proc/pool/integrity`. Do not
+   refuse packets or sessions on it. The kernel rewrites module text itself:
+   ftrace and kprobes patch function entries, jump labels and static calls
+   flip branches, live patching redirects functions. Refusing on a changed
+   hash turns tracing a POOL function into a node that refuses every session
+   until the module is reloaded, which is RT-K09's failure (a benign event
+   latched as a compromise) on Linux. And the hash is computed by the code it
+   covers, so it is no defence against whoever can rewrite that code. What
+   refuses sessions is the self-tests (requirement 2), which test what the
+   code computes rather than what its bytes are.
 2. **Self-test re-execution:** Periodically re-run `pool_crypto_selftest_hmac()`
    and `pool_crypto_selftest_aead()` with different test vectors each time
    (selected from a table of known-answer tests). A single test vector is
@@ -1150,17 +1165,24 @@ produced for given inputs — is more robust.
 3. **Sequence number monotonicity assertion:** Independently track sequence
    numbers in a secondary counter and assert that the primary and secondary
    counters agree. Divergence indicates overlay on the primary counter.
-4. **Peer-side behavioral verification:** The remote peer can periodically
-   send a "challenge" packet containing a known plaintext. The local node
-   must return the correct encrypted form. The peer verifies the result.
-   This detects crypto path compromise that is invisible locally.
+4. **Peer-side behavioral verification:** The peer verifies this node's
+   crypto on every packet: each one must open under the sender's
+   per-direction traffic key, so a crypto path that computes wrong output is
+   refused at the peer (a TCP session ends; an IP 253 datagram is counted as
+   BAD-AUTH and dropped), which catches compromise that is invisible locally.
+   Version 4 also had an INTEGRITY packet, a challenge the node answered under
+   the session key. It proved nothing an authenticated packet does not, and
+   its answer reused the packet's own AEAD nonce, so version 5 removed it.
+   Neither can catch a path that computes correctly and leaks: correct output
+   is all a peer can check.
 
 **Addresses:** RT-C02, RT-C04, RT-C05, RT-S02
 
-> **See also:** `spec/BEHAVIORAL_NUMBERS.md` — The Behavioral Number primitive
-> implements this tenet externally: `BN(f, V) = hex(SHA-256(f(v₁)‖…‖f(vₙ)))`
-> produces an attestation digest derived entirely from what a cryptographic
-> function *does* against RFC test vectors.
+> **See also:** `spec/BEHAVIORAL_NUMBERS.md` — Behavioral Numbers,
+> `BN(f, V) = hex(SHA-256(f(v₁)‖…‖f(vₙ)))`, name what a primitive must output
+> on fixed RFC vectors. The module checks its own HMAC and AEAD against them
+> (`pool_crypto_bn_digest_check()`); the reference tool computes them with an
+> independent implementation and never looks at the module.
 
 ### Tenet T3: Hardware Root of Trust
 
@@ -1178,14 +1200,22 @@ physical domain.
    a TPM quote to confirm module integrity.
 2. **Software measurement chain (implemented):** `linux/pool_tpm.c` provides a
    software PCR (SHA-256 chained extend, `PCR_new = SHA-256(PCR_old ‖ data)`;
-   the lock is held across the hashing so the chain cannot lose an extend,
-   pool_tpm.c:122-137) that is extended on every journal entry
-   (pool_journal.c:97), every crypto spot-check pass (pool_crypto.c:402) and
-   every session establishment (pool_session.c:1006) — those are the only
-   three call sites. Readable at
-   `/proc/pool/tpm_pcr`. This is a T3 *hook*: it
-   provides the same measurement semantics as a real TPM PCR and can be
-   replaced by hardware TPM calls when available. See `tests/features/tpm_pcr.feature`.
+   the lock is held across the hashing so the chain cannot lose an extend)
+   that is extended on every journal entry, every crypto spot-check pass and
+   every session establishment — those are the only three call sites.
+   Readable at `/proc/pool/tpm_pcr`. This is a T3 *hook*, and only that. The
+   chain lives in the memory of the module it describes, records events
+   rather than code, and is written by whoever controls pool.ko: it lets a
+   reader check the events it is shown against the chain, not that pool.ko
+   is unmodified. When a TPM is present every extend is mirrored to hardware
+   PCR 16, which moves the chain out of the module's memory but not out of
+   its control: the module still chooses what is extended, and PCR 16 is the
+   debug PCR, which software at locality 0 can reset, so a quote over it shows
+   what was extended since its last reset. A measurement of pool.ko's code
+   that the module cannot influence comes from the kernel: IMA
+   (`measure func=MODULE_CHECK`, PCR 10) hashes the module file before it
+   runs, and module signature enforcement refuses a modified one. See
+   `tests/features/tpm_pcr.feature`.
 3. **Secure enclave integration (future):** On platforms with SGX, TrustZone,
    or equivalent, execute critical crypto operations inside the enclave where
    overlay is infeasible.
@@ -1212,16 +1242,18 @@ different hardware vendors, and are in different physical locations).
 
 **Implementation requirements:**
 
-1. **Cross-peer HMAC verification:** Both endpoints of a POOL session
-   independently compute the HMAC for every packet. Both endpoints verify
-   the peer's HMAC. This is already implemented — it is the core of POOL's
-   packet authentication. This tenet recognizes it as a form of replicated
+1. **Cross-peer HMAC verification:** Each endpoint of a POOL session
+   verifies what the other computed: the handshake's HMAC-SHA256 proofs and
+   confirmation, then the AEAD tag of every packet the peer seals (version 4
+   also carried a per-packet HMAC-SHA256; version 5's tag covers the header
+   instead). This is already implemented — it is the core of POOL's packet
+   authentication. This tenet recognizes it as a form of replicated
    execution.
 2. **Session state consistency checks:** Periodically, both peers exchange
    session state digests (sequence numbers, rekey epoch, bytes transferred).
    Divergence indicates that one peer's state has been tampered with.
 3. **Multi-path verification for bridges:** Critical bridge operations
-   (v1↔v2 re-encryption) should be performed by two independent bridge
+   (the TCP↔POOL hand-over of plaintext) should be performed by two independent bridge
    instances on different hardware. Traffic is only forwarded if both produce
    the same output.
 
@@ -1265,10 +1297,12 @@ proof speaks for itself.
 
 **Addresses:** RT-A02, RT-C05, RT-S04
 
-> **See also:** `spec/BEHAVIORAL_NUMBERS.md` — BN strings are a form of
-> cryptographic execution proof: they are the SHA-256 of concatenated
-> RFC-vector outputs, in hex, and can be independently verified by any
-> third party without access to POOL's source binary.
+> **See also:** `spec/BEHAVIORAL_NUMBERS.md` — BN strings are *not* execution
+> proofs. A BN over fixed, public vectors is a constant: anyone can print it
+> without computing anything, so presenting one proves nothing about who ran
+> what. They are reference values any implementation can reproduce, which is
+> what lets the module's self-checks, the Windows engine and the reference
+> tool be compared on the same numbers.
 
 ### Tenet T6: Self-Verifying Code (Canaries)
 
@@ -1282,8 +1316,8 @@ attempts that are targeted rather than comprehensive.
 
 **Implementation requirements:**
 
-1. **Function-level checksums:** Critical functions (`pool_crypto_hmac_verify`,
-   `pool_crypto_encrypt`, `pool_crypto_decrypt`, `pool_crypto_ecdh`) should
+1. **Function-level checksums:** Critical functions (`pool_crypto_open_packet`,
+   `pool_crypto_encrypt`, `pool_hs2_client_proof`, `pool_crypto_ecdh`) should
    compute a checksum of their own instruction bytes at entry and compare
    against a compile-time constant. Mismatch triggers a hard failure.
 2. **Stack canaries:** Ensure kernel stack protector (`-fstack-protector-strong`)
@@ -1308,8 +1342,8 @@ that the attacker cannot overlay, tampering is detectable.
 
 **Implementation requirements:**
 
-1. **Remote journal replication:** Journal entries should be signed with the
-   session HMAC key and transmitted to remote peers. Each peer maintains an
+1. **Remote journal replication:** Journal entries should be authenticated
+   under the session's keys and transmitted to remote peers. Each peer maintains an
    independent copy of the journal chain. Divergence between local and remote
    journals indicates tampering.
 2. **Tamper-evident Merkle chain:** When journal entries are chained (Tenet
@@ -1371,7 +1405,7 @@ This matrix maps each failure mode to the tenets that mitigate it.
 |-------------|----|----|----|----|----|----|----|----|
 | RT-C01 Module binary mod after insmod | ✓ | | ✓ | | | ✓ | | ✓ |
 | RT-C01 (Windows) `pool.sys` code hash | ✓ | | ✓ | | | ✓ | | ✓ |
-| RT-C02 HMAC verify always-pass | | ✓ | | ✓ | | ✓ | | ✓ |
+| RT-C02 Auth check always-pass | | ✓ | | ✓ | | ✓ | | ✓ |
 | RT-C03 X25519 private key extraction | | | ✓ | | | | | ✓ |
 | RT-C04 ChaCha20 key/nonce exfiltration | | ✓ | | | | | | ✓ |
 | RT-C05 HKDF output replacement | | ✓ | | | ✓ | | | ✓ |
@@ -1432,8 +1466,8 @@ additional layers.
 
 | Existing Mechanism | Location | Status Under This Threat Model |
 |-------------------|----------|-------------------------------|
-| Crypto self-tests at module load | `pool_crypto.c:49-230` (`pool_crypto_selftest_hmac()`, `..._ed25519()`, `..._aead()`) | **Necessary but insufficient.** Defeated by RT-C01, RT-A03. Extended by T1 (continuous re-verification — `pool_crypto_runtime_selftest()` and the `.text` CRC32 are already wired into the heartbeat, `pool_telemetry.c:99-129`). |
-| Constant-time HMAC comparison | `pool_crypto.c:1212` | **Necessary but insufficient.** Protects against timing attacks but not overlay (RT-C02). Extended by T2 (behavioral cross-checks). |
+| Crypto self-tests at module load | `pool_crypto.c` (`pool_crypto_selftest_hmac()`, `..._hkdf()`, `..._aead()`, `..._ed25519()`) | **Necessary but insufficient.** Defeated by RT-C01, RT-A03. Extended by T1 (continuous re-verification — `pool_crypto_runtime_selftest()` is wired into the heartbeat, `pool_telemetry.c`; the `.text` CRC32 re-read there reports a change and refuses nothing). |
+| Constant-time tag and proof comparison | `crypto_memneq()` in `pool_session.c` (handshake proof, confirmation) and `pool_crypto.c` (self-tests); the kernel AEAD's own tag check | **Necessary but insufficient.** Protects against timing attacks but not overlay (RT-C02). Extended by T2 (behavioral cross-checks). |
 | Anti-replay window (64 packets) | `pool_net.c:241-268` | **Effective against network replay.** A 64-bit bitmap, so a duplicate *inside* the window is rejected and not merely a packet below the floor. The window is dropped when new traffic keys are installed (`pool_session.c:979`, `:1843`), because the sequence start is re-drawn from the CSPRNG on every rekey. Does not address RT-S02 (local sequence overlay). Extended by T2 (shadow counter, `pool_net.c:128-135`). |
 | State machine validation | `common/pool_state.c:17-59` | **Effective against protocol violations.** Does not address RT-S05 (overlay on validation code). Extended by T6 (CFI). |
 | SHA256 journal hashes | `pool_journal.c` | **Extended.** Entries are Merkle-chained (T5); the chain head is published to syslog and replicated to peers via heartbeat (T7). An entry that could not be hashed is stamped `0xA5` and the chain reports `DEGRADED` in `/proc/pool/journal` and syslog (`pool_journal.c:100-116`, `pool_sysinfo.c:238-249`, `pool_telemetry.c:141-147`), so a broken chain says so instead of publishing 32 zero bytes. |
@@ -1449,12 +1483,12 @@ Mitigations are prioritized by implementability and impact:
 | Priority | Tenet | Effort | Impact | Notes |
 |----------|-------|--------|--------|-------|
 | **P0** | T5 (journal chaining) | Low | High | **Implemented.** `pool_journal_add()` hashes the prior entry's hash into every entry (`linux/pool_journal.c:72-93`); the `0xA5` degraded marker at :100-116 closes the silent-zero case |
-| **P0** | T1 (periodic self-test re-execution) | Low | High | **Implemented.** The heartbeat re-runs the three self-tests every 12 beats and sets `integrity_compromised` on failure (`linux/pool_telemetry.c:99-106`) |
+| **P0** | T1 (periodic self-test re-execution) | Low | High | **Implemented.** The heartbeat re-runs the self-tests (HMAC, HKDF, AEAD, Ed25519) every 12 beats and sets `integrity_compromised` on failure (`linux/pool_telemetry.c`) |
 | **P0** | T6 (stack protector verification) | Low | Medium | **Implemented.** `linux/Makefile:15` defaults it in; `linux/Kbuild:48-59` gates it on `CONFIG_STACKPROTECTOR[_STRONG]` so module load never breaks, and records the level actually compiled in as `-DPOOL_STACK_CANARY_LEVEL` (`linux/Kbuild:39-60`) and reports it at `/proc/pool/integrity` (`linux/pool_sysinfo.c:279-303`), so a kernel missing `CONFIG_STACKPROTECTOR` no longer yields a silently uncanaried module — `pool_canary_level_suffix()` names the flag the level came from |
-| **P1** | T1 (.text section checksumming) | Medium | High | **Implemented.** CRC32 of the module's `.text` at init (`linux/pool_main.c:634-648`), re-verified in the heartbeat (`linux/pool_telemetry.c:112-129`). The Windows counterpart has no pinned hash — see RT-K07 |
+| **P1** | T1 (.text section checksumming) | Medium | High | **Implemented, report only.** CRC32 of the module's `.text` at init (`linux/pool_main.c`), re-read in the heartbeat (`linux/pool_telemetry.c`); a change is logged, journalled and counted in `/proc/pool/integrity`, and refuses nothing, because ftrace, kprobes, jump labels and live patching change module text too. The Windows counterpart has no pinned hash — see RT-K07 |
 | **P1** | T2 (crypto spot-checks) | Medium | High | **Implemented.** `pool_crypto_spot_check()` runs in the heartbeat loop (`linux/pool_telemetry.c:107-111`, `linux/pool_crypto.c:317-406`) |
 | **P1** | T7 (cross-peer journal replication) | Medium | High | **Implemented.** The truncated chain head rides every heartbeat (`linux/pool_telemetry.c:181-194`) and the receiver stores it as `peer_journal_head` (`linux/pool_session.c:344-348`), exported at `/proc/pool/attestation` |
-| **P2** | T2 (peer behavioral challenge) | Medium | Medium | **Implemented.** A 16-byte challenge is encrypted and returned, then verified on the reply (`linux/pool_session.c:420-459`) |
+| **P2** | T2 (peer behavioral challenge) | Medium | Medium | **On every packet.** The peer opens every packet under the sender's traffic key and refuses one that does not open (`linux/pool_net.c`, `pool_net_recv_packet`). Version 4's INTEGRITY challenge proved nothing more and reused its packet's AEAD nonce; version 5 removed it |
 | **P2** | T4 (session state consistency) | Medium | Medium | Requires protocol extension |
 | **P3** | T3 (TPM attestation hooks) | High | High | Platform-dependent, complex |
 | **P3** | T3 (enclave integration) | High | High | Hardware-dependent |
@@ -1487,7 +1521,7 @@ This is the same trust model shift that distributed consensus systems
 implement — they assume adversarial execution environments and verify
 *outputs*, not *processes*.
 
-POOL's existing cross-peer verification (mutual HMAC authentication) is
+POOL's existing cross-peer verification (each end opening every packet the other seals) is
 already a primitive form of replicated execution (Tenet T4). The tenets in
 this document extend that principle to all aspects of POOL's operation.
 
@@ -1496,12 +1530,12 @@ this document extend that principle to all aspects of POOL's operation.
 ## 8. References
 
 - `spec/SECURITY.md` — Vulnerability response playbook
-- `spec/PROTOCOL.md` — Complete POOL v1 protocol specification
+- `spec/PROTOCOL.md` — The protocol specification (wire version 5)
 - `spec/MIGRATION.md` — Three-phase TCP → POOL migration strategy
 - `linux/pool_crypto.c` — Cryptography implementation (self-tests, HMAC, AEAD)
 - `linux/pool_journal.c` — SHA256 audit journal
 - `linux/pool_session.c` — Session lifecycle and state machine
-- `linux/pool_net.c` — Network transport, anti-replay, HMAC verification
+- `linux/pool_net.c` — Packet sealing and opening, TCP transport (anti-replay in `pool_crypto.c`)
 - `linux/pool_main.c` — Module init/exit, self-test invocation
 - `common/pool_state.h` — State machine definition; transition and validity
   logic in `common/pool_state.c`
@@ -1530,7 +1564,7 @@ codebase. Each maps to one or more tenets (T1–T8) and failure modes (RT-*).
 
 | Mitigation | Tenet | Failure Mode | File(s) |
 |-----------|-------|-------------|---------|
-| Module `.text` section CRC32 checksumming | T1, T6 | RT-C01 | `pool_main.c`, `pool_telemetry.c` |
+| Module `.text` section CRC32, reported on change (never refuses: the kernel patches module text itself) | T1, T6 | RT-C01, RT-K09 | `pool_main.c`, `pool_telemetry.c`, `pool_sysinfo.c` |
 | Shadow sequence counter with divergence detection | T2 | RT-S02 | `pool_internal.h`, `pool_net.c` |
 | Integrity alert mechanism (`/proc/pool/integrity`, session refusal) | T8 | All | `pool_sysinfo.c`, `pool_session.c` |
 | Heartbeat state digest exchange (CRC32 of session state) | T4 | RT-S01, RT-S03 | `pool_telemetry.c`, `pool_proto.h` |
@@ -1539,11 +1573,11 @@ codebase. Each maps to one or more tenets (T1–T8) and failure modes (RT-*).
 
 | Mitigation | Tenet | Failure Mode | File(s) |
 |-----------|-------|-------------|---------|
-| Peer crypto challenge-response (`POOL_PKT_INTEGRITY 0xC`) | T2, T4 | RT-C02, RT-C04 | `pool.h`, `pool_state.c`, `pool_session.c`, `pool_telemetry.c` |
+| Peer verification on every packet (version 4's `INTEGRITY` 0xC challenge, removed in version 5) | T2, T4 | RT-C02, RT-C04 | `pool_net.c`, `pool_crypto.c` |
 | Attestation procfs interface (`/proc/pool/attestation`) | T3 | RT-C01, RT-A03 | `pool_sysinfo.c`, `pool_internal.h` |
-| Software PCR measurement chain (`/proc/pool/tpm_pcr`) | T3 | RT-C01, RT-A01, RT-A03 | `linux/pool_tpm.c`, `pool_sysinfo.c`, `pool_main.c` |
-| Behavioral number digest check in kernel spot-check | T1, T2, T5 | RT-C01, RT-C02 | `linux/pool_crypto.c` |
-| CI/CD BN verification workflow | T2, T5 | RT-C01, RT-C02 | `.github/workflows/attestation.yml` |
+| Software PCR measurement chain (`/proc/pool/tpm_pcr`): an event log kept by the module it describes, not a measurement of its code | T3 | RT-A01, RT-A03 | `linux/pool_tpm.c`, `pool_sysinfo.c`, `pool_main.c` |
+| Behavioral number digest check in kernel spot-check (HMAC and AEAD; HKDF is a load and runtime self-test) | T1, T2 | RT-C01, RT-C02 | `linux/pool_crypto.c` |
+| CI/CD BN verification workflow: pins the reference values with an independent implementation, and the module's copies of them (`tests/steps/bn_constants_test.go`); it never looks at a running module | T2 | — | `.github/workflows/attestation.yml` |
 | pool_bridge `--pool-version` cross-version adapter | — | RT-U02 | `bridge/pool_bridge.c`, `linux/pool.h`, `linux/pool_main.c` |
 
 ### 9.4 P3 — Formerly Out of Scope, Now Implemented (Software-Feasible Portion)
@@ -1555,7 +1589,7 @@ codebase. Each maps to one or more tenets (T1–T8) and failure modes (RT-*).
 | Windows RNG health count is per interval, not per lifetime: `pool_win_crypto_rng_failures()` drains the counter with `InterlockedExchange`, so a single transient `BCryptGenRandom` failure no longer latches `integrity_compromised` for the life of the driver | T2, T8 | RT-C06, RT-K09 | `windows/pool_win_platform.c`, `windows/driver/pool_km_session.c` (`pool_km_integrity_tick`), `windows/driver/pool_km_crypto.c` (`pool_km_rng_check`) |
 | Windows driver lifecycle quiesce: `unloading` set, then `open_count` and `irp_users` spun to zero at PASSIVE_LEVEL before the symlink, the device object, WFP and the sessions are torn down | T6, T8 | RT-K01 | `windows/driver/pool_km_main.c`, `windows/driver/pool_km_internal.h` |
 | Journal chain-head publication from the Windows engine to the debug log on the integrity tick, and the head carried to peers in the heartbeat | T7 | RT-A02, RT-K08 | `windows/driver/pool_km_session.c` (`pool_km_journal_add`, `pool_km_journal_publish`, `pool_km_notice`) |
-| Hardware TPM PCR forwarding: every software-PCR extend mirrored to hardware PCR 16 when `CONFIG_TCG_TPM` and a chip are present | T3 | RT-C01, RT-A01, RT-A03 | `linux/pool_tpm.c` |
+| Hardware TPM PCR forwarding: every software-PCR extend mirrored to hardware PCR 16 when `CONFIG_TCG_TPM` and a chip are present. PCR 16 is resettable at locality 0 and the module chooses what is extended, so this moves the chain out of module memory, not out of the module's control | T3 | RT-A01, RT-A03 | `linux/pool_tpm.c` |
 | Journal chain-head publication to syslog every ~60s (external commitment when remote syslog is configured) | T7 | RT-A02 | `pool_telemetry.c`, `pool_journal.c` |
 | Cross-peer journal replication: chain head carried in heartbeat (`journal_head`), peer's head stored and exposed in `/proc/pool/attestation`; a degraded chain publishes a `0xA5` marker that the peer prints as `DEGRADED` rather than as a matching head | T7 | RT-A01, RT-A02, RT-K08 | `pool_telemetry.c`, `pool_session.c`, `pool_sysinfo.c`, `pool_journal.c`, `pool.h`, `pool_proto.h` |
 | Userspace self-integrity: startup self-hash (SHA-256 of own binary) reported to stderr+syslog, pinned-hash verification (`POOL_EXPECTED_SHA256`, else the `<binary>.sha256` sidecar written post-link by `scripts/stamp-pin.sh` and called from `debian/rules` and four Makefile `install:` targets; a bare `make` runs `pin=ABSENT` until something installs), LD_PRELOAD detection with strict mode | T8 | RT-U01, RT-U02 | `common/pool_integrity.h`, `poolctl.c`, `poold.c`, `pool_bridge.c`, `scripts/stamp-pin.sh` |
@@ -1569,14 +1603,18 @@ codebase. Each maps to one or more tenets (T1–T8) and failure modes (RT-*).
 - **TPM quote verification (T3):** POOL extends hardware PCR 16 when a TPM
   is present, but requesting and verifying quotes is the external
   verifier's job — a verifier inside the modifiable domain proves nothing.
+  A quote over PCR 16 is weak evidence even then: it is the resettable debug
+  PCR, and pool.ko decides what is extended into it. Measuring pool.ko itself
+  is IMA's job (PCR 10), before the module runs.
 - **RNG backdoor beyond statistical failure (RT-C06):** Continuous health
   tests catch stuck or biased output; a generator backdoored to emit
   attacker-predictable but well-distributed values requires hardware
   entropy attestation.
 - **Hardware overlay detection:** Cannot be fully solved in software.
-  Module `.text` CRC32, crypto spot-checks, BN digest checks, and peer
-  challenges provide behavioral detection; circuit-level interception that
-  faithfully emulates correct behavior is undetectable from inside.
+  Crypto self-tests and spot-checks, BN digest checks and the peer's check of
+  every packet provide behavioral detection, and the `.text` CRC32 reports a
+  changed module text; circuit-level interception that faithfully emulates
+  correct behavior is undetectable from inside.
 - **Append-only external storage (T7):** POOL now pushes commitments out
   (syslog, peer heartbeats); operating an actually-immutable store
   (transparency log, WORM storage) is a deployment concern.

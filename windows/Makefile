@@ -40,7 +40,7 @@ THREAD_LDFLAGS = -static-libgcc $(LIBSSP) -Wl,-Bstatic -lpthread -Wl,-Bdynamic $
 
 TOOLS = poolctl.exe pool_bridge.exe pool_migrate.exe pool_vault.exe pool_relay.exe pool_test.exe
 
-# pool_service.exe runs the driver's POOL v2 session engine in user mode
+# pool_service.exe runs the driver's POOL v5 session engine in user mode
 # (POOL_KM_USERMODE: Winsock in place of WSK, Win32 in place of the kernel)
 #
 # ../linux/pool_mlkem.c is the FIPS 203 core: dependency-free by design, so
@@ -117,6 +117,15 @@ test_flow_anyport.exe: test_flow_anyport.c $(ENGINE_SRCS) $(ENGINE_HDRS) pool_wi
 test-flow: test_flow_anyport.exe
 	./test_flow_anyport.exe
 
+# Test build only, never shipped: v5 traffic-key vectors against the
+# Windows crypto (tests/vectors/gen-v5-vectors.mjs, derived from
+# linux/pool_crypto.c).
+test_v5_vectors.exe: test_v5_vectors.c $(ENGINE_SRCS) $(ENGINE_HDRS) pool_win_platform.c ../tests/vectors/v5_vectors.h
+	$(CC) $(CFLAGS) $(ENGINE_CFLAGS) -o $@ test_v5_vectors.c pool_win_platform.c $(ENGINE_SRCS) -static $(COMMON_LIBS)
+
+test-v5: test_v5_vectors.exe
+	./test_v5_vectors.exe
+
 poolctl_test.exe: ../linux/poolctl.c ../common/pool_ed25519.c ../common/pool_ident.c ../linux/pool.h ../common/pool_win_compat.h ../common/pool_integrity.h pool_win_ipc.h driver/pool_ioctl.h
 	$(CC) $(CFLAGS) -DPOOL_SVC_TEST_PIPE -o $@ ../linux/poolctl.c ../common/pool_ed25519.c ../common/pool_ident.c $(TOOL_LDFLAGS)
 
@@ -139,7 +148,7 @@ pool_test.exe: ../linux/pool_test.c ../linux/pool.h ../common/pool_win_compat.h 
 	$(CC) $(CFLAGS) -o $@ ../linux/pool_test.c $(TOOL_LDFLAGS)
 
 clean:
-	rm -f pool_service.exe pool_service_test.exe poolctl_test.exe pool_test_test.exe test_flow_anyport.exe $(TOOLS)
+	rm -f pool_service.exe pool_service_test.exe poolctl_test.exe pool_test_test.exe test_flow_anyport.exe test_v5_vectors.exe $(TOOLS)
 	rm -f pool_behavioral_number.exe pool_exporter.py
 	rm -f *.exe.sha256
 

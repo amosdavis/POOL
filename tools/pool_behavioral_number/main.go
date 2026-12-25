@@ -15,6 +15,13 @@
 //	pool_behavioral_number --verify <expected_bn> <primitive>
 //
 // Primitives: hmac | aead | hkdf | ecdh | all
+//
+// It computes with Go's crypto (crypto/hmac, crypto/sha256,
+// golang.org/x/crypto), an implementation independent of POOL's: it never
+// loads, calls or reads pool.ko. Its BNs are the reference values the
+// module's own checks compare against (spec/BEHAVIORAL_NUMBERS.md §6);
+// running it on a deployed system says nothing about that system's POOL
+// crypto.
 package main
 
 import (

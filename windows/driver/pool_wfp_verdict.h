@@ -27,7 +27,7 @@
 #define POOL_WFP_V_POOL 2   /* valid POOL INIT; accept POOL handshake */
 
 /* Maximum handshake payload size accepted on the wire (matches POOL_HS_BUF_SIZE) */
-#define POOL_WFP_INIT_MAX ((size_t)(POOL_HS2_RESP_ID_FIXED_V3 + POOL_KEL_MAX_LEN))
+#define POOL_WFP_INIT_MAX ((size_t)(POOL_HS2_RESP_ID_FIXED_PQ + POOL_KEL_MAX_LEN))
 
 /* Outbound peer capability cache states */
 #define POOL_WFP_PEER_UNKNOWN 0
@@ -56,7 +56,7 @@ static inline uint64_t pool_wfp_get_be64(const uint8_t *p)
 }
 
 /*
- * Check common invariants of an 80-byte handshake header (INIT or CHALLENGE):
+ * Check common invariants of a 48-byte handshake header (INIT or CHALLENGE):
  * reserved0 == 0, flags == 0, session_id (20..35) all zero, channel == 0,
  * reserved1 == 0, timestamp within POOL_HS2_TS_WINDOW_SEC of now_ns, and
  * payload_len inside [min_plen, POOL_WFP_INIT_MAX].
@@ -92,10 +92,12 @@ static inline int pool_wfp_hs_hdr_valid(const uint8_t *buf, uint64_t now_ns,
 
 /*
  * Decide whether an inbound client stream on any port starts with a POOL
- * handshake INIT that this node's responder will answer (v4, or v3 when
- * kem_present != 0).
+ * handshake INIT that this node's responder will answer: one of
+ * POOL_VERSION, and only when kem_present != 0, since every handshake
+ * carries the ML-KEM-768 exchange and a node without its KEM key answers
+ * none (the stream then stays the application's plain TCP).
  *
- * Mirrors pool_tko_verdict() in linux/pool_takeover.c plus v3 PQC support.
+ * Mirrors pool_tko_verdict() in linux/pool_takeover.c.
  */
 static inline int pool_wfp_inbound_verdict(const uint8_t *buf, size_t len,
                                            uint64_t now_ns, int kem_present)
@@ -106,9 +108,7 @@ static inline int pool_wfp_inbound_verdict(const uint8_t *buf, size_t len,
         return POOL_WFP_V_WAIT;
 
     b0 = buf[0];
-    if (b0 != (uint8_t)((POOL_VERSION << 4) | POOL_PKT_INIT) &&
-        !(kem_present &&
-          b0 == (uint8_t)((POOL_VERSION_PQC << 4) | POOL_PKT_INIT)))
+    if (!kem_present || b0 != (uint8_t)((POOL_VERSION << 4) | POOL_PKT_INIT))
         return POOL_WFP_V_TCP;
 
     if (len < POOL_HEADER_SIZE)
@@ -122,9 +122,10 @@ static inline int pool_wfp_inbound_verdict(const uint8_t *buf, size_t len,
 }
 
 /*
- * Validate an 80-byte response header returned by an outbound WSK probe.
- * Returns 1 if the header is a well-formed CHALLENGE of expect_version inside
- * the P10 timestamp window and valid payload length range, 0 otherwise.
+ * Validate the 48-byte response header returned by an outbound WSK probe.
+ * Returns 1 if the header is a well-formed CHALLENGE of expect_version
+ * (which must be POOL_VERSION) inside the P10 timestamp window, with a
+ * payload long enough for the responder's KEM key, 0 otherwise.
  */
 static inline int pool_wfp_challenge_valid(const uint8_t *buf, size_t len,
                                            uint64_t now_ns,
@@ -135,12 +136,11 @@ static inline int pool_wfp_challenge_valid(const uint8_t *buf, size_t len,
     if (!buf || len < POOL_HEADER_SIZE)
         return 0;
 
-    if (buf[0] != (uint8_t)((expect_version << 4) | POOL_PKT_CHALLENGE))
+    if (expect_version != POOL_VERSION ||
+        buf[0] != (uint8_t)((expect_version << 4) | POOL_PKT_CHALLENGE))
         return 0;
 
-    min_plen = (expect_version == POOL_VERSION_PQC)
-               ? (size_t)POOL_HS2_CHAL_FIXED_V3
-               : (size_t)POOL_HS2_CHAL_FIXED;
+    min_plen = (size_t)POOL_HS2_CHAL_FIXED_PQ;
 
     return pool_wfp_hs_hdr_valid(buf, now_ns, min_plen, POOL_WFP_INIT_MAX);
 }

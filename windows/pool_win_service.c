@@ -6,12 +6,13 @@
  * Microsoft-signed build), common/pool_win_compat.h falls back to this
  * service over the named pipe \\.\pipe\pool_control.
  *
- * The service runs the driver's own POOL v2 engine: pool_km_session.c and
+ * The service runs the driver's own POOL v5 engine: pool_km_session.c and
  * pool_km_crypto.c built with POOL_KM_USERMODE, over Winsock
  * (pool_km_umsock.c) and CNG. Its sessions are the driver's sessions: the
- * v2 handshake between node identities, HMAC-SHA256 and ChaCha20-Poly1305
- * on every packet, the replay window, fragmentation, heartbeats and
- * rekeying. Nothing passes through in plaintext.
+ * identity handshake of pool_hs2 with ML-KEM-768 always on, per-direction
+ * ChaCha20-Poly1305 keys with the whole 48-byte header as AEAD associated
+ * data (no packet HMAC), the per-key replay windows, fragmentation,
+ * heartbeats and rekeying. Nothing passes through in plaintext.
  *
  * Each pipe command maps onto one of the driver's IOCTLs (pool_km_main.c)
  * and returns the same result. W03: only SYSTEM and Administrators can
@@ -51,6 +52,69 @@ static SERVICE_STATUS_HANDLE g_status_handle;
 static SERVICE_STATUS g_status;
 static HANDLE g_stop_event;
 static volatile LONG g_inflight;       /* pipe commands being served */
+
+/* Descriptor anchors (pool_km_release_owner's owners on this side): one
+ * POOL_CMD_OPEN connection per descriptor. The connection's pipe handle is
+ * the owner token; closing it releases what the descriptor owned, as a
+ * Linux /dev/pool file's release does. */
+#ifndef POOL_WIN_MAX_FDS
+#define POOL_WIN_MAX_FDS 64
+#endif
+static CRITICAL_SECTION g_anchor_cs;
+static HANDLE g_anchors[POOL_WIN_MAX_FDS];
+static volatile LONG g_anchor_seq;
+
+static BOOL anchor_init(void)
+{
+    memset(g_anchors, 0, sizeof(g_anchors));
+    g_anchor_seq = 0;
+    return InitializeCriticalSectionAndSpinCount(&g_anchor_cs, 0);
+}
+
+static void anchor_destroy(void)
+{
+    DeleteCriticalSection(&g_anchor_cs);
+}
+
+static HANDLE anchor_alloc(HANDLE pipe)
+{
+    int i;
+    EnterCriticalSection(&g_anchor_cs);
+    for (i = 0; i < POOL_WIN_MAX_FDS; i++) {
+        if (!g_anchors[i]) {
+            g_anchors[i] = pipe;
+            LeaveCriticalSection(&g_anchor_cs);
+            return pipe;
+        }
+    }
+    LeaveCriticalSection(&g_anchor_cs);
+    return NULL;
+}
+
+static void anchor_free(HANDLE pipe)
+{
+    int i;
+    EnterCriticalSection(&g_anchor_cs);
+    for (i = 0; i < POOL_WIN_MAX_FDS; i++)
+        if (g_anchors[i] == pipe) {
+            g_anchors[i] = NULL;
+            break;
+        }
+    LeaveCriticalSection(&g_anchor_cs);
+}
+
+static POOL_KM_OWNER owner_of_token(uint64_t token)
+{
+    int i;
+    EnterCriticalSection(&g_anchor_cs);
+    for (i = 0; i < POOL_WIN_MAX_FDS; i++)
+        if (g_anchors[i] && (uint64_t)(uintptr_t)g_anchors[i] == token) {
+            LeaveCriticalSection(&g_anchor_cs);
+            return (const void *)(uintptr_t)token;
+        }
+    LeaveCriticalSection(&g_anchor_cs);
+    return NULL;
+}
 
 /* ---- Pipe I/O ---- */
 
@@ -110,17 +174,27 @@ static void handle_pipe_command(const struct pool_pipe_cmd *cmd,
         return;
     }
 
+    /* Every command except OPEN names its descriptor by its anchor token
+     * (pool_pipe_cmd.owner); a token no anchor holds is EBADF. OPEN itself
+     * is handled by the worker, which owns the connection. */
+    if (cmd->cmd != POOL_CMD_OPEN && !owner_of_token(cmd->owner)) {
+        pool_log_warn("pipe command %u from an unknown descriptor", cmd->cmd);
+        resp->result = POOL_WIN_ERR_BADF;
+        return;
+    }
+
     switch (cmd->cmd) {
     case POOL_CMD_LISTEN: {
-        uint16_t port;
-        if (cmd->len < sizeof(port)) {
+        struct pool_win_listen_req req;
+        if (cmd->len < sizeof(req)) {
             resp->result = POOL_WIN_ERR_INVAL;
             break;
         }
-        memcpy(&port, cmd->data, sizeof(port));
-        resp->result = pool_km_listen(port);
+        memcpy(&req, cmd->data, sizeof(req));
+        resp->result = pool_km_ioc_listen(
+            (POOL_KM_OWNER)(void *)(uintptr_t)cmd->owner, &req, 1);
         if (resp->result >= 0)
-            pool_log_info("listening on port %u", port);
+            pool_log_info("listening on port %u", req.port);
         break;
     }
 
@@ -131,9 +205,71 @@ static void handle_pipe_command(const struct pool_pipe_cmd *cmd,
             break;
         }
         memcpy(&req, cmd->data, sizeof(req));
-        resp->result = pool_km_connect(&req);
+        resp->result = pool_km_ioc_connect(
+            (POOL_KM_OWNER)(void *)(uintptr_t)cmd->owner, &req);
         if (resp->result >= 0)
             pool_log_info("session %d established", resp->result);
+        break;
+    }
+
+    case POOL_CMD_LISTEN_EX: {
+        struct pool_win_listen_req req;
+        if (cmd->len < sizeof(req)) {
+            resp->result = POOL_WIN_ERR_INVAL;
+            break;
+        }
+        memcpy(&req, cmd->data, sizeof(req));
+        resp->result = pool_km_ioc_listen(
+            (POOL_KM_OWNER)(void *)(uintptr_t)cmd->owner, &req, 0);
+        if (resp->result >= 0)
+            pool_log_info("listening on port %u (flags %u)", req.port,
+                          req.flags);
+        break;
+    }
+
+    case POOL_CMD_UNLISTEN: {
+        uint16_t port;
+        if (cmd->len < sizeof(port)) {
+            resp->result = POOL_WIN_ERR_INVAL;
+            break;
+        }
+        memcpy(&port, cmd->data, sizeof(port));
+        resp->result = pool_km_ioc_unlisten(
+            (POOL_KM_OWNER)(void *)(uintptr_t)cmd->owner, port);
+        break;
+    }
+
+    case POOL_CMD_ACCEPT: {
+        struct pool_win_accept_req req;
+        POOL_KM_OWNER into;
+        if (cmd->len < sizeof(req)) {
+            resp->result = POOL_WIN_ERR_INVAL;
+            break;
+        }
+        memcpy(&req, cmd->data, sizeof(req));
+        /* POOL_ACCEPT_INTO names another descriptor by its anchor token;
+         * an unregistered token is EBADF, as an unknown fd on Linux */
+        if ((req.flags & POOL_ACCEPT_INTO) && req.into &&
+            !owner_of_token(req.into)) {
+            resp->result = POOL_WIN_ERR_BADF;
+            break;
+        }
+        into = (req.flags & POOL_ACCEPT_INTO) && req.into
+                   ? (POOL_KM_OWNER)(void *)(uintptr_t)req.into
+                   : NULL;
+        resp->result = pool_km_ioc_accept(
+            (POOL_KM_OWNER)(void *)(uintptr_t)cmd->owner, into, &req);
+        break;
+    }
+
+    case POOL_CMD_PEERS: {
+        struct pool_win_peers_req req;
+        if (cmd->len < sizeof(req)) {
+            resp->result = POOL_WIN_ERR_INVAL;
+            break;
+        }
+        memcpy(&req, cmd->data, sizeof(req));
+        resp->result = pool_km_ioc_peers(&req);
         break;
     }
 
@@ -152,6 +288,10 @@ static void handle_pipe_command(const struct pool_pipe_cmd *cmd,
             resp->result = POOL_WIN_ERR_INVAL;
             break;
         }
+        resp->result = pool_km_session_use(hdr.session_idx,
+                                           (POOL_KM_OWNER)(void *)(uintptr_t)cmd->owner);
+        if (resp->result != 0)
+            break;
         resp->result = pool_km_send(hdr.session_idx, hdr.channel, hdr.flags,
                                     cmd->data + sizeof(hdr), hdr.length);
         break;
@@ -165,6 +305,10 @@ static void handle_pipe_command(const struct pool_pipe_cmd *cmd,
             break;
         }
         memcpy(&hdr, cmd->data, sizeof(hdr));
+        resp->result = pool_km_session_use(hdr.session_idx,
+                                           (POOL_KM_OWNER)(void *)(uintptr_t)cmd->owner);
+        if (resp->result != 0)
+            break;
         want = hdr.length;
         if (want > POOL_MAX_PAYLOAD)
             want = POOL_MAX_PAYLOAD;
@@ -188,8 +332,9 @@ static void handle_pipe_command(const struct pool_pipe_cmd *cmd,
             break;
         }
         memcpy(&creq, cmd->data, sizeof(creq));
-        resp->result = pool_km_channel(creq.session_idx, creq.channel,
-                                       creq.operation, resp->data);
+        resp->result = pool_km_ioc_channel(
+            (POOL_KM_OWNER)(void *)(uintptr_t)cmd->owner, creq.session_idx,
+            creq.channel, creq.operation, resp->data);
         /* LIST: the 32-byte map of subscribed channels */
         if (creq.operation == POOL_WIN_CHAN_LIST && resp->result >= 0)
             resp->len = 32;
@@ -199,7 +344,8 @@ static void handle_pipe_command(const struct pool_pipe_cmd *cmd,
     case POOL_CMD_SESSIONS: {
         uint32_t n = pool_km_list_sessions(
             (struct pool_win_session_info *)resp->data,
-            (uint32_t)(sizeof(resp->data) / sizeof(struct pool_win_session_info)));
+            (uint32_t)(sizeof(resp->data) / sizeof(struct pool_win_session_info)),
+            (POOL_KM_OWNER)(void *)(uintptr_t)cmd->owner);
         resp->result = (int32_t)n;
         resp->len = n * (uint32_t)sizeof(struct pool_win_session_info);
         break;
@@ -209,7 +355,8 @@ static void handle_pipe_command(const struct pool_pipe_cmd *cmd,
         uint32_t idx;
         if (cmd->len == sizeof(idx)) {
             memcpy(&idx, cmd->data, sizeof(idx));
-            resp->result = pool_km_close_session(idx);
+            resp->result = pool_km_ioc_close(
+                (POOL_KM_OWNER)(void *)(uintptr_t)cmd->owner, idx);
         } else if (cmd->len == POOL_SESSION_ID_SIZE) {
             /* by session id: find its slot */
             struct pool_win_session_info *list =
@@ -221,11 +368,14 @@ static void handle_pipe_command(const struct pool_pipe_cmd *cmd,
                 resp->result = POOL_WIN_ERR_GENERIC;
                 break;
             }
-            n = pool_km_list_sessions(list, POOL_MAX_SESSIONS);
+            n = pool_km_list_sessions(list, POOL_MAX_SESSIONS,
+                                      (POOL_KM_OWNER)(void *)(uintptr_t)cmd->owner);
             for (i = 0; i < n; i++) {
                 if (memcmp(list[i].session_id, cmd->data,
                            POOL_SESSION_ID_SIZE) == 0) {
-                    resp->result = pool_km_close_session(list[i].index);
+                    resp->result = pool_km_ioc_close(
+                        (POOL_KM_OWNER)(void *)(uintptr_t)cmd->owner,
+                        list[i].index);
                     break;
                 }
             }
@@ -271,30 +421,71 @@ static DWORD WINAPI pipe_client_worker(LPVOID param)
     struct pool_pipe_cmd *cmd = (struct pool_pipe_cmd *)calloc(1, sizeof(*cmd));
     struct pool_pipe_resp *resp = (struct pool_pipe_resp *)calloc(1, sizeof(*resp));
     DWORD bytes_read = 0, done = 0;
+    int anchor = 0;
 
-    if (cmd && resp &&
-        pipe_io(pipe, cmd, (DWORD)sizeof(*cmd), &bytes_read, FALSE,
+    if (!cmd || !resp) {
+        if (cmd)
+            free(cmd);
+        if (resp)
+            free(resp);
+        DisconnectNamedPipe(pipe);
+        CloseHandle(pipe);
+        InterlockedDecrement(&g_inflight);
+        return 1;
+    }
+
+    /* First command: the anchor. POOL_CMD_OPEN issues the descriptor's
+     * owner token (the pipe handle itself) and the connection stays up
+     * for the descriptor's life; closing it releases what the descriptor
+     * owned. A worker that gets anything else is a client that never
+     * opened -- served once, as before, and cut off. */
+    if (pipe_io(pipe, cmd, (DWORD)sizeof(*cmd), &bytes_read, FALSE,
                 POOL_SVC_IO_TIMEOUT_MS, TRUE)) {
         uint8_t probe;
-        handle_pipe_command(cmd, bytes_read, resp);
-        if (pipe_io(pipe, resp,
-                    (DWORD)(offsetof(struct pool_pipe_resp, data) + resp->len),
-                    &done, TRUE, POOL_SVC_IO_TIMEOUT_MS, FALSE)) {
-            /* let the client read the reply before the pipe is cut: this
-             * read ends when the client closes its end */
+        if (bytes_read >= offsetof(struct pool_pipe_cmd, data) &&
+            cmd->cmd == POOL_CMD_OPEN) {
+            uint64_t token;
+            if (anchor_alloc(pipe)) {
+                anchor = 1;
+                token = (uint64_t)(uintptr_t)pipe;
+                memset(resp, 0, sizeof(*resp));
+                resp->result = 0;
+                resp->len = sizeof(token);
+                memcpy(resp->data, &token, sizeof(token));
+            } else {
+                resp->result = POOL_WIN_ERR_GENERIC;
+            }
+            (void)pipe_io(pipe, resp,
+                          (DWORD)(offsetof(struct pool_pipe_resp, data) +
+                                  resp->len),
+                          &done, TRUE, POOL_SVC_IO_TIMEOUT_MS, FALSE);
+            /* Drain the anchor: this read ends when the client closes
+             * its end, or at the timeout, whichever comes first */
             (void)pipe_io(pipe, &probe, 1, &done, FALSE,
                           POOL_SVC_IO_TIMEOUT_MS, FALSE);
+        } else {
+            handle_pipe_command(cmd, bytes_read, resp);
+            if (pipe_io(pipe, resp,
+                        (DWORD)(offsetof(struct pool_pipe_resp, data) + resp->len),
+                        &done, TRUE, POOL_SVC_IO_TIMEOUT_MS, FALSE)) {
+                /* let the client read the reply before the pipe is cut: this
+                 * read ends when the client closes its end */
+                (void)pipe_io(pipe, &probe, 1, &done, FALSE,
+                              POOL_SVC_IO_TIMEOUT_MS, FALSE);
+            }
         }
     }
 
     /* commands and replies carry message plaintext and identity data */
-    if (cmd) {
-        SecureZeroMemory(cmd, sizeof(*cmd));
-        free(cmd);
-    }
-    if (resp) {
-        SecureZeroMemory(resp, sizeof(*resp));
-        free(resp);
+    SecureZeroMemory(cmd, sizeof(*cmd));
+    free(cmd);
+    SecureZeroMemory(resp, sizeof(*resp));
+    free(resp);
+    if (anchor) {
+        /* The descriptor closed: release what it owned before the
+         * connection goes, as pool_session_release_file does */
+        anchor_free(pipe);
+        pool_km_release_owner((POOL_KM_OWNER)(void *)(uintptr_t)pipe);
     }
     DisconnectNamedPipe(pipe);
     CloseHandle(pipe);
@@ -571,18 +762,25 @@ static void service_try_autoload_identity(void) {}
 
 static int engine_start(void)
 {
+    if (!anchor_init()) {
+        pool_log_error("anchor table initialization failed");
+        return -1;
+    }
     if (!NT_SUCCESS(pool_km_crypto_init())) {
+        anchor_destroy();
         pool_log_error("CNG providers unavailable");
         return -1;
     }
     if (pool_km_crypto_selftest() != 0) {
         pool_log_error("crypto self-test failed");
         pool_km_crypto_cleanup();
+        anchor_destroy();
         return -1;
     }
     if (!NT_SUCCESS(pool_wsk_init())) {
         pool_log_error("Winsock initialization failed");
         pool_km_crypto_cleanup();
+        anchor_destroy();
         return -1;
     }
     if (pool_km_sessions_init() != 0) {
@@ -590,6 +788,7 @@ static int engine_start(void)
         pool_km_sessions_cleanup();
         pool_wsk_cleanup();
         pool_km_crypto_cleanup();
+        anchor_destroy();
         return -1;
     }
     service_try_autoload_identity();
@@ -653,6 +852,7 @@ static int run_engine(void)
         pool_log_warn("%ld pipe commands still running at stop",
                       (long)InterlockedCompareExchange(&g_inflight, 0, 0));
     }
+    anchor_destroy();
     pool_log_info("POOL service stopped");
     return 0;
 }

@@ -4,8 +4,10 @@ With `pool.ko` loaded and a node identity loaded, a POOL client can reach
 **any TCP service on the host, on its own port**: nginx on 80, an API on
 8443, anything a userspace program listens on. The module answers the POOL
 handshake on that connection itself, and the program keeps reading and
-writing plain bytes on its socket while POOL carries them. Nothing changes
-for plain TCP clients of the same service.
+writing plain bytes on its socket while POOL carries them. Plain TCP clients
+of the same service still connect as before: any-port adds POOL to a port, it
+does not require it. A service that must talk only POOL checks each
+connection ("Telling POOL connections apart", below).
 
 The code is `linux/pool_takeover.c`; the handshake, puzzle, keys, limits
 and data path are the module's own (the same functions as its listener on
@@ -50,7 +52,7 @@ socket. Then:
 
 | At the application's first read or write | Result |
 |---|---|
-| The stream starts with a POOL v4 INIT header the module's listener would answer: `ver_type` 0x40, an INIT's payload length, a timestamp within +-30 s (P10) | **POOL**: the module runs the handshake |
+| The stream starts with a POOL INIT header the module's listener would answer: `ver_type` 0x50 (version 5, type INIT), an INIT's payload length, a timestamp within +-30 s (P10) | **POOL**: the module runs the handshake |
 | The first byte is anything else (HTTP, TLS, SSH clients, ...) | plain TCP |
 | A header that does not check out (bad length, stale timestamp) | plain TCP |
 | The application writes before a whole INIT header is there (SSH, SMTP and other server-speaks-first services) | plain TCP |
@@ -59,7 +61,7 @@ socket. Then:
 | No identity loaded, integrity in doubt (T8), or `takeover=0` | plain TCP |
 
 A plain-TCP decision hands the socket back to the stock TCP code at once;
-from then on it costs nothing. POOL clients send the 80-byte header in one
+from then on it costs nothing. POOL clients send the 48-byte header in one
 write, so it always arrives whole in the first segment.
 
 ## What the application sees
@@ -78,6 +80,7 @@ write, so it always arrives whole in the first segment.
   a non-blocking socket); poll reports the socket readable once data, EOF or
   a failed handshake is there.
 - **A failed handshake** reads as end of stream; the connection is closed.
+- **Who the client is**: see the next section.
 - **The client closing the session** (POOL CLOSE) reads as end of stream,
   even if the TCP connection is reset afterwards. A connection that dies
   without a CLOSE reports its TCP error.
@@ -86,6 +89,27 @@ write, so it always arrives whole in the first segment.
 - Not available on a POOL connection: `MSG_OOB`, `TCP_ZEROCOPY_RECEIVE`
   (`EOPNOTSUPP`). `SIOCOUTQ` counts encrypted bytes. `shutdown(SHUT_WR)`
   sends a TCP FIN under the session, which ends it once the peer sees it.
+
+## Telling POOL connections apart
+
+```c
+struct pool_peer_info pi;
+socklen_t n = sizeof(pi);
+if (getsockopt(fd, SOL_POOL, POOL_SO_PEER, &pi, &n) == 0)
+    /* POOL: pi.peer_node_addr is the address the client proved */;
+```
+
+On a connection a POOL client reached, this returns 0 with the identity the
+handshake proved (`peer_node_addr`, whose first byte says node or ephemeral,
+and `peer_kel_sn` for a node), after waiting as a first read would
+(`SO_RCVTIMEO`; `EAGAIN` when non-blocking) for the stream to show whether
+it is POOL. A plain TCP connection fails with `ENOPROTOOPT`; so does a
+socket the module never watched, or a kernel without POOL (some IPv4 sockets
+answer `EOPNOTSUPP` instead). `ENOTCONN` means the POOL handshake failed or
+the session has ended. A service that must only talk POOL closes every
+connection where this fails, and one that serves particular nodes compares
+`peer_node_addr` with the ones it serves. The structure and constants are in
+`linux/pool.h`.
 
 ## Operating it
 

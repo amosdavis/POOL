@@ -1,9 +1,9 @@
 /*
  * pool_pqc.c - POOL Post-Quantum Cryptography (ML-KEM-768 hybrid)
  *
- * POOL v3 is POOL v2's handshake plus an ML-KEM-768 key encapsulation that
- * runs alongside the four X25519 Diffie-Hellmanns already in it.  The
- * responder holds the static KEM keypair and publishes it in the CHALLENGE
+ * Every version 5 handshake runs an ML-KEM-768 key encapsulation alongside
+ * the four X25519 Diffie-Hellmans already in it.  The responder holds the
+ * KEM keypair (made once per module load) and publishes it in the CHALLENGE
  * next to its X25519 static; the initiator encapsulates and returns the
  * ciphertext in the RESPONSE.  The KEM's shared secret then joins the four
  * DH results in pool_hs2_master(), so it is bound to the transcript by the
@@ -16,8 +16,8 @@
  *   - The responder is the side that already introduces a public key mid
  *     handshake (X25519 `s`), so the KEM key travels beside it and gets
  *     authenticated by pool_hs2_th0() exactly as `s` is.
- *   - Nothing negotiates.  v3 either carries the KEM material or the
- *     handshake is refused; there is no v2-shaped v3 response.
+ *   - Nothing negotiates.  A handshake carries the KEM material or it is
+ *     refused; there is no handshake without it.
  *
  * This file is the *wrapper*, not the arithmetic.  Everything computational
  * lives in linux/pool_mlkem.c, which takes its randomness as an argument and
@@ -49,17 +49,6 @@
 
 #include "pool_internal.h"
 #include "pool_mlkem.h"
-
-/*
- * Module-level: which version we support.
- *
- * This used to be a private POOL_CRYPTO_V2 literal equal to 2, while
- * pool.h and pool_proto.h both publish POOL_VERSION_PQC == 3 and
- * pool_connect_req documents version 3 as the PQC one.  Two names for one
- * concept is how a handshake ended up advertising a version the module did
- * not think it spoke; take the number from the one place that defines it.
- */
-static int pool_pqc_version = POOL_VERSION_PQC;
 
 /*
  * Scratch for one operation: the arithmetic workspace plus the randomness it
@@ -170,48 +159,4 @@ int pool_pqc_decaps(const uint8_t *sk, const uint8_t *ct, uint8_t *ss)
 	memzero_explicit(&s->ws, sizeof(s->ws));
 	kfree(s);
 	return 0;
-}
-
-/*
- * A KeyGen that failed at module load leaves pool.kem_present clear, and a
- * v3 handshake against a module without one then fails rather than quietly
- * answering as v2: POOL does not negotiate, and a suite that falls back is
- * not one suite.
- */
-int pool_pqc_responder_ready(void)
-{
-	return pool.kem_present;
-}
-
-/* Check if post-quantum crypto is enabled */
-int pool_pqc_enabled(void)
-{
-	return pool_pqc_version >= POOL_VERSION_PQC;
-}
-
-/* Get the crypto version we support */
-int pool_pqc_get_version(void)
-{
-	return pool_pqc_version;
-}
-
-/*
- * Verify crypto version compatibility with peer.
- *
- * POOL design tenet: each protocol version has a fixed cipher suite
- * with no negotiation.  A v3 node MUST NOT silently downgrade to v1.
- * If versions are incompatible the handshake must be refused so that
- * a pool_bridge can mediate the transition (§6.2 of SECURITY.md).
- *
- * Returns: the agreed version (>0) on success, -EPROTONOSUPPORT on
- *          version mismatch.
- */
-int pool_pqc_check_version(int peer_version)
-{
-	if (peer_version == pool_pqc_version)
-		return pool_pqc_version;
-
-	pr_warn("POOL: version mismatch (local=%d, peer=%d) — refusing handshake\n",
-		pool_pqc_version, peer_version);
-	return -EPROTONOSUPPORT;
 }

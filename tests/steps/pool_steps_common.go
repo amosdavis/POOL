@@ -42,22 +42,40 @@ const (
 	errnoENOKEY      = syscall.Errno(126) // Linux ENOKEY
 )
 
-// poolConnectReq matches struct pool_connect_req in linux/pool.h (56 bytes).
+// poolConnectReq matches struct pool_connect_req in linux/pool.h (56 bytes;
+// abi_test.go pins the size).
 type poolConnectReq struct {
 	PeerAddr    [16]byte
 	PeerPort    uint16
 	AddrFamily  uint8
 	PoolVersion uint8
-	Reserved    [4]byte
+	Flags       uint8 // POOL_CONNECT_*
+	Reserved    [3]byte
 	ExpectAddr  [32]byte
 }
 
-func newPoolConnectReq(ipStr string, port uint16) (poolConnectReq, error) {
+// POOL_CONNECT_ANY_PEER, linux/pool.h: accept whichever identity the server
+// proves. Without it, or an ExpectAddr, the module refuses the connect
+// (EDESTADDRREQ).
+const poolConnectAnyPeer = 0x01
+
+/* newPoolConnectReq builds a CONNECT to ipStr:port. expect is the 32-byte
+ * POOL address the server must prove; nil means any identity
+ * (POOL_CONNECT_ANY_PEER), which the caller asks for by passing nil. */
+func newPoolConnectReq(ipStr string, port uint16, expect []byte) (poolConnectReq, error) {
 	ip := net.ParseIP(ipStr)
 	if ip == nil {
 		return poolConnectReq{}, fmt.Errorf("invalid IP: %s", ipStr)
 	}
 	req := poolConnectReq{PeerPort: port}
+	if expect == nil {
+		req.Flags = poolConnectAnyPeer
+	} else if len(expect) != len(req.ExpectAddr) {
+		return poolConnectReq{}, fmt.Errorf("a POOL address is %d bytes, not %d",
+			len(req.ExpectAddr), len(expect))
+	} else {
+		copy(req.ExpectAddr[:], expect)
+	}
 	if ip4 := ip.To4(); ip4 != nil {
 		req.AddrFamily = syscall.AF_INET
 		req.PeerAddr[10] = 0xff
@@ -135,15 +153,46 @@ type poolRecvReq struct {
 	DataPtr    uint64
 }
 
-/* poolSessionList matches struct pool_session_list in linux/pool.h. Count is
- * out-only and only meaningful when the ioctl returns 0; MaxSessions is in and
- * the module clamps it to POOL_MAX_SESSIONS. InfoPtr addresses a
- * pool_session_info[] that the harness has no use for — it reads Count — so it
- * is left nil and the module copies zero entries into it. */
+/* poolSessionList matches struct pool_session_list in linux/pool.h (24
+ * bytes). Count is out-only and only meaningful when the ioctl returns 0;
+ * MaxSessions is in and the module clamps it to POOL_MAX_SESSIONS. InfoPtr
+ * must address MaxSessions entries: the module copies one per active session
+ * there, so a nil pointer is EFAULT as soon as any session exists. InfoSize
+ * must be sizeof(struct pool_session_info) or the module answers EINVAL --
+ * which is what a mirror left behind by a layout change gets. Use
+ * listPoolSessions rather than filling one by hand. */
 type poolSessionList struct {
 	Count       uint32
 	MaxSessions uint32
 	InfoPtr     uint64
+	InfoSize    uint32
+	Reserved    uint32
+}
+
+/* poolSessionInfo matches struct pool_session_info in linux/pool.h (184
+ * bytes; the offsets in abi_test.go are gcc's for that struct). Telemetry is
+ * struct pool_telemetry kept opaque: it is 4-byte aligned, so it sits at
+ * offset 76, straight after RekeyCount. */
+type poolSessionInfo struct {
+	Index        uint32
+	PeerAddr     [16]byte
+	PeerPort     uint16
+	AddrFamily   uint8
+	State        uint8
+	SessionID    [16]byte
+	BytesSent    uint64
+	BytesRecv    uint64
+	PacketsSent  uint64
+	PacketsRecv  uint64
+	RekeyCount   uint32
+	Telemetry    [56]byte
+	PeerNodeAddr [32]byte
+	PeerKelSn    uint64
+	Role         uint8
+	Transport    uint8
+	ServicePort  uint16
+	Owned        uint8
+	Reserved     [3]byte
 }
 
 // kernelCtx is shared by the Linux and Windows step files, so the fields both

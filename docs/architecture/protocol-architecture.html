@@ -229,10 +229,10 @@ footer .fi{max-width:1180px;margin:0 auto;display:flex;flex-wrap:wrap;gap:1rem;j
        components across seven bands, from the CLI an operator types to the
        frame primitives that make the protocol one protocol.</p>
     <div class="chips">
-      <span class="chip">wire version 4</span>
-      <span class="chip">X25519 · ChaCha20-Poly1305 · HMAC-SHA256 · HKDF-SHA256</span>
+      <span class="chip">wire version 5</span>
+      <span class="chip">X25519 + ML-KEM-768 · ChaCha20-Poly1305 · HKDF-SHA256</span>
       <span class="chip">Ed25519 identity</span>
-      <span class="chip">80-byte header</span>
+      <span class="chip">48-byte header</span>
       <span class="chip">no negotiation · fail hard</span>
     </div>
   </div>
@@ -284,17 +284,19 @@ footer .fi{max-width:1180px;margin:0 auto;display:flex;flex-wrap:wrap;gap:1rem;j
 
 <div class="card">
   <h3 style="margin-top:0">Version</h3>
-  <p>The wire version is <code>POOL_VERSION 4</code> (<code>linux/pool.h:26</code>,
-     <code>common/pool_proto.h</code>). Version 4 is the v2 identity and handshake
-     described in <code>common/pool_hs2.h</code> <em>plus</em> mandatory receive credit
-     (spec §14). <code>POOL_VERSION_PQC 3</code> is that same handshake with an
-     ML-KEM-768 key in the CHALLENGE and its ciphertext in the RESPONSE (spec
-     §3.1): <a href="#c32">C32</a> now has call sites on both sides of the
-     handshake. A peer running any other version is refused with
-     CLOSE <code>POOL_ERR_VERSION_MISMATCH</code> (0x0A) at its first INIT, before any
-     puzzle work is spent.</p>
-  <p><strong>Transport.</strong> POOL runs over a TCP overlay (default; the handshake is
-     TCP-only) or over raw IP protocol 253 (IPv4 only), selected by
+  <p>The wire version is <code>POOL_VERSION 5</code> (<code>common/pool_proto.h</code>).
+     The v2 identity and handshake described in <code>common/pool_hs2.h</code>
+     carries mandatory receive credit (spec §14) and a mandatory ML-KEM-768
+     hybrid: the ML-KEM-768 shared secret joins the four X25519 results in the
+     master secret in every handshake (<a href="#c32">C32</a>), and there is no
+     post-quantum version number any more. A peer running any other version is
+     refused with CLOSE <code>POOL_ERR_VERSION_MISMATCH</code> (0x0A) at its
+     first INIT, before any puzzle work is spent. Version 5 dropped the
+     per-packet HMAC-SHA256 and the 80-byte header of v4: the 48-byte header is
+     the AEAD's associated data, so the ChaCha20-Poly1305 tag covers header and
+     payload, and each direction has its own key and nonce prefix (§8.4).</p>
+  <p><strong>Transport.</strong> POOL runs over a TCP overlay or over raw IP
+     protocol 253 (IPv4 and IPv6), selected by
      <code>POOL_TRANSPORT_TCP</code>, <code>POOL_TRANSPORT_RAW</code> or
      <code>POOL_TRANSPORT_AUTO</code>.</p>
 </div>
@@ -311,7 +313,7 @@ footer .fi{max-width:1180px;margin:0 auto;display:flex;flex-wrap:wrap;gap:1rem;j
   <tbody>
     <tr><td><code>C#</code></td><td>A component of the system (a box in the master diagram)</td><td>§3</td></tr>
     <tr><td><code>L#</code></td><td>A Clean Architecture layer</td><td>§4</td></tr>
-    <tr><td><code>F#</code></td><td>A field of the 80-byte packet header</td><td>§5.1</td></tr>
+    <tr><td><code>F#</code></td><td>A field of the 48-byte packet header</td><td>§5.1</td></tr>
     <tr><td><code>H#</code></td><td>A step of the handshake</td><td>§7</td></tr>
     <tr><td><code>D#</code> / <code>R#</code></td><td>A step of the send or receive data path</td><td>§8</td></tr>
     <tr><td><code>T#</code></td><td>A runtime-integrity tenet (T1–T8)</td><td>§11</td></tr>
@@ -352,10 +354,10 @@ footer .fi{max-width:1180px;margin:0 auto;display:flex;flex-wrap:wrap;gap:1rem;j
     <article class="comp" id="c2"><div class="comp-top"><span class="cid">C2</span><span class="lchip l-container">container</span></div><h4>poold</h4><div class="src">linux/poold.c</div><p>Listener daemon: opens /dev/pool, issues POOL_IOC_LISTEN, keeps the module active.</p></article>
     <article class="comp" id="c3"><div class="comp-top"><span class="cid">C3</span><span class="lchip l-component">component</span></div><h4>pool_test</h4><div class="src">linux/pool_test.c</div><p>Traffic generator and benchmark client — the 500 MB run quoted in the README.</p></article>
     <article class="comp" id="c4"><div class="comp-top"><span class="cid">C4</span><span class="lchip l-framework">framework</span></div><h4>libpool_shim.so</h4><div class="src">shim/pool_shim.c</div><p>LD_PRELOAD interception of socket()/connect(). Env: POOL_SHIM_ENABLE, _PORTS, _LOG, _LISTEN_PORT, _FALLBACK. Caps: 65536 fds, 64 ports.</p></article>
-    <article class="comp" id="c5"><div class="comp-top"><span class="cid">C5</span><span class="lchip l-framework">framework</span></div><h4>pool_bridge</h4><div class="src">bridge/pool_bridge.c</div><p>TCP↔POOL gateway: tcp2pool and pool2tcp, --pool-version N (default 4). Lets a plain TCP client reach a POOL peer.</p></article>
+    <article class="comp" id="c5"><div class="comp-top"><span class="cid">C5</span><span class="lchip l-framework">framework</span></div><h4>pool_bridge</h4><div class="src">bridge/pool_bridge.c</div><p>TCP↔POOL gateway: tcp2pool and pool2tcp, --pool-version N (only 5 is accepted). Lets a plain TCP client reach a POOL peer.</p></article>
     <article class="comp" id="c6"><div class="comp-top"><span class="cid">C6</span><span class="lchip l-framework">framework</span></div><h4>pool_migrate</h4><div class="src">bridge/pool_migrate.c</div><p>Drives a fleet from TCP to POOL incrementally.</p></article>
-    <article class="comp" id="c7"><div class="comp-top"><span class="cid">C7</span><span class="lchip l-framework">framework</span></div><h4>pool_vault</h4><div class="src">vault/pool_vault.c</div><p>Credential and file store over POOL. Dispatch implements serve, push, pull, status; the usage banner also advertises sync and peers.</p></article>
-    <article class="comp" id="c8"><div class="comp-top"><span class="cid">C8</span><span class="lchip l-framework">framework</span></div><h4>pool_relay</h4><div class="src">relay/pool_relay.c</div><p>Multi-hop relay. Generosity score = bytes contributed ÷ bytes consumed; ≥ 1.0 earns priority routing, &lt; 0.5 is deprioritised but never blocked.</p></article>
+    <article class="comp" id="c7"><div class="comp-top"><span class="cid">C7</span><span class="lchip l-framework">framework</span></div><h4>pool_vault</h4><div class="src">vault/pool_vault.c</div><p>File transfer over POOL: serve, push, pull, status. Deny by default: a server admits only the POOL addresses its --allow rules name, checked against peer_node_addr; a client names the address the server must prove (--peer). Own listener on port 9256. Encryption is in transit only: files are stored as ordinary files.</p></article>
+    <article class="comp" id="c8"><div class="comp-top"><span class="cid">C8</span><span class="lchip l-framework">framework</span></div><h4>pool_relay</h4><div class="src">relay/pool_relay.c</div><p>Hop-by-hop relay between enrolled relays, keyed by proven address and relay port (9254). Each pass serves sessions by the ratio this relay observed (delivered here ÷ forwarded for): 8 messages at ≥ 1.0, 2 from 0.5, 1 below, never 0. A peer's SCORE report decides nothing.</p></article>
     <article class="comp" id="c9"><div class="comp-top"><span class="cid">C9</span><span class="lchip l-framework">framework</span></div><h4>pool_exporter.py</h4><div class="src">tools/pool_exporter.py</div><p>Prometheus exporter: reads C12 and serves metrics on :9254/metrics.</p></article>
   </div>
 </div>
@@ -389,7 +391,7 @@ footer .fi{max-width:1180px;margin:0 auto;display:flex;flex-wrap:wrap;gap:1rem;j
     <article class="comp" id="c19"><div class="comp-top"><span class="cid">C19</span><span class="lchip l-component">component</span></div><h4>Handshake (v2)</h4><div class="src">common/pool_hs2.c + C17</div><p>Stateless handshake: INIT → CHALLENGE → RESPONSE → ACK, sealed puzzle, epoch rotation (§7).</p></article>
     <article class="comp" id="c20"><div class="comp-top"><span class="cid">C20</span><span class="lchip l-frame">frame</span></div><h4>Identity &amp; KEL</h4><div class="src">common/pool_ident.c · common/pool_ed25519.c</div><p>32-byte addresses, the 212-byte key event log, AID, handshake-key certificate. The signing key never enters the kernel (§6.4).</p></article>
     <article class="comp" id="c21"><div class="comp-top"><span class="cid">C21</span><span class="lchip l-component">component</span></div><h4>TCP overlay transport</h4><div class="src">linux/pool_net.c</div><p>Framing over TCP with TCP_NODELAY and MSG_MORE, send/recv, and the anti-replay window.</p></article>
-    <article class="comp" id="c22"><div class="comp-top"><span class="cid">C22</span><span class="lchip l-component">component</span></div><h4>Raw IP transport</h4><div class="src">linux/pool_net_raw.c</div><p>IP protocol 253 path (IPv4); the handshake is dropped there.</p></article>
+    <article class="comp" id="c22"><div class="comp-top"><span class="cid">C22</span><span class="lchip l-component">component</span></div><h4>Raw IP transport</h4><div class="src">linux/pool_net_raw.c</div><p>IP protocol 253 path (IPv4 and IPv6; the handshake runs on it too).</p></article>
     <article class="comp" id="c23"><div class="comp-top"><span class="cid">C23</span><span class="lchip l-component">component</span></div><h4>Fragmentation</h4><div class="src">linux/pool_data.c</div><p>Splits and reassembles messages above the path MTU. 16 concurrent reassembly slots per session (pool_internal.h:175), 5 s budget each.</p></article>
     <article class="comp" id="c24"><div class="comp-top"><span class="cid">C24</span><span class="lchip l-frame">frame</span></div><h4>Credit / flow control</h4><div class="src">common/pool_credit.c</div><p>Per-channel, per-direction message and byte credit (§9). Bookkeeping only — no locks, no allocation — so Linux and the Windows engine apply one rule set.</p></article>
     <article class="comp" id="c25"><div class="comp-top"><span class="cid">C25</span><span class="lchip l-component">component</span></div><h4>MTU discovery</h4><div class="src">linux/pool_mtu.c</div><p>Binary search between 512 and 1400 using DISCOVER probes: 2 s probe timeout, 60 s re-probe, converges within 16 bytes.</p></article>
@@ -398,7 +400,7 @@ footer .fi{max-width:1180px;margin:0 auto;display:flex;flex-wrap:wrap;gap:1rem;j
     <article class="comp" id="c28"><div class="comp-top"><span class="cid">C28</span><span class="lchip l-component">component</span></div><h4>Config &amp; rollback</h4><div class="src">linux/pool_config.c</div><p>CONFIG and ROLLBACK packets: atomic configuration change with a deadline-based automatic rollback.</p></article>
     <article class="comp" id="c29"><div class="comp-top"><span class="cid">C29</span><span class="lchip l-component">component</span></div><h4>Peer discovery</h4><div class="src">linux/pool_discover.c</div><p>Three sources: multicast 239.253.0.1:9253, peer exchange, and static /etc/pool/peers.conf. Each peer records its source, so a stale static entry is distinguishable.</p></article>
     <article class="comp" id="c30"><div class="comp-top"><span class="cid">C30</span><span class="lchip l-component">component</span></div><h4>Any-port takeover</h4><div class="src">linux/pool_takeover.c</div><p>Answers the POOL handshake on any TCP port a userspace listener already owns, so nginx on 80 is a POOL service. Requires an identity; one protocol implementation, not two.</p></article>
-    <article class="comp" id="c31"><div class="comp-top"><span class="cid">C31</span><span class="lchip l-component">component</span></div><h4>TPM / PCR hook</h4><div class="src">linux/pool_tpm.c</div><p>Hardware root of trust placeholder, surfaced at /proc/pool/tpm_pcr and /proc/pool/attestation.</p></article>
+    <article class="comp" id="c31"><div class="comp-top"><span class="cid">C31</span><span class="lchip l-component">component</span></div><h4>TPM / PCR hook</h4><div class="src">linux/pool_tpm.c</div><p>A software chain of module events, mirrored to TPM PCR 16 when a TPM is present; a hook, not a root of trust, since the module writes it. Surfaced at /proc/pool/tpm_pcr and /proc/pool/attestation.</p></article>
     <article class="comp" id="c32"><div class="comp-top"><span class="cid">C32</span><span class="lchip l-component">component</span></div><h4>PQC handshake</h4><div class="src">linux/pool_pqc.c, linux/pool_mlkem.c</div><p>ML-KEM-768 (FIPS 203) beside X25519 for version 3: a static node keypair, encapsulated by the initiator into the RESPONSE. The arithmetic is linux/pool_mlkem.c; pool_pqc.c draws the randomness and owns the workspace.</p></article>
   </div>
 </div>
@@ -487,11 +489,16 @@ footer .fi{max-width:1180px;margin:0 auto;display:flex;flex-wrap:wrap;gap:1rem;j
 <section id="packet">
 <h2>5 · The wire protocol</h2>
 
-<h3 id="packet-fields">5.1 Packet anatomy (F1–F11)</h3>
-<p>Every POOL packet is an 80-byte header followed by a payload. All multi-byte
-   fields are big-endian. The bar below is drawn to scale.</p>
+<h3 id="packet-fields">5.1 Packet anatomy (F1–F10)</h3>
+<p>Every POOL packet is a 48-byte header followed by a payload. All multi-byte
+   fields are big-endian. On an established session the whole header is the
+   AEAD's associated data and the payload is ChaCha20-Poly1305 ciphertext plus
+   its 16-byte tag, so one tag covers header and payload; v4's separate
+   HMAC-SHA256 field is gone. Handshake packets travel before any key exists
+   and are bound by the handshake transcript instead. The bar below is drawn
+   to scale.</p>
 
-<div class="bytes" role="img" aria-label="80-byte POOL header laid out to scale">
+<div class="bytes" role="img" aria-label="48-byte POOL header laid out to scale">
   <div class="byte b-ver" style="flex:1 1 6%">F1<br><small>ver+type · 1 B</small></div>
   <div class="byte b-rsv" style="flex:1 1 6%">rsv<br><small>1 B</small></div>
   <div class="byte b-flags" style="flex:2 1 9%">F2 flags<br><small>2 B</small></div>
@@ -502,26 +509,26 @@ footer .fi{max-width:1180px;margin:0 auto;display:flex;flex-wrap:wrap;gap:1rem;j
   <div class="byte b-len" style="flex:2 1 9%">F7 len<br><small>2 B</small></div>
   <div class="byte b-ch" style="flex:1 1 7%">F9 ch<br><small>1 B</small></div>
   <div class="byte b-rsv" style="flex:1 1 7%">F10<br><small>1 B</small></div>
-  <div class="byte b-hmac" style="flex:32 1 55%">F11 HMAC-SHA256<br><small>32 B</small></div>
 </div>
 
 <div class="tw"><table>
   <caption>Header fields, with offsets in <code>struct pool_header</code></caption>
   <thead><tr><th>#</th><th>Field</th><th>Offset</th><th>Size</th><th>Meaning</th></tr></thead>
   <tbody>
-    <tr><td>F1</td><td>Version / Type</td><td>0</td><td>4 + 4 bits</td><td>Upper nibble is the version (4), lower nibble the packet type. Split by <code>pool_pkt_version()</code> / <code>pool_pkt_type()</code>.</td></tr>
+    <tr><td>F1</td><td>Version / Type</td><td>0</td><td>4 + 4 bits</td><td>Upper nibble is the version (5), lower nibble the packet type. Split by <code>pool_pkt_version()</code> / <code>pool_pkt_type()</code>.</td></tr>
     <tr><td>F2</td><td>Flags</td><td>1</td><td>16 bits</td><td>Bitfield, §5.2.</td></tr>
-    <tr><td>F3</td><td>Sequence</td><td>4</td><td>64 bits</td><td>CSPRNG-derived, incremented per packet; the AEAD nonce derives from it (§8.4).</td></tr>
+    <tr><td>F3</td><td>Sequence</td><td>4</td><td>64 bits</td><td>Per-direction counter; the AEAD nonce is the direction's 4-byte prefix plus <code>be64(seq)</code> (§8.4).</td></tr>
     <tr><td>F4</td><td>Ack</td><td>12</td><td>64 bits</td><td>Acknowledges the peer's last received sequence.</td></tr>
     <tr><td>F5</td><td>Session ID</td><td>20</td><td>16 bytes</td><td>Generated during INIT; identifies the session on the wire.</td></tr>
     <tr><td>F6</td><td>Timestamp</td><td>36</td><td>64 bits</td><td>Monotonic clock for RTT and jitter.</td></tr>
-    <tr><td>F7</td><td>Payload length</td><td>44</td><td>16 bits</td><td>Encrypted payload size in bytes.</td></tr>
+    <tr><td>F7</td><td>Payload length</td><td>44</td><td>16 bits</td><td>Encrypted payload size in bytes, tag included.</td></tr>
     <tr><td>F9</td><td>Channel</td><td>46</td><td>8 bits</td><td>Multiplexed channel within the session, 0–255. Credit is per channel (§9).</td></tr>
     <tr><td>F10</td><td>Reserved</td><td>47</td><td>8 bits</td><td>Must be zero.</td></tr>
-    <tr><td>F11</td><td>HMAC</td><td>48</td><td>32 bytes</td><td>HMAC-SHA256 over header and payload; compared in constant time.</td></tr>
-    <tr><td>F8</td><td><em>(spec-only)</em></td><td>—</td><td>—</td><td>The spec's field table lists "Reserved (8)" separately; in the C struct that byte is F10, and F7 and F9 are adjacent at bytes 44–46.</td></tr>
   </tbody>
 </table></div>
+<p>The reserved byte at offset 1 (between F1 and F2) is part of F1's two-byte
+   pair in the packed <code>struct pool_header</code> and carries no field
+   number of its own; there is no F8.</p>
 
 <h3 id="types">5.2 Packet types, flags and error codes</h3>
 <div class="tw"><table>
@@ -540,7 +547,7 @@ footer .fi{max-width:1180px;margin:0 auto;display:flex;flex-wrap:wrap;gap:1rem;j
     <tr><td>0x9</td><td>ROLLBACK</td><td>Atomic rollback to the previous configuration.</td></tr>
     <tr><td>0xA</td><td>DISCOVER</td><td>MTU probing and peer discovery.</td></tr>
     <tr><td>0xB</td><td>JOURNAL</td><td>Change-journal synchronisation.</td></tr>
-    <tr><td>0xC</td><td>INTEGRITY</td><td>T2/T4 peer crypto challenge-response. Defined in both headers; the spec's §2.1 table still lists 0xF as RESERVED.</td></tr>
+    <tr><td>0xC</td><td>—</td><td>Unassigned. Version 4's INTEGRITY challenge; version 5 removed it, since every authenticated packet proves what its answer did.</td></tr>
   </tbody>
 </table></div>
 
@@ -558,15 +565,19 @@ footer .fi{max-width:1180px;margin:0 auto;display:flex;flex-wrap:wrap;gap:1rem;j
     <tr><td>7</td><td>ROLLBACK_READY</td><td>Node supports atomic rollback.</td></tr>
     <tr><td>8</td><td>CONFIG_LOCKED</td><td>Configuration changes are frozen.</td></tr>
     <tr><td>9</td><td>JOURNAL_SYNC</td><td>Journal synchronisation in progress.</td></tr>
-    <tr><td>10–15</td><td>reserved</td><td>Must be zero.</td></tr>
+    <tr><td>10</td><td>PARTIAL</td><td>Partial delivery (raw-transport ARQ).</td></tr>
+    <tr><td>11</td><td>CONFIG_CONFIRM_REQ</td><td>Configuration change requires confirmation.</td></tr>
+    <tr><td>12</td><td>RESPONDER</td><td>Set on every session packet the responder sends; clear on the initiator's. The header is authenticated, so a packet reflected back at its sender is refused.</td></tr>
+    <tr><td>13–15</td><td>reserved</td><td>Must be zero; a session packet with any of them set is refused.</td></tr>
   </tbody>
 </table></div>
 
 <div class="tw"><table>
-  <caption>Error codes carried by CLOSE (<code>linux/pool.h:170–179</code>)</caption>
+  <caption>Error codes carried by CLOSE (<code>common/pool_proto.h</code>, which <code>linux/pool.h</code>'s list must equal)</caption>
   <thead><tr><th>Code</th><th>Name</th><th>Cause</th></tr></thead>
   <tbody>
-    <tr><td>0x01</td><td>AUTH_FAIL</td><td>Authentication or HMAC verification failed.</td></tr>
+    <tr><td>0x00</td><td>NONE</td><td>Graceful close, no error.</td></tr>
+    <tr><td>0x01</td><td>AUTH_FAIL</td><td>AEAD tag check or handshake-proof verification failed.</td></tr>
     <tr><td>0x02</td><td>DECRYPT_FAIL</td><td>AEAD decryption failed.</td></tr>
     <tr><td>0x03</td><td>SEQ_INVALID</td><td>Sequence outside the replay window.</td></tr>
     <tr><td>0x04</td><td>FRAG_TIMEOUT</td><td>Reassembly timed out (5 s).</td></tr>
@@ -576,15 +587,14 @@ footer .fi{max-width:1180px;margin:0 auto;display:flex;flex-wrap:wrap;gap:1rem;j
     <tr><td>0x08</td><td>JOURNAL_FULL</td><td>Journal storage exhausted.</td></tr>
     <tr><td>0x09</td><td>OVERLOAD</td><td>Backpressure, or the peer sent past its credit (§9).</td></tr>
     <tr><td>0x0A</td><td>VERSION_MISMATCH</td><td>Protocol version incompatible — sent at the first INIT.</td></tr>
+    <tr><td>0x0B</td><td>SESSION_FULL</td><td>Session table full.</td></tr>
+    <tr><td>0x0C</td><td>NO_SERVICE</td><td>Nothing listens on the service asked for.</td></tr>
   </tbody>
 </table></div>
 
-<div class="note warn"><strong>Two error tables exist.</strong>
-  <code>common/pool_proto.h:94–100</code> defines a second, shorter <code>POOL_ERR_*</code> set
-  (SESSION_FULL, PROTOCOL, TIMEOUT, VERSION) used by the userspace tools, while
-  <code>linux/pool.h</code> defines the ten wire codes above. They are not the same
-  enumeration; read the header your code includes. Spec §13.9 also names
-  <code>VERSION_DOWNGRADE</code> where the code sends <code>VERSION_MISMATCH</code>.</div>
+<div class="note warn"><strong>One name differs in the spec.</strong> Spec §13.9
+  names <code>VERSION_DOWNGRADE</code> where the code sends
+  <code>VERSION_MISMATCH</code>.</div>
 </section>
 
 <!-- ───────────────────────── 6 ───────────────────────── -->
@@ -703,7 +713,7 @@ footer .fi{max-width:1180px;margin:0 auto;display:flex;flex-wrap:wrap;gap:1rem;j
   <li><b>Check credit.</b> <a href="#c24">C24</a> answers <code>pool_credit_tx_fits()</code> for the channel and length. No credit → the sender waits on the session's credit condition (<code>pool_data.c:623</code>).</li>
   <li><b>Fragment.</b> Above the path MTU from <a href="#c25">C25</a>, <a href="#c23">C23</a> splits the message and sets FRAGMENT / LAST_FRAG. A fragmented message consumes its full byte cost when its <em>first</em> fragment arrives.</li>
   <li><b>Sequence.</b> Increment the session's sequence number.</li>
-  <li><b>Seal.</b> <a href="#c18">C18</a> encrypts with ChaCha20-Poly1305, appends the 16-byte Poly1305 tag, then computes the 32-byte HMAC over header and payload.</li>
+  <li><b>Seal.</b> <a href="#c18">C18</a> encrypts with ChaCha20-Poly1305, appends the 16-byte Poly1305 tag, and sends the 48-byte header as the AEAD's associated data. There is no per-packet HMAC.</li>
   <li><b>Charge credit.</b> <code>pool_credit_tx_charge()</code>; granted limits only ever rise (<code>pool_credit_tx_raise()</code>).</li>
   <li><b>Frame and send.</b> <a href="#c21">C21</a> writes to TCP with <code>MSG_MORE</code> to coalesce header and payload and <code>TCP_NODELAY</code> to avoid delay; <a href="#c22">C22</a> writes to raw IP 253.</li>
   <li><b>Record.</b> Update <code>packets_since_rekey</code>; <a href="#c26">C26</a> decides whether a REKEY is due (§8.5).</li>
@@ -711,10 +721,9 @@ footer .fi{max-width:1180px;margin:0 auto;display:flex;flex-wrap:wrap;gap:1rem;j
 
 <h3>8.2 Receive path (R1–R8)</h3>
 <ol class="steps">
-  <li><b>Read header.</b> <a href="#c21">C21</a>/<a href="#c22">C22</a> read 80 bytes and validate version, type and lengths.</li>
-  <li><b>Verify HMAC.</b> Constant-time compare; a mismatch is AUTH_FAIL 0x01.</li>
+  <li><b>Read header.</b> <a href="#c21">C21</a>/<a href="#c22">C22</a> read 48 bytes and validate version, type and lengths.</li>
+  <li><b>Open.</b> AEAD decrypt with the nonce for this direction's key (§8.4); the tag check covers the header and payload. A failure is AUTH_FAIL 0x01.</li>
   <li><b>Replay check.</b> A 64-entry bitmap window (<code>POOL_REPLAY_WINDOW</code>, <code>pool_internal.h:114</code>) rejects a sequence outside the window — SEQ_INVALID 0x03. The window resets on every key install.</li>
-  <li><b>Open.</b> AEAD decrypt with the nonce derived from this packet's sequence (§8.4).</li>
   <li><b>State legality.</b> <a href="#c35">C35</a>'s matrix decides whether the packet type is legal in the current state.</li>
   <li><b>Reassemble.</b> <a href="#c23">C23</a> collects fragments; a slot older than 5 s is evicted and reported as FRAG_TIMEOUT 0x04.</li>
   <li><b>Credit accounting.</b> <a href="#c24">C24</a> counts arrived bytes and messages and, once everything subscribed on a channel has been delivered, grants more credit — the next HEARTBEAT carries it.</li>
@@ -729,17 +738,17 @@ footer .fi{max-width:1180px;margin:0 auto;display:flex;flex-wrap:wrap;gap:1rem;j
    defined in <a href="#c33">C33</a> but no code path uses it — the real bound is the 16 slots.</p>
 
 <h3>8.4 Nonce construction (amendment P01)</h3>
-<p>The 96-bit ChaCha20-Poly1305 nonce is <strong><code>hmac_key[0:4] ‖ be64(seq)</code></strong>
-   (<code>linux/pool_crypto.c:1106–1109</code>). Three consequences worth knowing:</p>
-<ul>
-  <li>The 4-byte prefix is drawn from the HMAC key rather than randomised independently, so
-      uniqueness rests entirely on the sequence number.</li>
-  <li>There is <strong>no direction bit</strong>. XORing one into <code>nonce[0:4]</code> would break
-      P01 word for word, and v1 has no role negotiation to split the AEAD key by.</li>
-  <li>The two-time-pad risk is closed by the sequence construction instead: the header carries
-      the sequence the AEAD used in both directions, so an outbound and an inbound packet at the
-      same sequence cannot meet at one (key, nonce) pair.</li>
-</ul>
+<p>The 96-bit ChaCha20-Poly1305 nonce is <strong><code>prefix ‖ be64(seq)</code></strong>:
+   a 4-byte prefix that comes out of the same key derivation as the key, plus the
+   header's 64-bit sequence number. One key and one prefix belong to one
+   direction of one session epoch, and the counter grows by one per packet under
+   that key, so a (key, nonce) pair never repeats. The RESPONDER flag (bit 12)
+   tells the two directions apart on the wire, and a packet reflected back at its
+   sender opens under neither of its receiving keys. Version 4 shared one key
+   and one HMAC-derived prefix between the directions, so an outbound and an
+   inbound packet at the same sequence could meet at one (key, nonce) pair;
+   per-direction keys are what version 5 replaced that with. Spec §13.1 is
+   normative.</p>
 
 <h3>8.5 Rekey</h3>
 <p>Rotation is triggered inside the <a href="#c26">C26</a> heartbeat sweep
@@ -762,7 +771,7 @@ footer .fi{max-width:1180px;margin:0 auto;display:flex;flex-wrap:wrap;gap:1rem;j
 <!-- ───────────────────────── 9 ───────────────────────── -->
 <section id="credit">
 <h2>9 · Flow control (receive credit)</h2>
-<p>Mandatory in v4. Every session keeps, <strong>per channel and per direction</strong>, running
+<p>Mandatory in version 5. Every session keeps, <strong>per channel and per direction</strong>, running
    totals of DATA messages and payload bytes sent, against limits the receiver has granted
    (<a href="#c24">C24</a>, <code>common/pool_credit.h</code>).</p>
 <div class="seq" role="img" aria-label="Credit exchange">
@@ -838,9 +847,9 @@ footer .fi{max-width:1180px;margin:0 auto;display:flex;flex-wrap:wrap;gap:1rem;j
 <h3>11.1 Tenets T1–T8 and the components that carry them</h3>
 <div class="tenets">
   <div class="tenet"><b>T1</b>Continuous runtime attestation<p>Self-tests re-execute on a schedule, not once at load.</p><div class="who">C26 · C18</div></div>
-  <div class="tenet"><b>T2</b>Behavioural over binary verification<p>Verify what crypto outputs; challenge the peer.</p><div class="who">C18 · C48 · INTEGRITY packets</div></div>
-  <div class="tenet"><b>T3</b>Hardware root of trust<p>TPM/PCR hooks; a software PCR until hardware exists.</p><div class="who">C31</div></div>
-  <div class="tenet"><b>T4</b>Replicated execution with consensus<p><code>state_digest</code> in telemetry is compared across peers; mutual HMAC is the primitive.</p><div class="who">C17 · C26</div></div>
+  <div class="tenet"><b>T2</b>Behavioural over binary verification<p>Verify what crypto outputs; the peer opens every packet.</p><div class="who">C18 · C48</div></div>
+  <div class="tenet"><b>T3</b>Hardware root of trust<p>TPM/PCR hooks only: a software PCR the module keeps itself, mirrored to resettable PCR 16; measuring the module is the kernel's (IMA).</p><div class="who">C31</div></div>
+  <div class="tenet"><b>T4</b>Replicated execution with consensus<p><code>state_digest</code> in telemetry is compared across peers; every packet's AEAD tag is checked by the peer.</p><div class="who">C17 · C26</div></div>
   <div class="tenet"><b>T5</b>Cryptographic execution proofs<p>Merkle-chained journal; cross-verifiable key derivation.</p><div class="who">C27 · C20</div></div>
   <div class="tenet"><b>T6</b>Self-verifying code<p>Embedded checksums, stack protectors, control-flow integrity support.</p><div class="who">C18 · C38</div></div>
   <div class="tenet"><b>T7</b>Append-only external audit logs<p>Journal replicated to peers; evidence leaves the module through procfs and syslog.</p><div class="who">C27 · C12</div></div>
@@ -851,10 +860,9 @@ footer .fi{max-width:1180px;margin:0 auto;display:flex;flex-wrap:wrap;gap:1rem;j
 <div class="card">
   <h4 style="margin-bottom:.5rem">In the module — every 12 heartbeats ≈ 60 s (<code>pool_telemetry.c:99–126</code>)</h4>
   <ol>
-    <li><code>pool_crypto_runtime_selftest()</code> — re-run the crypto self-tests.</li>
+    <li><code>pool_crypto_runtime_selftest()</code> — re-run the crypto self-tests (AEAD, HKDF, Ed25519, and the handshake HMAC); a failure marks the module <code>integrity_compromised</code>.</li>
     <li><code>pool_crypto_spot_check()</code> — spot-check outputs against known-good values.</li>
-    <li>Re-verify the <code>.text</code> section CRC-32 against <code>pool.text_crc32</code>; a mismatch marks the module <code>integrity_compromised</code>.</li>
-    <li>Send an INTEGRITY challenge to the peer (T2/T4).</li>
+    <li>Re-read the <code>.text</code> section CRC-32 and report a change from <code>pool.text_crc32</code>; it refuses nothing, because the kernel patches module text itself (ftrace, kprobes, jump labels, live patching).</li>
     <li>Publish the journal head to syslog.</li>
   </ol>
   <p><code>/proc/pool/integrity</code> and <code>/proc/pool/attestation</code> expose the result: module
@@ -883,12 +891,12 @@ footer .fi{max-width:1180px;margin:0 auto;display:flex;flex-wrap:wrap;gap:1rem;j
 <div class="tw"><table>
   <thead><tr><th>Family</th><th>Count</th><th>Subject</th></tr></thead>
   <tbody>
-    <tr><td>RT-C01…C06</td><td>6</td><td>Crypto path tampering: binary modified after insmod, HMAC bypass, key extraction, nonce leak, HKDF replacement, RNG compromise.</td></tr>
+    <tr><td>RT-C01…C06</td><td>6</td><td>Crypto path tampering: binary modified after insmod, AEAD-tag or handshake-proof verification overlaid to always pass, key extraction, nonce leak, HKDF replacement, RNG compromise.</td></tr>
     <tr><td>RT-S01…S05</td><td>5</td><td>Session/state tampering: struct modification, sequence overlay, rekey suppression, puzzle bypass, state-machine override.</td></tr>
     <tr><td>RT-A01…A04</td><td>4</td><td>Audit tampering: procfs falsification, journal forgery, self-test falsification, telemetry manipulation.</td></tr>
     <tr><td>RT-U01…U05</td><td>5</td><td>Userspace tampering: binary replacement, bridge plaintext intercept, shim redirect, vault path bypass, relay score manipulation.</td></tr>
     <tr><td>RT-X01</td><td>1</td><td>Architecture drift — caught by <a href="#c45">C45</a>.</td></tr>
-    <tr><td>RT-K01…K09</td><td>9</td><td>Windows-specific modes; <code>traceability.md</code> records that none has a BDD scenario yet.</td></tr>
+    <tr><td>RT-K01…K09</td><td>9</td><td>Windows-specific modes; each has a BDD scenario in <code>failure_modes.feature</code> Category 8 (see <code>traceability.md</code>). RT-K05 pins <code>windows/driver/pool_km_crypto.c</code> <code>pool_km_open_packet</code>: the replay window is checked before the AEAD and committed only after the tag verifies, against both receiving keys; <code>pool_km_stage_next</code> empties the new window.</td></tr>
   </tbody>
 </table></div>
 </section>
@@ -965,16 +973,12 @@ footer .fi{max-width:1180px;margin:0 auto;display:flex;flex-wrap:wrap;gap:1rem;j
 <p>Recorded here rather than silently fixed, because each is a fact a reader will
    otherwise trip over.</p>
 <ol>
-  <li><code>linux/pool.h</code>'s top comment still says "protocol version 2" while <code>POOL_VERSION</code> is 4.</li>
-  <li>Two different <code>POOL_ERR_*</code> enumerations exist (<a href="#c33">C33</a>, §5.2).</li>
-  <li>Spec §2.1 lists <code>0xF RESERVED</code> and omits <code>0xC INTEGRITY</code>, which both headers define.</li>
   <li>Spec §13.9 names <code>VERSION_DOWNGRADE</code>; the code sends <code>VERSION_MISMATCH</code>.</li>
   <li><code>POOL_MAX_FRAGS 256</code> is defined but unused; the real bound is 16 slots.</li>
   <li><code>windows/README.md</code> says 3720 s; <code>pool_km_internal.h</code> says 3540.</li>
   <li><code>common/README.md</code>'s platform table still marks Windows and macOS "Not started".</li>
-  <li><code>linux/pool_pqc.c</code> compiles but has no call site.</li>
-  <li><code>pool_vault</code> advertises <code>sync</code> and <code>peers</code> in its usage banner, but only <code>serve</code>, <code>push</code>, <code>pull</code> and <code>status</code> are dispatched.</li>
-  <li><code>traceability.md</code> records that the nine RT-K Windows failure modes have no BDD scenario yet.</li>
+  <li><code>traceability.md</code> formerly recorded that the nine RT-K Windows failure modes had no BDD scenario yet; resolved — each RT-K mode now has a scenario in <code>failure_modes.feature</code> Category 8 (see traceability.md).</li>
+  <li><code>spec/SECURITY.md</code> §8 gives version 5 the documentation ID 0x03, a version's fixed suite, not a runtime-selectable cipher ID.</li>
 </ol>
 </section>
 

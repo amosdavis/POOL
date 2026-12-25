@@ -9,14 +9,13 @@
  * bridge at the edge for TCP clients that haven't migrated yet.
  *
  * Usage:
- *   pool_bridge --tcp-listen 8080 --pool-dest 10.4.4.101 --pool-port 9253
- *   pool_bridge --pool-listen 9253 --tcp-dest 10.4.4.200 --tcp-port 80
- *   pool_bridge --dual 8080 --pool-port 9253 --dest 10.4.4.101
+ *   pool_bridge tcp2pool <tcp_port> <pool_dest> [pool_port] --peer <addr|any>
+ *   pool_bridge pool2tcp <pool_port> <tcp_dest> <tcp_port>
  *
  * Modes:
- *   TCP→POOL:  Accept TCP, forward over POOL (for migrating clients)
- *   POOL→TCP:  Accept POOL, forward over TCP (for migrating servers)
- *   DUAL:      Both directions (edge bridge)
+ *   tcp2pool:  Accept TCP, forward over POOL (for migrating clients)
+ *   pool2tcp:  Accept POOL, forward over TCP (for migrating servers)
+ * An edge that needs both directions runs one bridge for each.
  */
 
 #include <stdio.h>
@@ -93,11 +92,39 @@ typedef char pool_bridge_buf_size_assert[(BRIDGE_BUF_SIZE >= POOL_MAX_PAYLOAD) ?
 
 static volatile int running = 1;
 static uint8_t g_pool_version = POOL_VERSION;  /* POOL protocol version for outbound connections */
+/* tcp2pool: the POOL address the destination must prove (--peer), or
+ * g_peer_any to take whichever identity it proves (--peer any) */
+static uint8_t g_peer_addr[POOL_ADDR_SIZE];
+static int g_peer_set, g_peer_any;
+
+/* --peer: 64 hex digits */
+static int parse_pool_addr(const char *s, uint8_t out[POOL_ADDR_SIZE])
+{
+    size_t i;
+
+    if (strlen(s) != 2 * POOL_ADDR_SIZE)
+        return -1;
+    for (i = 0; i < 2 * POOL_ADDR_SIZE; i++) {
+        char c = s[i];
+        int v = (c >= '0' && c <= '9') ? c - '0' :
+                (c >= 'a' && c <= 'f') ? c - 'a' + 10 :
+                (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1;
+
+        if (v < 0)
+            return -1;
+        if (i % 2 == 0)
+            out[i / 2] = (uint8_t)(v << 4);
+        else
+            out[i / 2] |= (uint8_t)v;
+    }
+    return 0;
+}
 static int g_max_bridges = MAX_BRIDGES;        /* configurable active bridge cap (1..MAX_BRIDGES) */
 
 struct bridge_conn {
     volatile int active;
     volatile int closing;
+    int pending;       /* pool2tcp: taken, its TCP destination not yet up */
     int tcp_fd;        /* TCP side socket */
     int pool_fd;       /* /dev/pool fd */
     int session_idx;   /* POOL session index */
@@ -379,6 +406,10 @@ static int run_tcp_to_pool(uint16_t tcp_port,
         }
         creq.peer_port = pool_port;
         creq.pool_version = g_pool_version;
+        if (g_peer_any)
+            creq.flags |= POOL_CONNECT_ANY_PEER;
+        else
+            memcpy(creq.expect_addr, g_peer_addr, POOL_ADDR_SIZE);
 
         ret = pool_dev_ioctl(bc->pool_fd, POOL_IOC_CONNECT, &creq);
         if (ret < 0) {
@@ -433,6 +464,110 @@ static int run_tcp_to_pool(uint16_t tcp_port,
 }
 
 /* POOL→TCP mode: accept POOL sessions, forward to TCP destination */
+
+/* A TCP connection to the pool2tcp destination, or -1 */
+static int bridge_connect_dest(const struct sockaddr_storage *tcp_dest,
+                               uint16_t tcp_port)
+{
+    int fd = (int)socket(tcp_dest->ss_family, SOCK_STREAM, 0);
+
+    if (fd < 0)
+        return -1;
+    bridge_tcp_nodelay(fd);
+    if (tcp_dest->ss_family == AF_INET6) {
+        struct sockaddr_in6 dest6;
+        const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)tcp_dest;
+
+        memset(&dest6, 0, sizeof(dest6));
+        dest6.sin6_family = AF_INET6;
+        memcpy(&dest6.sin6_addr, &s6->sin6_addr, 16);
+        dest6.sin6_port = htons(tcp_port);
+        if (connect(fd, (struct sockaddr *)&dest6, sizeof(dest6)) < 0) {
+            tcp_close(fd);
+            return -1;
+        }
+    } else {
+        struct sockaddr_in dest4;
+        const struct sockaddr_in *s4 = (const struct sockaddr_in *)tcp_dest;
+
+        memset(&dest4, 0, sizeof(dest4));
+        dest4.sin_family = AF_INET;
+        dest4.sin_addr = s4->sin_addr;
+        dest4.sin_port = htons(tcp_port);
+        if (connect(fd, (struct sockaddr *)&dest4, sizeof(dest4)) < 0) {
+            tcp_close(fd);
+            return -1;
+        }
+    }
+    return fd;
+}
+
+/* A taken session: connect its TCP side and start bridging, or leave it
+ * pending for bridge_retry_pending */
+static void bridge_start(struct bridge_conn *bc,
+                         const struct sockaddr_storage *tcp_dest,
+                         uint16_t tcp_port, const char *dest_str)
+{
+    bc->tcp_fd = bridge_connect_dest(tcp_dest, tcp_port);
+    if (bc->tcp_fd < 0)
+        return;
+    bc->pending = 0;
+    printf("  bridge: POOL session %d → TCP %s:%d\n",
+           bc->session_idx, dest_str, tcp_port);
+    /* The harness counts these lines while the bridge is still running,
+       and msvcrt does not flush at the newline the way glibc does, so the
+       flush is explicit rather than left to setvbuf's mode. */
+    fflush(stdout);
+    /* Same as the TCP→POOL path: an unstarted thread must not leave an
+     * active slot behind with a zero handle to join. */
+    if (pthread_create(&bc->thread, NULL, bidir_thread, bc) != 0) {
+        fprintf(stderr, "pool_bridge: cannot start bridge thread: %s\n",
+                strerror(errno));
+        bidir_thread(bc);
+    }
+}
+
+/* Is the session in slot idx still this program's, and up? */
+static int bridge_session_alive(int idx)
+{
+    struct pool_session_list list;
+    struct pool_session_info infos[POOL_MAX_SESSIONS];
+    uint32_t i;
+
+    memset(&list, 0, sizeof(list));
+    list.max_sessions = POOL_MAX_SESSIONS;
+    list.info_ptr = (uint64_t)(uintptr_t)infos;
+    list.info_size = sizeof(infos[0]);
+    if (pool_dev_ioctl(pool_fd_global, POOL_IOC_SESSIONS, &list) < 0)
+        return 1;          /* cannot tell: keep trying */
+    if (list.count > POOL_MAX_SESSIONS)
+        list.count = POOL_MAX_SESSIONS;
+    for (i = 0; i < list.count; i++)
+        if ((int)infos[i].index == idx)
+            return infos[i].owned &&
+                   (infos[i].state == POOL_STATE_ESTABLISHED ||
+                    infos[i].state == POOL_STATE_REKEYING);
+    return 0;
+}
+
+static void bridge_retry_pending(const struct sockaddr_storage *tcp_dest,
+                                 uint16_t tcp_port, const char *dest_str)
+{
+    int j;
+
+    for (j = 0; j < g_max_bridges; j++) {
+        struct bridge_conn *bc = &bridges[j];
+
+        if (!bc->active || !bc->pending)
+            continue;
+        if (!bridge_session_alive(bc->session_idx)) {
+            bridge_conn_release(bc);
+            continue;
+        }
+        bridge_start(bc, tcp_dest, tcp_port, dest_str);
+    }
+}
+
 static int run_pool_to_tcp(uint16_t pool_port,
                            const struct sockaddr_storage *tcp_dest,
                            uint16_t tcp_port)
@@ -452,131 +587,79 @@ static int run_pool_to_tcp(uint16_t pool_port,
     if (pool_fd_global < 0) { perror("/dev/pool"); return 1; }
 
     if (pool_dev_ioctl(pool_fd_global, POOL_IOC_LISTEN, &port) < 0) {
-        perror("POOL listen"); pool_dev_close(pool_fd_global); return 1;
+        perror("POOL listen");
+        if (errno == EADDRINUSE)
+            fprintf(stderr, "pool_bridge: another program listens on POOL port %u\n",
+                    (unsigned)port);
+        pool_dev_close(pool_fd_global);
+        return 1;
     }
 
     printf("pool_bridge: POOL:%d → TCP:%s:%d\n",
            pool_port, dest_str, tcp_port);
 
-    /* Poll for new POOL sessions, bridge to TCP */
+    /*
+     * Take each session the listener accepts (POOL_IOC_ACCEPT) and bridge
+     * it to TCP. Taking makes this program its owner: no other program can
+     * drive it, and an outgoing session of tcp2pool on the same host is
+     * never taken. A session is taken only when a bridge slot is free; the
+     * rest wait in the module, as connections wait in a TCP backlog. One
+     * whose TCP destination does not answer yet is kept and tried again
+     * every 100 ms for as long as the session lasts, as the bridge always
+     * did.
+     */
     while (running) {
-        struct pool_session_list list;
-        struct pool_session_info infos[POOL_MAX_SESSIONS];
-        uint32_t i;
+        struct pool_accept_req areq;
+        struct bridge_conn *bc = NULL;
+        int j;
 
-        memset(&list, 0, sizeof(list));
-        list.max_sessions = POOL_MAX_SESSIONS;
-        list.info_ptr = (uint64_t)(uintptr_t)infos;
-        pool_dev_ioctl(pool_fd_global, POOL_IOC_SESSIONS, &list);
+        bridge_retry_pending(tcp_dest, tcp_port, dest_str);
 
-        /* infos[] is sized by POOL_MAX_SESSIONS; bound the count independently so
-         * a bogus list.count cannot walk off the end of the array (the same
-         * clamp vault/pool_vault.c applies). */
-        if (list.count > POOL_MAX_SESSIONS)
-            list.count = POOL_MAX_SESSIONS;
-
-        for (i = 0; i < list.count; i++) {
-            int found = 0, j;
-            struct bridge_conn *bc;
-
-            if (infos[i].state != POOL_STATE_ESTABLISHED) continue;
-
-            /* Hold lock across check + allocate to prevent TOCTOU race */
-            pthread_mutex_lock(&bridge_lock);
-
-            /* Check if we already have a bridge for this session */
-            for (j = 0; j < g_max_bridges; j++) {
-                if (bridges[j].active &&
-                    bridges[j].session_idx == (int)infos[i].index) {
-                    found = 1;
-                    break;
-                }
-            }
-            if (found) {
-                pthread_mutex_unlock(&bridge_lock);
-                continue;
-            }
-
-            /* Allocate a bridge slot while still holding the lock */
-            bc = NULL;
-            for (j = 0; j < g_max_bridges; j++) {
-                if (!bridges[j].active) {
-                    memset(&bridges[j], 0, sizeof(bridges[j]));
-                    bridges[j].active = 1;
-                    bc = &bridges[j];
-                    break;
-                }
-            }
-            pthread_mutex_unlock(&bridge_lock);
-
-            if (!bc) {
-                fprintf(stderr, "pool_bridge: connection limit reached (%d/%d)\n",
-                        g_max_bridges, g_max_bridges);
-                continue;
-            }
-
-            bc->pool_fd = pool_fd_global;
-            bc->session_idx = infos[i].index;
-
-            /* Connect to TCP dest */
-            bc->tcp_fd = socket(tcp_dest->ss_family, SOCK_STREAM, 0);
-            if (bc->tcp_fd < 0) { bc->active = 0; continue; }
-            bridge_tcp_nodelay(bc->tcp_fd);
-
-            if (tcp_dest->ss_family == AF_INET6) {
-                struct sockaddr_in6 dest6;
-                const struct sockaddr_in6 *s6 =
-                    (const struct sockaddr_in6 *)tcp_dest;
-                memset(&dest6, 0, sizeof(dest6));
-                dest6.sin6_family = AF_INET6;
-                memcpy(&dest6.sin6_addr, &s6->sin6_addr, 16);
-                dest6.sin6_port = htons(tcp_port);
-                if (connect(bc->tcp_fd, (struct sockaddr *)&dest6,
-                            sizeof(dest6)) < 0) {
-                    tcp_close(bc->tcp_fd);
-                    bc->active = 0;
-                    continue;
-                }
-            } else {
-                struct sockaddr_in dest4;
-                const struct sockaddr_in *s4 =
-                    (const struct sockaddr_in *)tcp_dest;
-                memset(&dest4, 0, sizeof(dest4));
-                dest4.sin_family = AF_INET;
-                dest4.sin_addr = s4->sin_addr;
-                dest4.sin_port = htons(tcp_port);
-                if (connect(bc->tcp_fd, (struct sockaddr *)&dest4,
-                            sizeof(dest4)) < 0) {
-                    tcp_close(bc->tcp_fd);
-                    bc->active = 0;
-                    continue;
-                }
-            }
-
-            printf("  bridge: POOL session %d → TCP %s:%d\n",
-                   bc->session_idx, dest_str, tcp_port);
-            /* The harness counts these lines while the bridge is still
-               running, and msvcrt does not flush at the newline the way
-               glibc does, so the flush is explicit rather than left to
-               setvbuf's mode. */
-            fflush(stdout);
-            /* Same as the TCP→POOL path: an unstarted thread must not leave an
-             * active slot behind with a zero handle to join. */
-            if (pthread_create(&bc->thread, NULL, bidir_thread, bc) != 0) {
-                fprintf(stderr, "pool_bridge: cannot start bridge thread: %s\n",
-                        strerror(errno));
-                bidir_thread(bc);
+        pthread_mutex_lock(&bridge_lock);
+        for (j = 0; j < g_max_bridges; j++) {
+            if (!bridges[j].active) {
+                memset(&bridges[j], 0, sizeof(bridges[j]));
+                bridges[j].tcp_fd = -1;
+                bridges[j].session_idx = -1;
+                bc = &bridges[j];
+                break;
             }
         }
+        pthread_mutex_unlock(&bridge_lock);
+        if (!bc) {
+            usleep(100000);
+            continue;
+        }
 
-        usleep(100000); /* 100ms poll interval */
+        memset(&areq, 0, sizeof(areq));
+        areq.port = port;
+        areq.timeout_ms = 100;
+        if (pool_dev_ioctl(pool_fd_global, POOL_IOC_ACCEPT, &areq) < 0) {
+            if (errno != ETIMEDOUT && errno != EAGAIN && errno != EINTR) {
+                perror("POOL_IOC_ACCEPT");
+                usleep(100000);
+            }
+            continue;
+        }
+
+        pthread_mutex_lock(&bridge_lock);
+        bc->active = 1;
+        bc->pending = 1;
+        bc->pool_fd = pool_fd_global;
+        bc->session_idx = (int)areq.session_idx;
+        pthread_mutex_unlock(&bridge_lock);
+        bridge_start(bc, tcp_dest, tcp_port, dest_str);
     }
 
-    /* Clean shutdown: join all active bridge threads */
+    /* Clean shutdown: sessions still waiting for TCP close; join the
+     * bridge threads */
     {
         pthread_t threads_to_join[MAX_BRIDGES];
         int join_count = 0, idx;
 
+        for (idx = 0; idx < MAX_BRIDGES; idx++)
+            if (bridges[idx].active && bridges[idx].pending)
+                bridge_conn_release(&bridges[idx]);
         pthread_mutex_lock(&bridge_lock);
         for (idx = 0; idx < MAX_BRIDGES; idx++) {
             if (bridges[idx].active) {
@@ -590,7 +673,9 @@ static int run_pool_to_tcp(uint16_t pool_port,
             pthread_join(threads_to_join[idx], NULL);
     }
 
-    pool_dev_ioctl(pool_fd_global, POOL_IOC_STOP);
+    /* Only this bridge's listener stops: STOP would stop every service on
+     * the node */
+    pool_dev_ioctl(pool_fd_global, POOL_IOC_UNLISTEN, &port);
     pool_dev_close(pool_fd_global);
     return 0;
 }
@@ -600,22 +685,24 @@ static void usage(void)
     fprintf(stderr,
         "pool_bridge - TCP ↔ POOL protocol bridge\n\n"
         "Modes:\n"
-        "  pool_bridge tcp2pool <tcp_port> <pool_dest> [pool_port] [--pool-version N]\n"
-        "    Accept TCP on <tcp_port>, forward over POOL to <pool_dest>\n\n"
+        "  pool_bridge tcp2pool <tcp_port> <pool_dest> [pool_port] --peer <addr|any>\n"
+        "    Accept TCP on <tcp_port>, forward over POOL to <pool_dest>, which\n"
+        "    must prove the POOL address <addr> (any: whichever it proves)\n\n"
         "  pool_bridge pool2tcp <pool_port> <tcp_dest> <tcp_port>\n"
         "    Accept POOL on <pool_port>, forward to TCP <tcp_dest>:<tcp_port>\n\n"
         "Options:\n"
-        "  --pool-version N   POOL protocol version for outbound connections (default: 4)\n"
-        "                     4 = v4 (X25519 + ChaCha20-Poly1305, Ed25519 node identity,\n"
-        "                         receive credit)\n"
-        "  3 = v3 (X25519 + ML-KEM-768; the peer must hold a KEM key)\n"
+        "  --peer <addr|any>  The POOL address the tcp2pool destination must prove\n"
+        "  --pool-version N   POOL protocol version (only 5: X25519 + ML-KEM-768,\n"
+        "                     ChaCha20-Poly1305 per direction)\n"
         "  --max-bridges N    Maximum concurrent bridge connections (1..256, default: 256)\n\n"
+        "POOL runs as IP protocol 253 where the path carries it, and over TCP\n"
+        "<pool_port> where it does not yet: the module tries IP 253 first and\n"
+        "falls back to TCP when nothing answers there.\n"
         "Addresses can be IPv4 (10.4.4.101) or IPv6 (::1, [2001:db8::1])\n\n"
         "Examples:\n"
-        "  pool_bridge tcp2pool 8080 10.4.4.101 9253\n"
-        "  pool_bridge tcp2pool 8080 ::1 9253 --pool-version 4\n"
-        "Both modes need this node's identity loaded (poolctl identity load).\n"
-        "  pool_bridge pool2tcp 9253 127.0.0.1 80\n");
+        "  pool_bridge tcp2pool 8080 10.4.4.101 9253 --peer 0102...a5\n"
+        "  pool_bridge pool2tcp 9253 127.0.0.1 80\n"
+        "Both modes need this node's identity loaded (poolctl identity load).\n");
 }
 
 /* Resolve an address string (IPv4, IPv6, or hostname) */
@@ -712,21 +799,26 @@ int main(int argc, char **argv)
     for (i = 1; i < argc - 1; i++) {
         if (strcmp(argv[i], "--pool-version") == 0) {
             long v = atol(argv[i + 1]);
-            /* One fixed suite per version; the bridge picks, the
-             * endpoints never negotiate. Versions 1 and 2 are no longer
-             * spoken. */
-            if (v != POOL_VERSION && v != POOL_VERSION_PQC) {
+            /* One version is spoken (X25519 + ML-KEM-768, then per-
+             * direction ChaCha20-Poly1305); the flag stays so a script
+             * that names it keeps working, and names it correctly */
+            if (v != POOL_VERSION) {
                 fprintf(stderr,
-                        "pool_bridge: --pool-version must be %d or %d\n",
-                        POOL_VERSION, POOL_VERSION_PQC);
+                        "pool_bridge: --pool-version must be %d\n",
+                        POOL_VERSION);
                 return 1;
             }
             g_pool_version = (uint8_t)v;
-            if (g_pool_version == POOL_VERSION_PQC)
-                fprintf(stderr,
-                        "pool_bridge: requesting POOL v3 (PQC: X25519 + "
-                        "ML-KEM-768) for outbound connections; a module that "
-                        "loaded no KEM key refuses the connect\n");
+            i++;
+        } else if (strcmp(argv[i], "--peer") == 0) {
+            if (strcmp(argv[i + 1], "any") == 0) {
+                g_peer_any = 1;
+            } else if (parse_pool_addr(argv[i + 1], g_peer_addr) < 0) {
+                fprintf(stderr, "pool_bridge: --peer takes a POOL address "
+                                "(64 hex digits) or 'any'\n");
+                return 1;
+            }
+            g_peer_set = 1;
             i++;
         } else if (strcmp(argv[i], "--max-bridges") == 0) {
             long m = atol(argv[i + 1]);
@@ -757,6 +849,13 @@ int main(int argc, char **argv)
             }
         } else {
             pool_port = POOL_LISTEN_PORT;
+        }
+        /* Mutual authentication means naming who the far end must be */
+        if (!g_peer_set) {
+            fprintf(stderr, "pool_bridge: tcp2pool needs --peer <pool-address> "
+                            "(or --peer any to accept whichever identity the "
+                            "destination proves)\n");
+            return 1;
         }
         if (resolve_addr(argv[3], &dest_addr) < 0) return 1;
         return run_tcp_to_pool(tcp_port, &dest_addr, pool_port);

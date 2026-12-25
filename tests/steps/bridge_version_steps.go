@@ -145,10 +145,8 @@ func (b *bridgeVersionCtx) runIt() error {
 // theConnectRequestUsesProtocolVersion asserts the version the bridge will put
 // on the wire. The bridge does not print the chosen version on success, so the
 // assertion is on the source: g_pool_version must be set from the parsed flag
-// and the connect request must carry it. The membership test against
-// POOL_VERSION / POOL_VERSION_PQC is deliberately not here — the feature's
-// "version 2" is the spec's name for the wire version the module calls 4, and
-// that mismatch is reported rather than papered over.
+// and the connect request must carry it, and the version the scenario names
+// must be the one linux/pool.h defines.
 func (b *bridgeVersionCtx) theConnectRequestUsesProtocolVersion(v int) error {
 	src, err := repoReadRepoFile("bridge/pool_bridge.c")
 	if err != nil {
@@ -181,24 +179,19 @@ func (b *bridgeVersionCtx) theConnectRequestUsesProtocolVersion(v int) error {
 		v, joinInts(accepted, " or "))
 }
 
-/* acceptedVersions reads the two version constants out of linux/pool.h and
- * returns them in the order the parser tests them, so the step above fails with
- * the real accepted set rather than a hardcoded guess. */
+/* acceptedVersions reads the version constant out of linux/pool.h, so the
+ * step above fails with the real accepted set rather than a hardcoded guess.
+ * POOL speaks one version; the slice is for the error message's sake. */
 func (b *bridgeVersionCtx) acceptedVersions(src string) ([]int, error) {
 	hdr, err := repoReadRepoFile("linux/pool.h")
 	if err != nil {
 		return nil, err
 	}
-	out := make([]int, 0, 2)
-	if n := poolVersionOf(string(hdr), "POOL_VERSION"); n > 0 {
-		out = append(out, n)
-	} else {
+	n := poolVersionOf(string(hdr), "POOL_VERSION")
+	if n <= 0 {
 		return nil, fmt.Errorf("linux/pool.h defines no POOL_VERSION")
 	}
-	if n := poolVersionOf(string(hdr), "POOL_VERSION_PQC"); n > 0 {
-		out = append(out, n)
-	}
-	return out, nil
+	return []int{n}, nil
 }
 
 func joinInts(xs []int, sep string) string {
@@ -227,24 +220,13 @@ func poolVersionOf(src, name string) int {
 }
 
 // noWarningIsEmittedAboutUnsupportedVersions asserts the accepted version is
-// spoken quietly: the PQC branch of the parser is the only one that logs, and
-// only because v3 needs a KEM key the module may not have loaded.
+// spoken quietly: only a refused version makes the parser print.
 func (b *bridgeVersionCtx) noWarningIsEmittedAboutUnsupportedVersions() error {
 	for _, line := range strings.Split(b.bridgeErr+b.bridgeOut, "\n") {
 		l := strings.ToLower(line)
 		if strings.Contains(l, "must be") || strings.Contains(l, "unsupported") {
 			return fmt.Errorf("unexpected version warning: %s", strings.TrimSpace(line))
 		}
-	}
-	return nil
-}
-
-// aLogMessageIsEmittedIndicatingPQCMode asserts the v3 path says so out
-// loud, because a module without PQC refuses the connect.
-func (b *bridgeVersionCtx) aLogMessageIsEmittedIndicatingPQCMode() error {
-	combined := b.bridgeErr + b.bridgeOut
-	if !strings.Contains(combined, "PQC") {
-		return fmt.Errorf("pool_bridge --pool-version 3 printed no PQC note:\n%s", combined)
 	}
 	return nil
 }
@@ -271,14 +253,20 @@ func (b *bridgeVersionCtx) theUsageTextContains(want string) error {
 	return nil
 }
 
-// theUsageTextDescribesVersionAndVersion asserts the usage text names both
-// versions the flag accepts, so an operator can see what is available without
-// reading the source. It reads usage() out of bridge/pool_bridge.c rather than
-// the captured output, because the bridge prints the text through fprintf and
-// a rejected run only prints the refusal.
-func (b *bridgeVersionCtx) theUsageTextDescribesVersionAndVersion(a, bb int) error {
-	_ = a
-	_ = bb
+// theUsageTextNamesTheCurrentVersionAndItsSuite asserts the usage text names
+// the version the flag accepts and the suite it means, so an operator can see
+// what is available without reading the source. It reads usage() out of
+// bridge/pool_bridge.c rather than the captured output, because the bridge
+// prints the text through fprintf and a rejected run only prints the refusal.
+func (b *bridgeVersionCtx) theUsageTextNamesTheCurrentVersionAndItsSuite() error {
+	hdr, err := repoReadRepoFile("linux/pool.h")
+	if err != nil {
+		return err
+	}
+	v := poolVersionOf(string(hdr), "POOL_VERSION")
+	if v <= 0 {
+		return fmt.Errorf("linux/pool.h defines no POOL_VERSION")
+	}
 	src, err := repoReadRepoFile("bridge/pool_bridge.c")
 	if err != nil {
 		return err
@@ -292,11 +280,22 @@ func (b *bridgeVersionCtx) theUsageTextDescribesVersionAndVersion(a, bb int) err
 	if j := strings.Index(body, "\n}\n"); j > 0 {
 		body = body[:j]
 	}
-	if !strings.Contains(body, "--pool-version") {
+	line := ""
+	for _, l := range strings.Split(body, "\n") {
+		if strings.Contains(l, "--pool-version") {
+			line = l
+			break
+		}
+	}
+	if line == "" {
 		return fmt.Errorf("usage() does not document --pool-version")
 	}
-	if !strings.Contains(body, "POOL_VERSION") && !strings.Contains(body, "default") {
-		return fmt.Errorf("usage() does not say which version is the default")
+	if !strings.Contains(line, strconv.Itoa(v)) {
+		return fmt.Errorf("usage()'s --pool-version line does not name version %d: %s",
+			v, strings.TrimSpace(line))
+	}
+	if !strings.Contains(body, "ML-KEM-768") || !strings.Contains(body, "X25519") {
+		return fmt.Errorf("usage() does not name the suite (X25519 + ML-KEM-768)")
 	}
 	return nil
 }
@@ -341,13 +340,11 @@ func InitializeBridgeVersionScenario(ctx *godog.ScenarioContext) {
 		b.theConnectRequestUsesProtocolVersion)
 	ctx.Step(`^no warning is emitted about unsupported versions$`,
 		b.noWarningIsEmittedAboutUnsupportedVersions)
-	ctx.Step(`^a log message is emitted indicating PQC mode$`,
-		b.aLogMessageIsEmittedIndicatingPQCMode)
 	ctx.Step(`^pool_bridge exits with a non-zero status$`, b.poolBridgeExitsWithANonZeroStatus)
 	ctx.Step(`^the error output contains "([^"]*)"$`, b.theErrorOutputContains)
 	ctx.Step(`^the usage text contains "([^"]*)"$`, b.theUsageTextContains)
-	ctx.Step(`^the usage text describes version (\d+) and version (\d+)$`,
-		b.theUsageTextDescribesVersionAndVersion)
+	ctx.Step(`^the usage text names the current version and its suite$`,
+		b.theUsageTextNamesTheCurrentVersionAndItsSuite)
 	ctx.Step(`^pool_bridge starts normally with version (\d+)$`,
 		b.poolBridgeStartsNormalyWithVersion)
 	ctx.Step(`^the behavior is identical to the previous release$`,
@@ -356,7 +353,7 @@ func InitializeBridgeVersionScenario(ctx *godog.ScenarioContext) {
 
 /*
 runBridgeWithFlag runs the bridge with one flag string from the feature text,
-e.g. `--pool-version 2`. The mode invocation is appended rather than repeated:
+e.g. `--pool-version 5`. The mode invocation is appended rather than repeated:
 the version parser runs before positional dispatch, so a rejected version exits
 before the arguments matter, and an accepted one is timed out rather than driven
 to completion.

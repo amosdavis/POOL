@@ -44,8 +44,10 @@
  */
 #define POOL_ADDR_LEN             32
 #define POOL_ADDR_FORMAT          0x02
+#ifndef POOL_ADDR_TYPE_NODE
 #define POOL_ADDR_TYPE_NODE       0x01
 #define POOL_ADDR_TYPE_EPHEMERAL  0x02
+#endif
 #define POOL_ADDR_SEC_MAX         3
 
 /* ---- Key event (212 bytes = 148-byte body + 64-byte signature) ----

@@ -1,235 +1,435 @@
-.TH POOL_RELAY 8 "2025" "POOL Protocol" "System Administration"
+.TH POOL_RELAY 8 "2026" "POOL Protocol" "System Administration"
 .SH NAME
-pool_relay \- POOL bandwidth relay with generosity scoring
+pool_relay \- POOL relay: hop-by-hop forwarding with a reciprocity ledger kept from what each relay observes
 .SH SYNOPSIS
-.B pool_relay
-.B start
+.B pool_relay start
 .br
-.B pool_relay
-.B status
+.B pool_relay status
 .br
-.B pool_relay
-.B enroll
-.I peer
+.B pool_relay enroll
+.I host
+.B \-\-peer
+.IR address | any
+.RB [ \-\-port
+.IR N ]
+.RB [ \-\-tcp | \-\-raw ]
+.br
+.B pool_relay send
+.I relay-host dest-address file
+.B \-\-peer
+.IR address | any
+.RB [ \-\-port
+.IR N ]
+.RB [ \-\-dest\-port
+.IR N ]
+.RB [ \-\-tcp | \-\-raw ]
+.br
+.B pool_relay inbox
+.RI [ origin-address " [" out-file ]]
 .SH DESCRIPTION
-.B pool_relay
-implements the POOL incentive-compatible relay system. Nodes relay
-traffic for peers and earn a generosity score based on the ratio of
-bandwidth relayed for others versus bandwidth consumed.
+A client sends a file to a relay with
+.BR "pool_relay send" :
+it opens a POOL session to the relay's port and sends the file as
+.I FORWARD
+messages, each naming the destination by a POOL address and a relay port.
+The relay forwards each one, as a
+.I DELIVER
+message, over the session it holds with that destination's relay daemon (a
+.IR peering ,
+see
+.BR enroll ),
+and the
+.I DELIVER
+names the origin: the POOL address the client's session proved to the relay.
+The destination daemon appends the data to its inbox file for that origin.
 .PP
-There are three commands:
-.BR start ,
-.B status
+Each relay keeps a ledger of what it observed itself: bytes it forwarded on
+behalf of each peer's node, and bytes each peer's relay delivered to it. Each
+pass of its loop serves its sessions in the order of that ratio (see
+.BR "LEDGER AND PRIORITY" ).
+What a peer reports about itself decides nothing.
+.SH SECURITY
+Forwarding is hop by hop. Every hop is its own POOL session, encrypted and
+authenticated by the module, but a relay decrypts what it forwards: it can
+read, alter, drop or misattribute what it carries, and the origin a
+destination records is the address the relay says the client proved to it.
+End-to-end confidentiality and integrity need the endpoints' own encryption
+and signatures: encrypt and sign a file before sending it.
+.PP
+A
+.I FORWARD
+payload is carried as
+.I DELIVER
+data behind a header the relay builds, and the destination parses only that
+header: bytes that look like relay messages are stored as they are, never
+acted on.
+.PP
+An inbox takes deliveries only from relays enrolled on its own node
+.RI ( "this daemon dials it" ),
+and only over their confirmed peering session; a
+.I DELIVER
+from anywhere else is dropped with a line on stderr.
+.SH IDENTITIES AND PORTS
+A session belongs to the relay daemon only when the daemon's own
+.I /dev/pool
+file owns it: a session its listener accepted and it took with
+.I POOL_IOC_ACCEPT
+(service port = its relay port), or a session its dialer made to an enrolled
+peer's relay port. Every other session on the node is left alone.
+.PP
+Peers are keyed by the POOL address their session proved (the module's
+.IR peer_node_addr )
+and the relay port their daemon listens on, so two relay daemons of one node,
+which share the node's identity, are two peers.
+.PP
+The relay port is 9254 unless
+.B POOL_RELAY_PORT
+names another (1..65535). It is the port
+.B start
+listens on and the port an
+.I ENROLL
+announces, and it selects the files every command uses: a daemon on another
+port keeps
+.I relay_state.<port>.dat
 and
-.BR enroll .
-The source's own header comment also advertises
-.B pool_relay peers
-and
-.B pool_relay stop
-and
-.B main()
-accepts neither — see
-.BR STOPPING .
+.IR relay_inbox.<port> .
 .SH COMMANDS
 .TP
 .B start
 Run the relay daemon in the foreground.
-.I load_state()
-restores this node's ledger first, then the incentive model is printed and
-.I POOL_IOC_LISTEN
-brings up a listener on
-.IR RELAY_PORT " (9254)."
-A failure to listen is fatal.
-The loop then polls
-.I POOL_IOC_SESSIONS
-every 100 ms: any session that reaches
-.I POOL_STATE_ESTABLISHED
-and is not already a known peer is added and reported as
-.BR "New relay peer" ,
-channel 2 is subscribed on it, and
-.I POOL_IOC_RECV
-reads relay messages from it.
-.I FORWARD
-messages are drained and forwarded to the destination peer's session,
-accumulating the bytes-relayed and bytes-consumed counters;
-.I SCORE
-messages update the sending peer's score;
-.I ENROLL
-messages add the sender as a peer and are answered with an
-.I ACK
-carrying this node's own counters. Every 30 seconds the score is broadcast to
-every known peer and the state file is written.
-.PP
-Counters returned by the module are clamped to
-.I POOL_MAX_SESSIONS
-before use, so a bogus count cannot walk off the end of the array, and the
-clamp happens before the count is printed so the number on screen and the rows
-below it cannot disagree.
-.TP
-.BI enroll " peer"
-Peer with a relay and record it.
-.I peer
-is resolved with
-.IR getaddrinfo ()
-and may be an address or a hostname; the port is always
-.IR RELAY_PORT ,
-never an argument. A failed resolution is
-.BR "Cannot resolve" ,
-a failed connect
-.BR "Cannot connect to relay" ,
-and a failure to subscribe channel 2 on the new session closes it again.
-.PP
-The enrollment is then sent on channel 2, retried up to
-.B six
-times while it fails with
-.IR ETIMEDOUT :
-the relay this node is enrolling with may be busy with other sessions and need
-more than one credit wait to subscribe the channel. On success the peer is
-recorded, the state is saved, and this node's generosity score is printed — the
-score the peer will see, not a promise.
-.TP
-.B status
-Report this node's score and ledger.
-.PP
-.B status
-needs no
-.IR /dev/pool :
-it dispatches before the device is opened, so a monitoring cron job on a host
-whose module is not loaded still gets the operator's score. It reads only the
-state file and recomputes the score locally.
-.PP
-It prints the generosity score with its routing band —
-.B priority routing
-at 1.0 or above,
-.B normal
-between 0.5 and 1.0,
-.B deprioritized
-below 0.5 — plus the totals relayed and consumed in megabytes, the number of
-sessions relayed, the active peer count, and the incentive breakdown that
-explains the bands. The per-peer table —
-.B PEER PORT RELAYED(MB) CONSUMED(MB) SCORE
-— is printed only when there is at least one peer, so an unpeered node's output
-has no empty header.
-.PP
-Note that
-.B "Sessions relayed"
-is always zero. The counter behind it,
-.IR total_sessions_relayed ,
-is printed and persisted but is never incremented anywhere in
-.IR relay/pool_relay.c :
-only the byte counters
-.I total_bytes_relayed
-and
-.I total_bytes_consumed
-advance. The number is a real field that nothing fills, not a measurement of
-nothing happening.
-.SH STOPPING
-There is no
-.B stop
-command. SIGINT and SIGTERM set a flag that the
-.B start
-loop checks between rounds, so
-.BR "kill " pid " " or
-.B "systemctl stop pool\-relay"
-is the graceful stop: the loop exits,
-.I save_state()
-writes the ledger,
-.I POOL_IOC_STOP
-takes the listener down, and the tool prints
-.B "Relay stopped. Session stats saved."
-.PP
-.I pool\-relay.service
-sets
-.B ExecStop=/usr/sbin/pool_relay stop
-anyway, which opens the device, matches no command, prints the usage text to
-stderr and exits 1. systemd does not care — the unit is
-.BR Type=simple ,
-the signal is what stops it, and
-.B Restart=on\-failure
-restarts it after an unclean exit. The
-.B stop
-argument is accepted only as a no-op that prints usage.
-.PP
-.B status
-is the other command that runs without the module, and the two together are
-why the dispatch order in
-.B main()
-is what it is: status first, then the device, then start and enroll.
-.SH GENEROSITY SCORE
-The generosity score is computed as:
 .RS
-.B score = bytes_relayed_for_peers / bytes_consumed_from_peers
-.RE
 .PP
-A score of 1.0 means equal contribution and consumption.
-Scores above 1.0 indicate a net contributor.
-Scores are exchanged between peers periodically and persist across restarts.
+It reads the state file under the state file lock (see
+.BR "STATE FILE" ),
+gives the state a random 16-byte instance id if it has none, writes it back
+and releases the lock. Then
+.I POOL_IOC_LISTEN_EX
+with flags 0 makes the daemon's listener on its relay port, which admits
+clients that prove a node identity. The listener belongs to the daemon's
+.I /dev/pool
+file. A port another listener holds fails with
+.IR EADDRINUSE ,
+and the message names the
+.B Listeners
+line of
+.I /proc/pool/status
+and
+.BR "poolctl stop" ,
+which removes a persistent listener an older pool_relay left.
 .PP
-Two edge cases are worth knowing, because both are the kind that make a number
-look wrong:
-.TP
-A relay that has relayed but consumed nothing
-scores
-.BR 10.0 ,
-not infinity and not 1.0. A pure contributor is ranked above an even exchanger
-rather than as a neutral node, which is the direction that matters: the ledger
-has no denominator yet, and "no consumption" is a better result than "no
-traffic at all".
-.TP
-A relay that has done neither
-scores
-.BR 1.0 ,
-neutral. This is also what a node with a discarded or absent state file shows,
-so a 1.00 on a host that has never relayed anything means "nothing recorded",
-not "measured even".
+A dialer thread keeps a session up to every peer enrolled here: one with no
+live session is dialed with
+.I POOL_IOC_CONNECT
+to its recorded host and relay port, with
+.I expect_addr
+set to its recorded address and the transport recorded at enrollment. A failed
+dial is retried after 5 s, doubling to 300 s. Each new session starts with an
+.IR ENROLL ;
+the peer's
+.I ACK
+confirms the peering, and a refusal, or no answer within 10 s, closes the
+session and backs off. A peering that ends is dialed again after 5 s.
 .PP
-A peer's score received in a
+The loop takes what the listener accepted, lists the sessions with
+.I POOL_IOC_SESSIONS
+and subscribes channel 2 on each session that is the daemon's. Every pass
+serves them in descending ratio order, taking up to each session's budget of
+messages without waiting. Every 2 s it merges what
+.B enroll
+recorded in the state file and writes the state when it changed; every 30 s it
+sends each confirmed peer a
 .I SCORE
-message is computed the same way from the sender's own counters, so the same
-two edge cases apply to the peer column too.
-.SH PROTOCOL
-Relay uses POOL channel 2 for control messages, forwarded data and score
-exchange. It subscribes to channel 2 on every session, because POOL's flow
-control (protocol version 4) lets a peer send only on subscribed
-channels. A peer that has not subscribed to channel 2 misses score
-exchanges. A forward to a destination that grants no credit within 10
-seconds fails, is reported, and is not counted as relayed.
+and writes the state.
+.RE
+.TP
+.B status
+Print this relay's ledger and peers from the state file. It needs no
+.I /dev/pool
+and takes no lock. Lines:
+.BR "Relay port" ,
+.BR "State file" ,
+.B "Generosity score"
+(this relay's total relayed over total consumed, for the operator; it decides
+nothing),
+.B "Total relayed"
+and
+.B "Total consumed"
+(MB, then bytes),
+.B "Sessions relayed"
+(sessions on which this relay forwarded at least one message),
+.B "Active peers"
+(entries in the peer table),
+.BR Inbox ,
+the priority rule, and for each peer: its address and relay port, host, which
+side dials, the bytes observed both ways with the ratio and budget they give,
+the counters of its last
+.I SCORE
+.RI "as the peer reports it" ,
+and when it was last heard from.
+.TP
+.B "enroll \fIhost\fP \-\-peer \fIaddress\fP|any"
+Peer with the relay daemon at
+.I host
+.RI ( getaddrinfo (3);
+relay port
+.BR \-\-port ,
+default 9254). The session must prove
+.IR address ,
+64 hex digits; with
+.B any
+it records the address the relay proved, which must be a node identity.
+.B \-\-tcp
+or
+.B \-\-raw
+picks the transport, recorded for the daemon's dials too; without either the
+module's own mode applies, which is AUTO: IP 253 first, then TCP when nothing
+answers there. Enroll sends an
+.I ENROLL
+carrying this node's relay port and instance id and waits up to 10 s for the
+.IR ACK .
+The other relay records this one as a peer that dials it, and writes that to
+its state file before it answers; an
+.I ENROLL
+from that relay itself (same instance id) is refused. Then the peer's address,
+relay port, host and transport are recorded in this node's state file as a peer
+this daemon dials. The local daemon picks the record up within 2 s, or when it
+starts, and from then on holds a session to the peer and stores what it
+delivers.
+.IP
+A missing
+.B \-\-peer
+is refused before anything is sent (exit 2). A relay that proves another
+address is refused by the module
+.RI ( EACCES );
+a
+.B \-\-peer
+that is not a well-formed POOL address (its last 4 bytes are a CRC-32 of the
+rest) is refused as
+.IR EINVAL .
+.TP
+.B "send \fIrelay-host dest-address file\fP \-\-peer \fIaddress\fP|any"
+Send
+.I file
+through the relay at
+.I relay-host
+(relay port
+.BR \-\-port ,
+default 9254), which must prove
+.B \-\-peer
+as for
+.BR enroll ,
+to the relay daemon with POOL address
+.I dest-address
+on its relay port
+.RB ( \-\-dest\-port ,
+default 9254). The file goes in
+.I FORWARD
+messages of up to 4096 bytes, each sent as soon as the module gives credit
+(a send that times out is tried twice more). Every 16 messages the command
+checks for a refusal, and stops at one. Then it sends
+.I DONE
+and waits up to 30 s for the relay's count of what it forwarded and refused.
+It prints the bytes and messages sent and that count, and exits 0 only when
+the relay forwarded every byte and refused nothing. An empty file is refused.
+.IP
+The relay's count is what the destination's session took, not what the
+destination stored: a full inbox, or a destination that did not enroll the
+relay, drops a delivery and says so in its own log, and its
+.B pool_relay inbox
+shows what it stored.
+.TP
+.B "inbox \fR[\fIorigin-address\fR [\fIout-file\fR]]"
+Without arguments, list the inbox of this node's daemon (the one
+.B POOL_RELAY_PORT
+selects): one line per origin with its size, marked full at the cap. With an
+origin, copy that origin's file to standard output, or to
+.IR out-file ,
+which must not exist (it is created 0600; an existing file is never
+overwritten). Needs no
+.IR /dev/pool .
+Inbox files are never removed by pool_relay; remove one with
+.BR rm (1)
+once it has been read, which also frees its share of the cap.
+.SH LEDGER AND PRIORITY
+.TP
+.IR total_bytes_relayed ", " bytes_relayed_for
+Payload bytes this relay forwarded (the destination's session took the
+.IR DELIVER )
+on behalf of a source, credited to the peer whose address the source's session
+proved. A node's clients are credited to the first peer-table entry with that
+address.
+.TP
+.IR total_bytes_consumed ", " bytes_they_relayed
+Payload bytes a peer relay delivered to this node that its inbox stored.
 .PP
-The 30-second score broadcast uses
-.I POOL_SEND_NONBLOCK
-for the same reason: a peer that has given no credit misses that round rather
-than holding up the loop, and the next round sends a fresh score.
+Each side counts only what it observed, and no transfer is counted twice.
 .PP
-A forwarded message larger than
-.IR RELAY_BUF_SIZE " (4096) is re-received into a heap buffer of "
-.IR RELAY_DRAIN_BUF_SIZE " (" POOL_MAX_PAYLOAD ),
-because the module leaves an oversized entry at the head of the receive queue
-and reports
-.IR EMSGSIZE ;
-a 4096-byte buffer would wedge that peer's channel permanently, since the
-header read below could never fit either. A message that still cannot be
-carried is dropped with a message on stderr rather than left at the head of the
-queue forever.
-.SH PERSISTENCE
+A peer's ratio is
+.I bytes_they_relayed / bytes_relayed_for
+as observed here: nothing either way is 1.00, delivery with nothing forwarded
+is 10.00, and the result is clamped to 0..10. Each pass serves sessions in
+descending order of their source's ratio and takes up to 8 messages from a
+session at 1.00 or more, 2 from 0.50 to 1.00, and 1 below 0.50 or from a client
+whose address no peer has. No session gets 0, so nobody is blocked.
+.PP
+A
+.I SCORE
+carries the sender's own two totals. It is kept only from a confirmed peering
+and only when neither counter went backwards since that peer's last report; it
+is shown
+.I as the peer reports it
+and decides nothing.
+.PP
+The generosity score is this relay's
+.I total_bytes_relayed / total_bytes_consumed
+with the same edge cases and clamp, for the operator.
+.SH MESSAGES
+The relay's own protocol on POOL channel 2, between pool_relay and itself; it
+is not the POOL wire. There is one version. Each message is one POOL message:
+a 72-byte header, then
+.I data_len
+bytes of data for
+.I FORWARD
+and
+.IR DELIVER .
+Multi-byte fields are little-endian.
+.PP
+.nf
+off len field
+  0   1 type      FORWARD 0x01, SCORE 0x02, ENROLL 0x03, ACK 0x04,
+                  DELIVER 0x05, DONE 0x06
+  1   1 flags     ACK: the type it answers
+  2   2 port      FORWARD, DELIVER: the destination daemon's relay port
+                  ENROLL, ACK, SCORE: the sender's own relay port
+  4   2 data_len  FORWARD, DELIVER: bytes after the header
+  6   2 status    ACK: 0 ok, 1 no route, 2 too large, 3 failed,
+                  4 self, 5 peer table full, 6 malformed
+  8  32 addr      FORWARD: destination; DELIVER: origin
+ 40  16 instance  ENROLL, ACK to ENROLL: the sender's instance id
+ 56   8 count1    SCORE: total relayed; ACK to FORWARD or DONE: bytes forwarded
+ 64   8 count2    SCORE: total consumed; ACK to FORWARD or DONE: refused messages
+.fi
+.PP
+A
+.I FORWARD
+whose
+.I data_len
+is 0, over 4096, or not the length that arrived, or that names no peer with a
+confirmed live peering session, is refused whole, never cut down. The client is
+told once with an
+.I ACK
+answering
+.IR FORWARD ,
+and the refusals are counted in the answer to its
+.IR DONE .
+A
+.I DELIVER
+waiting for its destination's credit is held with its source session, which is
+not read meanwhile, for up to 10 s; then it is refused as failed.
+.SH LIMITS
+4096 payload bytes per
+.IR FORWARD ;
+64 MiB per inbox file (a delivery that would pass it is refused, and the
+refusals are logged at the 1st, 2nd, 4th, 8th...); 128 peers; the module's 64
+sessions, and its own cap on the sessions one user holds, which the daemon's
+dials count against.
+.SH STOPPING
+SIGTERM or SIGINT ends the loop within about 100 ms: the state is merged and
+written,
+.I POOL_IOC_UNLISTEN
+removes the listener, and the daemon's sessions close with its
+.I /dev/pool
+file. There is no
+.B stop
+command
+.RB ( "pool_relay stop"
+prints the usage and exits 2), and
+.I pool\-relay.service
+has no
+.BR ExecStop :
+the SIGTERM systemd sends is what stops the daemon.
+.SH STATE FILE
+A header (magic
+.IR POOLRST1 ,
+version 4, the state's length, a SHA-256 of the state), then the state: the
+instance id, the four totals, 128 peer entries and the score.
+.I load_state()
+accepts the file only when all of them agree, and otherwise says why on stderr
+and starts an empty ledger, which the next write replaces the file with. The
+daemon does not take in a valid file of another relay instance (a copied state
+file); its own state replaces it.
+.PP
+Writers hold
+.I <file>.lock
+across read, merge and write, and write
+.I <file>.tmp
+then rename it over the file; readers take no lock. The daemon writes as it
+starts, when a merge or the traffic changed the state (checked every 2 s),
+every 30 s and as it stops;
+.B enroll
+writes once it has the
+.IR ACK .
+.SH ENVIRONMENT
+.TP
+.B POOL_RELAY_PORT
+This node's relay port, 9254 by default; see
+.BR "IDENTITIES AND PORTS" .
+.TP
+.B POOL_EXPECTED_SHA256
+The digest the self-check expects, instead of the sidecar's.
+.SH FILES
 .TP
 .I /var/lib/pool/relay_state.dat
-The ledger: magic
-.IR "POOLRST1" ,
-a version, the state length, a SHA-256 of the state bytes, then the state.
-.I load_state()
-discards the file and starts from zeroed counters when any of those disagrees —
-when the digest does not match the state it precedes, when the version is not
-the current one, or when there is no POOL relay header at all — and says which
-on stderr each time. The digest is over the state itself, so the file is
-verifiable by anyone holding it without trusting this process to have hashed it
-honestly.
+The ledger and peer table of the daemon on 9254;
+.I relay_state.<port>.dat
+for another port. Created 0600, with
+.I .lock
+and
+.I .tmp
+beside it.
+.TP
+.I /var/lib/pool/relay_inbox/<origin>
+What peer relays delivered from that origin (64 hex digits), in arrival order;
+.I relay_inbox.<port>
+for another port. Directory 0700, files 0600.
+.TP
+.I /var/lib/pool/
+The state directory, created 0700 when missing.
+.TP
+.I /dev/pool
+Needed by
+.BR start ,
+.B enroll
+and
+.BR send ;
+.B status
+and
+.B inbox
+run without it.
 .PP
-The state is written after every score round, after a successful
-.BR enroll ,
-and on shutdown.
-.I /var/lib/pool
-is created at 0700 if it does not exist, so the directory need not pre-exist;
-the mode is about the counters and the peer list, not about secrecy.
+On Windows the files are under
+.IR C:\eProgramData\ePOOL .
+The Windows user-mode engine
+.I pool_service.exe
+implements
+.IR POOL_IOC_LISTEN_EX ,
+.I POOL_IOC_ACCEPT
+and
+.IR POOL_IOC_UNLISTEN
+over its named pipe, so
+.B start
+runs there; its connect request carries the transport flags, so
+.BR "\-\-peer any" ,
+.B \-\-tcp
+and
+.B \-\-raw
+reach the engine, but IP protocol 253 is not available on Windows, so
+.B \-\-raw
+fails there and connections are TCP only.
+.SH EXIT STATUS
+0 on success, 1 on a failure, 2 on a usage error (an unknown command, a missing
+or malformed argument, a bad
+.BR POOL_RELAY_PORT ).
 .SH SELF\-CHECK
 .B pool_relay
 calls
@@ -237,49 +437,13 @@ calls
 .RI ( common/pool_integrity.h )
 with its own
 .I argv[0]
-and refuses to run when the SHA-256 of the running executable
-.RI ( /proc/self/exe )
-does not match the
+and refuses to run when the SHA-256 of the running executable does not match
+.B POOL_EXPECTED_SHA256
+or, without it, the
 .I .sha256
 sidecar
 .B scripts/stamp-pin.sh
 wrote beside it.
-.I POOL_EXPECTED_SHA256
-overrides the sidecar. The score is the operator's incentive and the counters
-are its evidence, so a substituted binary is not allowed to report either. It
-is one of the five of seven installed tools that self-check;
-.B pool_test
-and
-.B pool_migrate
-are pinned but do not read their pin.
-.SH FILES
-.TP
-.I /var/lib/pool/relay_state.dat
-Persistent relay state (scores, peer list).
-.TP
-.I /var/lib/pool/
-The state directory, created at 0700 when missing.
-.TP
-.I /dev/pool
-POOL kernel module device. Needed by
-.B start
-and
-.BR enroll ;
-.B status
-runs without it.
-.PP
-The other five
-.I /proc/pool
-entries are the operator-facing view of the same module and are documented in
-.BR poolctl (8);
-all seven are 0444, and none of them pins the module.
-.I pool_relay
-never closes its own descriptor, so a running relay holds one for as long as
-it does — and
-.B status
-holds none, because it dispatches before
-.I pool_dev_open()
-is reached.
 .SH SEE ALSO
 .BR poolctl (8),
 .BR pool_vault (8),

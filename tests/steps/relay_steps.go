@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -45,32 +46,47 @@ type relayCtx struct {
 	statusRan         bool
 	statusUnavailable string
 	elapseCapped      string
+
+	/* Scenario 5.2's enrollment: the host it named, and whether this scenario
+	   created the peer relay's state file (relay_state.9255.dat), which
+	   cleanup then removes so the next scenario starts without the peering. */
+	enrollIP         string
+	peerStateCreated bool
 }
+
+/* The peer relay of these scenarios is this node's second relay daemon, on
+ * POOL_RELAY_PORT 9255 with the node's own identity. pool_relay keys a peer by
+ * the POOL address its session proved plus its relay port, so the two daemons
+ * of one node are two peers, and a daemon on a port other than 9254 keeps its
+ * own state file (relay_state.<port>.dat) and inbox. */
+const relayPeerPort = "9255"
 
 // The scenarios here set the relay's traffic counters before asking what
 // status reports. pool_relay status calls load_state(), so the counters
 // have to be in the state file for the assertions to see them; the file is
 // pool_relay.c's struct relay_state. Only the counters are read and
-// written back — my_addr, the peers array and the score stay as they were,
-// which is why the whole file is preserved rather than rewritten.
+// written back — instance_id, the peers array and the score stay as they
+// were, which is why the whole file is preserved rather than rewritten.
 //
 // The file is not a bare dump of struct relay_state. save_state() writes a
-// struct relay_state_hdr first (relay/pool_relay.c:199-225): magic, version,
-// state_len and a SHA-256 of the state bytes that follow. load_state() reads
-// that header back and REFUSES the file unless all three agree, so a counter
-// patch that ignored it would land in my_addr and be thrown away — the
-// daemon then reports 0 MB for a ledger the scenario just set. The offsets
-// below are hdr + the struct's own field offsets.
+// struct relay_state_hdr first: magic, version, state_len and a SHA-256 of
+// the state bytes that follow. load_state() reads that header back and
+// REFUSES the file unless all of them agree, so a counter patch that ignored
+// it would land in instance_id and be thrown away — the daemon then reports
+// 0 MB for a ledger the scenario just set. The offsets below are hdr + the
+// struct's own field offsets, which pool_relay.c pins with _Static_assert.
 const (
 	relayStateHdrSize = 48 /* sizeof(struct relay_state_hdr): 8 + 4 + 4 + 32 */
 
-	/* sizeof(struct relay_state) on both platforms: my_addr[16], four uint64
-	   counters, RELAY_MAX_PEERS peers of 80 bytes, an int and a double. */
-	relayStateBodySize = 16 + 4*8 + 128*80 + 4 + 8
+	/* sizeof(struct relay_state) on both platforms, RELAY_STATE_BODY_SIZE in
+	   pool_relay.c: instance_id[16], four uint64 counters, RELAY_MAX_PEERS
+	   peers of RELAY_PEER_SIZE (104) bytes, peer_count and a reserved uint32,
+	   and a double. The C asserts the size and has no implicit padding;
+	   relayStateMirrorMatchesSource compares the two. */
+	relayStateBodySize = 16 + 4*8 + 128*104 + 4 + 4 + 8
 
-	/* hdr then my_addr[16], then the two counters the score is derived from.
-	   Neither needs padding: both are 8-byte aligned and both follow 16 bytes
-	   of uint8_t at offset 48, which is itself 8-aligned. */
+	/* hdr then instance_id[16], then the two counters the score is derived
+	   from, at offsets 16 and 24 of the state (asserted in pool_relay.c). */
 	relayStateRelayedOffset  = relayStateHdrSize + 16
 	relayStateConsumedOffset = relayStateHdrSize + 24
 
@@ -116,7 +132,7 @@ func (c relayCounters) encode(existing []byte) []byte {
 // decodeCounters reads the counters out of a state file.
 //
 // A file whose header the daemon would refuse is reported as a fresh relay
-// rather than as two counters read out of my_addr: load_state() discards the
+// rather than as two counters read out of instance_id: load_state() discards the
 // body when magic, version or state_len disagree, so anything at those offsets
 // in such a file is not a ledger the daemon can see.
 func decodeCounters(data []byte) relayCounters {
@@ -139,12 +155,13 @@ func decodeCounters(data []byte) relayCounters {
 // step writes is one load_state() discards.
 const (
 	relayStateMagic   = 0x504F4F4C52535431 /* "POOLRST1" */
-	relayStateVersion = 3
+	relayStateVersion = 4
 )
 
 /* relayStateHeaderAccepted reports whether load_state() would keep this file's
- * body. It mirrors relay/pool_relay.c:238-243 — same magic, same version, and
- * state_len equal to sizeof(struct relay_state). */
+ * body as far as the header goes. It mirrors load_state()'s checks — same
+ * magic, same version, and state_len equal to sizeof(struct relay_state); the
+ * digest it checks next is the one header() leaves zero. */
 func relayStateHeaderAccepted(data []byte) bool {
 	if len(data) < relayStateHdrSize {
 		return false
@@ -164,10 +181,12 @@ func relayStateHeaderAccepted(data []byte) bool {
  * so a seeded ledger that skipped it would read as "no POOL relay header".
  *
  * The digest is deliberately left zero. load_state() does compare it, and a
- * zero digest makes it discard the file — but recomputing SHA-256 here would
- * mean duplicating common/pool_integrity.h's SHA-256 in Go and keeping it in
- * step with the C, which is a larger surface than the one field it buys. What
- * the assertion needs is the counter arithmetic and the ledger's shape; the
+ * zero digest makes it discard the file, so a seeded ledger never becomes one
+ * the daemon keeps: a running daemon finds the file refused at its next merge
+ * (relay_merge_disk) and writes its own state back. A valid digest would be
+ * one crypto/sha256 call, and would turn the seed into the relay's ledger
+ * from its next start on, carried into every later scenario and run. What the
+ * assertion needs is the counter arithmetic and the ledger's shape; the
  * daemon's own score is only asserted when daemonLedgerMatches says the daemon
  * actually read this ledger back. */
 func (c relayCounters) header() []byte {
@@ -248,8 +267,8 @@ func (r *relayCtx) theRelayDaemonIsListeningOnPort(port int) error {
 		 *
 		 * A bare "relay not listening on port 9254:" followed by nothing says
 		 * the assertion failed but not why. The daemon did start — it printed
-		 * its banner — and then exited at pool_dev_open() (pool_relay.c:742)
-		 * because `start` needs the device for POOL_IOC_LISTEN (:327). A
+		 * its banner — and then exited at pool_dev_open() (main() in
+		 * pool_relay.c) because `start` needs the device for POOL_IOC_LISTEN_EX. A
 		 * process that has exited binds no port, so `netstat -an` legitimately
 		 * shows nothing on 9254. Report the daemon's own output alongside the
 		 * table so the cause is in the failure, not in a follow-up run.
@@ -279,13 +298,76 @@ func (r *relayCtx) aRelayDaemonIsRunningOnPort(port int) error {
 	return r.iStartPoolRelay()
 }
 
+/*
+iEnrollWithAPeerRelayAt enrolls this node's second relay daemon (port 9255)
+with the relay the scenario started on 9254 at peerIP.
+
+It runs from the 9255 side, so it needs only the 9254 daemon up: pool_relay
+enroll proves the relay at peerIP (--peer any records the address it proves;
+an enrollment without --peer is refused), sends ENROLL with its own relay port,
+waits for the ACK, and records the peer in relay_state.9255.dat. The 9254
+daemon records the enroller in its own state before it answers. The 9255
+daemon, when one runs, dials the relay it enrolled from then on.
+*/
 func (r *relayCtx) iEnrollWithAPeerRelayAt(peerIP string) error {
-	out, err := RunCommandWithTimeout(10*time.Second,
-		repoExe("relay/pool_relay"), "enroll", peerIP)
+	r.noteRelayStep()
+	r.enrollIP = peerIP
+	r.notePeerStateFile()
+	out, err := runRelayCommand(20*time.Second, relayPeerPort,
+		"enroll", peerIP, "--peer", "any")
 	r.cmdOutput = out
 	r.LastError = err
 	r.enrollGate = noteRelayGate(out)
 	return nil
+}
+
+/* runRelayCommand runs pool_relay with POOL_RELAY_PORT=port ("" for the
+ * default relay port, 9254) and returns its combined output. */
+func runRelayCommand(timeout time.Duration, port string, args ...string) (string, error) {
+	cmd := exec.Command(repoExe("relay/pool_relay"), args...)
+	cmd.Env = os.Environ()
+	if port != "" {
+		cmd.Env = append(cmd.Env, "POOL_RELAY_PORT="+port)
+	}
+	done := make(chan error, 1)
+	var out []byte
+	go func() {
+		var err error
+		out, err = cmd.CombinedOutput()
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return strings.TrimSpace(string(out)), err
+	case <-time.After(timeout):
+		if cmd.Process != nil {
+			cmd.Process.Kill()
+		}
+		return "", fmt.Errorf("pool_relay %s timed out after %v",
+			strings.Join(args, " "), timeout)
+	}
+}
+
+/* peerStateFile is the 9255 daemon's state file: RELAY_STATE_FILE's directory,
+ * relay_state.<port>.dat (relay_paths_init in pool_relay.c). */
+func (r *relayCtx) peerStateFile() string {
+	native := r.nativeStateFile()
+	if native == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(native), "relay_state."+relayPeerPort+".dat")
+}
+
+/* notePeerStateFile records whether this scenario is about to create the peer
+ * relay's state file, so cleanup removes only a file the scenario made. */
+func (r *relayCtx) notePeerStateFile() {
+	path := r.peerStateFile()
+	if path == "" || r.peerStateCreated {
+		return
+	}
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		r.peerStateCreated = true
+	}
 }
 
 func (r *relayCtx) theEnrollmentCompletesSuccessfully() error {
@@ -293,7 +375,7 @@ func (r *relayCtx) theEnrollmentCompletesSuccessfully() error {
 		/* Name the gate when that is what stopped it. "enrollment failed:
 		   exit status 1" alone does not distinguish a peering handshake that
 		   lost from a command that never started; pool_relay gates enroll on
-		   pool_dev_open() (pool_relay.c:742) and needs the device for
+		   pool_dev_open() (main() in pool_relay.c) and needs the device for
 		   POOL_IOC_CONNECT. */
 		if gate := r.enrollGate.whyNotBlocked(); r.enrollGate.gate != "" {
 			return fmt.Errorf("enrollment failed: %v — %s\n%s",
@@ -304,13 +386,31 @@ func (r *relayCtx) theEnrollmentCompletesSuccessfully() error {
 	return nil
 }
 
+/*
+poolRelayStatusShowsThePeerInThePeerList asserts both ends recorded the other:
+the 9254 relay lists the peer on port 9255 and the 9255 side lists the relay
+on port 9254, each with the host the enrollment named. cmd_status() prints a
+peer as "<address> port <n>" over "host <ip>, ...".
+*/
 func (r *relayCtx) poolRelayStatusShowsThePeerInThePeerList() error {
-	out, err := RunCommandWithTimeout(5*time.Second, repoExe("relay/pool_relay"), "status")
-	if err != nil {
-		return fmt.Errorf("status failed: %w", err)
+	host := r.enrollIP
+	if host == "" {
+		host = "127.0.0.1"
 	}
-	if !strings.Contains(out, "peer") && !strings.Contains(out, "127.0.0.1") {
-		return fmt.Errorf("peer not found in status output: %s", out)
+	for _, side := range []struct{ port, peerPort, name string }{
+		{"", relayPeerPort, "the relay on 9254"},
+		{relayPeerPort, "9254", "the peer relay on " + relayPeerPort},
+	} {
+		out, err := runRelayCommand(5*time.Second, side.port, "status")
+		out = strings.ReplaceAll(out, "\r\n", "\n")
+		if err != nil {
+			return fmt.Errorf("status of %s failed: %w\n%s", side.name, err, out)
+		}
+		if !strings.Contains(out, " port "+side.peerPort+"\n") ||
+			!strings.Contains(out, "host "+host+",") {
+			return fmt.Errorf("%s does not list the peer on port %s at %s:\n%s",
+				side.name, side.peerPort, host, out)
+		}
 	}
 	return nil
 }
@@ -363,27 +463,60 @@ func (r *relayCtx) theRelayHasConsumedNMBFromPeers(mb int) error {
 	return relayLedgerAssertsBothSides()
 }
 
-// relayLedgerAssertsBothSides reads relay/pool_relay.c and fails when the
-// ledger stops having both sides, or when update_score() stops dividing.
+/*
+relayLedgerAssertsBothSides reads relay/pool_relay.c and fails when the ledger
+stops having two sides kept apart, when update_score() stops dividing, or when
+the Go mirror of the state file stops matching the C.
+
+Each relay counts only what it observed itself:
+  - relay_credit_forward(): a DELIVER this relay's destination session took on
+    behalf of a source adds to total_bytes_relayed and to the source peer's
+    bytes_relayed_for, and to nothing on the consumed side;
+  - relay_credit_delivery(): a DELIVER a peer relay brought here and the inbox
+    stored adds to total_bytes_consumed and to that peer's bytes_they_relayed,
+    and to nothing on the relayed side.
+
+A crediting function that touched both sides would count one transfer twice.
+*/
 func relayLedgerAssertsBothSides() error {
 	data, err := repoReadFile("relay", "pool_relay.c")
 	if err != nil {
 		return fmt.Errorf("5.3: cannot read relay/pool_relay.c: %w", err)
 	}
-	src := string(data)
+	src := strings.ReplaceAll(string(data), "\r\n", "\n")
+	if err := relayStateMirrorMatchesSource(src); err != nil {
+		return fmt.Errorf("5.3: %w", err)
+	}
 
-	// The consumed side is what makes the score a ratio. Without it the score
-	// is only ever 10.0, 1.0 or the neutral default.
-	for _, want := range []string{
-		"state.total_bytes_consumed +=",
-		"src->bytes_relayed_for +=",
-		"src->bytes_they_relayed +=",
+	for _, side := range []struct {
+		fn          string
+		want, never []string
+	}{
+		{"relay_credit_forward",
+			[]string{"state.total_bytes_relayed +=", "->bytes_relayed_for +="},
+			[]string{"total_bytes_consumed", "bytes_they_relayed"}},
+		{"relay_credit_delivery",
+			[]string{"state.total_bytes_consumed +=", "->bytes_they_relayed +="},
+			[]string{"total_bytes_relayed", "bytes_relayed_for"}},
 	} {
-		if !strings.Contains(src, want) {
-			return fmt.Errorf("5.3: the relay ledger no longer records %q; "+
-				"with one side of the ledger written update_score() only ever "+
-				"takes the pure-contributor branch and every relay reports "+
-				"the same constant score", want)
+		body, err := relayDefBody(src, side.fn)
+		if err != nil {
+			return fmt.Errorf("5.3: %w", err)
+		}
+		for _, want := range side.want {
+			if !strings.Contains(body, want) {
+				return fmt.Errorf("5.3: %s() no longer records %q; with one "+
+					"side of the ledger written update_score() only ever takes "+
+					"the pure-contributor branch and every relay reports the "+
+					"same constant score", side.fn, want)
+			}
+		}
+		for _, never := range side.never {
+			if strings.Contains(body, never) {
+				return fmt.Errorf("5.3: %s() also touches %s, the other side "+
+					"of the ledger: one transfer would be counted twice",
+					side.fn, never)
+			}
 		}
 	}
 
@@ -397,6 +530,59 @@ func relayLedgerAssertsBothSides() error {
 			"generous peer from a free one")
 	}
 	return nil
+}
+
+/* relayStateMirrorMatchesSource fails when the constants above stop describing
+ * relay/pool_relay.c's struct relay_state: the peer size, the peer count and
+ * the version are read out of the C and the body size recomputed from them. */
+func relayStateMirrorMatchesSource(src string) error {
+	peerSize, err := cMacroInt(src, "RELAY_PEER_SIZE")
+	if err != nil {
+		return fmt.Errorf("relay state mirror: %w", err)
+	}
+	maxPeers, err := cMacroInt(src, "RELAY_MAX_PEERS")
+	if err != nil {
+		return fmt.Errorf("relay state mirror: %w", err)
+	}
+	if body := 16 + 4*8 + maxPeers*peerSize + 4 + 4 + 8; body != relayStateBodySize {
+		return fmt.Errorf("relay state mirror: pool_relay.c's state is %d bytes "+
+			"(%d peers of %d), relayStateBodySize says %d", body, maxPeers,
+			peerSize, relayStateBodySize)
+	}
+	v, alias, err := cMacroValue(src, "RELAY_STATE_VERSION")
+	if err != nil {
+		return fmt.Errorf("relay state mirror: %w", err)
+	}
+	if alias != "" {
+		v, err = strconv.Atoi(strings.TrimSuffix(strings.TrimSuffix(alias, "u"), "U"))
+		if err != nil {
+			return fmt.Errorf("relay state mirror: RELAY_STATE_VERSION is %q", alias)
+		}
+	}
+	if v != relayStateVersion {
+		return fmt.Errorf("relay state mirror: pool_relay.c writes version %d, "+
+			"relayStateVersion says %d", v, relayStateVersion)
+	}
+	return nil
+}
+
+/* relayDefBody returns the body of the static C function name as defined in
+ * src: from the brace under its "static ... name(...)" line to the closing
+ * brace at column 0. funcBodyAt takes the last "name(" whose next brace sits
+ * alone on its line, which a call just before another function's definition
+ * also is. */
+func relayDefBody(src, name string) (string, error) {
+	re := regexp.MustCompile("(?m)^static [^;{}()]*\\b" + regexp.QuoteMeta(name) +
+		"\\([^;{}]*\\)\n\\{\n")
+	loc := re.FindStringIndex(src)
+	if loc == nil {
+		return "", fmt.Errorf("pool_relay.c defines no %s()", name)
+	}
+	end := strings.Index(src[loc[1]:], "\n}")
+	if end < 0 {
+		return "", fmt.Errorf("%s(): no closing brace", name)
+	}
+	return src[loc[1] : loc[1]+end], nil
 }
 
 func (r *relayCtx) poolRelayStatusReportsAGenerosityScoreOfApproximately(expected float64) error {
@@ -436,8 +622,8 @@ func (r *relayCtx) poolRelayStatusReportsAGenerosityScoreOfApproximately(expecte
 	 * cmd_status() calls load_state() and then update_score(), so the number it
 	 * prints is the ratio in the *state file*, not the 200 MB / 100 MB the
 	 * scenario described. A daemon started with no traffic has consumed zero
-	 * bytes, so update_score() takes the neutral branch at pool_relay.c:162
-	 * and prints 1.00 — correctly, for a ledger it has never seen anything
+	 * bytes, so update_score() takes its neutral branch and
+	 * prints 1.00 — correctly, for a ledger it has never seen anything
 	 * added to. Requiring that live number to be ≈2.0 was asking the daemon to
 	 * agree with a counter it was never given, which is why 5.3 was red on the
 	 * arithmetic passing and the printout failing.
@@ -541,8 +727,9 @@ func abs64(v int64) int64 {
 }
 
 func (r *relayCtx) aPeerRelayIsRunning() error {
+	r.notePeerStateFile()
 	r.peerRelayCmd = exec.Command(repoExe("relay/pool_relay"), "start")
-	r.peerRelayCmd.Env = append(os.Environ(), "POOL_RELAY_PORT=9255")
+	r.peerRelayCmd.Env = append(os.Environ(), "POOL_RELAY_PORT="+relayPeerPort)
 	if err := r.peerRelayCmd.Start(); err != nil {
 		return fmt.Errorf("failed to start peer relay: %w", err)
 	}
@@ -584,15 +771,60 @@ func (r *relayCtx) elapseTruncated() (string, bool) {
 	return r.elapseCapped, r.elapseCapped != ""
 }
 
+/*
+thePeerHasReceivedAnUpdatedScoreFromThisRelay asserts the score exchange in the
+source.
+
+A SCORE travels only on a confirmed peering: once when the peering is
+confirmed, then every RELAY_SCORE_EVERY_S (30 s). The peer relay this scenario
+starts is not enrolled, so no peering exists for one to travel on, and the wait
+is capped (relayElapseCap) anyway. What is asserted is what the exchange is:
+relay_send_score() carries this relay's two totals, relay_on_score() keeps a
+peer's report only when neither counter went backwards, and relay_peer_ratio(),
+which decides the order and budget a pass serves sessions in, never reads the
+reported counters. A relay could otherwise buy priority by claiming numbers.
+*/
 func (r *relayCtx) thePeerHasReceivedAnUpdatedScoreFromThisRelay() error {
-	/* The score exchange is a periodic RELAY_MSG_SCORE from the peer, so what
-	   can be asserted without a second daemon is that the message carries the
-	   ledger both ways: ack.bytes_consumed is published alongside the score,
-	   and update_score() derives it from total_bytes_relayed /
-	   total_bytes_consumed rather than from a constant. That is the property
-	   a regression to a constant score would break, and it holds whatever the
-	   wait was. */
-	return relayLedgerAssertsBothSides()
+	if err := relayLedgerAssertsBothSides(); err != nil {
+		return err
+	}
+	data, err := repoReadFile("relay", "pool_relay.c")
+	if err != nil {
+		return fmt.Errorf("5.4: cannot read relay/pool_relay.c: %w", err)
+	}
+	src := strings.ReplaceAll(string(data), "\r\n", "\n")
+	for _, c := range []struct {
+		fn          string
+		want, never []string
+		why         string
+	}{
+		{"relay_send_score",
+			[]string{"RELAY_MSG_SCORE", "state.total_bytes_relayed", "state.total_bytes_consumed"},
+			nil, "the SCORE no longer carries both of this relay's totals"},
+		{"relay_on_score",
+			[]string{"< p->last_contributed", "< p->last_consumed", "p->last_contributed = c"},
+			nil, "a peer's report is no longer checked for going backwards before it is kept"},
+		{"relay_peer_ratio",
+			[]string{"bytes_they_relayed", "bytes_relayed_for"},
+			[]string{"last_contributed", "last_consumed"},
+			"priority must come from what this relay observed, never from what a peer reports"},
+	} {
+		body, err := relayDefBody(src, c.fn)
+		if err != nil {
+			return fmt.Errorf("5.4: %w", err)
+		}
+		for _, want := range c.want {
+			if !strings.Contains(body, want) {
+				return fmt.Errorf("5.4: %s() lacks %q: %s", c.fn, want, c.why)
+			}
+		}
+		for _, never := range c.never {
+			if strings.Contains(body, never) {
+				return fmt.Errorf("5.4: %s() reads %s: %s", c.fn, never, c.why)
+			}
+		}
+	}
+	return nil
 }
 
 func (r *relayCtx) theRelayDaemonIsStopped() error {
@@ -644,8 +876,8 @@ func (r *relayCtx) theRelayDaemonExitsWithinNSeconds(seconds int) error {
 theStateFileExistsAt asserts the daemon wrote its ledger where asked.
 
 The scenario names "/var/lib/pool/relay_state.dat", which is the POSIX value
-of RELAY_STATE_FILE. pool_relay.c selects the constant per platform
-(relay/pool_relay.c:55-61), so on Windows the daemon writes
+of RELAY_STATE_FILE. pool_relay.c selects the constant per platform (its
+#ifdef _WIN32 beside RELAY_STATE_FILE), so on Windows the daemon writes
 %ProgramData%\POOL\relay_state.dat and no /var/lib/pool exists to write to.
 Checking the platform's own RELAY_STATE_FILE is therefore the assertion, not a
 weaker substitute for it: same save_state(), same file, different directory.
@@ -653,9 +885,9 @@ weaker substitute for it: same save_state(), same file, different directory.
 Two things can still go wrong, and both are reported with their cause:
 
  1. The path is right but the file is absent, because the daemon never reached
-    the code that calls save_state(). `pool_relay start` needs /dev/pool for
-    POOL_IOC_LISTEN (pool_relay.c:327) and exits 1 before the loop, and only
-    the loop's exits at :552 and :559 call save_state(). A host with no module
+    the code that calls save_state(). `pool_relay start` needs /dev/pool and
+    main() exits 1 before cmd_start() when it cannot open it; cmd_start() writes
+    the state as it starts, every 30 s and as it exits. A host with no module
     loaded therefore has no state file however correct the signal handling is.
  2. The file is there but the daemon would not have kept it, because
     load_state() refuses it. That is the header check in decodeCounters, and
@@ -672,7 +904,7 @@ func (r *relayCtx) theStateFileExistsAt(path string) error {
 	}
 
 	/* The scenario names the POSIX path. pool_relay.c picks RELAY_STATE_FILE per
-	   platform (relay/pool_relay.c:55-61), so on Windows the daemon writes
+	   platform (an #ifdef _WIN32), so on Windows the daemon writes
 	   %ProgramData%\POOL\relay_state.dat and there is no /var/lib/pool to write
 	   to. Asserting on the platform's own path is the honest substitute: it is
 	   the same save_state() and the same file, only where this platform puts
@@ -832,8 +1064,25 @@ func (r *relayCtx) cleanup() {
 	if r.peerRelayCmd != nil && r.peerRelayCmd.Process != nil {
 		r.peerRelayCmd.Process.Kill()
 	}
+	/* Reaped before its state file is removed below, so a daemon that was
+	   mid-save when it was killed cannot write the file back afterwards. */
+	if r.peerRelayCmd != nil {
+		_ = r.peerRelayCmd.Wait()
+	}
 	r.relayCmd = nil
 	r.peerRelayCmd = nil
+	/* The peer relay's state file, its lock and a leftover temporary, when
+	   this scenario is what created them: left behind, the next scenario's
+	   peer relay would start with this one's peering. */
+	if r.peerStateCreated {
+		if path := r.peerStateFile(); path != "" {
+			for _, suffix := range []string{"", ".lock", ".tmp"} {
+				_ = os.Remove(path + suffix)
+			}
+		}
+		r.peerStateCreated = false
+	}
+	r.enrollIP = ""
 	/* Clear the per-scenario record too: lastRelayCtx outlives the scenario, and
 	   a vault scenario reaching `the output includes` would otherwise assert on
 	   the previous relay scenario's output. */

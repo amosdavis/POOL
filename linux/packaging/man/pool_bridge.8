@@ -19,11 +19,16 @@ This enables legacy TCP applications to communicate over POOL without
 modification.
 .SH MODES
 .TP
-.B tcp2pool \fItcp_port pool_ip [pool_port] [--pool\-version N]\fR
+.B tcp2pool \fItcp_port pool_ip [pool_port]\fR \fB\-\-peer\fR \fIaddr\fR|\fBany\fR [\fB\-\-pool\-version\fR \fIN\fR]
 Listen for TCP connections on
 .I tcp_port
 and forward each to a POOL session at
-.IR pool_ip:pool_port .
+.IR pool_ip:pool_port ,
+which must prove the POOL address
+.I addr
+(64 hex digits), or with
+.B any
+whichever identity it proves.
 .I pool_port
 defaults to the module's POOL listen port.
 .TP
@@ -32,35 +37,39 @@ Listen for POOL sessions on
 .I pool_port
 and forward each to a TCP connection at
 .IR tcp_ip:tcp_port .
+The listener admits clients that prove a node identity.
+.PP
+Both modes need this node's identity loaded
+.RB ( "poolctl identity load" ).
+POOL runs as IP protocol 253 where the path carries it and over TCP where it
+does not: the module tries IP 253 first and falls back to TCP when nothing
+answers there.
 .SH OPTIONS
+.TP
+.B \-\-peer \fIaddr\fR|\fBany\fR
+The POOL address the
+.B tcp2pool
+destination must prove. Required for
+.BR tcp2pool :
+without it the bridge refuses to start, since mutual authentication has to
+know whom it authenticates.
+.TP
+.B \-\-max\-bridges \fIN\fR
+Maximum concurrent bridge connections (1..256, default 256).
 .TP
 .B \-\-pool\-version \fIN\fR
 Protocol version the bridge puts on each outbound POOL connect request.
-Defaults to 4, which is POOL_VERSION; POOL_VERSION_PQC (3) is also accepted.
-Any other value is refused before the mode is dispatched and the bridge exits
-non-zero.
-.IP
-.B 4
-\- X25519 with ChaCha20-Poly1305, Ed25519 node identity and receive credit.
-The version the module speaks.
-.IP
-.B 3
-\- X25519 plus ML-KEM-768 (post-quantum): version 4's handshake with the
-responder's static KEM key in the CHALLENGE and its ciphertext in the
-RESPONSE. The bridge says so on stderr, and a module that loaded no KEM key
-refuses the connect with \fB\-EPROTONOSUPPORT\fR.
+The only value is 5, which is also the default (POOL_VERSION): keys from
+X25519 and ML-KEM-768 together, ChaCha20-Poly1305 with one key per direction,
+Ed25519 node identities and receive credit. Any other value is refused before
+the mode is dispatched and the bridge exits non-zero.
 .PP
-There is no negotiation. The bridge picks the version, the endpoints answer
-with the one fixed cipher suite for it (PROTOCOL.md, section 13.9).
+There is no negotiation and no other suite (PROTOCOL.md, section 13.9).
 .SH EXAMPLES
-Bridge local port 8080 to POOL peer at 10.0.0.2:9253:
+Bridge local port 8080 to the POOL peer at 10.0.0.2:9253, which must prove
+the address given:
 .RS
-.B pool_bridge tcp2pool 8080 10.0.0.2 9253
-.RE
-.PP
-Bridge the same link, asking explicitly for the post-quantum v3 suite:
-.RS
-.B pool_bridge tcp2pool 8080 10.0.0.2 9253 \-\-pool\-version 3
+.B pool_bridge tcp2pool 8080 10.0.0.2 9253 \-\-peer \fIits\-pool\-address\fR
 .RE
 .PP
 Receive POOL sessions and forward to local HTTP server:

@@ -553,8 +553,15 @@ func (p *phase1Ctx) loadStateRefusesAMismatchedFile() error {
 /* ---- SESS-04 / L3-01: the rekey helper and POOL_STATE_REKEYING ---- */
 
 // sess04InstallKeysDerivesAndRekeys asserts pool_session_install_keys() does
-// the three things a rekey install must do: ECDH, key derivation, and the AEAD
-// setkey — then marks the session REKEYING while the peer's half is outstanding.
+// the things a rekey install must do: ECDH, the next epoch's key derivation
+// and staging, and the AEAD keyed with them — then marks the session REKEYING
+// while the peer's half is outstanding.
+//
+// Version 5 moved the AEAD setkey out of the install: two traffic keys are
+// alive at once through the rekey grace, so the transform is keyed per
+// operation under crypto_lock (pool_crypto_packet_op in linux/pool_crypto.c)
+// with whichever traffic key that operation needs. The step follows the keys
+// to where they are used instead of pinning the old in-place shape.
 func (p *phase1Ctx) installKeysDerivesAndRekeys() error {
 	if err := p.load("linux/pool_session.c"); err != nil {
 		return err
@@ -565,8 +572,8 @@ func (p *phase1Ctx) installKeysDerivesAndRekeys() error {
 	}
 	for _, want := range []string{
 		"pool_crypto_ecdh(",
-		"pool_crypto_derive_keys(",
-		"crypto_aead_setkey(",
+		"pool_crypto_rekey_secret(",
+		"pool_crypto_stage_next(",
 	} {
 		if !strings.Contains(body, want) {
 			return fmt.Errorf("SESS-04: pool_session_install_keys() does not call %s",
@@ -581,6 +588,16 @@ func (p *phase1Ctx) installKeysDerivesAndRekeys() error {
 		!strings.Contains(body, "mutex_unlock(&sess->crypto_lock)") {
 		return fmt.Errorf("SESS-04: the install must hold crypto_lock; the " +
 			"receive path reads the window, the keys and the AEAD under it")
+	}
+	// The staged keys must reach the AEAD transform: keyed per operation,
+	// under the same crypto_lock the install holds.
+	if err := p.load("linux/pool_crypto.c"); err != nil {
+		return err
+	}
+	if !strings.Contains(p.sourceCode, "crypto_aead_setkey(cs->aead, k->key") {
+		return fmt.Errorf("SESS-04: the staged keys never reach the AEAD: the " +
+			"per-operation path does not call crypto_aead_setkey() with the " +
+			"traffic key")
 	}
 	return nil
 }
@@ -597,14 +614,27 @@ func (p *phase1Ctx) rekeyResetsTheReplayWindow() error {
 	if err != nil {
 		return fmt.Errorf("SESS-04: %w", err)
 	}
-	if !strings.Contains(body, "sess->expected_remote_seq = 0") ||
-		!strings.Contains(body, "memset(&sess->rx_replay") {
-		return fmt.Errorf("SESS-04: the replay window and floor must be reset " +
-			"on install; they belong to the epoch that just ended")
+	if !strings.Contains(body, "sess->expected_remote_seq = 0") {
+		return fmt.Errorf("SESS-04: the replay floor must be reset on install; " +
+			"it belongs to the epoch that just ended")
 	}
 	if !strings.Contains(body, "shadow_local_seq = sess->crypto.local_seq") {
 		return fmt.Errorf("SESS-04: the shadow counter must be resynced to the " +
 			"new random sequence start (RT-S02)")
+	}
+	// Version 5 gives each traffic key its own window (the old and the next
+	// key are alive at once through the rekey grace), so the wipe lives where
+	// the new key is staged rather than in the install helper.
+	if err := p.load("linux/pool_crypto.c"); err != nil {
+		return err
+	}
+	staged, err := funcBodyAt(p.sourceCode, "pool_crypto_stage_next")
+	if err != nil {
+		return fmt.Errorf("SESS-04: %w", err)
+	}
+	if !strings.Contains(staged, "memset(&cs->rx_alt.replay") {
+		return fmt.Errorf("SESS-04: the staged key's receive window must start " +
+			"empty; it belongs to the epoch that is beginning")
 	}
 	return nil
 }

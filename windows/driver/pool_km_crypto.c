@@ -7,7 +7,9 @@
  * the RNG). This file has no crypto of its own (RT-X01). It holds what POOL
  * builds on those primitives:
  *   - the hooks common/pool_ident.c and common/pool_hs2.c call
- *   - session key derivation, the packet nonce, packet seal/open and MAC
+ *   - the v5 session keys (one per direction and epoch), the packet nonce,
+ *     packet seal/open with the header as associated data, and the
+ *     per-key anti-replay windows
  *   - the handshake puzzle solver
  *   - known-answer self-tests (RFC 4231, RFC 5869, RFC 7748, RFC 8032,
  *     RFC 8439, FIPS 180-2) run at start, where a failure stops the engine
@@ -170,57 +172,206 @@ int pool_hs2_hkdf(const uint8_t salt[32], const uint8_t *ikm, size_t ikm_len,
                                    info ? strlen(info) : 0, out, 32);
 }
 
+int pool_km_hkdf_salted(const uint8_t *salt, size_t salt_len,
+                        const uint8_t *ikm, size_t ikm_len,
+                        const uint8_t *info, size_t info_len,
+                        uint8_t *okm, size_t okm_len)
+{
+    if (!salt || salt_len == 0)
+        return -1;
+    return pool_crypto_hkdf_sha256(ikm, ikm_len, salt, salt_len, info,
+                                   info_len, okm, okm_len) == 0 ? 0 : -1;
+}
+
+/* HKDF-SHA256 with a salt of 32 zero bytes, written out (RFC 5869 2.2
+ * would use the same when no salt is given) */
 int pool_km_hkdf_zero(const uint8_t *ikm, size_t ikm_len,
                       const uint8_t *info, size_t info_len,
                       uint8_t *okm, size_t okm_len)
 {
-    return pool_crypto_hkdf_sha256(ikm, ikm_len, NULL, 0, info, info_len,
-                                   okm, okm_len);
+    static const uint8_t zero_salt[32];
+
+    return pool_km_hkdf_salted(zero_salt, sizeof(zero_salt), ikm, ikm_len,
+                               info, info_len, okm, okm_len);
 }
 
-/* ---- Session Key Derivation ---- */
-
-/* session and HMAC keys from shared_secret (HKDF, zero salt)
+/* ---- v5 session keys (linux/pool_crypto.c) ----
  *
- * L3-09: the third expansion ("pool-seq-key") is gone here too, matching
- * linux/pool_crypto.c's pool_crypto_derive_keys(). It expanded into
- * cs->seq_key and nothing ever read the field — 32 bytes of live secret per
- * session protecting nothing, which widens the RT-C04 exfiltration surface
- * for no benefit. The first sequence number is drawn from the CSPRNG instead
- * (POOL_KM_SEQ_INIT_MASK below), so the expansion carried no information.
- * The JS engine dropped it at the same time; all three now derive two. */
-int pool_km_derive_traffic_keys(POOL_KM_CRYPTO *cs)
+ * Each epoch's chain secret -- the handshake's master secret, then each
+ * rekey's -- expands into one key per direction:
+ *
+ *   okm = HKDF-SHA256(salt = 32 zero bytes, ikm = secret, info = label, 36)
+ *   key = okm[0:32], nonce prefix = okm[32:36]
+ *
+ * The initiator seals with "pool v5 i2r" and opens with "pool v5 r2i"; the
+ * responder the other way round. The nonce of a packet is prefix ||
+ * be64(seq), and the whole 48-byte header is the AEAD's associated data,
+ * so no other MAC is needed (there is none: v5 has no HMAC).
+ */
+static const char pool_km_v5_i2r[] = "pool v5 i2r";
+static const char pool_km_v5_r2i[] = "pool v5 r2i";
+static const char pool_km_v5_rekey[] = "pool v5 rekey";
+
+static int pool_km_dir_key(const uint8_t secret[POOL_KEY_SIZE],
+                           const char *label,
+                           struct pool_km_traffic_key *k)
 {
-    static const uint8_t enc_label[]  = "pool-session-key";
-    static const uint8_t hmac_label[] = "pool-hmac-key";
+    uint8_t okm[POOL_KEY_SIZE + 4];
+    int rc;
 
-    if (pool_km_hkdf_zero(cs->shared_secret, POOL_KEY_SIZE,
-                          enc_label, sizeof(enc_label) - 1,
-                          cs->session_key, POOL_KEY_SIZE) != 0)
+    rc = pool_km_hkdf_zero(secret, POOL_KEY_SIZE, (const uint8_t *)label,
+                           strlen(label), okm, sizeof(okm));
+    if (rc == 0) {
+        memcpy(k->key, okm, POOL_KEY_SIZE);
+        memcpy(k->prefix, okm + POOL_KEY_SIZE, 4);
+        k->valid = 1;
+    }
+    RtlSecureZeroMemory(okm, sizeof(okm));
+    return rc;
+}
+
+int pool_km_epoch_keys(const uint8_t secret[POOL_KEY_SIZE], uint8_t role,
+                       struct pool_km_traffic_key *tx,
+                       struct pool_km_traffic_key *rx)
+{
+    const char *txl, *rxl;
+    int rc;
+
+    if (role == POOL_ROLE_INITIATOR) {
+        txl = pool_km_v5_i2r;
+        rxl = pool_km_v5_r2i;
+    } else if (role == POOL_ROLE_RESPONDER) {
+        txl = pool_km_v5_r2i;
+        rxl = pool_km_v5_i2r;
+    } else {
         return -1;
+    }
+    rc = pool_km_dir_key(secret, txl, tx);
+    if (rc == 0)
+        rc = pool_km_dir_key(secret, rxl, rx);
+    if (rc != 0) {
+        RtlSecureZeroMemory(tx, sizeof(*tx));
+        RtlSecureZeroMemory(rx, sizeof(*rx));
+    }
+    return rc;
+}
 
-    if (pool_km_hkdf_zero(cs->shared_secret, POOL_KEY_SIZE,
-                          hmac_label, sizeof(hmac_label) - 1,
-                          cs->hmac_key, POOL_KEY_SIZE) != 0)
+/* P01: a random first sequence number below 2^62 for every key */
+static int pool_km_seq_start(uint64_t *seq)
+{
+    if (pool_km_random((uint8_t *)seq, sizeof(*seq)) != 0)
         return -1;
-
+    *seq &= POOL_KM_SEQ_INIT_MASK;
     return 0;
 }
 
-/* Session start: traffic keys plus a random first sequence number. It is
- * drawn below 2^62 so the counter stays clear of 2^63 (P01). */
+/* The first epoch: role and shared_secret (the master secret) are set */
 int pool_km_derive_keys(POOL_KM_CRYPTO *cs)
 {
-    if (pool_km_derive_traffic_keys(cs) != 0)
+    if (pool_km_epoch_keys(cs->shared_secret, cs->role, &cs->tx,
+                           &cs->rx_cur.k) != 0)
         return -1;
-
-    if (pool_km_random((uint8_t *)&cs->local_seq, sizeof(cs->local_seq)) != 0)
+    RtlZeroMemory(&cs->rx_cur.replay, sizeof(cs->rx_cur.replay));
+    RtlSecureZeroMemory(&cs->rx_alt, sizeof(cs->rx_alt));
+    RtlSecureZeroMemory(&cs->tx_next, sizeof(cs->tx_next));
+    cs->rx_alt_state = POOL_KM_RXK_NONE;
+    if (pool_km_seq_start(&cs->local_seq) != 0)
         return -1;
-    cs->local_seq &= POOL_KM_SEQ_INIT_MASK;
-
     cs->remote_seq = 0;
     cs->packets_since_rekey = 0;
+    cs->last_rekey_ns = pool_km_mono_ns();
     return 0;
+}
+
+/* The next epoch's chain secret: HKDF(salt = this epoch's, ikm = the
+ * rekey X25519, "pool v5 rekey", 32) */
+int pool_km_rekey_secret(const uint8_t old_secret[POOL_KEY_SIZE],
+                         const uint8_t dh[POOL_KEY_SIZE],
+                         uint8_t out[POOL_KEY_SIZE])
+{
+    return pool_km_hkdf_salted(old_secret, POOL_KEY_SIZE, dh, POOL_KEY_SIZE,
+                               (const uint8_t *)pool_km_v5_rekey,
+                               strlen(pool_km_v5_rekey), out, POOL_KEY_SIZE);
+}
+
+/*
+ * next_secret is set: expand it into the next epoch's keys. Its receiving
+ * key goes beside the current one (rx_alt NEXT) with an empty window of its
+ * own; its sending key is used at once (the requester, switch_tx_now) or
+ * waits in tx_next until the peer is heard under the new keys (the
+ * answerer). Each starts at a fresh random sequence number.
+ */
+int pool_km_stage_next(POOL_KM_CRYPTO *cs, int switch_tx_now)
+{
+    struct pool_km_traffic_key tx;
+    uint64_t seq = 0;
+    int rc;
+
+    rc = pool_km_epoch_keys(cs->next_secret, cs->role, &tx, &cs->rx_alt.k);
+    if (rc == 0)
+        rc = pool_km_seq_start(&seq);
+    if (rc != 0) {
+        RtlSecureZeroMemory(&tx, sizeof(tx));
+        RtlSecureZeroMemory(&cs->rx_alt, sizeof(cs->rx_alt));
+        cs->rx_alt_state = POOL_KM_RXK_NONE;
+        return -1;
+    }
+    /* RT-K05: the new receiving key's window starts empty */
+    RtlZeroMemory(&cs->rx_alt.replay, sizeof(cs->rx_alt.replay));
+    cs->rx_alt_state = POOL_KM_RXK_NEXT;
+    if (switch_tx_now) {
+        cs->tx = tx;
+        cs->local_seq = seq;
+        cs->packets_since_rekey = 0;
+        cs->last_rekey_ns = pool_km_mono_ns();
+        RtlSecureZeroMemory(&cs->tx_next, sizeof(cs->tx_next));
+    } else {
+        cs->tx_next = tx;
+        cs->tx_next_seq = seq;
+    }
+    RtlSecureZeroMemory(&tx, sizeof(tx));
+    return 0;
+}
+
+/*
+ * The peer was heard under the next epoch's key: it becomes the current
+ * one and the old receiving key stays, as OLD, for POOL_KM_REKEY_GRACE_MS.
+ * A waiting tx_next takes over. Returns 1 when the sending key changed.
+ */
+int pool_km_rx_promote(POOL_KM_CRYPTO *cs)
+{
+    struct pool_km_rx_key old;
+    int tx_changed = 0;
+
+    if (cs->rx_alt_state != POOL_KM_RXK_NEXT)
+        return 0;
+    old = cs->rx_cur;
+    cs->rx_cur = cs->rx_alt;
+    cs->rx_alt = old;
+    RtlSecureZeroMemory(&old, sizeof(old));
+    cs->rx_alt_state = POOL_KM_RXK_OLD;
+    cs->rx_alt_until_ns = pool_km_mono_ns() +
+                          (uint64_t)POOL_KM_REKEY_GRACE_MS * 1000000ULL;
+    memcpy(cs->shared_secret, cs->next_secret, POOL_KEY_SIZE);
+    RtlSecureZeroMemory(cs->next_secret, POOL_KEY_SIZE);
+    if (cs->tx_next.valid) {
+        cs->tx = cs->tx_next;
+        cs->local_seq = cs->tx_next_seq;
+        cs->packets_since_rekey = 0;
+        cs->last_rekey_ns = pool_km_mono_ns();
+        RtlSecureZeroMemory(&cs->tx_next, sizeof(cs->tx_next));
+        tx_changed = 1;
+    }
+    return tx_changed;
+}
+
+/* An OLD receiving key past its grace is wiped (spec 5.4) */
+void pool_km_rx_expire(POOL_KM_CRYPTO *cs, uint64_t now_ns)
+{
+    if (cs->rx_alt_state == POOL_KM_RXK_OLD && now_ns > cs->rx_alt_until_ns) {
+        RtlSecureZeroMemory(&cs->rx_alt, sizeof(cs->rx_alt));
+        cs->rx_alt_state = POOL_KM_RXK_NONE;
+    }
 }
 
 /* ---- ChaCha20-Poly1305 AEAD (tag after the ciphertext) ---- */
@@ -268,70 +419,147 @@ int pool_km_open(const uint8_t key[POOL_KEY_SIZE],
     return pool_km_aead_decrypt(key, zero_nonce, ad, ad_len, ct, ct_len, out);
 }
 
-static void pool_km_build_nonce(const POOL_KM_CRYPTO *cs, uint64_t seq,
-                                uint8_t nonce[POOL_NONCE_SIZE])
+/* One AEAD operation under one direction's key: nonce = prefix ||
+ * be64(seq), associated data = the header */
+static int pool_km_packet_op(const struct pool_km_traffic_key *k, uint64_t seq,
+                             const struct pool_header *hdr,
+                             const uint8_t *in, uint32_t in_len,
+                             uint8_t *out, uint32_t *out_len, int encrypt)
 {
+    uint8_t nonce[POOL_NONCE_SIZE];
     uint64_t seq_be = pool_km_be64(seq);
-    memcpy(nonce, cs->hmac_key, 4);
+    int rc;
+
+    if (!k->valid)
+        return -1;
+    if (encrypt ? in_len > POOL_MAX_PAYLOAD - POOL_TAG_SIZE
+                : (in_len < POOL_TAG_SIZE || in_len > POOL_MAX_PAYLOAD))
+        return -1;
+    memcpy(nonce, k->prefix, 4);
     memcpy(nonce + 4, &seq_be, 8);
-}
-
-int pool_km_packet_encrypt(POOL_KM_CRYPTO *cs,
-                           const uint8_t *plain, uint32_t plain_len,
-                           uint8_t *cipher, uint32_t *cipher_len,
-                           uint64_t seq)
-{
-    uint8_t nonce[POOL_NONCE_SIZE];
-    int rc;
-
-    pool_km_build_nonce(cs, seq, nonce);
-    rc = pool_km_aead_encrypt(cs->session_key, nonce, NULL, 0,
-                              plain, plain_len, cipher);
+    if (encrypt)
+        rc = pool_km_aead_encrypt(k->key, nonce, (const uint8_t *)hdr,
+                                  POOL_HEADER_SIZE, in, in_len, out);
+    else
+        rc = pool_km_aead_decrypt(k->key, nonce, (const uint8_t *)hdr,
+                                  POOL_HEADER_SIZE, in, in_len, out);
     RtlSecureZeroMemory(nonce, sizeof(nonce));
-    if (rc == 0)
-        *cipher_len = plain_len + POOL_TAG_SIZE;
-    return rc;
-}
-
-int pool_km_packet_decrypt(POOL_KM_CRYPTO *cs,
-                           const uint8_t *cipher, uint32_t cipher_len,
-                           uint8_t *plain, uint32_t *plain_len,
-                           uint64_t seq)
-{
-    uint8_t nonce[POOL_NONCE_SIZE];
-    int rc;
-
-    if (cipher_len < POOL_TAG_SIZE)
+    if (rc != 0)
         return -1;
-    pool_km_build_nonce(cs, seq, nonce);
-    rc = pool_km_aead_decrypt(cs->session_key, nonce, NULL, 0,
-                              cipher, cipher_len, plain);
-    RtlSecureZeroMemory(nonce, sizeof(nonce));
-    if (rc == 0)
-        *plain_len = cipher_len - POOL_TAG_SIZE;
-    return rc;
-}
-
-int pool_km_packet_hmac(const POOL_KM_CRYPTO *cs,
-                        const void *data, size_t data_len,
-                        uint8_t out[POOL_HMAC_SIZE])
-{
-    struct pool_iov v[1];
-    v[0].base = data;
-    v[0].len = data_len;
-    return pool_hs2_hmac(cs->hmac_key, POOL_KEY_SIZE, v, 1, out);
-}
-
-int pool_km_packet_hmac_verify(const POOL_KM_CRYPTO *cs,
-                               const void *data, size_t data_len,
-                               const uint8_t expected[POOL_HMAC_SIZE])
-{
-    uint8_t computed[POOL_HMAC_SIZE];
-    if (pool_km_packet_hmac(cs, data, data_len, computed) != 0)
-        return -1;
-    if (!pool_ct_eq(computed, expected, POOL_HMAC_SIZE))
-        return -1;
+    *out_len = encrypt ? in_len + POOL_TAG_SIZE : in_len - POOL_TAG_SIZE;
     return 0;
+}
+
+int pool_km_seal_packet(POOL_KM_CRYPTO *cs, const struct pool_header *hdr,
+                        const uint8_t *pt, uint32_t pt_len,
+                        uint8_t *ct, uint32_t *ct_len, uint64_t seq)
+{
+    static const uint8_t none[1];
+
+    return pool_km_packet_op(&cs->tx, seq, hdr, pt_len ? pt : none, pt_len,
+                             ct, ct_len, 1);
+}
+
+/* ---- Anti-replay (N02): one 64-packet window per receiving key ---- */
+
+int pool_km_replay_check(const struct pool_km_replay *w, uint64_t seq)
+{
+    uint64_t d;
+
+    if (!w->seen || seq > w->top)
+        return 0;
+    d = w->top - seq;
+    if (d >= POOL_KM_REPLAY_WINDOW)
+        return -1;          /* behind the window */
+    return (w->bitmap & (1ULL << d)) ? -1 : 0;
+}
+
+void pool_km_replay_commit(struct pool_km_replay *w, uint64_t seq)
+{
+    if (!w->seen) {
+        w->seen = 1;
+        w->top = seq;
+        w->bitmap = 1;
+    } else if (seq > w->top) {
+        uint64_t shift = seq - w->top;
+
+        w->bitmap = (shift >= POOL_KM_REPLAY_WINDOW) ? 0 : (w->bitmap << shift);
+        w->bitmap |= 1;
+        w->top = seq;
+    } else {
+        w->bitmap |= 1ULL << (w->top - seq);
+    }
+}
+
+/*
+ * RT-K05: the current receiving key, then (during or just after a rekey)
+ * the other one. For each, the window of that key is consulted before the
+ * AEAD and written only after the tag has verified, so a forgery never
+ * moves a window and a replay never costs an AEAD. *alt says which key
+ * opened it. POOL_KM_OPEN_REPLAYED (-EALREADY) when the only keys left
+ * had seen the sequence, POOL_KM_OPEN_BADMSG (-EBADMSG) when none opens.
+ */
+int pool_km_open_packet(POOL_KM_CRYPTO *cs, const struct pool_header *hdr,
+                        const uint8_t *ct, uint32_t ct_len,
+                        uint8_t *pt, uint32_t *pt_len, int *alt)
+{
+    struct pool_km_rx_key *keys[2];
+    uint64_t seq = pool_km_be64(hdr->seq);
+    int i, n = 0, replayed = 0;
+
+    keys[n++] = &cs->rx_cur;
+    if (cs->rx_alt_state != POOL_KM_RXK_NONE)
+        keys[n++] = &cs->rx_alt;
+    for (i = 0; i < n; i++) {
+        struct pool_km_rx_key *rk = keys[i];
+
+        if (!rk->k.valid)
+            continue;
+        if (pool_km_replay_check(&rk->replay, seq) != 0) {
+            replayed = 1;
+            continue;
+        }
+        if (pool_km_packet_op(&rk->k, seq, hdr, ct, ct_len, pt, pt_len,
+                              0) == 0) {
+            pool_km_replay_commit(&rk->replay, seq);
+            *alt = (rk == &cs->rx_alt);
+            return 0;
+        }
+    }
+    return replayed ? POOL_KM_OPEN_REPLAYED : POOL_KM_OPEN_BADMSG;
+}
+
+int pool_km_open_session_packet(POOL_KM_CRYPTO *cs,
+                                const uint8_t sid[POOL_SESSION_ID_SIZE],
+                                const struct pool_header *hdr,
+                                const uint8_t *ct, uint32_t len,
+                                uint8_t *pt, uint32_t *pt_len, int *alt)
+{
+    uint16_t flags = pool_km_be16(hdr->flags);
+
+    if (!(flags & POOL_FLAG_ENCRYPTED) || (flags & POOL_FLAG_RESERVED_MASK))
+        return POOL_KM_OPEN_BADMSG;
+    /* the sender's role: a packet carrying this end's own is reflected */
+    if (!!(flags & POOL_FLAG_RESPONDER) != (cs->role == POOL_ROLE_INITIATOR))
+        return POOL_KM_OPEN_BADMSG;
+    if (!pool_ct_eq(hdr->session_id, sid, POOL_SESSION_ID_SIZE))
+        return POOL_KM_OPEN_BADMSG;
+    if (len < POOL_TAG_SIZE)
+        return POOL_KM_OPEN_BADMSG;
+    return pool_km_open_packet(cs, hdr, ct, len, pt, pt_len, alt);
+}
+
+/* The sequence number of the next packet under tx (P01: the caller
+ * refuses one past POOL_KM_SEQ_LIMIT). *needs_rekey: the session's
+ * threshold is reached (C04). */
+uint64_t pool_km_next_seq(POOL_KM_CRYPTO *cs, uint32_t rekey_packets,
+                          int *needs_rekey)
+{
+    cs->local_seq++;
+    cs->packets_since_rekey++;
+    if (needs_rekey)
+        *needs_rekey = cs->packets_since_rekey >= rekey_packets;
+    return cs->local_seq;
 }
 
 /* ---- Handshake Proof-of-Work Puzzle Solver ---- */
@@ -548,7 +776,7 @@ static int pool_km_kat_all(void)
         }
     }
 
-    /* 5. FIPS 180-2 SHA-256("abc") and RFC 5869 test case 1 HKDF-SHA256 */
+    /* 5. FIPS 180-2 SHA-256("abc"); RFC 5869 is pool_km_selftest_hkdf */
     {
         static const uint8_t abc_ref[32] = {
             0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea,
@@ -556,6 +784,30 @@ static int pool_km_kat_all(void)
             0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c,
             0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad
         };
+        struct pool_iov v[1];
+        uint8_t out[32];
+
+        v[0].base = "abc";
+        v[0].len = 3;
+        if (pool_ident_sha256(v, 1, out) != 0 || !pool_ct_eq(out, abc_ref, 32)) {
+            pool_km_alert("SHA-256 self-test FAILED");
+            return -1;
+        }
+    }
+
+    return 0;
+}
+
+/*
+ * RFC 5869 test case 1, through pool_km_hkdf_salted: the HKDF every v5
+ * traffic key, nonce prefix and rekey secret comes from (pool_km_dir_key,
+ * pool_km_rekey_secret). Mirrors pool_crypto_selftest_hkdf in
+ * linux/pool_crypto.c; a failure keeps the engine from starting and, at
+ * run time, latches T8.
+ */
+int pool_km_selftest_hkdf(void)
+{
+    {
         static const uint8_t ikm[22] = {
             0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b,
             0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b
@@ -575,23 +827,18 @@ static int pool_km_kat_all(void)
             0x34, 0x00, 0x72, 0x08, 0xd5, 0xb8, 0x87, 0x18,
             0x58, 0x65
         };
-        struct pool_iov v[1];
         uint8_t out[42];
+        int ok;
 
-        v[0].base = "abc";
-        v[0].len = 3;
-        if (pool_ident_sha256(v, 1, out) != 0 || !pool_ct_eq(out, abc_ref, 32)) {
-            pool_km_alert("SHA-256 self-test FAILED");
-            return -1;
-        }
-        if (pool_crypto_hkdf_sha256(ikm, sizeof(ikm), salt, sizeof(salt),
-                                    info, sizeof(info), out, sizeof(out)) != 0 ||
-            !pool_ct_eq(out, okm_ref, sizeof(okm_ref))) {
-            pool_km_alert("RFC 5869 HKDF-SHA256 self-test FAILED");
+        ok = pool_km_hkdf_salted(salt, sizeof(salt), ikm, sizeof(ikm),
+                                 info, sizeof(info), out, sizeof(out)) == 0 &&
+             pool_ct_eq(out, okm_ref, sizeof(okm_ref));
+        RtlSecureZeroMemory(out, sizeof(out));
+        if (!ok) {
+            pool_km_alert("HKDF-SHA256 self-test FAILED (RFC 5869 TC1)");
             return -1;
         }
     }
-
     return 0;
 }
 
@@ -644,7 +891,10 @@ static int pool_km_bn_check(void)
         0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04,
         0x05, 0x06, 0x07, 0x08
     };
-    static const uint8_t spot_plain[16] = "POOL spot-check!";
+    static const uint8_t spot_plain[16] = {
+        'P', 'O', 'O', 'L', ' ', 's', 'p', 'o',
+        't', '-', 'c', 'h', 'e', 'c', 'k', '!'
+    };
     uint8_t ct[114 + POOL_TAG_SIZE], d[32], mac[32];
     uint8_t sc[16 + POOL_TAG_SIZE], sp[16];
     struct pool_iov v[1];
@@ -680,6 +930,8 @@ int pool_km_crypto_selftest(void)
 {
     if (pool_km_kat_all() != 0)
         return -1;
+    if (pool_km_selftest_hkdf() != 0)
+        return -1;
     if (pool_km_bn_check() != 0) {
         pool_km_alert("behavioral-number crypto check FAILED");
         return -1;
@@ -692,6 +944,8 @@ int pool_km_crypto_selftest(void)
 int pool_km_crypto_runtime_check(void)
 {
     if (pool_km_kat_all() != 0)
+        return -1;
+    if (pool_km_selftest_hkdf() != 0)
         return -1;
     if (pool_km_bn_check() != 0) {
         pool_km_alert("RUNTIME behavioral-number crypto check FAILED");

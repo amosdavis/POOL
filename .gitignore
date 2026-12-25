@@ -153,6 +153,13 @@ ri*.diff
 # pattern.
 /*.*
 
+# `/*.*` also matches the `.github` directory itself, which would ignore any
+# future untracked file under it (a new workflow, a new instructions file).
+# Tracked .github files are unaffected — ignore rules never untrack — but a
+# new one must be visible as untracked, not swallowed. Un-ignore the
+# directory only; its contents are still subject to their own rules.
+!.github/
+
 #
 # `pool_migrate enable <service>` is the same kind of orphan. It is not
 # source — nothing regenerates it and nothing reads it programmatically — but

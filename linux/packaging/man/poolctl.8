@@ -37,14 +37,48 @@ the module made at load, which never leaves kernel memory.
 .I pool-module.service
 runs this after loading the module.
 .TP
-.B listen \fIport\fR
-Start a POOL listener on the specified port (default: 9253). Needs a loaded
-identity.
+.B listen \fIport\fR [\fB--ephemeral\fR] [\fB--allowlist\fR]
+Start a POOL listener on the specified port, on IP protocol 253 and on TCP.
+Needs a loaded identity. By default it admits clients that prove a node
+identity (a key event log);
+.B --ephemeral
+also admits ephemeral (key-only) clients, and
+.B --allowlist
+admits only the addresses on the node's allowlist
+.RB ( peers ).
+Ports below 1024 need
+.BR CAP_NET_BIND_SERVICE .
+An operator's listener lasts until
+.BR stop ;
+anyone else's closes when this command exits (see
+.BR PERMISSIONS ).
 .TP
-.B connect \fIip port\fR [\fIpool-address\fR]
-Initiate a POOL session to the given IP address and port. With
-\fIpool-address\fR (64 hex digits) the peer must prove that address with its
-key event log before any puzzle work, or the connect fails.
+.B accept \fR[\fIport\fR] [\fItimeout_ms\fR]
+Take the next session a listener accepted, so that no other program takes
+it, and print its index. An operator's session outlives the command.
+.TP
+.B peers add \fIpool-address\fR | \fBpeers remove\fR \fIpool-address\fR | \fBpeers clear\fR
+Edit the node's allowlist, which
+.B listen --allowlist
+admits from.
+.TP
+.B connect \fIip port\fR \fIpool-address\fR|\fBany\fR [\fB--tcp\fR|\fB--raw\fR]
+Initiate a POOL session to the given IP address and port. The peer must
+prove \fIpool-address\fR (64 hex digits) with its key event log before any
+puzzle work, or the connect fails
+.RB ( EACCES ).
+.B any
+takes whichever identity the peer proves; check it afterwards in the
+.B PEER-ID
+column of
+.BR sessions .
+Without either the module refuses the connect
+.RB ( EDESTADDRREQ ).
+.B --tcp
+or
+.B --raw
+(IP protocol 253 only, no TCP) picks the transport; with neither the module
+tries IP 253 first and falls back to TCP when nothing answers there.
 .TP
 .B status
 Report the device and the session table.
@@ -113,10 +147,23 @@ published per established session in
 and exported by
 .BR pool_exporter (8).
 The header is
-.B "IDX  PEER  PORT  STATE  SENT  RECV  RTT(us) "
+.B "IDX  PEER  PORT  STATE  SENT  RECV  RTT(us)  VIA  ROLE  SVC  PEER-ID"
 and
 .IR SENT " and " RECV
-are raw byte counts, not megabytes. A state the tool does not know prints as
+are raw byte counts, not megabytes.
+.I VIA
+is the transport
+.RB ( tcp " or " ip253 ),
+.I ROLE
+whether this end initiated
+.RB ( out )
+or accepted
+.RB ( in )
+the session,
+.I SVC
+the service port it was made for, and
+.I PEER-ID
+the POOL address the peer proved. A state the tool does not know prints as
 .BR ? .
 The module's count is bounded against the array before the table is walked, so a
 bogus count cannot read past the end of it.
@@ -124,8 +171,9 @@ bogus count cannot read past the end of it.
 .B close \fIsession_idx\fR
 Gracefully close a POOL session.
 .TP
-.B stop
-Stop the POOL listener and close all sessions.
+.B stop \fR[\fIport\fR]
+Stop every listener, or the one on
+.IR port .
 .SH ARGUMENTS
 The numeric arguments — a port, a session index — are parsed strictly: the
 whole argument must be a plain decimal number in range, and anything else is an
@@ -163,6 +211,8 @@ with the name, then the usage text, and exits 1.
 .PP
 The dispatch table is
 .BR listen ,
+.BR accept ,
+.BR peers ,
 .BR connect ,
 .BR status ,
 .BR sessions ,
@@ -199,8 +249,8 @@ Start a listener on the specified port.
 Initiate a session with handshake, puzzle, and key exchange.
 .TP
 .B POOL_IOC_SEND
-Send encrypted data on an established session. Flow control (protocol
-version 4): the send waits until the peer has granted credit for the
+Send encrypted data on an established session. Flow control (PROTOCOL.md
+section 14): the send waits until the peer has granted credit for the
 whole message on its channel. It fails with
 .B ETIMEDOUT
 after 10 seconds without credit. With
@@ -358,9 +408,26 @@ interposer is warned about and refused when
 .I POOL_STRICT_INTEGRITY=1
 is set, or acknowledged with
 .IR POOL_ALLOW_PRELOAD=1 .
+.SH PERMISSIONS
+.I /dev/pool
+is mode 0660, owned by root and the
+.B pool
+group (the udev rule
+.IR 60-pool.rules ;
+without it the group is root's). Members of the group may listen, connect
+and accept; the sessions and listeners such a program makes or takes are its
+own, and close when it exits. An operator
+.RB ( CAP_NET_ADMIN )
+may drive any session, edit the allowlist and stop every listener, and the
+sessions and listeners
+.B poolctl
+makes for an operator outlive the command, so that the next
+.B poolctl
+can drive them by index.
 .SH SECURITY
-All POOL sessions use X25519 key exchange, ChaCha20-Poly1305 AEAD encryption,
-and HMAC-SHA256 authentication. Node identities use Ed25519 key event logs;
+All POOL sessions take their keys from X25519 and ML-KEM-768 together and seal
+every packet with ChaCha20-Poly1305, with one key per direction; the AEAD tag
+authenticates each packet's header as well as its payload. Node identities use Ed25519 key event logs;
 a node's POOL address is derived from its log, so peers check the address
 with no certificate authority. The kernel module runs crypto self-tests on
 load and refuses to initialize if any test fails.

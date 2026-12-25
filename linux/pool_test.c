@@ -4,9 +4,13 @@
  * Tests bidirectional data transfer with integrity verification.
  *
  * Usage:
- *   pool_test server <port>                  - Listen and echo data
- *   pool_test client <ip> <port> <mb>        - Send <mb> MB, verify integrity
- *   pool_test bench <ip> <port>              - Run 500MB benchmark
+ *   pool_test server <port> [--ephemeral]    - Listen and echo data
+ *   pool_test client <ip> <port> [mb] [addr|any] [--tcp|--raw]
+ *                                            - Send <mb> MB, verify integrity
+ *   pool_test bench <ip> <port> [addr|any]   - Run 500MB benchmark
+ *
+ * addr is the server's POOL address (64 hex digits); "any" accepts whichever
+ * identity the server proves. The module refuses a connect with neither.
  */
 
 #include <stdio.h>
@@ -108,14 +112,36 @@ static int port_from_arg(const char *s, const char *what, uint16_t *out)
     return 0;
 }
 
+/* A POOL address: exactly 64 hex digits */
+static int hex_to_addr(const char *s, uint8_t out[POOL_ADDR_SIZE])
+{
+    size_t i;
+
+    if (strlen(s) != 2 * POOL_ADDR_SIZE)
+        return -1;
+    for (i = 0; i < 2 * POOL_ADDR_SIZE; i++) {
+        char c = s[i];
+        int v = (c >= '0' && c <= '9') ? c - '0' :
+                (c >= 'a' && c <= 'f') ? c - 'a' + 10 :
+                (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1;
+
+        if (v < 0)
+            return -1;
+        if (i % 2 == 0)
+            out[i / 2] = (uint8_t)(v << 4);
+        else
+            out[i / 2] |= (uint8_t)v;
+    }
+    return 0;
+}
+
 /* ---- Server mode: receive and acknowledge ---- */
 
 static void cmd_server(int argc, char **argv)
 {
     uint16_t port = POOL_LISTEN_PORT;
     struct pool_recv_req rreq;
-    struct pool_session_list slist;
-    struct pool_session_info sinfo[POOL_MAX_SESSIONS];
+    struct pool_accept_req areq;
     uint8_t *buf;
     uint64_t total = 0;
     double start;
@@ -126,46 +152,45 @@ static void cmd_server(int argc, char **argv)
     if (argc > 2 && port_from_arg(argv[2], "server port", &port) < 0)
         return;
 
-    if (pool_dev_ioctl(pool_fd, POOL_IOC_LISTEN, &port) < 0) {
+    if (argc > 3 && strcmp(argv[3], "--ephemeral") == 0) {
+        /* also admit clients that prove only a key, not a node identity */
+        struct pool_listen_req lreq;
+
+        memset(&lreq, 0, sizeof(lreq));
+        lreq.port = port;
+        lreq.flags = POOL_LISTEN_EPHEMERAL;
+        if (pool_dev_ioctl(pool_fd, POOL_IOC_LISTEN_EX, &lreq) < 0) {
+            perror("POOL_IOC_LISTEN_EX");
+            return;
+        }
+    } else if (pool_dev_ioctl(pool_fd, POOL_IOC_LISTEN, &port) < 0) {
         perror("POOL_IOC_LISTEN");
         return;
     }
     printf("Server listening on port %d, waiting for connection...\n", port);
 
-    /* Wait for a session to be established; its slot need not be 0 */
-    while (1) {
-        uint32_t k;
-        int found = 0;
-
-        memset(&slist, 0, sizeof(slist));
-        slist.max_sessions = POOL_MAX_SESSIONS;
-        slist.info_ptr = (uint64_t)(uintptr_t)sinfo;
-        /* T4: the return was dropped, and dropping it here is the one place it
-         * costs a hang. A failed call leaves slist at the memset above, so
-         * count reads 0, the loop below finds nothing, and the only exit from
-         * `while (1)` is the 60 consecutive ETIMEDOUTs on RECV — which are
-         * never reached, because nothing is ever received without a session.
-         * `pool_test server` is the receive-side peer the BDD suite runs, so
-         * a module that will not answer made a CI step hang where it should
-         * have failed. poolctl.c's cmd_sessions checks the same ioctl. */
-        if (pool_dev_ioctl(pool_fd, POOL_IOC_SESSIONS, &slist) < 0) {
-            perror("POOL_IOC_SESSIONS");
+    /*
+     * Take the next session this listener accepts (POOL_IOC_ACCEPT). The
+     * program then owns it, so no other program that reads the session
+     * list can receive on it too, and on one host the client's own
+     * outgoing session is never the one taken. T4: an error other than
+     * "none yet" ends the wait; without that a module that will not answer
+     * made the BDD step that runs this server hang where it should fail.
+     */
+    for (;;) {
+        memset(&areq, 0, sizeof(areq));
+        areq.port = port;
+        areq.timeout_ms = 1000;
+        if (pool_dev_ioctl(pool_fd, POOL_IOC_ACCEPT, &areq) == 0)
+            break;
+        if (errno != ETIMEDOUT && errno != EAGAIN && errno != EINTR) {
+            perror("POOL_IOC_ACCEPT");
             return;
         }
-        for (k = 0; k < slist.count && k < POOL_MAX_SESSIONS; k++) {
-            if (sinfo[k].state == POOL_STATE_ESTABLISHED) {
-                sess_idx = sinfo[k].index;
-                found = 1;
-                break;
-            }
-        }
-        if (found) {
-            printf("Connection accepted (session %u)! Starting receive...\n",
-                   sess_idx);
-            break;
-        }
-        usleep(100000);
     }
+    sess_idx = areq.session_idx;
+    printf("Connection accepted (session %u)! Starting receive...\n",
+           sess_idx);
 
     buf = malloc(CHUNK_SIZE);
     if (!buf) {
@@ -252,12 +277,29 @@ static void cmd_client(int argc, char **argv)
     uint8_t *buf;
     uint32_t checksum = 0;
     double start, elapsed;
-    int ret;
+    int ret, i;
     uint32_t sess_idx;
+    uint8_t conn_flags = 0;
+    uint8_t expect[POOL_ADDR_SIZE];
 
     if (argc < 4) {
-        fprintf(stderr, "Usage: pool_test client <ip|host> <port> [mb]\n");
+        fprintf(stderr, "Usage: pool_test client <ip|host> <port> [mb] [addr|any] [--tcp|--raw]\n");
         return;
+    }
+    /* After [mb]: who the server must be, and which transport to use */
+    memset(expect, 0, sizeof(expect));
+    for (i = 5; i < argc; i++) {
+        if (strcmp(argv[i], "any") == 0) {
+            conn_flags |= POOL_CONNECT_ANY_PEER;
+        } else if (strcmp(argv[i], "--tcp") == 0) {
+            conn_flags |= POOL_CONNECT_TCP;
+        } else if (strcmp(argv[i], "--raw") == 0) {
+            conn_flags |= POOL_CONNECT_RAW;
+        } else if (hex_to_addr(argv[i], expect) < 0) {
+            fprintf(stderr, "%s: expected a POOL address (64 hex digits), any, --tcp or --raw\n",
+                    argv[i]);
+            return;
+        }
     }
     if (argc > 4) {
         /* MISC-08: atoi() bounds nothing. "-1" wrapped to 0xFFFFFFFF and made
@@ -304,11 +346,15 @@ static void cmd_client(int argc, char **argv)
         creq.addr_family = AF_INET;
     }
     creq.peer_port = port;
+    creq.flags = conn_flags;
+    memcpy(creq.expect_addr, expect, POOL_ADDR_SIZE);
     freeaddrinfo(res);
 
     ret = pool_dev_ioctl(pool_fd, POOL_IOC_CONNECT, &creq);
     if (ret < 0) {
         perror("POOL_IOC_CONNECT");
+        if (errno == EDESTADDRREQ)
+            fprintf(stderr, "Name the server's POOL address after [mb], or 'any'\n");
         return;
     }
     sess_idx = (uint32_t)ret;   /* CONNECT returns the session's slot */
@@ -372,7 +418,7 @@ static void cmd_client(int argc, char **argv)
         printf("Throughput:     %.1f Mbps\n", mbps);
         printf("Data checksum:  0x%08X\n", checksum);
         printf("Encrypted:      Yes (ChaCha20-Poly1305)\n");
-        printf("Authenticated:  Yes (HMAC-SHA256)\n");
+        printf("Authenticated:  Yes (Poly1305 tag on every packet)\n");
     }
 
     free(buf);
@@ -392,11 +438,16 @@ static void cmd_bench(int argc, char **argv)
      * guard below never got the chance to protect the read. The array starts
      * with NULL placeholders and is filled in afterwards. */
     if (argc < 4) {
-        fprintf(stderr, "Usage: pool_test bench <ip> <port>\n");
+        fprintf(stderr, "Usage: pool_test bench <ip> <port> [addr|any]\n");
         return;
     }
     bench_argv[2] = argv[2];
     bench_argv[3] = argv[3];
+    if (argc > 4) {
+        bench_argv[5] = argv[4];
+        cmd_client(6, bench_argv);
+        return;
+    }
 
     cmd_client(5, bench_argv);
 }
@@ -407,9 +458,13 @@ static void usage(void)
         "Usage: pool_test <mode> [args]\n"
         "\n"
         "Modes:\n"
-        "  server <port>              Receive data\n"
-        "  client <ip> <port> [mb]    Send data (default 500MB)\n"
-        "  bench <ip> <port>          Run 500MB benchmark\n");
+        "  server <port> [--ephemeral]\n"
+        "                             Receive data\n"
+        "  client <ip> <port> [mb] [addr|any] [--tcp|--raw]\n"
+        "                             Send data (default 500MB) to the server\n"
+        "                             that proves addr (any: whichever it proves)\n"
+        "  bench <ip> <port> [addr|any]\n"
+        "                             Run 500MB benchmark\n");
 }
 
 int main(int argc, char **argv)

@@ -1,8 +1,8 @@
 /*
  * test_replay.c — the N02 anti-replay window, asserted on its semantics.
  *
- * N02 landed as a real 64-bit bitmap in linux/pool_net.c (POOL_REPLAY_WINDOW,
- * pool_replay_check(), pool_replay_commit()) and in the Windows engine's
+ * N02 landed as a real 64-bit bitmap in linux/pool_crypto.c (POOL_REPLAY_WINDOW,
+ * pool_replay_check(), pool_replay_commit(), one window per receive key) and in the Windows engine's
  * pool_km_replay_check()/pool_km_replay_commit(). The BDD step that covers it
  * used to assert that the *string* "window" appeared in the source; a range
  * check alone would satisfy that and still admit a duplicate anywhere inside

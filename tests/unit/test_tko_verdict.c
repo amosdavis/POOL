@@ -51,9 +51,9 @@ int pool_ident_loaded(void) { return 1; }
 static int checks;
 static int failures;
 
-/* A well-formed v4 INIT header the way the module's own listener answers one:
- * ver_type 0x40, a payload length the handshake buffer can hold, and the
- * timestamp at `ts`.
+/* A well-formed INIT header the way the module's own listener answers one:
+ * ver_type 0x50 (version 5, type INIT), a payload length the handshake
+ * buffer can hold, and the timestamp at `ts`.
  *
  * The two multi-byte fields go in through cpu_to_be64/cpu_to_be16 and are
  * memcpy'd at the offsets pool_tko_verdict() reads them from, so the test

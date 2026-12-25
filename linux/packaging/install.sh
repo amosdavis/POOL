@@ -70,6 +70,17 @@ install_binaries() {
     # it; an operator drops their own files into it.
     install -d -m 755 "${SYSCONFDIR}/pool"
 
+    # /dev/pool's group (60-pool.rules): its members make and drive their
+    # own sessions without root. Users are added to it deliberately.
+    if ! getent group pool >/dev/null 2>&1; then
+        groupadd -r pool 2>/dev/null || addgroup -S pool 2>/dev/null || true
+    fi
+    install -D -m 644 "${SCRIPT_DIR}/60-pool.rules" /etc/udev/rules.d/60-pool.rules
+    if command -v udevadm >/dev/null 2>&1; then
+        udevadm control --reload-rules >/dev/null 2>&1 || true
+        udevadm trigger --subsystem-match=pool >/dev/null 2>&1 || true
+    fi
+
     # Pin every installed binary to its own digest (RT-U01/L3-05). The Makefiles
     # stamp the same prefix and this script did not, so a tree installed by
     # script had tools that reported pin=ABSENT while the same tree installed by

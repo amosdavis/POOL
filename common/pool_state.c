@@ -7,10 +7,11 @@
  * "Testable" and "Independent of Frameworks" guarantees.
  *
  * The kernel module links this via linux/Kbuild. The function signatures
- * are declared in common/pool_state.h.
+ * are declared in common/pool_state.h, which is included first so the
+ * definitions below are checked against them.
  */
 
-#include "pool_proto.h"
+#include "pool_state.h"
 
 /* Packet type validity matrix per session state.
  * Returns 1 if the given packet type is valid in the given state. */
@@ -33,13 +34,12 @@ int pool_state_valid_pkt(uint8_t state, uint8_t pkt_type)
                pkt_type == POOL_PKT_CONFIG    ||
                pkt_type == POOL_PKT_ROLLBACK  ||
                pkt_type == POOL_PKT_DISCOVER  ||
-               pkt_type == POOL_PKT_JOURNAL   ||
-               pkt_type == POOL_PKT_INTEGRITY;
+               pkt_type == POOL_PKT_JOURNAL;
     case POOL_STATE_REKEYING:
-        /* SESS-04: REKEYING is the window between installing new traffic
-         * keys and hearing the peer's. Traffic keeps flowing on the new
-         * keys, so every packet an established peer may send is valid
-         * here; only the state the session reports differs. */
+        /* SESS-04: REKEYING is the window between asking for the next
+         * epoch's keys and hearing the peer under them. Traffic keeps
+         * flowing meanwhile, so every packet an established peer may send
+         * is valid here; only the state the session reports differs. */
         return pkt_type == POOL_PKT_DATA      ||
                pkt_type == POOL_PKT_ACK       ||
                pkt_type == POOL_PKT_HEARTBEAT ||
@@ -48,8 +48,7 @@ int pool_state_valid_pkt(uint8_t state, uint8_t pkt_type)
                pkt_type == POOL_PKT_CONFIG    ||
                pkt_type == POOL_PKT_ROLLBACK  ||
                pkt_type == POOL_PKT_DISCOVER  ||
-               pkt_type == POOL_PKT_JOURNAL   ||
-               pkt_type == POOL_PKT_INTEGRITY;
+               pkt_type == POOL_PKT_JOURNAL;
     case POOL_STATE_CLOSING:
         return pkt_type == POOL_PKT_CLOSE ||
                pkt_type == POOL_PKT_ACK;
@@ -81,13 +80,14 @@ uint8_t pool_state_transition(uint8_t state, uint8_t pkt_type)
             return POOL_STATE_CLOSING;
         return POOL_STATE_ESTABLISHED;
     case POOL_STATE_REKEYING:
-        if (pkt_type == POOL_PKT_ACK)
-            return POOL_STATE_ESTABLISHED;
         if (pkt_type == POOL_PKT_CLOSE)
             return POOL_STATE_CLOSING;
-        /* SESS-04: the peer sends under the new keys — the rekey has
-         * settled. pool_session_rekey_settled() acts on this. */
-        return POOL_STATE_ESTABLISHED;
+        /* SESS-04: no packet type ends a rekey. It settles when the peer
+         * is first heard under the new keys, which is a fact about the
+         * key a packet opened under, not about its type:
+         * pool_session_rekey_settled() moves the session back to
+         * ESTABLISHED then. */
+        return POOL_STATE_REKEYING;
     case POOL_STATE_CLOSING:
         break;
     }

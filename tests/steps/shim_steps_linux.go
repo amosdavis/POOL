@@ -130,7 +130,8 @@ func (s *shimCtx) aPoolSessionIsEstablishedViaTheShim() error {
 	s.shimSockFD = fd
 	s.PoolFD = fd
 
-	req, err := newPoolConnectReq("127.0.0.1", 9253)
+	// nil: any identity; the node is reaching itself
+	req, err := newPoolConnectReq("127.0.0.1", 9253, nil)
 	if err != nil {
 		return err
 	}

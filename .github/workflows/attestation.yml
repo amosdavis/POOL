@@ -1,13 +1,15 @@
 name: Behavioral Number Attestation
 
-# Verify that POOL's cryptographic primitives produce known-good outputs.
-# Uses Behavioral Numbers (BNs) — SHA-256 digests of RFC test vector outputs,
-# expressed as 64 lowercase hex characters — to catch silent behavioral drift.
-# See spec/BEHAVIORAL_NUMBERS.md for definitions and reference values.
+# Pin the reference Behavioral Numbers (BNs) — SHA-256 digests of RFC test
+# vector outputs, as 64 lowercase hex characters — by computing them with an
+# implementation independent of POOL's (tools/pool_behavioral_number, Go's
+# crypto). See spec/BEHAVIORAL_NUMBERS.md for definitions and values.
 #
-# These are the same reference digests embedded in the kernel's
-# pool_crypto_bn_digest_check() (linux/pool_crypto.c), so CI and the in-kernel
-# T1 check gate on identical values.
+# The kernel compiles the same values into pool_crypto_bn_digest_check() and
+# pool_crypto_selftest_hkdf() (linux/pool_crypto.c), and
+# tests/steps/bn_constants_test.go holds those copies to the spec, so CI and
+# the in-kernel checks gate on identical values. Nothing here runs pool.ko:
+# this checks the references, not a deployed module.
 #
 # Tenet T2: Behavioral Verification (verify what code *does*, not what it *is*)
 # Tenet T5: Cryptographic Execution Proofs

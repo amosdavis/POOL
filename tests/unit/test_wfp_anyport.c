@@ -62,32 +62,35 @@ static void test_inbound_verdicts(void)
     CHECK(pool_wfp_inbound_verdict(hdr, 0, now, 1) == POOL_WFP_V_WAIT,
           "zero-length buffer waits");
 
-    /* Valid v4 INIT */
-    make_hs_hdr(hdr, POOL_VERSION, POOL_PKT_INIT, now, 1200);
-    CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE, now, 0) == POOL_WFP_V_POOL,
-          "valid v4 INIT accepted");
+    /* Valid INIT */
+    make_hs_hdr(hdr, POOL_VERSION, POOL_PKT_INIT, now,
+                (uint16_t)(1200 + POOL_MLKEM768_PKBYTES));
+    CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE, now, 1) == POOL_WFP_V_POOL,
+          "valid INIT accepted");
     memset(big, 0, sizeof(big));
     memcpy(big, hdr, POOL_HEADER_SIZE);
-    CHECK(pool_wfp_inbound_verdict(big, sizeof(big), now, 0) == POOL_WFP_V_POOL,
-          "valid v4 INIT with trailing payload accepted");
+    CHECK(pool_wfp_inbound_verdict(big, sizeof(big), now, 1) == POOL_WFP_V_POOL,
+          "valid INIT with trailing payload accepted");
 
-    /* Partial v4 INIT (< 80 bytes) waits */
-    CHECK(pool_wfp_inbound_verdict(hdr, 1, now, 0) == POOL_WFP_V_WAIT,
-          "1-byte 0x40 waits");
-    CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE - 1, now, 0) == POOL_WFP_V_WAIT,
-          "79-byte 0x40 waits");
-
-    /* v3 INIT requires kem_present */
-    make_hs_hdr(hdr, POOL_VERSION_PQC, POOL_PKT_INIT, now,
-                (uint16_t)(1200 + POOL_MLKEM768_PKBYTES));
+    /* Partial INIT (< 48 bytes) waits */
     CHECK(pool_wfp_inbound_verdict(hdr, 1, now, 1) == POOL_WFP_V_WAIT,
-          "1-byte 0x30 waits when KEM present");
-    CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE, now, 1) == POOL_WFP_V_POOL,
-          "valid v3 INIT accepted when KEM present");
+          "1-byte INIT type byte waits");
+    CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE - 1, now, 1) == POOL_WFP_V_WAIT,
+          "47-byte INIT waits");
+
+    /* Without its KEM key the node answers no handshake at all */
     CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE, now, 0) == POOL_WFP_V_TCP,
-          "v3 INIT treated as TCP when KEM absent");
+          "INIT treated as TCP when KEM absent");
     CHECK(pool_wfp_inbound_verdict(hdr, 1, now, 0) == POOL_WFP_V_TCP,
-          "1-byte 0x30 treated as TCP when KEM absent");
+          "1-byte INIT treated as TCP when KEM absent");
+
+    /* An INIT of an older version is not one this node answers */
+    make_hs_hdr(hdr, POOL_VERSION - 1, POOL_PKT_INIT, now,
+                (uint16_t)(1200 + POOL_MLKEM768_PKBYTES));
+    CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE, now, 1) == POOL_WFP_V_TCP,
+          "older version INIT is TCP");
+    CHECK(pool_wfp_inbound_verdict(hdr, 1, now, 1) == POOL_WFP_V_TCP,
+          "1-byte older version INIT is TCP");
 
     /* Plain protocols -> immediate TCP */
     CHECK(pool_wfp_inbound_verdict((const uint8_t *)"GET / HTTP/1.1\r\n", 16, now, 1) == POOL_WFP_V_TCP,
@@ -110,52 +113,52 @@ static void test_inbound_verdicts(void)
 
     /* Timestamp window (P10) */
     make_hs_hdr(hdr, POOL_VERSION, POOL_PKT_INIT, now + win, 1200);
-    CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE, now, 0) == POOL_WFP_V_POOL,
+    CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE, now, 1) == POOL_WFP_V_POOL,
           "timestamp at +window edge accepted");
     make_hs_hdr(hdr, POOL_VERSION, POOL_PKT_INIT, now - win, 1200);
-    CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE, now, 0) == POOL_WFP_V_POOL,
+    CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE, now, 1) == POOL_WFP_V_POOL,
           "timestamp at -window edge accepted");
     make_hs_hdr(hdr, POOL_VERSION, POOL_PKT_INIT, now + win + 1, 1200);
-    CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE, now, 0) == POOL_WFP_V_TCP,
+    CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE, now, 1) == POOL_WFP_V_TCP,
           "future timestamp past window is TCP");
     make_hs_hdr(hdr, POOL_VERSION, POOL_PKT_INIT, now - win - 1, 1200);
-    CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE, now, 0) == POOL_WFP_V_TCP,
+    CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE, now, 1) == POOL_WFP_V_TCP,
           "stale timestamp past window is TCP");
 
     /* Payload length bounds */
     make_hs_hdr(hdr, POOL_VERSION, POOL_PKT_INIT, now, POOL_HS2_INIT_MIN);
-    CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE, now, 0) == POOL_WFP_V_POOL,
+    CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE, now, 1) == POOL_WFP_V_POOL,
           "min payload_len accepted");
     make_hs_hdr(hdr, POOL_VERSION, POOL_PKT_INIT, now, POOL_HS2_INIT_MIN - 1);
-    CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE, now, 0) == POOL_WFP_V_TCP,
+    CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE, now, 1) == POOL_WFP_V_TCP,
           "undersized payload_len is TCP");
     make_hs_hdr(hdr, POOL_VERSION, POOL_PKT_INIT, now, (uint16_t)POOL_WFP_INIT_MAX);
-    CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE, now, 0) == POOL_WFP_V_POOL,
+    CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE, now, 1) == POOL_WFP_V_POOL,
           "max payload_len accepted");
     make_hs_hdr(hdr, POOL_VERSION, POOL_PKT_INIT, now, (uint16_t)(POOL_WFP_INIT_MAX + 1));
-    CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE, now, 0) == POOL_WFP_V_TCP,
+    CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE, now, 1) == POOL_WFP_V_TCP,
           "oversized payload_len is TCP");
 
     /* Non-zero header fields rejected */
     make_hs_hdr(hdr, POOL_VERSION, POOL_PKT_INIT, now, 1200);
     hdr[1] = 1;
-    CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE, now, 0) == POOL_WFP_V_TCP,
+    CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE, now, 1) == POOL_WFP_V_TCP,
           "non-zero reserved0 rejected");
     make_hs_hdr(hdr, POOL_VERSION, POOL_PKT_INIT, now, 1200);
     hdr[3] = 1;
-    CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE, now, 0) == POOL_WFP_V_TCP,
+    CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE, now, 1) == POOL_WFP_V_TCP,
           "non-zero flags rejected");
     make_hs_hdr(hdr, POOL_VERSION, POOL_PKT_INIT, now, 1200);
     hdr[20] = 0xAA;
-    CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE, now, 0) == POOL_WFP_V_TCP,
+    CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE, now, 1) == POOL_WFP_V_TCP,
           "non-zero session_id rejected");
     make_hs_hdr(hdr, POOL_VERSION, POOL_PKT_INIT, now, 1200);
     hdr[46] = 1;
-    CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE, now, 0) == POOL_WFP_V_TCP,
+    CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE, now, 1) == POOL_WFP_V_TCP,
           "non-zero channel rejected");
     make_hs_hdr(hdr, POOL_VERSION, POOL_PKT_INIT, now, 1200);
     hdr[47] = 1;
-    CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE, now, 0) == POOL_WFP_V_TCP,
+    CHECK(pool_wfp_inbound_verdict(hdr, POOL_HEADER_SIZE, now, 1) == POOL_WFP_V_TCP,
           "non-zero reserved1 rejected");
 }
 
@@ -166,9 +169,9 @@ static void test_challenge_validator(void)
     uint8_t hdr[POOL_HEADER_SIZE];
     uint8_t http[POOL_HEADER_SIZE];
 
-    make_hs_hdr(hdr, POOL_VERSION, POOL_PKT_CHALLENGE, now, 644);
+    make_hs_hdr(hdr, POOL_VERSION, POOL_PKT_CHALLENGE, now, 2000);
     CHECK(pool_wfp_challenge_valid(hdr, POOL_HEADER_SIZE, now, POOL_VERSION) == 1,
-          "valid v4 CHALLENGE accepted");
+          "valid CHALLENGE accepted");
     CHECK(pool_wfp_challenge_valid(hdr, POOL_HEADER_SIZE - 1, now, POOL_VERSION) == 0,
           "truncated CHALLENGE rejected");
     CHECK(pool_wfp_challenge_valid(NULL, POOL_HEADER_SIZE, now, POOL_VERSION) == 0,
@@ -184,23 +187,23 @@ static void test_challenge_validator(void)
     make_hs_hdr(hdr, POOL_VERSION, POOL_PKT_CLOSE, now, 644);
     CHECK(pool_wfp_challenge_valid(hdr, POOL_HEADER_SIZE, now, POOL_VERSION) == 0,
           "CLOSE packet rejected by probe");
-    make_hs_hdr(hdr, POOL_VERSION_PQC, POOL_PKT_CHALLENGE, now, 2000);
+    make_hs_hdr(hdr, POOL_VERSION - 1, POOL_PKT_CHALLENGE, now, 2000);
     CHECK(pool_wfp_challenge_valid(hdr, POOL_HEADER_SIZE, now, POOL_VERSION) == 0,
           "version mismatch rejected by probe");
-    CHECK(pool_wfp_challenge_valid(hdr, POOL_HEADER_SIZE, now, POOL_VERSION_PQC) == 1,
-          "v3 CHALLENGE accepted when expected");
-    make_hs_hdr(hdr, POOL_VERSION_PQC, POOL_PKT_CHALLENGE, now, POOL_HS2_CHAL_FIXED);
-    CHECK(pool_wfp_challenge_valid(hdr, POOL_HEADER_SIZE, now, POOL_VERSION_PQC) == 0,
-          "undersized v3 CHALLENGE rejected");
+    CHECK(pool_wfp_challenge_valid(hdr, POOL_HEADER_SIZE, now, POOL_VERSION - 1) == 0,
+          "a probe expecting another version accepts nothing");
+    make_hs_hdr(hdr, POOL_VERSION, POOL_PKT_CHALLENGE, now, POOL_HS2_CHAL_FIXED);
+    CHECK(pool_wfp_challenge_valid(hdr, POOL_HEADER_SIZE, now, POOL_VERSION) == 0,
+          "CHALLENGE too short for the KEM key rejected");
 
     /* Stale CHALLENGE / bad length / non-zero session_id */
-    make_hs_hdr(hdr, POOL_VERSION, POOL_PKT_CHALLENGE, now - win - 1, 644);
+    make_hs_hdr(hdr, POOL_VERSION, POOL_PKT_CHALLENGE, now - win - 1, 2000);
     CHECK(pool_wfp_challenge_valid(hdr, POOL_HEADER_SIZE, now, POOL_VERSION) == 0,
           "stale CHALLENGE rejected");
-    make_hs_hdr(hdr, POOL_VERSION, POOL_PKT_CHALLENGE, now, POOL_HS2_CHAL_FIXED - 1);
+    make_hs_hdr(hdr, POOL_VERSION, POOL_PKT_CHALLENGE, now, POOL_HS2_CHAL_FIXED_PQ - 1);
     CHECK(pool_wfp_challenge_valid(hdr, POOL_HEADER_SIZE, now, POOL_VERSION) == 0,
           "short CHALLENGE payload rejected");
-    make_hs_hdr(hdr, POOL_VERSION, POOL_PKT_CHALLENGE, now, 644);
+    make_hs_hdr(hdr, POOL_VERSION, POOL_PKT_CHALLENGE, now, 2000);
     hdr[25] = 0x55;
     CHECK(pool_wfp_challenge_valid(hdr, POOL_HEADER_SIZE, now, POOL_VERSION) == 0,
           "non-zero session_id CHALLENGE rejected");

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -132,7 +133,9 @@ func (k *kernelCtx) aPoolListenerIsStartedOnPort(port int) error {
 
 func (k *kernelCtx) aPoolSessionIsEstablishedToPort(ip string, port int) error {
 	k.SessionFD = -1
-	req, err := newPoolConnectReq(ip, uint16(port))
+	// nil: any identity. These steps exercise the transport between this
+	// node and itself; which identity answers is not what they test.
+	req, err := newPoolConnectReq(ip, uint16(port), nil)
 	if err != nil {
 		return err
 	}
@@ -285,20 +288,40 @@ func (k *kernelCtx) allSessionResourcesAreFreed() error {
 		return nil
 	}
 
-	var list poolSessionList
-	list.MaxSessions = poolMaxSessions
-	_, _, _, errno := k.poolIoctl(poolIOCSessions,
-		iorw(poolIOCMagic, poolIOCSessions, unsafe.Sizeof(list)),
-		unsafe.Pointer(&list))
+	infos, errno := k.listPoolSessions()
 	if errno != 0 {
 		return fmt.Errorf("POOL_IOC_SESSIONS failed after the sessions were " +
 			"released: " + errno.Error())
 	}
-	if list.Count != 0 {
-		return fmt.Errorf("%d session(s) still active after the module " +
-			"released them", list.Count)
+	if len(infos) != 0 {
+		return fmt.Errorf("%d session(s) still active after the module "+
+			"released them", len(infos))
 	}
 	return nil
+}
+
+/* listPoolSessions asks the module for its session table: one entry per
+ * active session that /dev/pool can drive (takeover sessions are left out by
+ * the module). The errno is the ioctl's own; EINVAL means poolSessionList or
+ * poolSessionInfo no longer matches linux/pool.h. */
+func (k *kernelCtx) listPoolSessions() ([]poolSessionInfo, syscall.Errno) {
+	infos := make([]poolSessionInfo, poolMaxSessions)
+	list := poolSessionList{
+		MaxSessions: poolMaxSessions,
+		InfoPtr:     uint64(uintptr(unsafe.Pointer(&infos[0]))),
+		InfoSize:    uint32(unsafe.Sizeof(infos[0])),
+	}
+	_, _, _, errno := k.poolIoctl(poolIOCSessions,
+		iorw(poolIOCMagic, poolIOCSessions, unsafe.Sizeof(list)),
+		unsafe.Pointer(&list))
+	runtime.KeepAlive(infos)
+	if errno != 0 {
+		return nil, errno
+	}
+	if list.Count > poolMaxSessions {
+		return nil, syscall.EOVERFLOW
+	}
+	return infos[:list.Count], 0
 }
 
 func (k *kernelCtx) iAttemptToSendBytesOnTheSession(numBytes int) error {
@@ -456,26 +479,19 @@ func (k *kernelCtx) theConnectionAttemptFailsWithinSeconds(seconds int) error {
  * the module's own listing (pool_main.c skips s->takeover), which is right —
  * those belong to an application socket, not to /dev/pool. */
 func (k *kernelCtx) theSessionSlotIsFreed() error {
-	infos := make([][256]byte, poolMaxSessions)
-	var list poolSessionList
+	var infos []poolSessionInfo
 	var lastErrno syscall.Errno
 	WaitForCondition(3*time.Second, 100*time.Millisecond, func() bool {
-		list = poolSessionList{
-			MaxSessions: poolMaxSessions,
-			InfoPtr:     uint64(uintptr(unsafe.Pointer(&infos[0]))),
-		}
-		_, _, _, lastErrno = k.poolIoctl(poolIOCSessions,
-			iorw(poolIOCMagic, poolIOCSessions, unsafe.Sizeof(list)),
-			unsafe.Pointer(&list))
-		return lastErrno == 0 && list.Count == 0
+		infos, lastErrno = k.listPoolSessions()
+		return lastErrno == 0 && len(infos) == 0
 	})
 	if lastErrno != 0 {
 		return fmt.Errorf("POOL_IOC_SESSIONS failed after the peer went away: " +
 			lastErrno.Error())
 	}
-	if list.Count != 0 {
+	if len(infos) != 0 {
 		return fmt.Errorf("%d session slot(s) still held after the peer went "+
-			"away", list.Count)
+			"away", len(infos))
 	}
 	return nil
 }
