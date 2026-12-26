@@ -159,6 +159,50 @@ section{margin-top:.4rem}
 .ccard .fl b{color:var(--text)}
 .ccard .fl a{font-family:var(--mono)}
 
+/* ───────────────────────── sequence diagrams ───────────────────────── */
+.seqfig{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow);padding:1.1rem 1.2rem;margin:1.2rem 0;scroll-margin-top:1rem}
+.seqfig figcaption{display:flex;align-items:center;gap:.6rem;font-weight:700;font-size:1.02rem;margin-bottom:.7rem}
+.seqfig .seq-link{margin-left:auto;font-size:.82rem;font-weight:400}
+.seq{width:100%;overflow-x:auto}
+.seq svg{width:100%;min-width:720px;height:auto;display:block}
+.sq-life{stroke:var(--border);stroke-width:1.4;stroke-dasharray:4 4}
+.sq-act{fill:var(--surface-2);stroke:var(--border);stroke-width:1}
+.sq-box{fill:var(--surface);stroke:var(--border);stroke-width:1.3}
+.sq-aname{font-size:12px;font-weight:700;fill:var(--text)}
+.sq-asub{font-size:9.5px;font-family:var(--mono);fill:var(--muted)}
+.sq-msg{stroke:var(--accent);stroke-width:1.8;fill:none}
+.sq-ret{stroke:var(--f-ctl);stroke-width:1.6;fill:none;stroke-dasharray:6 4}
+.sq-sel{stroke:var(--f-dat);stroke-width:1.6;fill:none}
+.sq-lbl{font-size:10.5px;fill:var(--text)}
+.sq-badge{fill:var(--surface);stroke:var(--accent);stroke-width:1.6}
+.sq-bt{font-size:9.5px;font-weight:800;fill:var(--accent)}
+.sq-note{fill:var(--code-bg);stroke:var(--border);stroke-width:1}
+.sq-nt{font-size:10px;fill:var(--muted)}
+.sq-arrow-a path{fill:var(--accent)}
+.sq-arrow-r path{fill:var(--f-ctl)}
+.sq-arrow-s path{fill:var(--f-dat)}
+
+/* ───────────────────────── detail panel ───────────────────────── */
+.panel{
+  position:fixed;top:0;right:0;height:100vh;width:min(520px,94vw);z-index:60;
+  background:var(--surface);border-left:1px solid var(--border);box-shadow:-12px 0 40px rgba(16,24,40,.18);
+  transform:translateX(105%);transition:transform .22s ease;
+  display:flex;flex-direction:column;visibility:hidden
+}
+.panel.open{transform:none;visibility:visible}
+.panel-head{display:flex;align-items:flex-start;gap:.7rem;padding:1rem 1.1rem .7rem;border-bottom:1px solid var(--border)}
+.panel-kicker{font-family:var(--mono);font-size:.68rem;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);display:block;margin-bottom:.15rem}
+.panel-head h3{margin:0;font-size:1.05rem;flex:1}
+.panel-close{flex:none;width:2rem;height:2rem;border-radius:50%;border:1px solid var(--border);background:var(--surface-2);color:var(--text);font-size:1.1rem;line-height:1;cursor:pointer}
+.panel-close:hover{border-color:var(--accent);color:var(--accent)}
+.panel-body{flex:1;overflow-y:auto;padding:1rem 1.1rem}
+.panel-body .flowcard{margin:0 0 1rem;box-shadow:none}
+.panel-body .ccard{box-shadow:none}
+.panel-body .seqfig{margin:0 0 1rem;box-shadow:none;padding:.8rem}
+.panel-foot{border-top:1px solid var(--border);padding:.7rem 1.1rem;font-size:.88rem}
+.panel .hint{margin:.2rem 0 .5rem}
+@media print{.panel{display:none}}
+
 footer{margin:3rem 0 2rem;color:var(--muted);font-size:.88rem;border-top:1px solid var(--border);padding-top:1.2rem}
 @media print{
   .hero{background:#0f766e !important;-webkit-print-color-adjust:exact;print-color-adjust:exact}
@@ -197,8 +241,11 @@ footer{margin:3rem 0 2rem;color:var(--muted);font-size:.88rem;border-top:1px sol
   <li><b>Numbered arrows are flows</b> — thirteen of them (the legend under the diagram lists all). A flow's number
       matches its card in <a href="#flows">The flows</a>; each card walks the interaction step by step and names the
       components it touches. Solid = a request/response or data path, dashed = periodic or secondary, dotted = background.</li>
-  <li><b>Click anything.</b> Click a component (or a legend entry) to highlight everything it participates in;
-      press <kbd>Esc</kbd> or the reset button to clear. Hovering gives a tooltip.</li>
+  <li><b>Click anything — a detail panel opens on the right.</b> Clicking a component shows what it does, its
+      structure and the flows it participates in; clicking a flow arrow (or a legend entry) shows that path's
+      complete steps, purpose and, where one exists, its <a href="#sequences">sequence diagram</a>. The diagram
+      simultaneously highlights everything involved. <kbd>Esc</kbd>, the panel's ×, or a click anywhere else
+      clears and closes.</li>
   <li><b>Colors mark flow families:</b>
       <span style="color:var(--f-ctl);font-weight:700">blue — control plane</span>,
       <span style="color:var(--f-dat);font-weight:700">teal — data plane</span>,
@@ -565,7 +612,7 @@ footer{margin:3rem 0 2rem;color:var(--muted);font-size:.88rem;border-top:1px sol
 
 </svg>
 
-<p class="hint">Click a component or a flow below to isolate it · <kbd>Esc</kbd> resets · hover for tooltips. Numbers match the C-ids of the <a href="protocol-architecture.html">component walkthrough</a>.</p>
+<p class="hint">Click a component or a flow to open its detail panel on the right and isolate it in the diagram · legend entries do the same per flow · <kbd>Esc</kbd> resets · hover for tooltips. Numbers match the C-ids of the <a href="protocol-architecture.html">component walkthrough</a>.</p>
 
 <div class="legend" id="legend">
   <button class="reset" type="button" id="reset">reset</button>
@@ -756,6 +803,69 @@ footer{margin:3rem 0 2rem;color:var(--muted);font-size:.88rem;border-top:1px sol
 </article>
 
 </section>
+<!-- ───────────────────────── sequence diagrams ───────────────────────── -->
+<section id="sequences">
+<h2>The paths as message exchanges</h2>
+<p>Sequence diagrams — the same flows drawn the way an OIDC or TLS connection is usually drawn: lifelines per
+   participant, messages in the order they go, notes where a decision or a local computation happens. Ten of the
+   thirteen flows are path-shaped and get one; the heartbeat (6) and observability (12) flows are periodic sweeps and
+   cross-checks rather than a single exchange, so their cards carry the whole story. Diagram numbers are local to each
+   diagram; the flow card's numbered steps are the normative telling.</p>
+<noscript><p><b>JavaScript is off:</b> the sequence diagrams below are drawn by the page's own script and will be
+   empty. The flow cards and component cards above and below are complete without it.</p></noscript>
+
+<figure class="seqfig" id="seq-1">
+  <figcaption><span class="fnum fn-ctl">1</span> Listen &amp; admit <a class="seq-link" href="#flow-1">flow card →</a></figcaption>
+  <div class="seq" data-seq="1"></div>
+</figure>
+
+<figure class="seqfig" id="seq-2">
+  <figcaption><span class="fnum fn-ctl">2</span> Connect &amp; the mutual-authentication handshake <a class="seq-link" href="#flow-2">flow card →</a></figcaption>
+  <div class="seq" data-seq="2"></div>
+</figure>
+
+<figure class="seqfig" id="seq-3">
+  <figcaption><span class="fnum fn-dat">3·4</span> Send &amp; receive — one session's life <a class="seq-link" href="#flow-3">send card →</a> <a class="seq-link" href="#flow-4">receive card →</a></figcaption>
+  <div class="seq" data-seq="3"></div>
+</figure>
+
+<figure class="seqfig" id="seq-5">
+  <figcaption><span class="fnum fn-dat">5</span> Rekey — a new epoch without dropping packets <a class="seq-link" href="#flow-5">flow card →</a></figcaption>
+  <div class="seq" data-seq="5"></div>
+</figure>
+
+<figure class="seqfig" id="seq-7">
+  <figcaption><span class="fnum fn-adp">7</span> Any-port takeover <a class="seq-link" href="#flow-7">flow card →</a></figcaption>
+  <div class="seq" data-seq="7"></div>
+</figure>
+
+<figure class="seqfig" id="seq-8">
+  <figcaption><span class="fnum fn-adp">8</span> Shim routing <a class="seq-link" href="#flow-8">flow card →</a></figcaption>
+  <div class="seq" data-seq="8"></div>
+</figure>
+
+<figure class="seqfig" id="seq-9">
+  <figcaption><span class="fnum fn-adp">9</span> Bridge migration (tcp2pool) <a class="seq-link" href="#flow-9">flow card →</a></figcaption>
+  <div class="seq" data-seq="9"></div>
+</figure>
+
+<figure class="seqfig" id="seq-10">
+  <figcaption><span class="fnum fn-adp">10</span> Vault push &amp; pull <a class="seq-link" href="#flow-10">flow card →</a></figcaption>
+  <div class="seq" data-seq="10"></div>
+</figure>
+
+<figure class="seqfig" id="seq-11">
+  <figcaption><span class="fnum fn-dsc">11</span> Discovery <a class="seq-link" href="#flow-11">flow card →</a></figcaption>
+  <div class="seq" data-seq="11"></div>
+</figure>
+
+<figure class="seqfig" id="seq-13">
+  <figcaption><span class="fnum fn-pla">13</span> Windows delivery <a class="seq-link" href="#flow-13">flow card →</a></figcaption>
+  <div class="seq" data-seq="13"></div>
+</figure>
+
+</section>
+
 <!-- ───────────────────────── the components ───────────────────────── -->
 <section id="components">
 <h2>What each component does</h2>
@@ -947,6 +1057,18 @@ footer{margin:3rem 0 2rem;color:var(--muted);font-size:.88rem;border-top:1px sol
 </footer>
 </main>
 
+<aside id="panel" class="panel" role="dialog" aria-modal="false" aria-hidden="true" aria-label="Detail panel" tabindex="-1">
+  <div class="panel-head">
+    <div style="flex:1">
+      <span class="panel-kicker" id="panel-kicker"></span>
+      <h3 id="panel-title"></h3>
+    </div>
+    <button class="panel-close" id="panel-close" type="button" aria-label="Close panel">×</button>
+  </div>
+  <div class="panel-body" id="panel-body"></div>
+  <div class="panel-foot"><a id="panel-full" href="#diagram">Open the full entry on the page ↓</a></div>
+</aside>
+
 <script>
 (function () {
   var svg = document.getElementById('sysdiag');
@@ -990,6 +1112,13 @@ footer{margin:3rem 0 2rem;color:var(--muted);font-size:.88rem;border-top:1px sol
   });
 
   var sticky = null; /* {kind:'flow'|'comp', id:string} */
+  var panelHook = null; /* set by the detail-panel script: ('flow'|'comp', id) or ('close') */
+  window.__diag = {
+    hook: function (fn) { panelHook = fn; },
+    toggleFlow: toggleFlow,
+    focusComp: focusComp,
+    clearAll: clearAll
+  };
 
   function clearAll() {
     svg.classList.remove('focusing');
@@ -1021,30 +1150,41 @@ footer{margin:3rem 0 2rem;color:var(--muted);font-size:.88rem;border-top:1px sol
 
   function toggleFlow(n) {
     var s = String(n);
-    if (sticky && sticky.kind === 'flow' && sticky.id === s) { clearAll(); return; }
+    if (sticky && sticky.kind === 'flow' && sticky.id === s) {
+      clearAll();
+      if (panelHook) panelHook('close');
+      return;
+    }
     clearAll();
     sticky = { kind: 'flow', id: s };
     paint([s], []);
     var btn = legend.querySelector('button[data-f="' + s + '"]');
     if (btn) btn.classList.add('sel');
+    if (panelHook) panelHook('flow', s);
   }
 
-  function focusComp(cid) {
-    if (!cid) return;
-    if (sticky && sticky.kind === 'comp' && sticky.id === cid) { clearAll(); return; }
+  function focusComp(cid, el) {
+    if (!cid && !el) return;
+    var key = cid || 'el';
+    if (sticky && sticky.kind === 'comp' && sticky.id === key) {
+      clearAll();
+      if (panelHook) panelHook('close');
+      return;
+    }
     clearAll();
-    sticky = { kind: 'comp', id: cid };
-    var c = svg.querySelector('.cmp[data-c="' + cid + '"]');
+    sticky = { kind: 'comp', id: key };
+    var c = el || (cid ? svg.querySelector('.cmp[data-c="' + cid + '"]') : null);
     var fl = c ? (c.getAttribute('data-flows') || '').split(' ').filter(Boolean) : [];
-    paint(fl, [cid]);
+    paint(fl, cid ? [cid] : []);
+    if (panelHook) panelHook('comp', cid, c || el);
   }
 
   var cmps = svg.querySelectorAll('.cmp');
   for (var i = 0; i < cmps.length; i++) {
     (function (c) {
-      c.addEventListener('click', function (ev) { ev.stopPropagation(); focusComp(c.getAttribute('data-c')); });
+      c.addEventListener('click', function (ev) { ev.stopPropagation(); focusComp(c.getAttribute('data-c'), c); });
       c.addEventListener('keydown', function (ev) {
-        if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); focusComp(c.getAttribute('data-c')); }
+        if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); focusComp(c.getAttribute('data-c'), c); }
       });
       c.addEventListener('mouseenter', function () {
         if (sticky) return;
@@ -1070,9 +1210,403 @@ footer{margin:3rem 0 2rem;color:var(--muted);font-size:.88rem;border-top:1px sol
     })(flows[k]);
   }
 
-  resetBtn.addEventListener('click', clearAll);
-  svg.addEventListener('click', function (ev) { if (ev.target === svg) clearAll(); });
-  document.addEventListener('keydown', function (ev) { if (ev.key === 'Escape') clearAll(); });
+  resetBtn.addEventListener('click', function () { clearAll(); if (panelHook) panelHook('close'); });
+  svg.addEventListener('click', function (ev) { if (ev.target === svg) { clearAll(); if (panelHook) panelHook('close'); } });
+  document.addEventListener('keydown', function (ev) { if (ev.key === 'Escape') { clearAll(); if (panelHook) panelHook('close'); } });
+})();
+</script>
+
+<script>
+/* ═══════════════ sequence diagrams + detail panel ═══════════════ */
+(function () {
+  /* ── sequence data ──────────────────────────────────────────────────
+     actors: [name, sub] — one lifeline each.
+     msgs, in row order:
+       {f, t, label}            message arrow f → t
+       {f, t, label, ret}       dashed return / answer
+       {f, t (same), label}     self-message: a local computation
+       {note: {at: i, text}}    note on one lifeline
+       {note: {from, to, text}} note spanning lifelines
+     Arrow badges are numbered sequentially per diagram; the flow card's
+     numbered steps remain the normative telling.                       */
+  var SEQ = {
+    1: { actors: [["poolctl / poold", "C1 · C2"], ["pool.ko", "C15 · C17"], ["/proc/pool · journal", "C12 · C27"]],
+      msgs: [
+        { f: 0, t: 1, label: "open(/dev/pool) — group pool is enough; no CAP_NET_ADMIN" },
+        { f: 0, t: 1, label: "POOL_IOC_LISTEN_EX(port, admission flags)" },
+        { note: { at: 1, text: "admission: node identities by default — --ephemeral / --allowlist / --persist widen it deliberately; ports < 1024 need CAP_NET_BIND_SERVICE" } },
+        { f: 1, t: 1, label: "bind TCP listener / register IP 253 service; record owner, uid, listener quotas" },
+        { f: 1, t: 2, label: "service table entry live", ret: true },
+        { note: { at: 2, text: "the change is journaled (flow 12); status & sessions show it; poolctl peers / accept read and take from the same table" } }
+      ] },
+    2: { actors: [["Client — initiator", "poolctl · pool_test · any POOL app"], ["Server — pool.ko", "listener side"]],
+      msgs: [
+        { f: 0, t: 1, label: "INIT — E_c, C, addr_C, KEL offset, service, padding (timestamp ±30 s, P10)" },
+        { note: { at: 1, text: "server allocates NOTHING: seed = HMAC(epoch secret, client_ip, ts, INIT fields), sealed under a key from X25519(e_c, S); S is RAM-only, made at every module load" } },
+        { f: 1, t: 0, label: "CHALLENGE — S, addr_S, certificate (KEL key signs S), difficulty, epoch, sealed seed + th0, kem_pk, KEL chunk", ret: true },
+        { note: { at: 0, text: "verify BEFORE work: KEL → AID → addr_S; expected address; current key certifies S; seed opens with X25519(e_c, S). Then: puzzle, proof of C, encapsulate to kem_pk" } },
+        { f: 0, t: 1, label: "RESPONSE — echoes, puzzle nonce, proof of C, kem_ct (+ node cert & KEL)" },
+        { note: { at: 1, text: "recompute th0; puzzle · replay · proof checks; admission rule on the address PROVED; only now allocate the session slot" } },
+        { f: 1, t: 0, label: "ACK — E_s, confirmation over the transcript, new session ID", ret: true },
+        { note: { from: 0, to: 1, text: "master = HKDF(e_c-S, c-S, e_c-E_s, c-E_s, ML-KEM ss) → one traffic key per direction + 4-byte nonce prefix each; seq starts < 2^62" } },
+        { f: 1, t: 0, label: "at any step — CLOSE(AUTH_FAIL | OVERLOAD | VERSION_MISMATCH | NO_SERVICE): a reason, never proof", ret: true }
+      ] },
+    3: { actors: [["App A", "sender"], ["pool.ko A", "C17 · C18 · C23"], ["pool.ko B", "peer engine"], ["App B", "receiver"]],
+      msgs: [
+        { f: 0, t: 1, label: "POOL_IOC_SEND(channel, data)" },
+        { note: { at: 1, text: "credit charged first (per-channel, per-direction); a message above the data MTU fragments — 16 slots, 5 s each; PARTIAL is local-only" } },
+        { f: 1, t: 2, label: "DATA seq=n — nonce = prefix ‖ be64(n); header as AD; one tag (IP 253: via ARQ — rseq/rack/rsack, window 64, RTO, 3 dup acks)" },
+        { note: { at: 2, text: "checks BEFORE the AEAD: ENCRYPTED set · reserved bits zero · role · session id · length ≥ tag · replay bitmap (per key). Incomplete fragments: the 5 s sweep frees the slot, returns credit, journals frag-drop" } },
+        { f: 2, t: 3, label: "deliver complete message (ranges merged; overlaps count only new bytes)" },
+        { f: 3, t: 2, label: "recv() → application bytes" },
+        { f: 2, t: 1, label: "ACK echoing the last seq received", ret: true },
+        { note: { at: 1, text: "echo == local_seq → RTT sampled, EWMA-smoothed; loss counted from bounded gaps in expected_remote_seq (MISC-03)" } }
+      ] },
+    5: { actors: [["Initiator", "session A"], ["Responder", "session B"]],
+      msgs: [
+        { note: { at: 0, text: "trigger: 2^28 packets or 3600 s (bounds 2^16 / 60 s); only from ESTABLISHED; simultaneous requests — the initiator's wins" } },
+        { f: 0, t: 1, label: "REQUEST — be64(epoch) ‖ 0x01 ‖ pub_a (41 bytes)" },
+        { f: 1, t: 0, label: "ANSWER — be64(epoch) ‖ 0x02 ‖ pub_b ‖ pub_a (73 bytes)", ret: true },
+        { note: { from: 0, to: 1, text: "next secret = HKDF(salt = current epoch's secret, ikm = fresh X25519, \"pool v5 rekey\") → next-epoch keys, each with its own window and a fresh seq start < 2^62" } },
+        { f: 0, t: 1, label: "initiator switches tx at once; ACK", ret: true },
+        { note: { at: 1, text: "responder keeps sealing under the old key; promotes rx on the FIRST packet that opens under the new key, then ACKs — both sides converge" } },
+        { f: 1, t: 0, label: "ACK — settled: ESTABLISHED, epoch++, journal, credit restarts", ret: true },
+        { note: { at: 0, text: "old rx key grace 3 s; an unanswered request is given up after 30 s (requester only) — the session continues under the keys it has" } }
+      ] },
+    7: { actors: [["POOL client", "wants your service"], ["Module takeover path", "C30 · C19"], ["Your app", "nginx on :80"]],
+      msgs: [
+        { f: 0, t: 1, label: "TCP connect to the app's port; first bytes examined" },
+        { note: { at: 1, text: "verdict (RT-T01/T02): ver_type 0x50 (v5 INIT) + payload length the handshake buffer can hold + timestamp ±30 s → handshake; anything else is left entirely to the app" } },
+        { f: 0, t: 1, label: "INIT on that connection → handshake runs with the same code, puzzle, limits and keys as on the module's own ports" },
+        { f: 1, t: 2, label: "session established on the app's connection", ret: true },
+        { f: 2, t: 1, label: "getsockopt(fd, SOL_POOL, POOL_SO_PEER)" },
+        { f: 1, t: 2, label: "verified peer identity — or ENOPROTOOPT (plain TCP) / ENOTCONN (handshake failed)", ret: true }
+      ] },
+    8: { actors: [["App", "unmodified"], ["libpool_shim.so", "C4 · LD_PRELOAD"], ["pool.ko", "via /dev/pool"], ["Peer POOL node", ""]],
+      msgs: [
+        { note: { at: 1, text: "init: self-hash vs pin (POOL_SHIM_EXPECTED_SHA256 or the .sha256 sidecar) — a mismatch ABORTS the host process (RT-U03)" } },
+        { f: 0, t: 1, label: "connect(host, port) — intercepted" },
+        { note: { at: 1, text: "POOL_SHIM_PEER entry for the host? address | host=address | \"any\" — none → EDESTADDRREQ, never plain" } },
+        { f: 1, t: 2, label: "open /dev/pool; CONNECT(expect|any, transport)" },
+        { f: 2, t: 3, label: "handshake (flow 2) → sealed session" },
+        { f: 0, t: 1, label: "app bytes on its fd" },
+        { f: 1, t: 3, label: "pump: session data" },
+        { f: 3, t: 0, label: "peer bytes delivered to the app fd", ret: true },
+        { note: { at: 0, text: "poll / select / epoll, non-blocking I/O and sendmsg keep working on the app's fd; fallback (off by default) only where POOL was absent — never after an auth refusal" } }
+      ] },
+    9: { actors: [["Plain TCP client", "legacy"], ["pool_bridge", "C5"], ["pool.ko", "bridge side"], ["Peer POOL node", ""]],
+      msgs: [
+        { f: 0, t: 1, label: "legacy client connects (plain TCP)" },
+        { f: 1, t: 2, label: "POOL_IOC_CONNECT(dest, --peer addr|any) — identity checked; --peer required" },
+        { f: 2, t: 3, label: "handshake (flow 2) over a real POOL session" },
+        { note: { at: 1, text: "per-connection threads pump both ways; --max-bridges caps concurrency; --pool-version accepts only 5" } },
+        { f: 0, t: 2, label: "request bytes: TCP in, POOL out" },
+        { f: 3, t: 0, label: "response bytes: POOL in, TCP out", ret: true }
+      ] },
+    10: { actors: [["Vault client", "push / pull"], ["Vault server", "pool_vault :9256"], ["serve directory", "ordinary files"]],
+      msgs: [
+        { f: 0, t: 1, label: "push --peer <addr> <file> — over a POOL session the server's listener admits" },
+        { note: { at: 1, text: "deny by default: --allow / --allow-read / --allow-file rules checked against the identity the peer PROVED (peer_node_addr) — not against anything the client claims" } },
+        { f: 1, t: 2, label: "allowed → file stored (encryption in transit only; the tool says so)", ret: true },
+        { f: 0, t: 1, label: "pull <path> — a read-only rule permits retrieval" },
+        { f: 1, t: 0, label: "file back over the session", ret: true },
+        { note: { at: 0, text: "a node the rules do not name: push refused, session ended — the refusal is the design, not a bug" } }
+      ] },
+    11: { actors: [["Node A", "this host"], ["Multicast", "239.253.0.1:9253"], ["Node B", "peer"]],
+      msgs: [
+        { f: 0, t: 1, label: "UDP pool_announce — periodic; NOT a POOL packet: no crypto, nothing to authenticate" },
+        { f: 1, t: 2, label: "announce received" },
+        { f: 0, t: 2, label: "POOL session to B (flow 2) — the trust relationship happens here, sealed" },
+        { f: 0, t: 2, label: "sealed DISCOVER (TELEMETRY payload) ↔ peer exchange", ret: true },
+        { f: 0, t: 2, label: "HEARTBEAT ↔ ACK — liveness", ret: true },
+        { note: { at: 2, text: "each peer records its source (announce / exchange / static peers.conf), so a stale static entry is distinguishable from a live one" } }
+      ] },
+    13: { actors: [["Tool", "poolctl.exe · pool_test.exe …"], ["Control pipe", "C13"], ["Engine", "pool_service.exe / pool.sys"], ["Peer", "TCP only"]],
+      msgs: [
+        { f: 0, t: 1, label: "command codes mirroring the Linux ioctls — ioc_*: LISTEN_EX · UNLISTEN · ACCEPT · PEERS · SEND · RECV · CLOSE_SESS …" },
+        { f: 1, t: 2, label: "user-mode engine (Winsock for WSK, Win32 for kernel locks) or the driver (\\Device\\POOL)" },
+        { f: 2, t: 3, label: "v5 session over TCP — same wire, same vectors (C44), same frame primitives" },
+        { note: { at: 2, text: "TCP-only, stated plainly: CONNECT --raw fails with EOPNOTSUPP; WFP callouts give the any-port verdict; the port-list parser is unit-gated" } }
+      ] }
+  };
+
+  /* ── renderer ─────────────────────────────────────────────────────── */
+  function esc(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+  function wrap(text, max) {
+    var words = String(text).split(/\s+/), lines = [], cur = "";
+    for (var i = 0; i < words.length; i++) {
+      var w = words[i];
+      if ((cur + " " + w).trim().length > max && cur) { lines.push(cur); cur = w; }
+      else cur = (cur ? cur + " " : "") + w;
+    }
+    if (cur) lines.push(cur);
+    return lines;
+  }
+  var seqUID = 0;
+  function renderSeq(el, spec) {
+    var uid = ++seqUID;
+    var W = 980, mL = 115, mR = 115;
+    var n = spec.actors.length, xs = [], i;
+    for (i = 0; i < n; i++) xs.push(n === 1 ? W / 2 : mL + i * (W - mL - mR) / (n - 1));
+    var GAP = 8, rows = [], y = 78, num = 0;
+    spec.msgs.forEach(function (m) {
+      if (m.note) {
+        var nt = m.note;
+        var spanW = nt.to !== undefined ? (xs[nt.to] - xs[nt.from]) + 250 : 310;
+        spanW = Math.min(spanW, W - 16);
+        var lines = wrap(nt.text, Math.max(26, Math.floor(spanW / 5.4)));
+        var h = 16 + lines.length * 13 + 10;
+        rows.push({ t: "note", m: nt, y: y, h: h, lines: lines, spanW: spanW });
+        y += h + GAP;
+      } else if (m.f === m.t) {
+        num++;
+        rows.push({ t: "self", m: m, y: y, h: 60, num: num });
+        y += 60 + GAP;
+      } else {
+        num++;
+        var lbl = wrap(m.label, 64);
+        var hh = 24 + (lbl.length - 1) * 13 + 16;
+        rows.push({ t: m.ret ? "ret" : "msg", m: m, y: y, h: hh, num: num, lines: lbl });
+        y += hh + GAP;
+      }
+    });
+    var H = y + 24;
+
+    /* activation bars over message rows only */
+    var act = [];
+    for (i = 0; i < n; i++) act.push(null);
+    rows.forEach(function (r) {
+      if (r.t === "note") return;
+      var lo = Math.min(r.m.f, r.m.t), hi = Math.max(r.m.f, r.m.t);
+      for (var a = lo; a <= hi; a++) {
+        if (act[a] === null) act[a] = { a: a, y0: r.y, y1: r.y + r.h };
+        else act[a].y1 = r.y + r.h;
+      }
+    });
+
+    var s = [];
+    s.push('<svg viewBox="0 0 ' + W + ' ' + H + '" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="sequence diagram">');
+    s.push('<defs>' +
+      '<marker id="sqam' + uid + '" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path class="sq-arrow-a" d="M0,0 L10,5 L0,10 z"/></marker>' +
+      '<marker id="sqar' + uid + '" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path class="sq-arrow-r" d="M0,0 L10,5 L0,10 z"/></marker>' +
+      '<marker id="sqas' + uid + '" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path class="sq-arrow-s" d="M0,0 L10,5 L0,10 z"/></marker>' +
+      '</defs>');
+    for (i = 0; i < n; i++) {
+      s.push('<line class="sq-life" x1="' + xs[i] + '" y1="62" x2="' + xs[i] + '" y2="' + (H - 12) + '"/>');
+    }
+    act.forEach(function (a) {
+      if (!a) return;
+      var x = xs[a.a];
+      s.push('<rect class="sq-act" x="' + (x - 5) + '" y="' + a.y0 + '" width="10" height="' + Math.max(8, a.y1 - a.y0) + '" rx="3"/>');
+    });
+    for (i = 0; i < n; i++) {
+      var bw = n > 1 ? Math.min(200, (W - mL - mR) / (n - 1) - 10) : 200;
+      bw = Math.max(bw, 130);
+      var bx = Math.min(Math.max(xs[i] - bw / 2, 8), W - bw - 8);
+      s.push('<rect class="sq-box" x="' + bx + '" y="10" width="' + bw + '" height="42" rx="9"/>');
+      var nl = wrap(spec.actors[i][0], Math.floor(bw / 6.6));
+      s.push('<text class="sq-aname" x="' + (bx + bw / 2) + '" y="' + (nl.length > 1 ? 26 : 30) + '" text-anchor="middle">' + esc(nl[0]) + '</text>');
+      if (nl.length > 1) s.push('<text class="sq-aname" x="' + (bx + bw / 2) + '" y="39" text-anchor="middle">' + esc(nl[1]) + '</text>');
+      if (spec.actors[i][1]) {
+        s.push('<text class="sq-asub" x="' + (bx + bw / 2) + '" y="47" text-anchor="middle">' + esc(spec.actors[i][1]) + '</text>');
+      }
+    }
+    rows.forEach(function (r) {
+      if (r.t === "note") {
+        var cx = r.m.from !== undefined ? (xs[r.m.from] + xs[r.m.to]) / 2 : xs[r.m.at];
+        var nx = Math.min(Math.max(cx - r.spanW / 2, 8), W - r.spanW - 8);
+        s.push('<rect class="sq-note" x="' + nx + '" y="' + r.y + '" width="' + r.spanW + '" height="' + r.h + '" rx="7"/>');
+        r.lines.forEach(function (ln, k) {
+          s.push('<text class="sq-nt" x="' + (nx + 10) + '" y="' + (r.y + 17 + k * 13) + '">' + esc(ln) + '</text>');
+        });
+        return;
+      }
+      if (r.t === "self") {
+        var x = xs[r.m.f], ly = r.y + 16;
+        s.push('<path class="sq-sel" d="M' + x + ',' + ly + ' h 46 v 18 h -46" marker-end="url(#sqas' + uid + ')"/>');
+        s.push('<circle class="sq-badge" cx="' + (x + 62) + '" cy="' + (ly + 9) + '" r="9"/>');
+        s.push('<text class="sq-bt" x="' + (x + 62) + '" y="' + (ly + 12.5) + '" text-anchor="middle">' + r.num + '</text>');
+        wrap(r.m.label, 56).forEach(function (ln, k) {
+          s.push('<text class="sq-lbl" x="' + (x + 78) + '" y="' + (ly + 8 + k * 13) + '">' + esc(ln) + '</text>');
+        });
+        return;
+      }
+      var x1 = xs[r.m.f], x2 = xs[r.m.t];
+      var ay = r.y + r.h - 14;
+      var dir = x2 > x1 ? 1 : -1;
+      s.push('<line class="' + (r.t === "ret" ? "sq-ret" : "sq-msg") + '" x1="' + (x1 + dir * 7) + '" y1="' + ay + '" x2="' + (x2 - dir * 7) + '" y2="' + ay + '" marker-end="url(#sq' + (r.t === "ret" ? "ar" : "am") + uid + ')"/>');
+      var lx = (x1 + x2) / 2;
+      r.lines.forEach(function (ln, k) {
+        s.push('<text class="sq-lbl" x="' + lx + '" y="' + (r.y + 13 + k * 13) + '" text-anchor="middle">' + esc(ln) + '</text>');
+      });
+      var bxx = x1 + dir * 22;
+      s.push('<circle class="sq-badge" cx="' + bxx + '" cy="' + ay + '" r="9"/>');
+      s.push('<text class="sq-bt" x="' + bxx + '" y="' + (ay + 3.5) + '" text-anchor="middle">' + r.num + '</text>');
+    });
+    s.push('</svg>');
+    el.innerHTML = s.join("");
+  }
+
+  /* ── detail panel ─────────────────────────────────────────────────── */
+  var panel = document.getElementById('panel');
+  var pKicker = document.getElementById('panel-kicker');
+  var pTitle = document.getElementById('panel-title');
+  var pBody = document.getElementById('panel-body');
+  var pClose = document.getElementById('panel-close');
+  var pFull = document.getElementById('panel-full');
+  if (!panel) return;
+
+  var FLOW_NAMES = {
+    1: "Listen & admit", 2: "Connect & mutual-auth handshake",
+    3: "Send — credit, fragmentation, sealing", 4: "Receive — replay, open, deliver",
+    5: "Rekey — a new epoch", 6: "Heartbeat, credit & telemetry",
+    7: "Any-port takeover", 8: "Shim routing", 9: "Bridge migration",
+    10: "Vault & relay", 11: "Discovery", 12: "Observability & integrity",
+    13: "Windows delivery"
+  };
+
+  function openPanel(kicker, title) {
+    pKicker.textContent = kicker;
+    pTitle.textContent = title;
+    panel.classList.add('open');
+    panel.setAttribute('aria-hidden', 'false');
+    try { panel.focus({ preventScroll: true }); } catch (e) { }
+  }
+  function closePanel() {
+    panel.classList.remove('open');
+    panel.setAttribute('aria-hidden', 'true');
+  }
+  function seqFigure(k) {
+    if (!SEQ[k]) return null;
+    var fig = document.createElement('div');
+    fig.className = 'seqfig';
+    var h = document.createElement('p');
+    h.className = 'hint';
+    h.style.marginBottom = '.4rem';
+    h.textContent = 'Sequence diagram — message order; numbers are diagram-local:';
+    var d = document.createElement('div');
+    d.className = 'seq';
+    fig.appendChild(h);
+    fig.appendChild(d);
+    renderSeq(d, SEQ[k]);
+    return fig;
+  }
+  function flowListNav(nums) {
+    var ul = document.createElement('ul');
+    nums.forEach(function (k) {
+      var li = document.createElement('li');
+      var a = document.createElement('a');
+      a.href = '#flow-' + k;
+      a.textContent = 'Flow ' + k + ' · ' + (FLOW_NAMES[k] || '');
+      a.addEventListener('click', function (ev) { ev.preventDefault(); openFlow(k); });
+      li.appendChild(a);
+      ul.appendChild(li);
+    });
+    return ul;
+  }
+  function openFlow(n) {
+    n = parseInt(n, 10);
+    var card = document.getElementById('flow-' + n);
+    if (!card) return;
+    openPanel('Path ' + n + ' of 13', 'Flow ' + n + ' · ' + (FLOW_NAMES[n] || ''));
+    pBody.innerHTML = '';
+    var clone = card.cloneNode(true);
+    var h3 = clone.querySelector('h3');
+    if (h3) h3.remove();
+    pBody.appendChild(clone);
+    var sn = SEQ[n] ? n : (n === 4 ? 3 : null);
+    var fig = seqFigure(sn);
+    if (fig) pBody.appendChild(fig);
+    pFull.href = '#flow-' + n;
+    pFull.textContent = 'Open the full card on the page ↓';
+    pBody.scrollTop = 0;
+  }
+  function openComp(cid, el) {
+    var card = cid ? document.getElementById('card-' + cid) : null;
+    if (card) {
+      openPanel('Component ' + cid, card.querySelector('h4').textContent);
+      pBody.innerHTML = '';
+      pBody.appendChild(card.cloneNode(true));
+      pFull.href = '#card-' + cid;
+      pFull.textContent = 'Open the full card on the page ↓';
+    } else {
+      var t = el ? el.querySelector('title') : null;
+      openPanel('Diagram element', t ? t.textContent.split('—')[0].trim() : 'Component');
+      pBody.innerHTML = '';
+      if (t) {
+        var p = document.createElement('p');
+        p.textContent = t.textContent;
+        pBody.appendChild(p);
+      }
+      var hint = document.createElement('p');
+      hint.className = 'hint';
+      hint.textContent = 'This element is part of the system picture rather than a numbered component. Its flows:';
+      pBody.appendChild(hint);
+      var fl = el ? (el.getAttribute('data-flows') || '').split(' ').filter(Boolean) : [];
+      if (fl.length) pBody.appendChild(flowListNav(fl));
+      pFull.href = '#diagram';
+      pFull.textContent = 'Back to the diagram ↑';
+    }
+    pBody.scrollTop = 0;
+  }
+
+  /* links inside cloned cards switch the panel instead of navigating */
+  pBody.addEventListener('click', function (ev) {
+    var a = ev.target && ev.target.closest ? ev.target.closest('a[href^="#flow-"]') : null;
+    if (a) {
+      ev.preventDefault();
+      openFlow(parseInt(a.getAttribute('href').replace('#flow-', ''), 10));
+      return;
+    }
+    /* a sequence-diagram link leaves the panel and scrolls the page */
+    var sq = ev.target && ev.target.closest ? ev.target.closest('a[href^="#seq-"]') : null;
+    if (sq) {
+      closePanel();
+      if (window.__diag) window.__diag.clearAll();
+    }
+  });
+  /* "open the full card on the page" also closes the panel it came from */
+  pFull.addEventListener('click', function () { closePanel(); });
+
+  pClose.addEventListener('click', function () {
+    closePanel();
+    if (window.__diag) window.__diag.clearAll();
+  });
+  document.addEventListener('click', function (ev) {
+    if (!panel.classList.contains('open')) return;
+    if (panel.contains(ev.target)) return;
+    if (ev.target.closest && (ev.target.closest('.cmp') || ev.target.closest('.flow') || ev.target.closest('.legend'))) return;
+    closePanel();
+    if (window.__diag) window.__diag.clearAll();
+  });
+
+  if (window.__diag) {
+    window.__diag.hook(function (kind, id, el) {
+      if (kind === 'flow') openFlow(id);
+      else if (kind === 'comp') openComp(id, el);
+      else closePanel();
+    });
+  }
+
+  /* render the section diagrams and link the flow cards to them */
+  var divs = document.querySelectorAll('.seq[data-seq]');
+  for (var i = 0; i < divs.length; i++) {
+    var k = parseInt(divs[i].getAttribute('data-seq'), 10);
+    if (SEQ[k]) renderSeq(divs[i], SEQ[k]);
+  }
+  [1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 13].forEach(function (n) {
+    var card = document.getElementById('flow-' + n);
+    if (!card) return;
+    var h3 = card.querySelector('h3');
+    if (!h3 || h3.querySelector('.seqjump')) return;
+    var a = document.createElement('a');
+    a.className = 'seqjump seq-link';
+    a.href = '#seq-' + (SEQ[n] ? n : 3);
+    a.textContent = (n === 4) ? 'sequence diagram (shared with 3·4) ↓' : 'sequence diagram ↓';
+    h3.appendChild(a);
+  });
 })();
 </script>
 </body>
