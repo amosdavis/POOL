@@ -21,6 +21,11 @@ static VOID pool_km_rx_thread_fn(PVOID ctx);
 static VOID pool_km_listen_thread_fn(PVOID ctx);
 static VOID pool_km_hs_worker_fn(PVOID ctx);
 static VOID pool_km_heartbeat_fn(PVOID ctx);
+static int  pool_km_usable_state(uint8_t st);
+static void pool_km_rekey_settled(POOL_KM_SESSION *sess);
+static void pool_km_config_session_init(POOL_KM_SESSION *sess);
+static int  pool_km_listener_live(uint64_t id, POOL_KM_OWNER *owner);
+static int32_t pool_km_close_session_sid(uint32_t idx, const uint8_t *sid);
 static int32_t pool_km_send_packet(POOL_KM_SESSION *sess, uint8_t type,
                                    uint16_t flags, uint8_t channel,
                                    const void *payload, uint32_t plen);
@@ -34,11 +39,10 @@ struct pool_km_hs_keys {
     uint8_t es[32], ss[32], ee[32], se[32], k_seal[32];
     uint8_t proof[32], master[32], confirm[32];
     uint8_t e_priv[32], e_pub[32];
-    /* v3 only: the ML-KEM-768 shared secret, which joins es/ss/ee/se in
-     * pool_hs2_master().  NULL for v2, and the ikm length is what tells the
-     * two forms apart.  Mirrors struct pool_hs_keys on Linux. */
+    /* The ML-KEM-768 shared secret, which joins es/ss/ee/se in
+     * pool_hs2_master(): every v5 handshake has one. Mirrors struct
+     * pool_hs_keys on Linux. */
     uint8_t kem_ss[POOL_MLKEM768_SSBYTES];
-    int     kem_used;
 };
 
 struct pool_km_hs_client {
@@ -69,6 +73,7 @@ struct pool_km_hs_client {
 struct pool_km_hs_worker_ctx {
     int slot;
     POOL_KM_SOCKET *sock;
+    uint16_t port;          /* the listener's: the port the client reached */
 };
 
 static int pool_km_within(uint64_t a, uint64_t b, uint64_t w)
@@ -174,36 +179,9 @@ static int pool_km_rx_enqueue(POOL_KM_SESSION *sess, uint8_t channel,
     return -1;
 }
 
-/* ---- N02: 64-packet anti-replay window ---- */
-
-/* 0 if seq has not been seen and is inside the window */
-static int pool_km_replay_check(const struct pool_km_replay *w, uint64_t seq)
-{
-    uint64_t d;
-    if (!w->seen || seq > w->top)
-        return 0;
-    d = w->top - seq;
-    if (d >= POOL_KM_REPLAY_WINDOW)
-        return -1;
-    return (w->bitmap & (1ULL << d)) ? -1 : 0;
-}
-
-/* records seq; only after the packet has been authenticated */
-static void pool_km_replay_commit(struct pool_km_replay *w, uint64_t seq)
-{
-    if (!w->seen) {
-        w->seen = 1;
-        w->top = seq;
-        w->bitmap = 1;
-    } else if (seq > w->top) {
-        uint64_t shift = seq - w->top;
-        w->bitmap = (shift >= POOL_KM_REPLAY_WINDOW) ? 0 : (w->bitmap << shift);
-        w->bitmap |= 1;
-        w->top = seq;
-    } else {
-        w->bitmap |= 1ULL << (w->top - seq);
-    }
-}
+/* N02: the 64-packet anti-replay windows, one per receiving key, are
+ * pool_km_replay_check / pool_km_replay_commit in pool_km_crypto.c, and
+ * pool_km_open_packet there is the only caller (RT-K05) */
 
 /* ---- P04: fragment reassembly (pool_data.c semantics) ---- */
 
@@ -1327,7 +1305,12 @@ static void pool_km_sessions_init_fail(void)
         pool_km_free(g_pool.journal);
         g_pool.journal = NULL;
     }
+    /* RT-C03: whichever node keys were made before the failure */
+    RtlSecureZeroMemory(g_pool.node_privkey, sizeof(g_pool.node_privkey));
+    RtlSecureZeroMemory(g_pool.node_kem_sk, sizeof(g_pool.node_kem_sk));
+    g_pool.kem_present = 0;
     pool_km_mutex_destroy(&g_pool.listen_lock);
+    pool_km_mutex_destroy(&g_pool.admit_lock);
     pool_km_mutex_destroy(&g_pool.sessions_lock);
     pool_km_mutex_destroy(&g_pool.ident_lock);
     pool_km_mutex_destroy(&g_pool.hs_lock);
@@ -1351,6 +1334,13 @@ int32_t pool_km_sessions_init(void)
 
     /* W-D: every failure below unwinds through pool_km_sessions_init_fail */
     pool_km_mutex_init(&g_pool.listen_lock);
+    pool_km_mutex_init(&g_pool.admit_lock);
+    KeInitializeSpinLock(&g_pool.listeners_lock);
+    KeInitializeEvent(&g_pool.accept_event, NotificationEvent, FALSE);
+    RtlZeroMemory(g_pool.listeners, sizeof(g_pool.listeners));
+    for (i = 0; i < POOL_MAX_LISTENERS; i++)
+        InterlockedExchange(&g_pool.listen_ports[i], 0);
+    g_pool.admit_count = 0;
     pool_km_mutex_init(&g_pool.sessions_lock);
     pool_km_mutex_init(&g_pool.ident_lock);
     pool_km_mutex_init(&g_pool.hs_lock);
@@ -1391,27 +1381,28 @@ int32_t pool_km_sessions_init(void)
     }
     g_pool.sessions_ready = 1;
     InterlockedExchange(&g_pool.ident_loaded_flag, 0);
-    InterlockedExchange(&g_pool.listen_port_active, 0);
 
     g_pool.hb_interval_ns = (uint64_t)POOL_HEARTBEAT_SEC * POOL_KM_HS_NSEC;
     g_pool.dead_peer_ns = (uint64_t)POOL_KM_DEAD_PEER_SEC * POOL_KM_HS_NSEC;
-    g_pool.rekey_client_ns = (uint64_t)POOL_KM_REKEY_CLIENT_SEC * POOL_KM_HS_NSEC;
-    g_pool.rekey_server_ns = (uint64_t)POOL_KM_REKEY_SERVER_SEC * POOL_KM_HS_NSEC;
+    /* each session's configuration decides (pool_km_test_set_timers) */
+    g_pool.rekey_client_ns = 0;
+    g_pool.rekey_server_ns = 0;
 
     if (pool_km_x25519_keypair(g_pool.node_privkey, g_pool.node_pubkey) != 0)
         goto fail;
 
     /*
-     * The responder's ML-KEM-768 keypair for v3, likewise RAM only (RT-C03).
-     * A failure here is not fatal: v4 sessions do not use it and a v3
-     * connect is refused rather than answered with half a KEM.
+     * The responder's ML-KEM-768 keypair, likewise RAM only (RT-C03). Every
+     * v5 handshake is hybrid and every CHALLENGE names this key, so the
+     * engine does not start without it, as the Linux module does not load
+     * without its own (linux/pool_main.c).
      */
-    if (pool_km_mlkem_keygen(g_pool.node_kem_pk, g_pool.node_kem_sk) == 0) {
-        g_pool.kem_present = 1;
-    } else {
+    if (pool_km_mlkem_keygen(g_pool.node_kem_pk, g_pool.node_kem_sk) != 0) {
         g_pool.kem_present = 0;
-        pool_km_alert("ML-KEM-768 keygen failed; v3 handshakes unavailable");
+        pool_km_alert("ML-KEM-768 keygen failed; the engine cannot start");
+        goto fail;
     }
+    g_pool.kem_present = 1;
 
     KeInitializeEvent(&g_pool.hb_event, SynchronizationEvent, FALSE);
     InterlockedExchange(&g_pool.hb_stop, 0);
@@ -1801,23 +1792,25 @@ static POOL_KM_SESSION *pool_km_session_alloc(int32_t *out_idx)
             s->peer_kel_sn = 0;
             pool_km_drain_rx_queue(s);
             pool_km_frag_free_all(s);
-            RtlZeroMemory(&s->rx_win, sizeof(s->rx_win));
             s->next_msg_id = 0;
-            s->is_client = FALSE;
+            s->role = 0;
+            s->transport = POOL_TRANSPORT_TCP;
+            s->service_port = 0;
             s->flow_owned = FALSE;
-            s->rk_pending = 0;
-            s->rk_old_valid = 0;
-            s->rk_alt_valid = 0;
-            RtlSecureZeroMemory(&s->rk_old, sizeof(s->rk_old));
-            RtlSecureZeroMemory(&s->rk_alt, sizeof(s->rk_alt));
-            RtlZeroMemory(&s->rk_old_win, sizeof(s->rk_old_win));
-            RtlZeroMemory(&s->rk_alt_win, sizeof(s->rk_alt_win));
-            s->last_rekey_ns = 0;
+            s->owner = NULL;
+            s->owner_persist = FALSE;
+            s->acceptable = FALSE;
+            s->listen_id = 0;
+            s->rekey_state = POOL_KM_REKEY_NONE;
+            InterlockedExchange(&s->rekey_wanted, 0);
+            s->rekey_epoch = 0;
+            s->rekey_started_ns = 0;
+            RtlSecureZeroMemory(s->rekey_priv, sizeof(s->rekey_priv));
+            RtlSecureZeroMemory(s->rekey_pub, sizeof(s->rekey_pub));
+            RtlZeroMemory(&s->config, sizeof(s->config));
+            s->mtu_current = POOL_DEFAULT_MTU;
+            s->last_beat_ns = 0;
             s->last_recv_ns = 0;
-            s->pkts_since_rekey = 0;
-            s->rekey_epoch_tx = 0;
-            s->rekey_epoch_rx = 0;
-            s->rk_since_ns = 0;
             s->shadow_local_seq = 0;
             s->packets_lost = 0;
             s->tput_ns = 0;
@@ -1837,55 +1830,76 @@ static POOL_KM_SESSION *pool_km_session_alloc(int32_t *out_idx)
     return NULL;
 }
 
+/*
+ * A finished handshake becomes an ESTABLISHED session (linux/pool_session.c
+ * pool_hs_install). role is this end's: the initiator sent the INIT. Its
+ * owner: a CONNECT's caller (owner, owner_persist); for a listener's
+ * session nobody until POOL_IOC_ACCEPT takes it, and only while that
+ * listener is there to be taken from (listen_id); a flow's, the flow.
+ */
 static int32_t pool_km_hs_install(POOL_KM_SESSION *sess, int32_t sess_idx,
-                                  POOL_KM_SOCKET *sock, uint8_t version,
+                                  POOL_KM_SOCKET *sock, uint8_t role,
+                                  uint8_t version,
                                   const uint8_t sid[POOL_SESSION_ID_SIZE],
                                   const struct pool_km_hs_keys *k,
                                   const uint8_t remote_pub[32],
                                   const uint8_t peer_node_addr[POOL_ADDR_SIZE],
-                                  uint64_t peer_kel_sn, BOOLEAN is_client,
-                                  BOOLEAN flow_owned)
+                                  uint64_t peer_kel_sn, uint16_t service,
+                                  uint64_t listen_id, POOL_KM_OWNER owner,
+                                  BOOLEAN owner_persist, BOOLEAN flow_owned,
+                                  int *consumed)
 {
     PKTHREAD rx_thr = NULL;
+    int32_t refused = 0;
+
+    /* set once the session owns sock: from then on a failure has closed
+     * the session (and with it the socket), and the caller frees nothing */
+    *consumed = 0;
 
     sess->sock = sock;
-    sess->is_client = is_client;
+    sess->role = role;
+    sess->transport = POOL_TRANSPORT_TCP;
     sess->flow_owned = flow_owned;
     /* The version the handshake ran at, fixed for the life of the session
      * (POOL_KM_SESSION::version, as on Linux) */
     sess->version = version;
+    sess->crypto.role = role;
     memcpy(sess->crypto.local_privkey, k->e_priv, POOL_KEY_SIZE);
     memcpy(sess->crypto.local_pubkey, k->e_pub, POOL_KEY_SIZE);
     memcpy(sess->crypto.remote_pubkey, remote_pub, POOL_KEY_SIZE);
     memcpy(sess->crypto.shared_secret, k->master, POOL_KEY_SIZE);
 
+    /* The first epoch's two traffic keys, one per direction, and a random
+     * first sequence number (P01); the anti-replay window starts empty */
     if (pool_km_derive_keys(&sess->crypto) != 0) {
-        /* RT-C04: shared_secret was copied in above and derive_keys has
-         * already written session_key and hmac_key, so all three are live
-         * secrets by now. The two sibling failure paths below each wipe;
-         * this one did not, which made it the single gap in the "every
-         * secret is wiped on every exit path" claim. */
+        /* RT-C04: the master secret and whatever keys were derived from it
+         * are wiped on this exit as on the two below */
         RtlSecureZeroMemory(&sess->crypto, sizeof(sess->crypto));
         return POOL_WIN_ERR_GENERIC;
     }
     /* T2: derive_keys picked the random sequence start; the shadow
-     * counter starts there too (rekeys keep the counter) */
+     * counter starts there too (RT-S02) */
     sess->shadow_local_seq = sess->crypto.local_seq;
+    sess->expected_remote_seq = 0;
 
     memcpy(sess->session_id, sid, POOL_SESSION_ID_SIZE);
     memcpy(sess->peer_node_addr, peer_node_addr, POOL_ADDR_SIZE);
     sess->peer_kel_sn = peer_kel_sn;
+    sess->service_port = service;
     (void)pool_wsk_peer_ip(sock, sess->peer_addr, &sess->peer_port,
                            &sess->addr_family);
 
     sess->connect_time_ns = pool_km_mono_ns();
     sess->last_send_ns = sess->connect_time_ns;
     sess->last_recv_ns = sess->connect_time_ns;
-    sess->last_rekey_ns = sess->connect_time_ns;
+    sess->last_beat_ns = 0;
     sess->tput_ns = sess->connect_time_ns;
     sess->tput_bytes = 0;
     sess->disc_tokens = POOL_KM_DISCOVER_BURST;
     sess->disc_refill_ns = sess->connect_time_ns;
+    /* The node's defaults, version 1, until the peer proposes otherwise */
+    pool_km_config_session_init(sess);
+    sess->mtu_current = POOL_DEFAULT_MTU;
     sess->telemetry.mtu_current = POOL_DEFAULT_MTU;
     sess->telemetry.journal_head = pool_km_journal_head64();
 
@@ -1908,13 +1922,49 @@ static int32_t pool_km_hs_install(POOL_KM_SESSION *sess, int32_t sess_idx,
     }
     sess->rx_thread = rx_thr;
     pool_km_mutex_unlock(&sess->state_lock);
-    pool_km_journal_add(POOL_JOURNAL_CONNECT, is_client ? "connect" : "accept");
+    *consumed = 1;
+
+    /*
+     * Its owner, under sessions_lock as on Linux: pool_km_release_owner
+     * stops a descriptor's listeners first and then takes sessions_lock,
+     * so a session is either seen and closed there or refused here.
+     */
+    pool_km_mutex_lock(&g_pool.sessions_lock);
+    if (owner) {
+        sess->owner = owner;
+        sess->owner_persist = owner_persist;
+    } else if (listen_id) {
+        if (pool_km_listener_live(listen_id, NULL)) {
+            sess->listen_id = listen_id;
+            sess->acceptable = TRUE;
+        } else {
+            refused = POOL_WIN_ERR_CONNREFUSED;
+        }
+    }
+    pool_km_mutex_unlock(&g_pool.sessions_lock);
+    if (refused) {
+        (void)pool_km_close_session((uint32_t)sess_idx);   /* tells the peer */
+        return refused;
+    }
+
+    pool_km_journal_add(POOL_JOURNAL_CONNECT,
+                        role == POOL_ROLE_INITIATOR ? "connect" : "accept");
     /* spec 14.2: tell the peer this end's limits at once */
     pool_km_credit_heartbeat(sess);
+    if (sess->acceptable)
+        KeSetEvent(&g_pool.accept_event, IO_NO_INCREMENT, FALSE);
     return sess_idx;
 }
 
-int32_t pool_km_close_session(uint32_t idx)
+/* ESTABLISHED, or REKEYING, which carries traffic as ESTABLISHED does
+ * (linux/pool_session.c pool_session_usable) */
+static int pool_km_usable_state(uint8_t st)
+{
+    return st == POOL_STATE_ESTABLISHED || st == POOL_STATE_REKEYING;
+}
+
+static int32_t pool_km_close_session_sid(uint32_t idx,
+                                         const uint8_t *sid)
 {
     POOL_KM_SESSION *s;
     POOL_KM_SOCKET *sock = NULL;
@@ -1929,7 +1979,9 @@ int32_t pool_km_close_session(uint32_t idx)
      * (and let it be reused) while the first is still tearing it down */
     pool_km_mutex_lock(&s->close_lock);
     pool_km_mutex_lock(&s->state_lock);
-    if (InterlockedCompareExchange(&s->active, 0, 0) == 0) {
+    if (InterlockedCompareExchange(&s->active, 0, 0) == 0 ||
+        (sid && !pool_ct_eq(s->session_id, sid, POOL_SESSION_ID_SIZE))) {
+        /* gone, or the slot holds another session by now */
         pool_km_mutex_unlock(&s->state_lock);
         pool_km_mutex_unlock(&s->close_lock);
         return 0;
@@ -1941,7 +1993,7 @@ int32_t pool_km_close_session(uint32_t idx)
         return POOL_WIN_ERR_NOTCONN;
     }
 
-    if (s->sock && s->state == POOL_STATE_ESTABLISHED)
+    if (s->sock && pool_km_usable_state(s->state))
         send_close = 1;
     thr = s->rx_thread;
     s->rx_thread = NULL;
@@ -1980,22 +2032,32 @@ int32_t pool_km_close_session(uint32_t idx)
 
     pool_km_mutex_lock(&s->state_lock);
     pool_km_mutex_lock(&s->crypto_lock);
+    /* RT-C04: both epochs' keys, the chain secrets and the rekey key */
     RtlSecureZeroMemory(&s->crypto, sizeof(s->crypto));
-    RtlSecureZeroMemory(&s->rk_old, sizeof(s->rk_old));
-    RtlSecureZeroMemory(&s->rk_alt, sizeof(s->rk_alt));
-    s->rk_old_valid = 0;
-    s->rk_alt_valid = 0;
-    s->rk_pending = 0;
+    RtlSecureZeroMemory(s->rekey_priv, sizeof(s->rekey_priv));
+    RtlSecureZeroMemory(s->rekey_pub, sizeof(s->rekey_pub));
+    s->rekey_state = POOL_KM_REKEY_NONE;
     pool_km_mutex_unlock(&s->crypto_lock);
     RtlZeroMemory(s->session_id, sizeof(s->session_id));
     RtlZeroMemory(s->peer_node_addr, sizeof(s->peer_node_addr));
     s->state = POOL_STATE_IDLE;
     s->flow_owned = FALSE;
+    pool_km_mutex_lock(&g_pool.sessions_lock);
+    s->owner = NULL;
+    s->owner_persist = FALSE;
+    s->acceptable = FALSE;
+    s->listen_id = 0;
+    pool_km_mutex_unlock(&g_pool.sessions_lock);
     InterlockedExchange(&s->active, 0);
     pool_km_mutex_unlock(&s->state_lock);
     pool_km_mutex_unlock(&s->close_lock);
     pool_km_journal_add(POOL_JOURNAL_DISCONNECT, "close");
     return 0;
+}
+
+int32_t pool_km_close_session(uint32_t idx)
+{
+    return pool_km_close_session_sid(idx, NULL);
 }
 
 /* ---- Established Packet Send & Receive ---- */
@@ -2006,38 +2068,56 @@ static int32_t pool_km_send_packet(POOL_KM_SESSION *sess, uint8_t type,
 {
     uint8_t *pkt = NULL;
     struct pool_header *hdr;
-    uint32_t enc_len = 0, total_len;
+    uint32_t ct_len = 0, total_len;
     uint64_t seq;
+    int rekey_due = 0;
     int32_t rc = 0;
 
-    /* payload_len is 16 bits and carries the AEAD tag as well */
-    if (!sess || plen > POOL_MAX_PAYLOAD - POOL_TAG_SIZE)
+    if (!sess || (plen && !payload) || (flags & POOL_FLAG_RESERVED_MASK))
         return POOL_WIN_ERR_INVAL;
+    /* payload_len is 16 bits and carries the AEAD tag as well */
+    if (plen > POOL_MAX_PAYLOAD - POOL_TAG_SIZE)
+        return POOL_WIN_ERR_MSGSIZE;
 
     pkt = (uint8_t *)pool_km_zalloc(POOL_HEADER_SIZE + plen + POOL_TAG_SIZE);
     if (!pkt)
         return POOL_WIN_ERR_GENERIC;
 
     pool_km_mutex_lock(&sess->send_lock);
-    if (!sess->sock || sess->state != POOL_STATE_ESTABLISHED) {
+    if (!sess->sock || !pool_km_usable_state(sess->state)) {
         rc = POOL_WIN_ERR_NOTCONN;
         goto out_unlock;
     }
 
+    /*
+     * v5 (linux/pool_net.c pool_net_seal_send): every session packet is
+     * sealed, an empty one too, so ENCRYPTED is always set; RESPONDER says
+     * which end sealed it; and the whole 48-byte header, filled in before
+     * the seal, is the AEAD's associated data. There is no HMAC.
+     */
+    flags |= POOL_FLAG_ENCRYPTED;
+    if (sess->role == POOL_ROLE_RESPONDER)
+        flags |= POOL_FLAG_RESPONDER;
     hdr = (struct pool_header *)pkt;
     hdr->ver_type = pool_make_ver_type(sess->version, type);
+    hdr->flags = pool_km_be16(flags);
     memcpy(hdr->session_id, sess->session_id, POOL_SESSION_ID_SIZE);
     hdr->timestamp = pool_km_be64(pool_km_mono_ns());
     hdr->channel = channel;
+    hdr->payload_len = pool_km_be16((uint16_t)(plen + POOL_TAG_SIZE));
 
     pool_km_mutex_lock(&sess->crypto_lock);
-    if (sess->crypto.local_seq >= POOL_KM_SEQ_LIMIT) {
-        /* P01: never let the counter (and with it the nonce) wrap */
+    /* C04: the threshold is noticed here and acted on by the rx thread */
+    seq = pool_km_next_seq(&sess->crypto, pool_km_cfg_rekey_packets(sess),
+                           &rekey_due);
+    if (sess->crypto.local_seq > POOL_KM_SEQ_LIMIT) {
+        /* P01: never send at or past 2^63 under one key: the nonce's
+         * sequence field would carry the top bit and a (key, nonce) pair
+         * could repeat. The rekey keeps the counter far below this. */
         pool_km_mutex_unlock(&sess->crypto_lock);
         rc = POOL_WIN_ERR_GENERIC;
         goto out_unlock;
     }
-    sess->crypto.local_seq++;
     if (++sess->shadow_local_seq != sess->crypto.local_seq) {
         /* T2 (RT-S02): the counters moved apart -- memory corruption or
          * tampering. Send nothing more on this session. */
@@ -2049,33 +2129,23 @@ static int32_t pool_km_send_packet(POOL_KM_SESSION *sess, uint8_t type,
         rc = POOL_WIN_ERR_IO;
         goto out_unlock;
     }
-    sess->crypto.packets_since_rekey++;
-    sess->pkts_since_rekey++;
-    seq = sess->crypto.local_seq;
     hdr->seq = pool_km_be64(seq);
     hdr->ack = pool_km_be64(sess->crypto.remote_seq);
-
-    if (payload && plen > 0) {
-        if (pool_km_packet_encrypt(&sess->crypto, (const uint8_t *)payload, plen,
-                                   pkt + POOL_HEADER_SIZE, &enc_len, seq) != 0) {
-            pool_km_mutex_unlock(&sess->crypto_lock);
-            rc = POOL_WIN_ERR_GENERIC;
-            goto out_unlock;
-        }
-        flags |= POOL_FLAG_ENCRYPTED;
-    }
-    hdr->flags = pool_km_be16(flags);
-    hdr->payload_len = pool_km_be16((uint16_t)enc_len);
-
-    if (pool_km_packet_hmac(&sess->crypto, pkt, POOL_HEADER_SIZE + enc_len,
-                            hdr->hmac) != 0) {
+    if (pool_km_seal_packet(&sess->crypto, hdr, (const uint8_t *)payload,
+                            plen, pkt + POOL_HEADER_SIZE, &ct_len,
+                            seq) != 0) {
         pool_km_mutex_unlock(&sess->crypto_lock);
         rc = POOL_WIN_ERR_GENERIC;
         goto out_unlock;
     }
     pool_km_mutex_unlock(&sess->crypto_lock);
+    /* L1-03: the bound again at the length that would truncate */
+    if (ct_len != plen + POOL_TAG_SIZE || ct_len > POOL_MAX_PAYLOAD) {
+        rc = POOL_WIN_ERR_MSGSIZE;
+        goto out_unlock;
+    }
 
-    total_len = POOL_HEADER_SIZE + enc_len;
+    total_len = POOL_HEADER_SIZE + ct_len;
     sess->last_send_ns = pool_km_mono_ns();
     rc = pool_wsk_send_all(sess->sock, pkt, total_len, 5000);
     if (rc >= 0) {
@@ -2092,20 +2162,25 @@ static int32_t pool_km_send_packet(POOL_KM_SESSION *sess, uint8_t type,
 
 out_unlock:
     pool_km_mutex_unlock(&sess->send_lock);
+    if (rekey_due)
+        InterlockedExchange(&sess->rekey_wanted, 1);   /* C04 */
+    RtlSecureZeroMemory(pkt, POOL_HEADER_SIZE + plen + POOL_TAG_SIZE);
     pool_km_free(pkt);
     return rc;
 }
 
 /*
- * Reads one packet and authenticates it. Keys tried: the current ones, then
- * during a rekey the previous keys (rk_old) and, on a responder, the keys
- * an initiator that switched without waiting uses (rk_alt). The first
- * packet under the current keys retires the other two.
+ * Reads one packet and opens it (linux/pool_net.c pool_net_recv_packet and
+ * pool_net_open). The receiving keys are tried in pool_km_open_packet:
+ * the current one, then during or just after a rekey the other, each with
+ * its own replay window, checked before the AEAD and committed after it.
+ * The first packet that opens under the next epoch's key settles the rekey.
  *
- * Returns 0 (payload decrypted in place, *plain_len_out set),
- * POOL_KM_RX_DROP for an authentic packet that is discarded -- a replay or
- * a packet older than the window (N02), or a payload sent unencrypted --
- * or a negative error that ends the session (I/O, failed authentication).
+ * Returns 0 (plaintext at pkt_buf + POOL_HEADER_SIZE, *plain_len_out
+ * set), POOL_KM_RX_VERSION for a packet of another version, or a negative
+ * error that ends the session: I/O, or a packet that does not open --
+ * forged, replayed, reflected or of another session. On TCP the stream
+ * cannot skip a packet, so nothing that fails is ever just dropped.
  */
 static int32_t pool_km_recv_packet(POOL_KM_SESSION *sess,
                                    POOL_KM_SOCKET *sock,
@@ -2113,108 +2188,72 @@ static int32_t pool_km_recv_packet(POOL_KM_SESSION *sess,
                                    uint8_t *pkt_buf,
                                    uint32_t *plain_len_out)
 {
-    POOL_KM_CRYPTO *cs = NULL;
-    struct pool_km_replay *win = NULL;
-    uint8_t saved_hmac[POOL_HMAC_SIZE];
+    uint8_t *ct = pkt_buf + POOL_HEADER_SIZE;
     uint8_t *dec = NULL;
-    uint32_t plen, dec_len = 0, dec_cap = 0;
-    uint16_t flags;
+    uint32_t plen, dec_len = 0;
     uint64_t seq;
+    uint8_t alt_state;
+    int alt = 0;
     int32_t rc;
-    int current = 0;
 
     rc = pool_wsk_recv_all(sock, pkt_buf, POOL_HEADER_SIZE, 0);
     if (rc < 0)
         return rc;
 
     memcpy(hdr, pkt_buf, POOL_HEADER_SIZE);
+    if (pool_pkt_version(hdr) != sess->version)
+        return POOL_KM_RX_VERSION;
     plen = pool_km_be16(hdr->payload_len);
     if (plen > 0) {
-        rc = pool_wsk_recv_all(sock, pkt_buf + POOL_HEADER_SIZE, plen,
-                               POOL_NET_TIMEOUT_MS);
+        rc = pool_wsk_recv_all(sock, ct, plen, POOL_NET_TIMEOUT_MS);
         if (rc < 0)
             return rc;
-        dec_cap = plen;
-        dec = (uint8_t *)pool_km_alloc(dec_cap);
-        if (!dec)
-            return POOL_WIN_ERR_GENERIC;
     }
-
-    memcpy(saved_hmac, ((struct pool_header *)pkt_buf)->hmac, POOL_HMAC_SIZE);
-    RtlZeroMemory(((struct pool_header *)pkt_buf)->hmac, POOL_HMAC_SIZE);
+    dec = (uint8_t *)pool_km_alloc(plen ? plen : 1);
+    if (!dec)
+        return POOL_WIN_ERR_GENERIC;
     seq = pool_km_be64(hdr->seq);
-    flags = pool_km_be16(hdr->flags);
 
     pool_km_mutex_lock(&sess->crypto_lock);
-    if (pool_km_packet_hmac_verify(&sess->crypto, pkt_buf,
-                                   POOL_HEADER_SIZE + plen, saved_hmac) == 0) {
-        cs = &sess->crypto;
-        win = &sess->rx_win;
-        current = 1;
-    } else if (sess->rk_old_valid &&
-               pool_km_packet_hmac_verify(&sess->rk_old, pkt_buf,
-                                          POOL_HEADER_SIZE + plen,
-                                          saved_hmac) == 0) {
-        cs = &sess->rk_old;
-        win = &sess->rk_old_win;
-    } else if (sess->rk_alt_valid &&
-               pool_km_packet_hmac_verify(&sess->rk_alt, pkt_buf,
-                                          POOL_HEADER_SIZE + plen,
-                                          saved_hmac) == 0) {
-        cs = &sess->rk_alt;
-        win = &sess->rk_alt_win;
-    }
-    if (!cs) {
-        rc = POOL_WIN_ERR_CONNRESET;
-        goto out;
-    }
+    rc = pool_km_open_session_packet(&sess->crypto, sess->session_id, hdr,
+                                     ct, plen, dec, &dec_len, &alt);
+    alt_state = sess->crypto.rx_alt_state;
+    if (rc == 0 && !alt) {
+        /* a gap in the peer's sequence is loss (telemetry) */
+        if (sess->expected_remote_seq && seq > sess->expected_remote_seq) {
+            uint64_t gap = seq - sess->expected_remote_seq;
 
-    /* N02: replays and packets behind the window are dropped silently;
-     * so is any payload sent without encryption (there is no plaintext
-     * mode). */
-    if (pool_km_replay_check(win, seq) != 0 ||
-        (plen > 0 && !(flags & POOL_FLAG_ENCRYPTED))) {
-        rc = POOL_KM_RX_DROP;
-        goto out;
+            sess->packets_lost += gap > POOL_KM_LOSS_GAP_MAX
+                                  ? POOL_KM_LOSS_GAP_MAX : gap;
+        }
+        if (seq >= sess->expected_remote_seq)
+            sess->expected_remote_seq = seq + 1;
     }
-
-    if (plen > 0 &&
-        pool_km_packet_decrypt(cs, pkt_buf + POOL_HEADER_SIZE, plen,
-                               dec, &dec_len, seq) != 0) {
-        rc = POOL_WIN_ERR_CONNRESET;
-        goto out;
-    }
-
-    /* a gap in the peer's sequence is loss (telemetry); the first packet
-     * under new keys has nothing to compare with */
-    if (current && win->seen && seq > win->top + 1) {
-        uint64_t gap = seq - win->top - 1;
-        sess->packets_lost += gap > POOL_KM_LOSS_GAP_MAX
-                              ? POOL_KM_LOSS_GAP_MAX : gap;
-    }
-    pool_km_replay_commit(win, seq);
-    if (current && (sess->rk_old_valid || sess->rk_alt_valid ||
-                    sess->rk_pending)) {
-        /* the peer sends under the new keys: the rekey has settled */
-        RtlSecureZeroMemory(&sess->rk_old, sizeof(sess->rk_old));
-        RtlSecureZeroMemory(&sess->rk_alt, sizeof(sess->rk_alt));
-        sess->rk_old_valid = 0;
-        sess->rk_alt_valid = 0;
-        sess->rk_pending = 0;
-    }
-    sess->crypto.remote_seq = seq;
-    sess->pkts_since_rekey++;
-    rc = 0;
-
-out:
+    if (rc == 0)
+        sess->crypto.remote_seq = seq;
     pool_km_mutex_unlock(&sess->crypto_lock);
 
-    if (rc == 0) {
+    if (rc != 0) {
+        pool_km_notice("POOL: session %d: packet does not authenticate "
+                       "(type %u, %s), closing it\n",
+                       (int)(sess - g_pool.sessions),
+                       (unsigned)pool_pkt_type(hdr),
+                       rc == POOL_KM_OPEN_REPLAYED ? "replayed" : "bad");
+        rc = POOL_WIN_ERR_CONNRESET;
+        goto out;
+    }
+
+    /* the peer seals under the next epoch's key: the rekey has settled */
+    if (alt && alt_state == POOL_KM_RXK_NEXT) {
+        sess->expected_remote_seq = seq + 1;
+        pool_km_rekey_settled(sess);
+    }
+
+    {
         uint64_t now = pool_km_mono_ns();
-        if (plen > 0) {
-            memcpy(pkt_buf + POOL_HEADER_SIZE, dec, dec_len);
-            plen = dec_len;
-        }
+
+        memcpy(ct, dec, dec_len);
+        plen = dec_len;
         sess->last_recv_ns = now;
         /* RTT: an ACK to the last packet this end sent */
         if (pool_pkt_type(hdr) == POOL_PKT_ACK &&
@@ -2225,10 +2264,11 @@ out:
         sess->bytes_recv += POOL_HEADER_SIZE + plen;
         *plain_len_out = plen;
     }
-    if (dec) {
-        RtlSecureZeroMemory(dec, dec_cap);
-        pool_km_free(dec);
-    }
+    rc = 0;
+
+out:
+    RtlSecureZeroMemory(dec, plen ? plen : 1);
+    pool_km_free(dec);
     return rc;
 }
 
@@ -2286,297 +2326,492 @@ overrun:
     return -1;
 }
 
-/* ---- Rekey (spec 4.4, P06, RT-S03) ----
+/* ---- Rekey (spec 13.6, P06): linux/pool_session.c ----
  *
- * A REKEY carries a new X25519 public key; this engine appends a be32
- * epoch that rises with every REKEY it sends (P06). Linux and the browser
- * client send the bare key and read only the first 32 bytes. Both ends
- * then derive traffic keys from ECDH between their newest keys. Sequence
- * numbers carry on (P01 bounds them), so the peer's replay window keeps
- * accepting what follows.
+ * REKEY payloads, sealed like every other session packet:
  *
- * Initiator: sends REKEY{a} under the current keys and switches at once
- * to ECDH(a, peer key) -- what a Linux or browser peer computes when it
- * takes a REKEY. A Windows peer answers REKEY{b} instead; on that answer
- * the initiator moves to ECDH(a, b).
- * Responder: answers REKEY{b} under the current keys -- a Linux initiator
- * keeps its old keys until this answer arrives -- and switches to
- * ECDH(b, x), still accepting ECDH(own previous key, x) from an initiator
- * that switched at once (rk_alt).
- * Either way, packets under the previous keys stay acceptable (rk_old)
- * until the peer is seen using the new ones.
+ *   REQUEST  be64 epoch || 0x01 || pub_a                  (41 bytes)
+ *   ANSWER   be64 epoch || 0x02 || pub_b || pub_a         (73 bytes)
  *
- * Only one end starts rekeys on time: the client after
- * POOL_KM_REKEY_CLIENT_SEC, ahead of a Linux peer's hourly rekey; the
- * server only after POOL_KM_REKEY_SERVER_SEC, i.e. when its client never
- * rekeys (the browser client). The two never start together.
+ * epoch is rekey_epoch + 1, the epoch the exchange moves the session to;
+ * a REKEY naming any other epoch is stale and ignored. The ANSWER echoes
+ * the request's key, so it can only complete the request it answers.
+ *
+ * Neither end changes the key it receives with until the peer is heard
+ * under the new one, so no packet is ever sealed under a key the other end
+ * cannot yet open:
+ *
+ *   requester   on ANSWER: derive, seal under the new key at once, and
+ *               accept the peer's next key beside its current one
+ *   answerer    on REQUEST: derive, keep sealing under the current key,
+ *               send the ANSWER under it, accept the requester's next key
+ *               beside the current one; seal under the new key from the
+ *               first packet the requester sends under its new key
+ *
+ * Simultaneous requests: the initiator's wins. The responder answers it
+ * with the key pair of its own request; the initiator ignores the
+ * responder's request while its own is outstanding.
+ *
+ * All of a session's rekey state is its rx thread's. The heartbeat and the
+ * send path only set rekey_wanted; the rx thread starts the request after
+ * the next packet it reads, and the peer answers every heartbeat with an
+ * ACK, so that is within a beat.
  */
 
-static int pool_km_rekey_derive(const uint8_t priv[32], const uint8_t pub[32],
-                                POOL_KM_CRYPTO *out)
+/* SESS-04: both halves of a rekey install the next epoch's keys here. The
+ * new chain secret is HKDF(this epoch's secret, X25519 of our rekey key
+ * with the peer's), expanded into the next epoch's two traffic keys; the
+ * new receiving key gets an empty window of its own (RT-K05). */
+static int pool_km_install_keys(POOL_KM_SESSION *sess,
+                                const uint8_t peer_pub[POOL_KEY_SIZE],
+                                int switch_tx_now)
 {
-    if (pool_km_x25519_shared(priv, pub, out->shared_secret) != 0)
-        return -1;
-    return pool_km_derive_traffic_keys(out);
-}
-
-static void pool_km_rekey_payload(uint8_t out[POOL_KM_REKEY_PAYLOAD],
-                                  const uint8_t pub[32], uint64_t epoch)
-{
-    int b;
-
-    /*
-     * Round-5 (P06): payload = be64(epoch) || 32-byte pubkey. The epoch
-     * prefix rises with every REKEY this end sends, so a peer can tell a
-     * fresh REKEY from a delayed or replayed one and the two ends agree on
-     * which key material is newer. Big-endian, 8 bytes, ahead of the key.
-     *
-     * The lexicographic session_id tie-break the spec also asks for is NOT
-     * implemented here: this engine generates the session id locally
-     * (pool_km_random in the handshake) and both ends use the SAME sid, so
-     * the two ids are equal and a lexicographic comparison cannot pick a
-     * winner. A real tie-break needs the two ends to derive distinct,
-     * comparable ids -- a change to the shared handshake, not to this file.
-     */
-    for (b = 0; b < 8; b++)
-        out[b] = (uint8_t)(epoch >> (56 - 8 * b));
-    memcpy(out + 8, pub, POOL_KEY_SIZE);
-}
-
-/* crypto_lock held: make nk the current keys */
-static void pool_km_rekey_install(POOL_KM_SESSION *sess, const POOL_KM_CRYPTO *nk,
-                                  const uint8_t *local_priv,
-                                  const uint8_t *local_pub,
-                                  const uint8_t *remote_pub)
-{
-    POOL_KM_CRYPTO *c = &sess->crypto;
-
-    if (local_priv) {
-        memcpy(c->local_privkey, local_priv, POOL_KEY_SIZE);
-        memcpy(c->local_pubkey, local_pub, POOL_KEY_SIZE);
-    }
-    if (remote_pub)
-        memcpy(c->remote_pubkey, remote_pub, POOL_KEY_SIZE);
-    memcpy(c->shared_secret, nk->shared_secret, POOL_KEY_SIZE);
-    memcpy(c->session_key, nk->session_key, POOL_KEY_SIZE);
-    memcpy(c->hmac_key, nk->hmac_key, POOL_KEY_SIZE);
-    c->packets_since_rekey = 0;
-    RtlZeroMemory(&sess->rx_win, sizeof(sess->rx_win));
-    sess->pkts_since_rekey = 0;
-    sess->last_rekey_ns = pool_km_mono_ns();
-}
-
-/* crypto_lock held: keep the current keys acceptable for a while
- * (at most POOL_KM_REKEY_OLD_SEC; see pool_km_heartbeat_one) */
-static void pool_km_rekey_keep_old(POOL_KM_SESSION *sess)
-{
-    sess->rk_old = sess->crypto;
-    sess->rk_old_win = sess->rx_win;
-    sess->rk_old_valid = 1;
-    sess->rk_since_ns = pool_km_mono_ns();
-}
-
-/* Starts a rekey (heartbeat thread). */
-static int32_t pool_km_rekey_initiate(POOL_KM_SESSION *sess)
-{
-    POOL_KM_CRYPTO *nk;
-    uint8_t priv[32], pub[32], payload[POOL_KM_REKEY_PAYLOAD];
-    uint64_t epoch = 0;
-    int32_t rc = 0;
-    int done = 0;
-
-    nk = (POOL_KM_CRYPTO *)pool_km_zalloc(sizeof(*nk));
-    if (!nk)
-        return POOL_WIN_ERR_GENERIC;
-
-    /* send_lock: nothing else is sent between the REKEY and the switch */
-    pool_km_mutex_lock(&sess->send_lock);
-    if (!sess->sock || sess->state != POOL_STATE_ESTABLISHED)
-        goto out;
-    if (pool_km_x25519_keypair(priv, pub) != 0) {
-        rc = POOL_WIN_ERR_GENERIC;
-        goto out;
-    }
+    uint8_t dh[POOL_KEY_SIZE];
+    int rc;
 
     pool_km_mutex_lock(&sess->crypto_lock);
-    if (sess->rk_pending || sess->rk_old_valid) {
-        /* the previous rekey has not settled yet */
-        pool_km_mutex_unlock(&sess->crypto_lock);
-        goto out;
+    rc = pool_km_x25519_shared(sess->rekey_priv, peer_pub, dh);
+    if (rc == 0)
+        rc = pool_km_rekey_secret(sess->crypto.shared_secret, dh,
+                                  sess->crypto.next_secret);
+    if (rc == 0)
+        rc = pool_km_stage_next(&sess->crypto, switch_tx_now);
+    if (rc == 0) {
+        sess->expected_remote_seq = 0;
+        /* T2: a new random sequence start; resync the shadow counter
+         * (RT-S02). The answerer's start waits in tx_next and is resynced
+         * when it is adopted (pool_km_rekey_settled). */
+        if (switch_tx_now)
+            sess->shadow_local_seq = sess->crypto.local_seq;
+        /* SESS-04: half done until the peer is heard under the new keys */
+        if (pool_km_usable_state(sess->state))
+            sess->state = POOL_STATE_REKEYING;
+    } else {
+        RtlSecureZeroMemory(sess->crypto.next_secret, POOL_KEY_SIZE);
     }
-    if (pool_km_rekey_derive(priv, sess->crypto.remote_pubkey, nk) != 0)
-        rc = POOL_WIN_ERR_GENERIC;
-    /* P06: the epoch rises with every REKEY this end sends. A peer with a
-     * lexicographically lower session_id wins a simultaneous rekey (see
-     * pool_km_rx_rekey); this end only starts on its own timer. */
-    epoch = sess->rekey_epoch_tx + 1;
     pool_km_mutex_unlock(&sess->crypto_lock);
-    if (rc != 0)
-        goto out;
-
-    pool_km_rekey_payload(payload, pub, epoch);
-    rc = pool_km_send_packet(sess, POOL_PKT_REKEY, 0, 0, payload,
-                             sizeof(payload));
-    if (rc != 0)
-        goto out;
-
-    pool_km_mutex_lock(&sess->crypto_lock);
-    pool_km_rekey_keep_old(sess);
-    sess->rk_alt_valid = 0;
-    pool_km_rekey_install(sess, nk, priv, pub, NULL);
-    sess->rk_pending = 1;
-    sess->rekey_epoch_tx = epoch;
-    sess->rekey_count++;
-    sess->telemetry.rekey_count = sess->rekey_count;
-    pool_km_mutex_unlock(&sess->crypto_lock);
-    done = 1;
-
-out:
-    pool_km_mutex_unlock(&sess->send_lock);
-    RtlSecureZeroMemory(priv, sizeof(priv));
-    RtlSecureZeroMemory(nk, sizeof(*nk));
-    pool_km_free(nk);
-    if (done)
-        pool_km_journal_add(POOL_JOURNAL_REKEY, "initiate");
+    RtlSecureZeroMemory(dh, sizeof(dh));
     return rc;
 }
 
-/* REKEY from the peer (rx thread). Negative only when the answer could not
- * be sent, which ends the session. */
-static int32_t pool_km_rx_rekey(POOL_KM_SESSION *sess, const uint8_t *p,
+/* SESS-04: the peer sends under the new keys, so the rekey has settled.
+ * Called by the receive path for the first packet that opened under the
+ * next epoch's receiving key. */
+static void pool_km_rekey_settled(POOL_KM_SESSION *sess)
+{
+    int tx_changed;
+
+    if (sess->state != POOL_STATE_REKEYING)
+        return;
+    pool_km_mutex_lock(&sess->crypto_lock);
+    tx_changed = pool_km_rx_promote(&sess->crypto);
+    if (tx_changed)
+        sess->shadow_local_seq = sess->crypto.local_seq;
+    pool_km_mutex_unlock(&sess->crypto_lock);
+
+    sess->rekey_epoch++;
+    sess->rekey_state = POOL_KM_REKEY_NONE;
+    RtlSecureZeroMemory(sess->rekey_priv, sizeof(sess->rekey_priv));
+    RtlSecureZeroMemory(sess->rekey_pub, sizeof(sess->rekey_pub));
+    if (sess->state == POOL_STATE_REKEYING)
+        sess->state = POOL_STATE_ESTABLISHED;
+    sess->rekey_count++;
+    sess->telemetry.rekey_count = sess->rekey_count;
+    pool_km_journal_add(POOL_JOURNAL_REKEY, "settled");
+
+    /* The answerer has just started sealing under the new key: tell the
+     * requester at once, so that its side settles too and the old
+     * receiving key goes. */
+    if (tx_changed)
+        (void)pool_km_send_packet(sess, POOL_PKT_ACK, 0, 0, NULL, 0);
+}
+
+/* rx thread: send our request */
+static int pool_km_rekey_start(POOL_KM_SESSION *sess)
+{
+    uint8_t rp[POOL_KM_REKEY_REQUEST_LEN];
+    uint64_t epoch_be;
+    int32_t rc;
+
+    if (sess->state != POOL_STATE_ESTABLISHED ||
+        sess->rekey_state != POOL_KM_REKEY_NONE)
+        return -1;
+
+    /* RT-C06: a rejected health test leaves the keys as they are and
+     * retries at the next trigger */
+    if (pool_km_x25519_keypair(sess->rekey_priv, sess->rekey_pub) != 0) {
+        pool_km_notice("POOL: session %d: rekey keygen failed\n",
+                       (int)(sess - g_pool.sessions));
+        return -1;
+    }
+
+    /* The request is outstanding before it is on the wire: the answer can
+     * be read before pool_km_send_packet returns */
+    sess->rekey_state = POOL_KM_REKEY_REQUESTED;
+    sess->rekey_started_ns = pool_km_mono_ns();
+    sess->state = pool_state_transition(POOL_STATE_ESTABLISHED,
+                                        POOL_PKT_REKEY);
+
+    /* P06: the next epoch, strictly increasing */
+    epoch_be = pool_km_be64(sess->rekey_epoch + 1);
+    memcpy(rp, &epoch_be, 8);
+    rp[8] = POOL_KM_REKEY_REQUEST;
+    memcpy(rp + 9, sess->rekey_pub, POOL_KEY_SIZE);
+    rc = pool_km_send_packet(sess, POOL_PKT_REKEY, 0, 0, rp, sizeof(rp));
+    if (rc != 0) {
+        sess->rekey_state = POOL_KM_REKEY_NONE;
+        RtlSecureZeroMemory(sess->rekey_priv, sizeof(sess->rekey_priv));
+        RtlSecureZeroMemory(sess->rekey_pub, sizeof(sess->rekey_pub));
+        if (sess->state == POOL_STATE_REKEYING)
+            sess->state = POOL_STATE_ESTABLISHED;
+        return -1;
+    }
+
+    /* C04: the trigger is reset by the request, not by its completion, so
+     * the heartbeat does not ask again every beat while this one runs */
+    pool_km_mutex_lock(&sess->crypto_lock);
+    sess->crypto.last_rekey_ns = pool_km_mono_ns();
+    pool_km_mutex_unlock(&sess->crypto_lock);
+    pool_km_journal_add(POOL_JOURNAL_REKEY, "initiate");
+    return 0;
+}
+
+/* rx thread: start a rekey that was asked for, retire what one left behind */
+static void pool_km_rekey_timers(POOL_KM_SESSION *sess)
+{
+    uint64_t now;
+
+    if (InterlockedExchange(&sess->rekey_wanted, 0) != 0 &&
+        sess->state == POOL_STATE_ESTABLISHED &&
+        sess->rekey_state == POOL_KM_REKEY_NONE)
+        (void)pool_km_rekey_start(sess);
+
+    now = pool_km_mono_ns();
+    pool_km_mutex_lock(&sess->crypto_lock);
+    pool_km_rx_expire(&sess->crypto, now);
+    pool_km_mutex_unlock(&sess->crypto_lock);
+
+    /* Only the requester gives up: once an answer is out, the requester
+     * may switch at any moment, and the answerer must still be able to
+     * open what it sends. */
+    if (sess->rekey_state == POOL_KM_REKEY_REQUESTED &&
+        now - sess->rekey_started_ns >
+        (uint64_t)POOL_KM_REKEY_GIVEUP_MS * 1000000ULL) {
+        pool_km_notice("POOL: session %d: rekey unanswered, keeping the "
+                       "current keys\n", (int)(sess - g_pool.sessions));
+        sess->rekey_state = POOL_KM_REKEY_NONE;
+        RtlSecureZeroMemory(sess->rekey_priv, sizeof(sess->rekey_priv));
+        RtlSecureZeroMemory(sess->rekey_pub, sizeof(sess->rekey_pub));
+        if (sess->state == POOL_STATE_REKEYING)
+            sess->state = POOL_STATE_ESTABLISHED;
+    }
+}
+
+static int32_t pool_km_send_answer(POOL_KM_SESSION *sess,
+                                   const uint8_t pub_a[POOL_KEY_SIZE])
+{
+    uint8_t ans[POOL_KM_REKEY_ANSWER_LEN];
+    uint64_t epoch_be = pool_km_be64(sess->rekey_epoch + 1);
+
+    memcpy(ans, &epoch_be, 8);
+    ans[8] = POOL_KM_REKEY_ANSWER;
+    memcpy(ans + 9, sess->rekey_pub, POOL_KEY_SIZE);
+    memcpy(ans + 9 + POOL_KEY_SIZE, pub_a, POOL_KEY_SIZE);
+    return pool_km_send_packet(sess, POOL_PKT_REKEY, 0, 0, ans, sizeof(ans));
+}
+
+/* rx thread: a REKEY arrived */
+static void pool_km_rx_rekey(POOL_KM_SESSION *sess, const uint8_t *p,
+                             uint32_t plen)
+{
+    uint64_t epoch_be, epoch;
+
+    if (plen < 9)
+        return;
+    memcpy(&epoch_be, p, 8);
+    epoch = pool_km_be64(epoch_be);
+    /* P06: only the next epoch; anything else is stale or invented */
+    if (epoch != sess->rekey_epoch + 1)
+        return;
+
+    if (p[8] == POOL_KM_REKEY_REQUEST && plen == POOL_KM_REKEY_REQUEST_LEN) {
+        const uint8_t *pub_a = p + 9;
+
+        if (sess->rekey_state == POOL_KM_REKEY_REQUESTED &&
+            sess->role == POOL_ROLE_INITIATOR)
+            return;   /* both asked at once: ours stands */
+        if (sess->rekey_state == POOL_KM_REKEY_SWITCHED)
+            return;   /* we already seal under the next epoch's key */
+        /* The responder's own request, if any, yields: its key pair
+         * answers the initiator's. Otherwise a fresh pair. A repeated
+         * request on an ANSWERED session is answered again, from the same
+         * pair, against the key it now names. */
+        if (sess->rekey_state == POOL_KM_REKEY_NONE &&
+            pool_km_x25519_keypair(sess->rekey_priv, sess->rekey_pub) != 0) {
+            pool_km_notice("POOL: rekey keygen failed\n");
+            return;
+        }
+        if (pool_km_install_keys(sess, pub_a, 0) != 0) {
+            pool_km_notice("POOL: rekey install failed\n");
+            return;
+        }
+        sess->rekey_state = POOL_KM_REKEY_ANSWERED;
+        if (pool_km_send_answer(sess, pub_a) != 0)
+            pool_km_notice("POOL: rekey answer not sent\n");
+        pool_km_journal_add(POOL_JOURNAL_REKEY, "answer");
+        return;
+    }
+
+    if (p[8] == POOL_KM_REKEY_ANSWER && plen == POOL_KM_REKEY_ANSWER_LEN) {
+        const uint8_t *pub_b = p + 9;
+
+        /* Only the answer to the request still outstanding */
+        if (sess->rekey_state != POOL_KM_REKEY_REQUESTED ||
+            !pool_ct_eq(p + 9 + POOL_KEY_SIZE, sess->rekey_pub, POOL_KEY_SIZE))
+            return;
+        if (pool_km_install_keys(sess, pub_b, 1) != 0) {
+            pool_km_notice("POOL: rekey install failed\n");
+            return;
+        }
+        sess->rekey_state = POOL_KM_REKEY_SWITCHED;
+        /* The first packet under the new key is what moves the answerer:
+         * send one now rather than whenever the application next does */
+        (void)pool_km_send_packet(sess, POOL_PKT_ACK, 0, 0, NULL, 0);
+    }
+}
+
+/* ---- Per-session configuration (linux/pool_config.c) ----
+ *
+ * CONFIG (0x8) and ROLLBACK (0x9) of PROTOCOL.md section 8. Each session
+ * carries its own versioned configuration: the rekey limits, the heartbeat
+ * interval and the MTU window that session runs with. A CONFIG proposes a
+ * new version for the session it arrived on and no other. It is applied
+ * tentatively; the peer's echo of POOL_FLAG_CONFIG_CONFIRM_REQ confirms
+ * it, and so does silence at the deadline (P07, spec 13.7); only an
+ * explicit ROLLBACK restores the last confirmed version. Every proposed
+ * value is bounded so that a session can only become stricter than the
+ * node's defaults. Like Linux, this engine applies CONFIG proposals and
+ * originates none. All of it runs on the session's rx thread; the limits
+ * are read elsewhere one aligned field at a time.
+ */
+#pragma pack(push, 1)
+struct pool_km_config_payload {
+    uint32_t version;
+    uint32_t prev_version;
+    uint8_t  config_hash[POOL_HMAC_SIZE];
+    uint8_t  prev_hash[POOL_HMAC_SIZE];
+    uint64_t timestamp;
+    uint64_t rollback_deadline_ns;
+    uint8_t  puzzle_difficulty;   /* ignored: the puzzle is this node's policy */
+    uint8_t  reserved;
+    uint16_t heartbeat_sec;
+    uint32_t rekey_packets;
+    uint32_t rekey_sec;
+    uint16_t mtu_min;
+    uint16_t mtu_max;
+};
+#pragma pack(pop)
+
+#define POOL_KM_CFG_HB_MIN_SEC     POOL_HEARTBEAT_SEC
+#define POOL_KM_CFG_HB_MAX_SEC     30
+#define POOL_KM_CFG_REKEY_PKTS_MIN ((uint32_t)1 << 16)
+#define POOL_KM_CFG_REKEY_PKTS_MAX POOL_REKEY_PACKETS
+#define POOL_KM_CFG_REKEY_SEC_MIN  60
+#define POOL_KM_CFG_REKEY_SEC_MAX  POOL_REKEY_SEC
+#define POOL_KM_CFG_MTU_LO         POOL_MIN_MTU
+#define POOL_KM_CFG_MTU_HI         POOL_DEFAULT_MTU
+#define POOL_KM_CFG_VERSION_MIN    1
+#define POOL_KM_CFG_VERSION_MAX    ((uint32_t)1 << 24)
+#define POOL_KM_CFG_DEADLINE_MAX   (24ULL * 3600ULL * 1000000000ULL)
+
+static uint32_t pool_km_cfg_clamp(uint32_t v, uint32_t lo, uint32_t hi)
+{
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+/* The node's defaults, version 1, confirmed */
+static void pool_km_config_session_init(POOL_KM_SESSION *sess)
+{
+    struct pool_km_session_config *c = &sess->config;
+
+    RtlZeroMemory(c, sizeof(*c));
+    c->cur.version = 1;
+    c->cur.heartbeat_sec = POOL_HEARTBEAT_SEC;
+    c->cur.rekey_packets = POOL_REKEY_PACKETS;
+    c->cur.rekey_sec = POOL_REKEY_SEC;
+    c->cur.mtu_min = POOL_MIN_MTU;
+    c->cur.mtu_max = POOL_DEFAULT_MTU;
+    c->cur.timestamp = pool_km_mono_ns();
+    c->last_confirmed = c->cur;
+    c->tentative = 0;
+}
+
+/* The MTU in use moves into the session's window (pool_mtu_apply_window):
+ * DATA packets, fragments included, are cut to it */
+static void pool_km_apply_mtu_window(POOL_KM_SESSION *sess, uint16_t lo,
+                                     uint16_t hi)
+{
+    uint16_t mtu = sess->mtu_current;
+
+    if (lo < POOL_MIN_MTU)
+        lo = POOL_MIN_MTU;
+    if (hi > POOL_DEFAULT_MTU)
+        hi = POOL_DEFAULT_MTU;
+    if (hi < lo)
+        hi = lo;
+    if (mtu > hi)
+        mtu = hi;
+    else if (mtu < lo)
+        mtu = lo;
+    sess->mtu_current = mtu;
+    sess->telemetry.mtu_current = mtu;
+}
+
+/* 0 when usable; -1 when the versions or the deadline are out of range
+ * (refused whole). The other fields are clamped. */
+static int pool_km_payload_to_config(const struct pool_km_config_payload *pl,
+                                     struct pool_km_rtconfig *cfg)
+{
+    uint32_t version = pool_km_be32(pl->version);
+    uint32_t prev_version = pool_km_be32(pl->prev_version);
+    uint64_t deadline = pool_km_be64(pl->rollback_deadline_ns);
+    uint64_t now = pool_km_mono_ns();
+    uint32_t mtu_min, mtu_max;
+
+    if (version < POOL_KM_CFG_VERSION_MIN || version > POOL_KM_CFG_VERSION_MAX ||
+        prev_version < POOL_KM_CFG_VERSION_MIN ||
+        prev_version > POOL_KM_CFG_VERSION_MAX)
+        return -1;
+    if (deadline <= now || deadline > now + POOL_KM_CFG_DEADLINE_MAX)
+        return -1;
+
+    cfg->version = version;
+    cfg->prev_version = prev_version;
+    memcpy(cfg->config_hash, pl->config_hash, POOL_HMAC_SIZE);
+    memcpy(cfg->prev_hash, pl->prev_hash, POOL_HMAC_SIZE);
+    cfg->timestamp = pool_km_be64(pl->timestamp);
+    cfg->rollback_deadline_ns = deadline;
+    cfg->heartbeat_sec = (uint16_t)pool_km_cfg_clamp(
+        pool_km_be16(pl->heartbeat_sec), POOL_KM_CFG_HB_MIN_SEC,
+        POOL_KM_CFG_HB_MAX_SEC);
+    cfg->rekey_packets = pool_km_cfg_clamp(pool_km_be32(pl->rekey_packets),
+        POOL_KM_CFG_REKEY_PKTS_MIN, POOL_KM_CFG_REKEY_PKTS_MAX);
+    cfg->rekey_sec = pool_km_cfg_clamp(pool_km_be32(pl->rekey_sec),
+        POOL_KM_CFG_REKEY_SEC_MIN, POOL_KM_CFG_REKEY_SEC_MAX);
+    mtu_min = pool_km_cfg_clamp(pool_km_be16(pl->mtu_min), POOL_KM_CFG_MTU_LO,
+                                POOL_KM_CFG_MTU_HI);
+    mtu_max = pool_km_cfg_clamp(pool_km_be16(pl->mtu_max), POOL_KM_CFG_MTU_LO,
+                                POOL_KM_CFG_MTU_HI);
+    if (mtu_max < mtu_min)
+        mtu_max = mtu_min;     /* an inverted window: widen max up to min */
+    cfg->mtu_min = (uint16_t)mtu_min;
+    cfg->mtu_max = (uint16_t)mtu_max;
+    return 0;
+}
+
+static void pool_km_rx_config(POOL_KM_SESSION *sess, const uint8_t *payload,
+                              uint32_t plen)
+{
+    struct pool_km_session_config *c = &sess->config;
+    struct pool_km_config_payload pl;
+    struct pool_km_rtconfig proposed;
+
+    if (plen < sizeof(pl)) {
+        pool_km_notice("POOL: CONFIG packet too short (%u)\n", plen);
+        return;
+    }
+    memcpy(&pl, payload, sizeof(pl));
+    RtlZeroMemory(&proposed, sizeof(proposed));
+    if (pool_km_payload_to_config(&pl, &proposed) != 0) {
+        pool_km_notice("POOL: CONFIG rejected: payload out of range\n");
+        return;
+    }
+    /* the version only rises, and the proposal must follow what is in
+     * force */
+    if (proposed.version <= c->cur.version ||
+        proposed.prev_version != c->cur.version) {
+        pool_km_notice("POOL: CONFIG v%u rejected (current v%u)\n",
+                       proposed.version, c->cur.version);
+        return;
+    }
+    c->prev = c->cur;
+    c->cur = proposed;
+    c->tentative = 1;
+    pool_km_apply_mtu_window(sess, proposed.mtu_min, proposed.mtu_max);
+    sess->telemetry.config_version = proposed.version;
+    pool_km_journal_add(POOL_JOURNAL_CONFIG, "config-apply");
+    /* ACK, and ask the peer to confirm the tentative apply: it echoes
+     * POOL_FLAG_CONFIG_CONFIRM_REQ in its own ACK */
+    (void)pool_km_send_packet(sess, POOL_PKT_ACK,
+                              POOL_FLAG_CONFIG_LOCK |
+                              POOL_FLAG_CONFIG_CONFIRM_REQ, 0, NULL, 0);
+}
+
+static void pool_km_rx_rollback(POOL_KM_SESSION *sess, const uint8_t *payload,
                                 uint32_t plen)
 {
-    POOL_KM_CRYPTO *kb, *kalt;
-    uint8_t priv[32], pub[32], payload[POOL_KM_REKEY_PAYLOAD];
-    const uint8_t *peer_key;
-    uint64_t epoch_in = 0, epoch = 0;
-    int32_t rc = 0;
-    int done = 0;
-    int has_epoch;
+    struct pool_km_session_config *c = &sess->config;
+    struct pool_km_config_payload pl;
 
-    if (plen < POOL_KEY_SIZE) {
-        pool_km_proto_error(sess, POOL_PKT_REKEY, "short REKEY");
-        return 0;
-    }
-    /*
-     * Round-5 (P06): the peer's REKEY carries be64(epoch) || pubkey when it
-     * is at least 8 + POOL_KEY_SIZE bytes. A bare 32-byte key (a Linux or
-     * browser peer that has not moved to the epoch prefix yet) is still
-     * accepted and read as "no epoch", so the two ends stay wire-compatible
-     * during the transition.
-     */
-    has_epoch = (plen >= 8 + POOL_KEY_SIZE);
-    peer_key = has_epoch ? p + 8 : p;
-    if (has_epoch) {
-        int b;
-
-        for (b = 0; b < 8; b++)
-            epoch_in = (epoch_in << 8) | p[b];
-        /* P06: refuse an equal or older epoch -- a delayed or replayed
-         * REKEY must not move the keys back. Do not rekey; log and drop. */
-        if (epoch_in <= sess->rekey_epoch_rx) {
-            pool_km_notice("POOL: session %d refused REKEY epoch %llu "
-                           "(last %llu)\n",
-                           (int)(sess - g_pool.sessions),
-                           (unsigned long long)epoch_in,
-                           (unsigned long long)sess->rekey_epoch_rx);
-            return 0;
+    if (!c->tentative)
+        return;
+    /* one that carries a payload names the config it rolls back from */
+    if (payload && plen >= sizeof(pl)) {
+        memcpy(&pl, payload, sizeof(pl));
+        if (pool_km_be32(pl.version) != c->cur.version ||
+            !pool_ct_eq(pl.config_hash, c->cur.config_hash, POOL_HMAC_SIZE) ||
+            !pool_ct_eq(pl.prev_hash, c->cur.prev_hash, POOL_HMAC_SIZE)) {
+            pool_km_notice("POOL: ROLLBACK rejected: names v%u (current "
+                           "v%u) or hash mismatch\n",
+                           pool_km_be32(pl.version), c->cur.version);
+            return;
         }
     }
-
-    kb = (POOL_KM_CRYPTO *)pool_km_zalloc(sizeof(*kb));
-    kalt = (POOL_KM_CRYPTO *)pool_km_zalloc(sizeof(*kalt));
-    if (!kb || !kalt) {
-        pool_km_free(kb);
-        pool_km_free(kalt);
-        return 0;
-    }
-
-    pool_km_mutex_lock(&sess->send_lock);
-    pool_km_mutex_lock(&sess->crypto_lock);
-    if (sess->rk_pending) {
-        /* Our own REKEY is outstanding and the peer answered -- or, if the
-         * peer started one at the same moment, this is its REKEY crossing
-         * ours. Both ends now use ECDH(our new key, the peer's). (The
-         * spec's lexicographic session_id tie-break is not applied here:
-         * both ends derive the SAME session id, so there is nothing to
-         * break the tie with -- see pool_km_rekey_payload.) */
-        if (pool_km_rekey_derive(sess->crypto.local_privkey, peer_key, kb) == 0) {
-            /* If the peer started a rekey at the same moment, what it sent
-             * before seeing ours used ECDH(our previous key, its key). */
-            sess->rk_alt_valid =
-                sess->rk_old_valid &&
-                pool_km_rekey_derive(sess->rk_old.local_privkey, peer_key,
-                                     kalt) == 0;
-            if (sess->rk_alt_valid) {
-                sess->rk_alt = *kalt;
-                RtlZeroMemory(&sess->rk_alt_win,
-                              sizeof(sess->rk_alt_win));
-            }
-            pool_km_rekey_install(sess, kb, NULL, NULL, peer_key);
-            sess->rk_pending = 0;
-            if (epoch_in)
-                sess->rekey_epoch_rx = epoch_in;
-        }
-        pool_km_mutex_unlock(&sess->crypto_lock);
-        goto out;
-    }
-    pool_km_mutex_unlock(&sess->crypto_lock);
-
-    /* The peer started it: answer with a new key of our own. */
-    if (!sess->sock || sess->state != POOL_STATE_ESTABLISHED ||
-        pool_km_x25519_keypair(priv, pub) != 0)
-        goto out;
-
-    pool_km_mutex_lock(&sess->crypto_lock);
-    if (pool_km_rekey_derive(priv, peer_key, kb) != 0 ||
-        pool_km_rekey_derive(sess->crypto.local_privkey, peer_key, kalt) != 0) {
-        pool_km_mutex_unlock(&sess->crypto_lock);
-        goto out;                   /* unusable key: ignore the REKEY */
-    }
-    epoch = sess->rekey_epoch_tx + 1;
-    pool_km_mutex_unlock(&sess->crypto_lock);
-
-    pool_km_rekey_payload(payload, pub, epoch);
-    rc = pool_km_send_packet(sess, POOL_PKT_REKEY, 0, 0, payload,
-                             sizeof(payload));
-    if (rc != 0)
-        goto out;
-
-    pool_km_mutex_lock(&sess->crypto_lock);
-    pool_km_rekey_keep_old(sess);
-    sess->rk_alt = *kalt;
-    RtlZeroMemory(&sess->rk_alt_win, sizeof(sess->rk_alt_win));
-    sess->rk_alt_valid = 1;
-    pool_km_rekey_install(sess, kb, priv, pub, peer_key);
-    sess->rekey_epoch_tx = epoch;
-    if (epoch_in)
-        sess->rekey_epoch_rx = epoch_in;
-    sess->rekey_count++;
-    sess->telemetry.rekey_count = sess->rekey_count;
-    pool_km_mutex_unlock(&sess->crypto_lock);
-    done = 1;
-
-out:
-    pool_km_mutex_unlock(&sess->send_lock);
-    RtlSecureZeroMemory(priv, sizeof(priv));
-    RtlSecureZeroMemory(kb, sizeof(*kb));
-    RtlSecureZeroMemory(kalt, sizeof(*kalt));
-    pool_km_free(kb);
-    pool_km_free(kalt);
-    if (done)
-        pool_km_journal_add(POOL_JOURNAL_REKEY, "peer");
-    return rc;
+    /* the last CONFIRMED configuration, never prev */
+    c->cur = c->last_confirmed;
+    c->cur.rollback_deadline_ns = 0;
+    c->tentative = 0;
+    pool_km_apply_mtu_window(sess, c->cur.mtu_min, c->cur.mtu_max);
+    sess->telemetry.config_version = c->cur.version;
+    pool_km_journal_add(POOL_JOURNAL_CONFIG, "rollback");
+    (void)pool_km_send_packet(sess, POOL_PKT_ACK, POOL_FLAG_ROLLBACK_RDY, 0,
+                              NULL, 0);
 }
 
-/* ---- Heartbeat, dead-peer detection and timed rekey ---- */
+static void pool_km_config_commit(POOL_KM_SESSION *sess)
+{
+    struct pool_km_session_config *c = &sess->config;
+
+    c->cur.rollback_deadline_ns = 0;
+    c->last_confirmed = c->cur;
+    c->tentative = 0;
+    sess->telemetry.config_version = c->cur.version;
+    pool_km_journal_add(POOL_JOURNAL_CONFIG, "config-confirm");
+}
+
+/* P07: silence at the deadline is confirmation, never a rollback */
+static void pool_km_config_check_deadline(POOL_KM_SESSION *sess)
+{
+    if (sess->config.tentative &&
+        pool_km_mono_ns() >= sess->config.cur.rollback_deadline_ns)
+        pool_km_config_commit(sess);
+}
+
+/* The peer echoed POOL_FLAG_CONFIG_CONFIRM_REQ */
+static void pool_km_config_confirm(POOL_KM_SESSION *sess)
+{
+    if (sess->config.tentative)
+        pool_km_config_commit(sess);
+}
+
+/* ---- Heartbeat, dead-peer detection and the rekey trigger ---- */
 
 static void pool_km_heartbeat_one(POOL_KM_SESSION *sess)
 {
-    uint64_t now, last, due, pkts;
+    uint64_t now, last, every, limit_ns, test_ns;
 
     if (InterlockedCompareExchange(&sess->active, 0, 0) == 0 ||
-        sess->state != POOL_STATE_ESTABLISHED)
+        !pool_km_usable_state(sess->state))
         return;
 
     now = pool_km_mono_ns();
@@ -2584,7 +2819,7 @@ static void pool_km_heartbeat_one(POOL_KM_SESSION *sess)
     if (now > last && now - last > g_pool.dead_peer_ns) {
         /* not even an ACK to our heartbeats: end the session */
         pool_km_mutex_lock(&sess->send_lock);
-        if (sess->sock && sess->state == POOL_STATE_ESTABLISHED) {
+        if (sess->sock && pool_km_usable_state(sess->state)) {
             sess->state = POOL_STATE_CLOSING;
             pool_wsk_abort(sess->sock);
             KeSetEvent(&sess->rx_event, IO_NO_INCREMENT, FALSE);
@@ -2593,27 +2828,35 @@ static void pool_km_heartbeat_one(POOL_KM_SESSION *sess)
         return;
     }
 
-    /* spec 5.4: previous keys a peer never moved off are wiped anyway */
-    pool_km_mutex_lock(&sess->crypto_lock);
-    if ((sess->rk_old_valid || sess->rk_alt_valid || sess->rk_pending) &&
-        now > sess->rk_since_ns &&
-        now - sess->rk_since_ns > (uint64_t)POOL_KM_REKEY_OLD_SEC * POOL_KM_HS_NSEC) {
-        RtlSecureZeroMemory(&sess->rk_old, sizeof(sess->rk_old));
-        RtlSecureZeroMemory(&sess->rk_alt, sizeof(sess->rk_alt));
-        sess->rk_old_valid = 0;
-        sess->rk_alt_valid = 0;
-        sess->rk_pending = 0;
-    }
-    pool_km_mutex_unlock(&sess->crypto_lock);
+    /*
+     * C04: rekey after the session's packet or time limit under one key
+     * (POOL_REKEY_PACKETS and POOL_REKEY_SEC unless its configuration
+     * lowered them). This only asks: the session's rx thread sends the
+     * request (pool_km_rekey_timers), and it runs on the ACK that answers
+     * the heartbeat below, so rekey_wanted is set first. Either end may
+     * ask; spec 13.6 settles a collision.
+     */
+    limit_ns = (uint64_t)pool_km_cfg_rekey_sec(sess) * POOL_KM_HS_NSEC;
+    test_ns = sess->role == POOL_ROLE_INITIATOR ? g_pool.rekey_client_ns
+                                                : g_pool.rekey_server_ns;
+    if (test_ns && test_ns < limit_ns)
+        limit_ns = test_ns;
+    if (sess->crypto.packets_since_rekey >= pool_km_cfg_rekey_packets(sess) ||
+        (now > sess->crypto.last_rekey_ns &&
+         now - sess->crypto.last_rekey_ns > limit_ns))
+        InterlockedExchange(&sess->rekey_wanted, 1);
 
     pool_km_telemetry_update(sess, now);
-    pool_km_credit_heartbeat(sess);     /* telemetry and credit, spec 14.4 */
 
-    due = sess->is_client ? g_pool.rekey_client_ns : g_pool.rekey_server_ns;
-    pkts = sess->is_client ? POOL_KM_REKEY_CLIENT_PKTS : POOL_KM_REKEY_SERVER_PKTS;
-    last = sess->last_rekey_ns;
-    if ((now > last && now - last >= due) || sess->pkts_since_rekey >= pkts)
-        (void)pool_km_rekey_initiate(sess);
+    /* The session's heartbeat interval: the node's unless a CONFIG made
+     * it longer, beating on the first wake within half a period of it */
+    every = (uint64_t)pool_km_cfg_heartbeat_sec(sess) * POOL_KM_HS_NSEC;
+    if (every <= (uint64_t)POOL_HEARTBEAT_SEC * POOL_KM_HS_NSEC ||
+        !sess->last_beat_ns ||
+        now - sess->last_beat_ns + g_pool.hb_interval_ns / 2 >= every) {
+        sess->last_beat_ns = now;
+        pool_km_credit_heartbeat(sess);  /* telemetry and credit, spec 14.4 */
+    }
 }
 
 static VOID pool_km_heartbeat_fn(PVOID ctx)
@@ -2694,51 +2937,80 @@ static VOID pool_km_rx_thread_fn(PVOID ctx)
 
     while (InterlockedCompareExchange(&sess->stop_rx, 0, 0) == 0 &&
            InterlockedCompareExchange(&sess->active, 0, 0) != 0 &&
-           sess->state == POOL_STATE_ESTABLISHED) {
+           pool_km_usable_state(sess->state)) {
         const uint8_t *payload = pkt_buf + POOL_HEADER_SIZE;
         uint32_t plen = 0;
         int32_t rc = pool_km_recv_packet(sess, sock, &hdr, pkt_buf, &plen);
         uint8_t pkt_type;
+        uint16_t pkt_flags;
 
+        if (rc == POOL_KM_RX_VERSION) {
+            /* L1-05 / P13: a packet of another version is refused with
+             * CLOSE VERSION_MISMATCH rather than a closed connection */
+            uint8_t code = POOL_ERR_VERSION_MISMATCH;
+
+            pool_km_notice("POOL: session %d: version mismatch (got %u, "
+                           "want %u)\n", (int)(sess - g_pool.sessions),
+                           (unsigned)pool_pkt_version(&hdr),
+                           (unsigned)sess->version);
+            pool_km_journal_add(POOL_JOURNAL_ERROR, "version");
+            (void)pool_km_send_packet(sess, POOL_PKT_CLOSE, 0, 0, &code, 1);
+            graceful = 1;
+            break;
+        }
         if (rc == POOL_KM_RX_DROP)
             continue;
         if (rc < 0)
-            break;
+            break;     /* I/O, or a packet that does not open: TCP ends */
 
         pkt_type = pool_pkt_type(&hdr);
+        pkt_flags = pool_km_be16(hdr.flags);
 
         /* RT-S05: the state machine decides what a session processes */
         if (!pool_state_valid_pkt(sess->state, pkt_type)) {
             pool_km_proto_error(sess, pkt_type, "type not valid in this state");
-            continue;
-        }
-
-        if (pkt_type == POOL_PKT_DATA) {
+        } else if (pkt_type == POOL_PKT_DATA) {
             if (pool_km_rx_data(sess, &hdr, payload, plen) < 0) {
                 uint8_t code = POOL_ERR_OVERLOAD;      /* spec 14.5 */
                 (void)pool_km_send_packet(sess, POOL_PKT_CLOSE, 0, 0, &code, 1);
                 graceful = 1;
                 break;
             }
+        } else if (pkt_type == POOL_PKT_ACK) {
+            /* RTT was taken in recv_packet. CONFIG_CONFIRM_REQ is the
+             * peer's confirmation of a tentative config (P07). */
+            if (pkt_flags & POOL_FLAG_CONFIG_CONFIRM_REQ)
+                pool_km_config_confirm(sess);
         } else if (pkt_type == POOL_PKT_HEARTBEAT) {
-            /* a malformed HEARTBEAT is ignored: no ACK */
+            /* spec 14.4: a malformed HEARTBEAT is a protocol error and is
+             * otherwise ignored: no telemetry, no ACK */
             if (pool_km_rx_heartbeat(sess, payload, plen) == 0)
                 (void)pool_km_send_packet(sess, POOL_PKT_ACK, 0, 0, NULL, 0);
+            else
+                pool_km_journal_add(POOL_JOURNAL_ERROR, "malformed-heartbeat");
         } else if (pkt_type == POOL_PKT_REKEY) {
-            if (pool_km_rx_rekey(sess, payload, plen) < 0)
-                break;
+            /* spec 13.6 (P06): a request for the next epoch, or the
+             * answer to ours */
+            pool_km_rx_rekey(sess, payload, plen);
         } else if (pkt_type == POOL_PKT_DISCOVER) {
-            pool_km_rx_discover(sess, pool_km_be16(hdr.flags), payload, plen);
+            pool_km_rx_discover(sess, pkt_flags, payload, plen);
+        } else if (pkt_type == POOL_PKT_CONFIG) {
+            pool_km_rx_config(sess, payload, plen);
+        } else if (pkt_type == POOL_PKT_ROLLBACK) {
+            pool_km_rx_rollback(sess, payload, plen);
         } else if (pkt_type == POOL_PKT_CLOSE) {
             sess->state = pool_state_transition(sess->state, POOL_PKT_CLOSE);
             pool_km_journal_add(POOL_JOURNAL_DISCONNECT, "peer-close");
             graceful = 1;
             break;
         }
-        /* ACK: RTT was taken in recv_packet. CONFIG and ROLLBACK (this
-         * engine has no runtime configuration), JOURNAL, INTEGRITY and the
-         * DISCOVER peer exchange are not implemented here and are ignored;
-         * an INTEGRITY challenge goes unanswered. */
+        /* JOURNAL and the DISCOVER peer exchange are not implemented here
+         * and are ignored, as an unknown type is */
+
+        /* P07: a config's deadline; then a rekey that was asked for, an
+         * old receiving key past its grace, a request nobody answered */
+        pool_km_config_check_deadline(sess);
+        pool_km_rekey_timers(sess);
     }
 
     sess->state = POOL_STATE_CLOSING;
@@ -2764,13 +3036,93 @@ static VOID pool_km_rx_thread_fn(PVOID ctx)
 
 /* ---- Server Side Handshake & Accept Loop ---- */
 
+/*
+ * Which service a handshake is for (linux/pool_session.c pool_hs_service:
+ * INIT and RESPONSE name it, th0 binds it). The port the connection reached
+ * decides, as a firewall saw it: a client naming another port that this
+ * node also listens on came in through one door asking for another and is
+ * refused, and one naming a port the node does not listen on is taken to
+ * have dialled through a port mapping onto this one. An intercepted flow's
+ * connection (pool_km_flow.c) belongs to the application whose port it
+ * reached, as a takeover connection does on Linux; the flow does not record
+ * that port, so the client's word stands for it (it is the same port unless
+ * a mapping is in between), and its admission is the flows' own: any
+ * identity the handshake proves (POOL_LISTEN_EPHEMERAL).
+ * Returns 0, or -1 when nothing serves it: CLOSE NO_SERVICE.
+ */
+struct pool_km_hs_svc {
+    uint16_t port;
+    uint8_t  flags;              /* its admission policy, POOL_LISTEN_* */
+    uint64_t listen_id;          /* 0: an intercepted flow's */
+};
+
+static int pool_km_listener_lookup(uint16_t port, uint64_t *id, uint8_t *flags);
+
+/* An in-flight handshake's socket becomes a session's */
+static void pool_km_hs_untrack(POOL_KM_SOCKET *sock)
+{
+    int i;
+
+    pool_km_mutex_lock(&g_pool.hs_socks_lock);
+    for (i = 0; i < POOL_HS_MAX_INFLIGHT; i++) {
+        if (g_pool.hs_socks[i] == sock) {
+            g_pool.hs_socks[i] = NULL;
+            g_pool.hs_ports[i] = 0;
+        }
+    }
+    pool_km_mutex_unlock(&g_pool.hs_socks_lock);
+}
+
+static int pool_km_hs_service(uint16_t local_port, BOOLEAN flow, uint16_t asked,
+                              struct pool_km_hs_svc *svc)
+{
+    RtlZeroMemory(svc, sizeof(*svc));
+    if (flow) {
+        if (pool_km_listener_lookup(asked, NULL, NULL) == 0)
+            return -1;
+        svc->port = asked;
+        svc->flags = POOL_LISTEN_EPHEMERAL;
+        return 0;
+    }
+    if (asked != local_port && pool_km_listener_lookup(asked, NULL, NULL) == 0)
+        return -1;
+    svc->port = local_port;
+    return pool_km_listener_lookup(local_port, &svc->listen_id, &svc->flags);
+}
+
+/*
+ * Whom a listener lets in once the handshake has proven who they are, by
+ * its own flags (linux/pool_session.c pool_admit_ok). By default only node
+ * identities, whose address their KEL proves: an ephemeral client's address
+ * is just its key. POOL_LISTEN_EPHEMERAL admits those too;
+ * POOL_LISTEN_ALLOWLIST admits only the addresses POOL_IOC_PEERS added
+ * (one list for the node).
+ */
+static int pool_km_admit_ok(const uint8_t addr[POOL_ADDR_SIZE], int is_node,
+                            uint8_t flags)
+{
+    int ok;
+    uint32_t i;
+
+    pool_km_mutex_lock(&g_pool.admit_lock);
+    ok = is_node || (flags & POOL_LISTEN_EPHEMERAL);
+    if (ok && (flags & POOL_LISTEN_ALLOWLIST)) {
+        ok = 0;
+        for (i = 0; i < g_pool.admit_count && !ok; i++)
+            ok = pool_ct_eq(g_pool.admit[i], addr, POOL_ADDR_SIZE);
+    }
+    pool_km_mutex_unlock(&g_pool.admit_lock);
+    return ok;
+}
+
 static int32_t pool_km_hs_on_init(POOL_KM_SOCKET *sock,
                                   const struct pool_header *hdr,
                                   uint8_t *rx, uint32_t plen,
                                   const uint8_t ip[16],
                                   uint8_t *tx,
                                   struct pool_km_hs_keys *k,
-                                  uint8_t version)
+                                  uint8_t version,
+                                  uint16_t local_port, BOOLEAN flow)
 {
     struct pool_hs2_init in;
     struct pool_hs2_chal ch;
@@ -2795,18 +3147,29 @@ static int32_t pool_km_hs_on_init(POOL_KM_SOCKET *sock,
             return POOL_WIN_ERR_CONNRESET;
     }
 
+    /* Nothing listens on the service asked for: a one-byte refusal, as
+     * TCP answers a closed port with a reset */
+    {
+        struct pool_km_hs_svc svc;
+
+        if (pool_km_hs_service(local_port, flow, in.service, &svc) != 0) {
+            pool_km_hs_send_close(sock, POOL_ERR_NO_SERVICE);
+            return POOL_WIN_ERR_CONNREFUSED;
+        }
+    }
+
     if (!pool_km_hs_take_token()) {
         /* CHALLENGE rate limit (POOL_HS_CHAL_RATE) reached */
         pool_km_hs_send_close(sock, POOL_ERR_OVERLOAD);
         return POOL_WIN_ERR_GENERIC;
     }
 
-    /* A v3 CHALLENGE names a second public key and is 1184 bytes longer,
-     * so it must fit inside the INIT that asked for it: pool_km_connect is
-     * the other half of that, opening v3 INITs 1184 bytes longer. */
-    chal_fixed = pool_hs2_is_pq(version) ? POOL_HS2_CHAL_FIXED_V3
-                                         : POOL_HS2_CHAL_FIXED;
-    if (plen <= chal_fixed)
+    /* The CHALLENGE names the responder's ML-KEM-768 key too and is 1184
+     * bytes longer, so it must fit inside the INIT that asked for it:
+     * pool_km_connect_ex is the other half of that, opening its INITs 1184
+     * bytes longer. */
+    chal_fixed = POOL_HS2_CHAL_FIXED_PQ;
+    if (plen < chal_fixed)
         return POOL_WIN_ERR_INVAL;
 
     cap = plen - chal_fixed;
@@ -2828,9 +3191,8 @@ static int32_t pool_km_hs_on_init(POOL_KM_SOCKET *sock,
     ch.chunk_len = (uint16_t)n;
     ch.chunk = rx;
     /* The responder's KEM key rides in the CHALLENGE beside its X25519
-     * static and points into rx, as ch.chunk does; th0 binds it below. */
-    if (pool_hs2_is_pq(version))
-        ch.kem_pk = g_pool.node_kem_pk;
+     * static; th0 binds it below, with the service the client asked for. */
+    ch.kem_pk = g_pool.node_kem_pk;
 
     ret = pool_km_hs_secret(ch.epoch, 1, k->secret);
     if (ret == 0 && pool_hs2_seed(k->secret, ip, ts, in.e_c, in.c, in.addr_c,
@@ -2838,7 +3200,8 @@ static int32_t pool_km_hs_on_init(POOL_KM_SOCKET *sock,
         ret = POOL_WIN_ERR_GENERIC;
     if (ret == 0 && pool_hs2_th0(in.e_c, in.c, in.addr_c, ts, ch.s, ch.addr_s,
                                  ch.cert_sn, ch.cert_sig, ch.difficulty,
-                                 ch.epoch, ip, ch.kem_pk, k->th0) != 0)
+                                 ch.epoch, ip, in.service, ch.kem_pk,
+                                 k->th0) != 0)
         ret = POOL_WIN_ERR_GENERIC;
     if (ret == 0 && pool_km_x25519_shared(g_pool.node_privkey, in.e_c, k->es) != 0)
         ret = POOL_WIN_ERR_CONNRESET;
@@ -2864,9 +3227,12 @@ static int32_t pool_km_hs_on_response(POOL_KM_SOCKET *sock,
                                       int *sock_owned,
                                       uint8_t version,
                                       int32_t *out_sess_idx,
-                                      BOOLEAN flow_owned)
+                                      BOOLEAN flow_owned,
+                                      uint16_t local_port)
 {
     struct pool_hs2_resp r;
+    struct pool_km_hs_svc svc;
+    int consumed = 0;
     struct pool_kel_state *cst = NULL;
     POOL_KM_SESSION *sess = NULL;
     int32_t sess_idx = -1, ret = 0;
@@ -2888,6 +3254,11 @@ static int32_t pool_km_hs_on_response(POOL_KM_SOCKET *sock,
         return POOL_WIN_ERR_TIMEDOUT;
     if (r.difficulty < POOL_HS2_DIFF_MIN || r.difficulty > POOL_HS2_DIFF_MAX)
         return POOL_WIN_ERR_INVAL;
+    /* The service may have stopped listening since its CHALLENGE */
+    if (pool_km_hs_service(local_port, flow_owned, r.service, &svc) != 0) {
+        pool_km_hs_send_close(sock, POOL_ERR_NO_SERVICE);
+        return POOL_WIN_ERR_CONNREFUSED;
+    }
 
     ret = pool_km_hs_secret(r.epoch, 0, k->secret);
     if (ret != 0)
@@ -2903,9 +3274,8 @@ static int32_t pool_km_hs_on_response(POOL_KM_SOCKET *sock,
     if (ret != 0)
         return ret;
     if (pool_hs2_th0(r.e_c, r.c, r.addr_c, r.ts, g_pool.node_pubkey, me_addr,
-                     me_sn, me_cert, r.difficulty, r.epoch, ip,
-                     pool_hs2_is_pq(version) ? g_pool.node_kem_pk : NULL,
-                     k->th0) != 0 ||
+                     me_sn, me_cert, r.difficulty, r.epoch, ip, r.service,
+                     g_pool.node_kem_pk, k->th0) != 0 ||
         pool_hs2_th1(k->th0, k->seed, r.nonce, k->th1) != 0)
         return POOL_WIN_ERR_GENERIC;
 
@@ -2929,13 +3299,10 @@ static int32_t pool_km_hs_on_response(POOL_KM_SOCKET *sock,
      * secret the ACK's confirm will not match.  FIPS 203 §7.3 makes
      * Decaps total, so there is no error to check here.
      */
-    if (pool_hs2_is_pq(version)) {
-        if (r.kem_ct == NULL)
-            return POOL_WIN_ERR_INVAL;
-        if (pool_km_mlkem_decaps(g_pool.node_kem_sk, r.kem_ct, k->kem_ss) != 0)
-            return POOL_WIN_ERR_GENERIC;
-        k->kem_used = 1;
-    }
+    if (r.kem_ct == NULL)
+        return POOL_WIN_ERR_INVAL;
+    if (pool_km_mlkem_decaps(g_pool.node_kem_sk, r.kem_ct, k->kem_ss) != 0)
+        return POOL_WIN_ERR_GENERIC;
 
     if (pool_addr_check(r.addr_c) != 0)
         return POOL_WIN_ERR_CONNRESET;
@@ -2960,6 +3327,16 @@ static int32_t pool_km_hs_on_response(POOL_KM_SOCKET *sock,
         if (pool_addr_ephemeral(r.c, want) != 0 ||
             !pool_ct_eq(want, r.addr_c, POOL_ADDR_SIZE))
             return POOL_WIN_ERR_CONNRESET;
+    }
+
+    /* Proven is not the same as welcome: the listener's policy decides
+     * whether this identity may have a session (POOL_IOC_LISTEN_EX) */
+    if (!pool_km_admit_ok(r.addr_c, is_node, svc.flags)) {
+        pool_km_notice("POOL: %s client refused by the listen policy\n",
+                       is_node ? "node" : "ephemeral");
+        pool_km_hs_send_close(sock, POOL_ERR_AUTH_FAIL);
+        pool_km_free(cst);
+        return POOL_WIN_ERR_ACCES;
     }
 
     ret = pool_km_hs_replay(k->th1, now_sec,
@@ -2988,7 +3365,7 @@ static int32_t pool_km_hs_on_response(POOL_KM_SOCKET *sock,
         pool_km_x25519_shared(k->e_priv, r.e_c, k->ee) != 0 ||
         pool_km_x25519_shared(k->e_priv, r.c, k->se) != 0 ||
         pool_hs2_master(k->th2, k->es, k->ss, k->ee, k->se,
-                        k->kem_used ? k->kem_ss : NULL, k->master) != 0 ||
+                        k->kem_ss, k->master) != 0 ||
         pool_hs2_confirm(k->th2, k->master, k->confirm) != 0) {
         InterlockedExchange(&sess->active, 0);
         return POOL_WIN_ERR_GENERIC;
@@ -3003,13 +3380,22 @@ static int32_t pool_km_hs_on_response(POOL_KM_SOCKET *sock,
         return ret;
     }
 
+    /* The socket now belongs to the session: stop tracking it first, so
+     * stopping its listener does not shut a session down */
+    pool_km_hs_untrack(sock);
     *sock_owned = 1;
-    ret = pool_km_hs_install(sess, sess_idx, sock, version, sid, k, r.e_c,
-                             r.addr_c, peer_sn, FALSE, flow_owned);
+    ret = pool_km_hs_install(sess, sess_idx, sock, POOL_ROLE_RESPONDER,
+                             version, sid, k, r.e_c, r.addr_c, peer_sn,
+                             svc.port, svc.listen_id, NULL, FALSE, flow_owned,
+                             &consumed);
     if (ret < 0) {
-        sess->sock = NULL;
-        *sock_owned = 0;
-        InterlockedExchange(&sess->active, 0);
+        if (!consumed) {
+            /* never started: the socket is the caller's again */
+            sess->sock = NULL;
+            *sock_owned = 0;
+            InterlockedExchange(&sess->active, 0);
+        }
+        /* else closed with its socket (the listener went meanwhile) */
     } else if (out_sess_idx) {
         *out_sess_idx = sess_idx;
     }
@@ -3017,14 +3403,14 @@ static int32_t pool_km_hs_on_response(POOL_KM_SOCKET *sock,
 }
 
 static void pool_km_hs_serve(POOL_KM_SOCKET *sock, int *sock_owned,
-                             int32_t *out_sess_idx, BOOLEAN flow_owned)
+                             int32_t *out_sess_idx, BOOLEAN flow_owned,
+                             uint16_t local_port)
 {
     struct pool_km_hs_keys *k;
     struct pool_header hdr;
     uint8_t *rx, *tx;
     uint8_t ip[16];
     uint64_t deadline_ns;
-    uint8_t hs_version;
     int npkt;
 
     *sock_owned = 0;
@@ -3064,32 +3450,29 @@ static void pool_km_hs_serve(POOL_KM_SOCKET *sock, int *sock_owned,
             break;
 
         /*
-         * The version is the peer's opening statement, checked on the first
-         * packet and held for the rest of the handshake.  v4 is X25519
-         * alone; v3 is that handshake plus ML-KEM-768, and asking for it
-         * requires a responder keypair.
+         * L1-05 / P13: one version is spoken, POOL_VERSION, whose handshake
+         * is X25519 and ML-KEM-768 together. Anything else is refused with
+         * VERSION_MISMATCH on the packet that says so; the engine does not
+         * start without its KEM key pair (pool_km_sessions_init), so every
+         * CHALLENGE can name one.
          */
         version = pool_pkt_version(&hdr);
-        if (npkt == 0 && version != POOL_VERSION &&
-            !(version == POOL_VERSION_PQC && g_pool.kem_present)) {
+        if (version != POOL_VERSION || !g_pool.kem_present) {
             pool_km_hs_send_close(sock, POOL_ERR_VERSION_MISMATCH);
             break;
         }
-        if (npkt > 0 && version != hs_version) {
-            pool_km_hs_send_close(sock, POOL_ERR_VERSION_MISMATCH);
-            break;
-        }
-        hs_version = version;
 
         ptype = pool_pkt_type(&hdr);
         if (ptype == POOL_PKT_INIT) {
-            rc = pool_km_hs_on_init(sock, &hdr, rx, plen, ip, tx, k, version);
+            rc = pool_km_hs_on_init(sock, &hdr, rx, plen, ip, tx, k, version,
+                                    local_port, flow_owned);
             RtlSecureZeroMemory(k, sizeof(*k));
             if (rc != 0)
                 break;
         } else if (ptype == POOL_PKT_RESPONSE) {
             rc = pool_km_hs_on_response(sock, rx, plen, ip, k, sock_owned,
-                                        version, out_sess_idx, flow_owned);
+                                        version, out_sess_idx, flow_owned,
+                                        local_port);
             if (*sock_owned)
                 sock = NULL;
             break;
@@ -3109,15 +3492,17 @@ static VOID pool_km_hs_worker_fn(PVOID ctx)
     struct pool_km_hs_worker_ctx *w = (struct pool_km_hs_worker_ctx *)ctx;
     int slot = w->slot;
     POOL_KM_SOCKET *sock = w->sock;
+    uint16_t port = w->port;
     int owned = 0;
 
     pool_km_free(w);
 
-    pool_km_hs_serve(sock, &owned, NULL, FALSE);
+    pool_km_hs_serve(sock, &owned, NULL, FALSE, port);
 
     pool_km_mutex_lock(&g_pool.hs_socks_lock);
     if (g_pool.hs_socks[slot] == sock)
         g_pool.hs_socks[slot] = NULL;
+    g_pool.hs_ports[slot] = 0;
     InterlockedExchange(&g_pool.hs_active[slot], 0);
     InterlockedDecrement(&g_pool.hs_inflight);
     pool_km_mutex_unlock(&g_pool.hs_socks_lock);
@@ -3128,7 +3513,7 @@ static VOID pool_km_hs_worker_fn(PVOID ctx)
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
-static int32_t pool_km_accept_async(POOL_KM_SOCKET *csock)
+static int32_t pool_km_accept_async(POOL_KM_SOCKET *csock, uint16_t port)
 {
     struct pool_km_hs_worker_ctx *w;
     PKTHREAD thr = NULL;
@@ -3151,6 +3536,7 @@ static int32_t pool_km_accept_async(POOL_KM_SOCKET *csock)
             InterlockedExchange(&g_pool.hs_active[i], 1);
             InterlockedIncrement(&g_pool.hs_inflight);
             g_pool.hs_socks[i] = csock;
+            g_pool.hs_ports[i] = port;
             break;
         }
     }
@@ -3164,9 +3550,11 @@ static int32_t pool_km_accept_async(POOL_KM_SOCKET *csock)
 
     w->slot = slot;
     w->sock = csock;
+    w->port = port;
     if (pool_km_spawn_thread(pool_km_hs_worker_fn, w, &thr) != 0) {
         pool_km_mutex_lock(&g_pool.hs_socks_lock);
         g_pool.hs_socks[slot] = NULL;
+        g_pool.hs_ports[slot] = 0;
         InterlockedExchange(&g_pool.hs_active[slot], 0);
         InterlockedDecrement(&g_pool.hs_inflight);
         pool_km_mutex_unlock(&g_pool.hs_socks_lock);
@@ -3180,98 +3568,270 @@ static int32_t pool_km_accept_async(POOL_KM_SOCKET *csock)
     return 0;
 }
 
+/* ---- Listeners (linux/pool_net.c) ----
+ *
+ * One per service port, up to POOL_MAX_LISTENERS. listen_lock serializes
+ * listen, unlisten and stop; listeners_lock guards the table for the
+ * lookups the handshake makes (pool_km_hs_service, pool_km_hs_install).
+ * A listener's id goes first when it stops, under listeners_lock, so
+ * nothing more is filed under it; then its socket and thread.
+ */
+
 static VOID pool_km_listen_thread_fn(PVOID ctx)
 {
-    POOL_KM_SOCKET *lsock = (POOL_KM_SOCKET *)ctx;
+    struct pool_km_listener *l = (struct pool_km_listener *)ctx;
+    /* the slot keeps these until this thread has ended */
+    POOL_KM_SOCKET *lsock = l->sock;
+    uint16_t port = l->port;
 
-    while (InterlockedCompareExchange(&g_pool.stop_listen, 0, 0) == 0 &&
+    while (InterlockedCompareExchange(&l->stop, 0, 0) == 0 &&
            InterlockedCompareExchange(&g_pool.unloading, 0, 0) == 0) {
         POOL_KM_SOCKET *csock = NULL;
         int rc = pool_wsk_accept(lsock, &csock, NULL, NULL, NULL);
         if (rc != 0 || !csock)
             break;
-        if (pool_km_accept_async(csock) != 0)
+        if (pool_km_accept_async(csock, port) != 0)
             pool_wsk_close(csock);
     }
 
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
-int32_t pool_km_listen(uint16_t port)
+/* listeners_lock held: the ports pool_km_is_listen_port reads */
+static void pool_km_listen_ports_update(void)
 {
+    int i;
+
+    for (i = 0; i < POOL_MAX_LISTENERS; i++)
+        InterlockedExchange(&g_pool.listen_ports[i],
+                            g_pool.listeners[i].id
+                            ? (LONG)g_pool.listeners[i].port : 0);
+}
+
+static int pool_km_listener_lookup(uint16_t port, uint64_t *id, uint8_t *flags)
+{
+    KIRQL irql;
+    int i, rc = -1;
+
+    KeAcquireSpinLock(&g_pool.listeners_lock, &irql);
+    for (i = 0; i < POOL_MAX_LISTENERS; i++) {
+        const struct pool_km_listener *l = &g_pool.listeners[i];
+
+        if (!l->id || l->port != port)
+            continue;
+        if (id)
+            *id = l->id;
+        if (flags)
+            *flags = l->flags;
+        rc = 0;
+        break;
+    }
+    KeReleaseSpinLock(&g_pool.listeners_lock, irql);
+    return rc;
+}
+
+/* listener id still listens; *owner (if asked) is whose it is */
+static int pool_km_listener_live(uint64_t id, POOL_KM_OWNER *owner)
+{
+    KIRQL irql;
+    int i, live = 0;
+
+    if (!id)
+        return 0;
+    KeAcquireSpinLock(&g_pool.listeners_lock, &irql);
+    for (i = 0; i < POOL_MAX_LISTENERS; i++) {
+        if (g_pool.listeners[i].id != id)
+            continue;
+        if (owner)
+            *owner = g_pool.listeners[i].owner;
+        live = 1;
+        break;
+    }
+    KeReleaseSpinLock(&g_pool.listeners_lock, irql);
+    return live;
+}
+
+/* Shut the in-flight handshakes that reached port (0: all of them) */
+static void pool_km_hs_abort_port(uint16_t port)
+{
+    int i;
+
+    pool_km_mutex_lock(&g_pool.hs_socks_lock);
+    for (i = 0; i < POOL_HS_MAX_INFLIGHT; i++)
+        if (g_pool.hs_socks[i] && (!port || g_pool.hs_ports[i] == port))
+            pool_wsk_abort(g_pool.hs_socks[i]);
+    pool_km_mutex_unlock(&g_pool.hs_socks_lock);
+}
+
+/* listen_lock held */
+static void pool_km_listener_stop_locked(struct pool_km_listener *l)
+{
+    POOL_KM_SOCKET *sock;
+    PKTHREAD thr;
+    uint16_t port;
+    KIRQL irql;
+
+    KeAcquireSpinLock(&g_pool.listeners_lock, &irql);
+    sock = l->sock;
+    thr = l->thread;
+    port = l->port;
+    l->id = 0;
+    InterlockedExchange(&l->stop, 1);
+    pool_km_listen_ports_update();
+    KeReleaseSpinLock(&g_pool.listeners_lock, irql);
+
+    /* The socket is shut before the wait: a thread parked in accept is
+     * woken only by that. It is released after the thread has ended. */
+    if (sock)
+        pool_wsk_abort(sock);
+    if (thr) {
+        KeWaitForSingleObject(thr, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(thr);
+    }
+    if (sock) {
+        /* no new handshakes on it now; end its ones still running */
+        pool_km_hs_abort_port(port);
+        pool_wsk_release(sock);
+    }
+
+    KeAcquireSpinLock(&g_pool.listeners_lock, &irql);
+    l->sock = NULL;
+    l->thread = NULL;
+    l->port = 0;
+    l->flags = 0;
+    l->owner = NULL;
+    KeReleaseSpinLock(&g_pool.listeners_lock, irql);
+    pool_km_notice("POOL: stopped listening on port %u\n", (unsigned)port);
+}
+
+/*
+ * pool_net_listen: a listener on port admitting flags, owned by owner
+ * (NULL: the node's, until STOP). Listening again on a port of one's own
+ * only changes its policy; another owner's port is EADDRINUSE.
+ */
+static int32_t pool_km_listen_on(uint16_t port, uint8_t flags,
+                                 POOL_KM_OWNER owner)
+{
+    struct pool_km_listener *l = NULL;
     POOL_KM_SOCKET *lsock = NULL;
     PKTHREAD lthr = NULL;
+    KIRQL irql;
     int32_t rc;
+    int i;
+
+    if (flags & ~(POOL_LISTEN_EPHEMERAL | POOL_LISTEN_ALLOWLIST))
+        return POOL_WIN_ERR_INVAL;
 
     pool_km_mutex_lock(&g_pool.listen_lock);
-    if (g_pool.listening) {
-        pool_km_mutex_unlock(&g_pool.listen_lock);
-        return 0;
+    for (i = 0; i < POOL_MAX_LISTENERS; i++) {
+        struct pool_km_listener *x = &g_pool.listeners[i];
+
+        if (!x->id) {
+            if (!l)
+                l = x;
+            continue;
+        }
+        if (x->port != port)
+            continue;
+        if (x->owner != owner) {
+            rc = POOL_WIN_ERR_ADDRINUSE;
+            goto out;
+        }
+        KeAcquireSpinLock(&g_pool.listeners_lock, &irql);
+        x->flags = flags;
+        KeReleaseSpinLock(&g_pool.listeners_lock, irql);
+        rc = 0;
+        goto out;
+    }
+    if (!l) {
+        rc = POOL_WIN_ERR_NOSPC;
+        goto out;
     }
 
     rc = pool_wsk_listen(port, &lsock);
-    if (rc != 0) {
-        pool_km_mutex_unlock(&g_pool.listen_lock);
-        return rc;
-    }
+    if (rc != 0)
+        goto out;
 
-    InterlockedExchange(&g_pool.stop_listen, 0);
-    g_pool.listen_sock = lsock;
-    g_pool.listen_port = port;
-    g_pool.listening = TRUE;
-    InterlockedExchange(&g_pool.listen_port_active, (LONG)port);
+    /* In the table before anything can arrive for it: a handshake looks
+     * its service up there */
+    KeAcquireSpinLock(&g_pool.listeners_lock, &irql);
+    l->id = ++g_pool.listen_seq;
+    l->port = port;
+    l->flags = flags;
+    l->owner = owner;
+    l->sock = lsock;
+    l->thread = NULL;
+    InterlockedExchange(&l->stop, 0);
+    pool_km_listen_ports_update();
+    KeReleaseSpinLock(&g_pool.listeners_lock, irql);
 
-    rc = pool_km_spawn_thread(pool_km_listen_thread_fn, lsock, &lthr);
+    rc = pool_km_spawn_thread(pool_km_listen_thread_fn, l, &lthr);
     if (rc != 0) {
-        g_pool.listen_sock = NULL;
-        g_pool.listening = FALSE;
-        InterlockedExchange(&g_pool.listen_port_active, 0);
-        pool_km_mutex_unlock(&g_pool.listen_lock);
-        pool_wsk_close(lsock);
-        return rc;
+        pool_km_listener_stop_locked(l);
+        goto out;
     }
-    g_pool.listen_thread = lthr;
-    pool_km_mutex_unlock(&g_pool.listen_lock);
+    l->thread = lthr;
     pool_km_journal_add(POOL_JOURNAL_CONNECT, "listen");
-    return 0;
+    rc = 0;
+
+out:
+    pool_km_mutex_unlock(&g_pool.listen_lock);
+    return rc;
 }
 
+/* The node's listener on port (0: POOL_LISTEN_PORT), admitting node
+ * identities only: what an administrator's old-form LISTEN makes */
+int32_t pool_km_listen(uint16_t port)
+{
+    /* The legacy, unowned form: an admin's old-form LISTEN made the node's
+     * listener (pool_km_ioc_listen with old_form), which is what the
+     * flow tests use; the node's listens only with an identity loaded */
+    struct pool_win_listen_req req;
+
+    if (!pool_km_ident_loaded())
+        return POOL_WIN_ERR_ENOKEY;
+    RtlZeroMemory(&req, sizeof(req));
+    req.port = port;
+    return pool_km_ioc_listen(NULL, &req, 1);
+}
+
+/* POOL_IOC_STOP and unload: every listener */
 int32_t pool_km_stop_listen(void)
 {
-    POOL_KM_SOCKET *lsock = NULL;
-    PKTHREAD lthr = NULL;
+    int i;
 
     pool_km_mutex_lock(&g_pool.listen_lock);
-    InterlockedExchange(&g_pool.stop_listen, 1);
-    lsock = g_pool.listen_sock;
-    lthr = g_pool.listen_thread;
-    g_pool.listen_sock = NULL;
-    g_pool.listen_thread = NULL;
-    g_pool.listening = FALSE;
-    InterlockedExchange(&g_pool.listen_port_active, 0);
+    for (i = 0; i < POOL_MAX_LISTENERS; i++)
+        if (g_pool.listeners[i].id)
+            pool_km_listener_stop_locked(&g_pool.listeners[i]);
     pool_km_mutex_unlock(&g_pool.listen_lock);
-
-    if (lsock)
-        pool_wsk_abort(lsock);
-    if (lthr) {
-        KeWaitForSingleObject(lthr, Executive, KernelMode, FALSE, NULL);
-        ObDereferenceObject(lthr);
-    }
-    if (lsock)
-        pool_wsk_release(lsock);
-
+    /* ACCEPT callers see their listeners go */
+    KeSetEvent(&g_pool.accept_event, IO_NO_INCREMENT, FALSE);
     return 0;
 }
 
 /* ---- Client Side Handshake ---- */
 
+/* A server's CLOSE during the handshake, as linux/pool_session.c's
+ * pool_hs_close_errno reads it */
 static int32_t pool_km_close_code_to_err(const uint8_t *p, uint32_t plen)
 {
     if (plen < 1)
         return POOL_WIN_ERR_CONNRESET;
-    if (p[0] == POOL_ERR_VERSION_MISMATCH)
-        return POOL_WIN_ERR_INVAL;
-    return POOL_WIN_ERR_CONNRESET;
+    switch (p[0]) {
+    case POOL_ERR_OVERLOAD:
+        return POOL_WIN_ERR_BUSY;
+    case POOL_ERR_SESSION_FULL:
+        return POOL_WIN_ERR_NOSPC;
+    case POOL_ERR_VERSION_MISMATCH:
+        return POOL_WIN_ERR_PROTONOSUPPORT;
+    case POOL_ERR_AUTH_FAIL:
+        return POOL_WIN_ERR_ACCES;
+    case POOL_ERR_NO_SERVICE:
+        return POOL_WIN_ERR_CONNREFUSED;
+    default:
+        return POOL_WIN_ERR_CONNRESET;
+    }
 }
 
 /*
@@ -3280,10 +3840,15 @@ static int32_t pool_km_close_code_to_err(const uint8_t *p, uint32_t plen)
  * WSK connection. external_sock is consumed either way. With
  * POOL_KM_CONNECT_EPHEMERAL_OK and no identity loaded, the client is an
  * ephemeral one (spec 5): a fresh static key C for this connection and the
- * type-2 address made from it.
+ * type-2 address made from it. The service is the port dialled
+ * (POOL_LISTEN_PORT for 0), named in INIT and RESPONSE and bound by th0.
+ * owner and persist: whose the session is (pool_km_ioc_connect); a flow's
+ * and pool_km_connect's are nobody's.
  */
-int32_t pool_km_connect_ex(const struct pool_win_connect_req *req,
-                           POOL_KM_SOCKET *external_sock, uint32_t flags)
+static int32_t pool_km_connect_run(const struct pool_win_connect_req *req,
+                                   POOL_KM_SOCKET *external_sock,
+                                   uint32_t flags, POOL_KM_OWNER owner,
+                                   BOOLEAN persist)
 {
     const uint8_t *c_priv = NULL, *c_pub = NULL;
     struct pool_km_hs_client *c;
@@ -3299,29 +3864,30 @@ int32_t pool_km_connect_ex(const struct pool_win_connect_req *req,
     uint16_t chal_fixed;
     size_t len;
     uint32_t plen = 0;
-    int round;
+    int round, consumed = 0;
     int32_t ret, sess_idx = -1;
+    uint16_t service;
 
-    /* D: one fixed suite per version, no negotiation.  0 means the default,
-     * and asking for the PQC one also requires a responder keypair. */
+    /* D: one version is spoken, POOL_VERSION (0 asks for it too). It is a
+     * fixed suite, never negotiated: X25519 with ML-KEM-768 in the
+     * handshake, per-direction ChaCha20-Poly1305 keys after. */
     if (!req) {
         if (sock)
             pool_wsk_close(sock);
         return POOL_WIN_ERR_INVAL;
     }
-    if (req->pool_version == 0)
-        version = POOL_VERSION;
-    else if (req->pool_version == POOL_VERSION ||
-             req->pool_version == POOL_VERSION_PQC)
-        version = req->pool_version;
-    else
-        version = 0xFF;               /* refused below */
-    if (version == 0xFF ||
-        (version == POOL_VERSION_PQC && !g_pool.kem_present)) {
+    if (req->pool_version != 0 && req->pool_version != POOL_VERSION) {
         if (sock)
             pool_wsk_close(sock);
-        return POOL_WIN_ERR_INVAL;
+        return POOL_WIN_ERR_PROTONOSUPPORT;
     }
+    version = POOL_VERSION;
+    if (!g_pool.kem_present) {
+        if (sock)
+            pool_wsk_close(sock);
+        return POOL_WIN_ERR_GENERIC;   /* sessions_init refuses this */
+    }
+    service = req->peer_port ? req->peer_port : POOL_LISTEN_PORT;
     if (!pool_km_integrity_ok()) {
         if (sock)
             pool_wsk_close(sock);
@@ -3366,7 +3932,7 @@ int32_t pool_km_connect_ex(const struct pool_win_connect_req *req,
     }
 
     if (!sock) {
-        ret = pool_wsk_connect(req->peer_addr, req->addr_family, req->peer_port,
+        ret = pool_wsk_connect(req->peer_addr, req->addr_family, service,
                                &sock);
         if (ret != 0)
             goto out;
@@ -3376,17 +3942,16 @@ int32_t pool_km_connect_ex(const struct pool_win_connect_req *req,
     memcpy(in.e_c, c->k.e_pub, 32);
     memcpy(in.c, c_pub, 32);
     memcpy(in.addr_c, c->me_addr, POOL_ADDR_SIZE);
+    in.service = service;
 
     /*
-     * A CHALLENGE is never longer than the INIT that asked for it, and a v3
-     * CHALLENGE names a second public key and is 1184 bytes longer.  So a v3
-     * client opens with the KEL budget a v2 client would have had, plus the
-     * room the KEM key now needs.
+     * The CHALLENGE is never longer than the INIT that asked for it, and it
+     * carries the server's 1184-byte ML-KEM-768 key. So the client opens
+     * with room for four KEL events (1200 - 220 = 980 bytes) plus the room
+     * the KEM key needs.
      */
-    chal_fixed = pool_hs2_is_pq(version) ? POOL_HS2_CHAL_FIXED_V3
-                                         : POOL_HS2_CHAL_FIXED;
-    init_len = POOL_HS_INIT_LEN +
-               (pool_hs2_is_pq(version) ? POOL_MLKEM768_PKBYTES : 0);
+    chal_fixed = POOL_HS2_CHAL_FIXED_PQ;
+    init_len = POOL_HS_INIT_LEN + POOL_MLKEM768_PKBYTES;
 
     for (round = 0; round < POOL_HS_MAX_PACKETS - 1; round++) {
         in.kel_offset = have;
@@ -3423,9 +3988,12 @@ int32_t pool_km_connect_ex(const struct pool_win_connect_req *req,
                 ret = POOL_WIN_ERR_CONNRESET;
                 goto out;
             }
+            /* The address we were asked to reach, before anything else */
             if (!pool_is_zero(req->expect_addr, POOL_ADDR_SIZE) &&
                 !pool_ct_eq(req->expect_addr, c->ch.addr_s, POOL_ADDR_SIZE)) {
-                ret = POOL_WIN_ERR_CONNRESET;
+                pool_km_notice("POOL: the server is not the POOL address "
+                               "asked for\n");
+                ret = POOL_WIN_ERR_ACCES;
                 goto out;
             }
             memcpy(c->s0, c->ch.s, 32);
@@ -3441,10 +4009,10 @@ int32_t pool_km_connect_ex(const struct pool_win_connect_req *req,
                    !pool_ct_eq(c->ch.cert_sig, c->cert0, 64)) {
             ret = POOL_WIN_ERR_CONNRESET;
             goto out;
-        } else if (pool_hs2_is_pq(version) &&
-                   (c->ch.kem_pk == NULL ||
-                    !pool_ct_eq(c->ch.kem_pk, c->kem_pk0,
-                                POOL_MLKEM768_PKBYTES))) {
+        } else if (c->ch.kem_pk == NULL ||
+                   !pool_ct_eq(c->ch.kem_pk, c->kem_pk0,
+                               POOL_MLKEM768_PKBYTES)) {
+            /* the server's KEM key changed between CHALLENGEs */
             ret = POOL_WIN_ERR_CONNRESET;
             goto out;
         }
@@ -3469,11 +4037,12 @@ int32_t pool_km_connect_ex(const struct pool_win_connect_req *req,
         goto out;
     }
 
+    /* The KEL proves addr_S, and its current key certified S */
     if (pool_kel_verify(c->kel, have, &c->st) != 0 ||
         !pool_ct_eq(c->st.addr, c->ch.addr_s, POOL_ADDR_SIZE) ||
         c->ch.cert_sn != c->st.sn ||
         pool_hscert_verify(&c->st, c->ch.cert_sn, c->ch.s, c->ch.cert_sig) != 0) {
-        ret = POOL_WIN_ERR_CONNRESET;
+        ret = POOL_WIN_ERR_ACCES;
         goto out;
     }
 
@@ -3481,15 +4050,19 @@ int32_t pool_km_connect_ex(const struct pool_win_connect_req *req,
     if (ret != 0)
         goto out;
 
+    /* The seal opens only for the holder of S: check before solving */
     if (pool_km_x25519_shared(c->k.e_priv, c->ch.s, c->k.es) != 0 ||
         pool_hs2_th0(in.e_c, in.c, in.addr_c, init_ts, c->ch.s,
                      c->ch.addr_s, c->ch.cert_sn, c->ch.cert_sig,
                      c->ch.difficulty, c->ch.epoch, c->ch.client_ip,
-                     c->ch.kem_pk, c->k.th0) != 0 ||
-        pool_hs2_seal_key(c->k.th0, c->k.es, c->k.k_seal) != 0 ||
-        pool_km_open(c->k.k_seal, c->k.th0, 32, c->ch.sealed,
-                     POOL_HS2_SEALED_LEN, c->k.seed) != 0) {
+                     service, c->ch.kem_pk, c->k.th0) != 0 ||
+        pool_hs2_seal_key(c->k.th0, c->k.es, c->k.k_seal) != 0) {
         ret = POOL_WIN_ERR_CONNRESET;
+        goto out;
+    }
+    if (pool_km_open(c->k.k_seal, c->k.th0, 32, c->ch.sealed,
+                     POOL_HS2_SEALED_LEN, c->k.seed) != 0) {
+        ret = POOL_WIN_ERR_ACCES;        /* CHALLENGE seal does not open */
         goto out;
     }
 
@@ -3498,16 +4071,13 @@ int32_t pool_km_connect_ex(const struct pool_win_connect_req *req,
      * seal opening above is what makes this ciphertext one the right secret
      * key can open.
      */
-    if (pool_hs2_is_pq(version)) {
-        if (c->ch.kem_pk == NULL) {
-            ret = POOL_WIN_ERR_INVAL;
-            goto out;
-        }
-        if (pool_km_mlkem_encaps(c->ch.kem_pk, c->kem_ct, c->k.kem_ss) != 0) {
-            ret = POOL_WIN_ERR_GENERIC;
-            goto out;
-        }
-        c->k.kem_used = 1;
+    if (c->ch.kem_pk == NULL) {
+        ret = POOL_WIN_ERR_INVAL;
+        goto out;
+    }
+    if (pool_km_mlkem_encaps(c->ch.kem_pk, c->kem_ct, c->k.kem_ss) != 0) {
+        ret = POOL_WIN_ERR_GENERIC;
+        goto out;
     }
 
     if (c->ch.difficulty < POOL_HS2_DIFF_MIN ||
@@ -3531,14 +4101,14 @@ int32_t pool_km_connect_ex(const struct pool_win_connect_req *req,
     r.ts = init_ts;
     r.epoch = c->ch.epoch;
     r.difficulty = c->ch.difficulty;
+    r.service = service;
     r.nonce = nonce;
     memcpy(r.proof, c->k.proof, 32);
     r.cert_sn = c->me_sn;
     memcpy(r.cert_sig, c->me_cert, 64);
     r.kel_len = (uint16_t)c->me_kel_len;
     r.kel = c->me_kel;
-    if (pool_hs2_is_pq(version))
-        r.kem_ct = c->kem_ct;
+    r.kem_ct = c->kem_ct;
 
     len = pool_hs2_resp_build(version, c->tx, POOL_HS_BUF_SIZE, &r);
     if (!len) {
@@ -3571,11 +4141,14 @@ int32_t pool_km_connect_ex(const struct pool_win_connect_req *req,
         pool_km_x25519_shared(c->k.e_priv, c->rx, c->k.ee) != 0 ||
         pool_km_x25519_shared(c_priv, c->rx, c->k.se) != 0 ||
         pool_hs2_master(c->k.th2, c->k.es, c->k.ss, c->k.ee, c->k.se,
-                        c->k.kem_used ? c->k.kem_ss : NULL,
-                        c->k.master) != 0 ||
-        pool_hs2_confirm(c->k.th2, c->k.master, c->k.confirm) != 0 ||
-        !pool_ct_eq(c->k.confirm, c->rx + 32, 32)) {
+                        c->k.kem_ss, c->k.master) != 0 ||
+        pool_hs2_confirm(c->k.th2, c->k.master, c->k.confirm) != 0) {
         ret = POOL_WIN_ERR_CONNRESET;
+        goto out;
+    }
+    /* RT-C02: constant-time comparison of the server's confirm */
+    if (!pool_ct_eq(c->k.confirm, c->rx + 32, 32)) {
+        ret = POOL_WIN_ERR_ACCES;
         goto out;
     }
 
@@ -3588,15 +4161,18 @@ int32_t pool_km_connect_ex(const struct pool_win_connect_req *req,
         goto out;
     }
 
-    ret = pool_km_hs_install(sess, sess_idx, sock, version, sid, &c->k,
-                             c->rx, c->ch.addr_s, c->st.sn, TRUE,
-                             external_sock != NULL ? TRUE : FALSE);
+    ret = pool_km_hs_install(sess, sess_idx, sock, POOL_ROLE_INITIATOR,
+                             version, sid, &c->k, c->rx, c->ch.addr_s,
+                             c->st.sn, service, 0, owner, persist,
+                             external_sock != NULL ? TRUE : FALSE, &consumed);
     if (ret < 0) {
-        sess->sock = NULL;
-        InterlockedExchange(&sess->active, 0);
-        goto out;
+        if (!consumed) {
+            sess->sock = NULL;
+            InterlockedExchange(&sess->active, 0);
+            goto out;
+        }
     }
-    sock = NULL;
+    sock = NULL;      /* the session's now, even on failure */
 
 out:
     if (sock)
@@ -3606,9 +4182,17 @@ out:
     return ret;
 }
 
+int32_t pool_km_connect_ex(const struct pool_win_connect_req *req,
+                           POOL_KM_SOCKET *external_sock, uint32_t flags)
+{
+    return pool_km_connect_run(req, external_sock, flags, NULL, FALSE);
+}
+
 int32_t pool_km_connect(const struct pool_win_connect_req *req)
 {
-    return pool_km_connect_ex(req, NULL, 0);
+    /* The legacy, unowned form: the ioctl checks (version, expect_addr,
+     * transport) as pool_km_ioc_connect, with nobody to own the session */
+    return pool_km_ioc_connect(NULL, req);
 }
 
 int pool_km_ident_loaded(void)
@@ -3621,10 +4205,18 @@ int pool_km_kem_present(void)
     return g_pool.kem_present ? 1 : 0;
 }
 
+/* Safe at DISPATCH_LEVEL (the WFP classify calls it) */
 int pool_km_is_listen_port(uint16_t port)
 {
-    LONG p = InterlockedCompareExchange(&g_pool.listen_port_active, 0, 0);
-    return (port != 0 && p == (LONG)port) ? 1 : 0;
+    int i;
+
+    if (port == 0)
+        return 0;
+    for (i = 0; i < POOL_MAX_LISTENERS; i++)
+        if (InterlockedCompareExchange(&g_pool.listen_ports[i], 0, 0) ==
+            (LONG)port)
+            return 1;
+    return 0;
 }
 
 int pool_km_session_is_flow_owned(uint32_t idx)
@@ -3669,7 +4261,7 @@ int32_t pool_km_accept_ex(POOL_KM_SOCKET *external_sock)
         return POOL_WIN_ERR_NOSPC;
     }
 
-    pool_km_hs_serve(external_sock, &owned, &sess_idx, TRUE);
+    pool_km_hs_serve(external_sock, &owned, &sess_idx, TRUE, 0);
     InterlockedDecrement(&g_pool.hs_inflight);
 
     if (!owned) {
@@ -3684,10 +4276,14 @@ int32_t pool_km_accept_ex(POOL_KM_SOCKET *external_sock)
 /*
  * Ephemeral side-probe used by outbound any-port interception. Opens a
  * separate TCP connection (bypassed by WFP via its local ephemeral port),
- * sends a POOL v4 INIT, and checks whether the peer answers with a valid
- * POOL CHALLENGE header within timeout_ms. Never touches the application's
- * stream; aborts fast on any non-CHALLENGE first byte (e.g. HTTP/SSH/TLS).
+ * sends a POOL v5 INIT for the port's service, and checks whether the peer
+ * answers with a valid POOL CHALLENGE header within timeout_ms. The INIT
+ * has the room a CHALLENGE with the server's ML-KEM-768 key needs (a
+ * CHALLENGE is never longer than its INIT). Never touches the
+ * application's stream; aborts fast on any non-CHALLENGE first byte (e.g.
+ * HTTP/SSH/TLS).
  */
+#define POOL_KM_PROBE_INIT_LEN (POOL_HS_INIT_LEN + POOL_MLKEM768_PKBYTES)
 struct pool_km_probe_buf {
     uint8_t e_priv[POOL_KEY_SIZE];
     uint8_t e_pub[POOL_KEY_SIZE];
@@ -3695,7 +4291,7 @@ struct pool_km_probe_buf {
     uint8_t c_pub[POOL_KEY_SIZE];
     uint8_t addr_c[POOL_ADDR_SIZE];
     struct pool_hs2_init in;
-    uint8_t pkt[POOL_HEADER_SIZE + POOL_HS_INIT_LEN];
+    uint8_t pkt[POOL_HEADER_SIZE + POOL_KM_PROBE_INIT_LEN];
     uint8_t rx[POOL_HEADER_SIZE];
 };
 
@@ -3726,14 +4322,16 @@ int pool_km_probe_peer(const struct pool_win_connect_req *req, uint32_t timeout_
     memcpy(p->in.c, p->c_pub, 32);
     memcpy(p->in.addr_c, p->addr_c, POOL_ADDR_SIZE);
     p->in.kel_offset = 0;
+    p->in.service = req->peer_port;
 
-    if (pool_hs2_init_build(p->pkt + POOL_HEADER_SIZE, POOL_HS_INIT_LEN, &p->in) != 0)
+    if (pool_hs2_init_build(p->pkt + POOL_HEADER_SIZE, POOL_KM_PROBE_INIT_LEN,
+                            &p->in) != 0)
         goto out;
 
     hdr = (struct pool_header *)p->pkt;
     hdr->ver_type = pool_make_ver_type(POOL_VERSION, POOL_PKT_INIT);
     hdr->timestamp = pool_km_be64(pool_km_unix_ns());
-    hdr->payload_len = pool_km_be16((uint16_t)POOL_HS_INIT_LEN);
+    hdr->payload_len = pool_km_be16((uint16_t)POOL_KM_PROBE_INIT_LEN);
 
     rc = pool_wsk_connect_timeout(req->peer_addr, req->addr_family,
                                   req->peer_port, wait_ms, &sock);
@@ -3780,6 +4378,436 @@ out:
     return ok ? 1 : 0;
 }
 
+/* ---- The ioctl semantics of linux/pool_main.c ----
+ *
+ * One set for both front ends: the service's pipe commands and the
+ * driver's IOCTLs call these with the calling descriptor (POOL_KM_OWNER).
+ * Every caller that can reach either is an administrator
+ * (POOL_KM_CALLER_ADMIN): CAP_NET_ADMIN on Linux, so PERSIST is allowed,
+ * any session may be driven and ports below 1024 may be listened on.
+ */
+
+static void pool_km_close_unowned(POOL_KM_OWNER f, const uint64_t *ids,
+                                  int nids);
+
+int32_t pool_km_ioc_listen(POOL_KM_OWNER f,
+                           const struct pool_win_listen_req *req, int old_form)
+{
+    const int admin = POOL_KM_CALLER_ADMIN;
+    uint16_t port;
+    uint8_t flags;
+
+    if (!req)
+        return POOL_WIN_ERR_INVAL;
+    port = req->port;
+    flags = old_form ? 0 : req->flags;
+    if (!old_form &&
+        (!pool_is_zero(req->reserved, sizeof(req->reserved)) ||
+         (flags & ~POOL_LISTEN_FLAGS_ALL)))
+        return POOL_WIN_ERR_INVAL;
+    /* The old form always made an admin's listener the node's */
+    if (old_form && admin)
+        flags |= POOL_LISTEN_PERSIST;
+    if ((flags & POOL_LISTEN_PERSIST) && !admin)
+        return POOL_WIN_ERR_PERM;
+    if (!port)
+        port = POOL_LISTEN_PORT;
+    if (!admin && port < 1024)
+        return POOL_WIN_ERR_ACCES;
+    /* a node listens only with a verified identity loaded */
+    if (!pool_km_ident_loaded())
+        return POOL_WIN_ERR_ENOKEY;
+    /* The node's lasts until STOP; any other closes with its descriptor */
+    return pool_km_listen_on(port, flags & ~POOL_LISTEN_PERSIST,
+                             (flags & POOL_LISTEN_PERSIST) ? NULL : f);
+}
+
+int32_t pool_km_ioc_unlisten(POOL_KM_OWNER f, uint16_t port)
+{
+    const int admin = POOL_KM_CALLER_ADMIN;
+    uint64_t id = 0;
+    int32_t rc = POOL_WIN_ERR_NOENT;
+    int i;
+
+    if (!port)
+        port = POOL_LISTEN_PORT;
+    pool_km_mutex_lock(&g_pool.listen_lock);
+    for (i = 0; i < POOL_MAX_LISTENERS; i++) {
+        struct pool_km_listener *l = &g_pool.listeners[i];
+
+        if (!l->id || l->port != port)
+            continue;
+        if (!admin && l->owner != f) {
+            rc = POOL_WIN_ERR_ACCES;
+            break;
+        }
+        id = l->id;
+        pool_km_listener_stop_locked(l);
+        rc = 0;
+        break;
+    }
+    pool_km_mutex_unlock(&g_pool.listen_lock);
+    if (rc == 0) {
+        /* the sessions it accepted that nobody took */
+        pool_km_close_unowned(NULL, &id, 1);
+        KeSetEvent(&g_pool.accept_event, IO_NO_INCREMENT, FALSE);
+    }
+    return rc;
+}
+
+/* sessions_lock held: a session f may take, now taken by into */
+static int32_t pool_km_take_one(POOL_KM_OWNER f, POOL_KM_OWNER into,
+                                int admin, BOOLEAN persist, uint16_t port)
+{
+    int i;
+
+    for (i = 0; i < POOL_MAX_SESSIONS; i++) {
+        POOL_KM_SESSION *s = &g_pool.sessions[i];
+        POOL_KM_OWNER lowner = NULL;
+
+        if (InterlockedCompareExchange(&s->active, 0, 0) == 0 ||
+            !s->acceptable)
+            continue;
+        if (port && s->service_port != port)
+            continue;
+        if (!admin && (!pool_km_listener_live(s->listen_id, &lowner) ||
+                       lowner != f))
+            continue;
+        s->acceptable = FALSE;
+        s->owner = into;
+        s->owner_persist = persist;
+        return i;
+    }
+    return POOL_WIN_ERR_AGAIN;
+}
+
+/*
+ * POOL_IOC_ACCEPT (pool_session_take): the next session a listener
+ * accepted, for port (0: any), taken by into (POOL_ACCEPT_INTO, else the
+ * caller). timeout_ms 0 waits POOL_ACCEPT_TIMEOUT_MS; a nonblocking
+ * descriptor's request carries POOL_WIN_ACCEPT_NOWAIT and does not wait.
+ * Returns the session index, POOL_WIN_ERR_AGAIN or POOL_WIN_ERR_TIMEDOUT.
+ */
+int32_t pool_km_ioc_accept(POOL_KM_OWNER f, POOL_KM_OWNER into,
+                           const struct pool_win_accept_req *req)
+{
+    const int admin = POOL_KM_CALLER_ADMIN;
+    uint64_t deadline;
+    uint32_t timeout_ms;
+    int32_t rc;
+
+    if (!req || (req->flags & ~((uint32_t)POOL_ACCEPT_FLAGS_ALL |
+                                POOL_WIN_ACCEPT_NOWAIT)))
+        return POOL_WIN_ERR_INVAL;
+    if ((req->flags & POOL_ACCEPT_PERSIST) && !admin)
+        return POOL_WIN_ERR_PERM;
+    /* POOL_ACCEPT_INTO names another descriptor, which has to be a real
+     * one (fget() on Linux). The front ends resolve it before calling --
+     * the driver's handle table, the service's anchor registry -- and
+     * refuse a bad one there; a non-null into that is not the caller's
+     * own handle is therefore one they resolved. */
+    if (!into)
+        into = f;
+    timeout_ms = req->timeout_ms ? req->timeout_ms : POOL_ACCEPT_TIMEOUT_MS;
+
+    /* A non-admin takes from its own listeners: say so at once when it has
+     * none there, as accept() on a socket that is not listening does */
+    if (!admin) {
+        KIRQL irql;
+        int i, mine = 0, other = 0;
+
+        KeAcquireSpinLock(&g_pool.listeners_lock, &irql);
+        for (i = 0; i < POOL_MAX_LISTENERS; i++) {
+            const struct pool_km_listener *l = &g_pool.listeners[i];
+
+            if (!l->id || (req->port && l->port != req->port))
+                continue;
+            if (l->owner == f)
+                mine = 1;
+            else
+                other = 1;
+        }
+        KeReleaseSpinLock(&g_pool.listeners_lock, irql);
+        if (!mine)
+            return other ? POOL_WIN_ERR_ACCES : POOL_WIN_ERR_INVAL;
+    }
+
+    deadline = pool_km_mono_ns() + (uint64_t)timeout_ms * 1000000ULL;
+    for (;;) {
+        LARGE_INTEGER to;
+        uint64_t now, left;
+
+        KeClearEvent(&g_pool.accept_event);
+        pool_km_mutex_lock(&g_pool.sessions_lock);
+        rc = pool_km_take_one(f, into, admin,
+                              (req->flags & POOL_ACCEPT_PERSIST) != 0,
+                              req->port);
+        pool_km_mutex_unlock(&g_pool.sessions_lock);
+        if (rc != POOL_WIN_ERR_AGAIN)
+            return rc;
+        if (req->flags & POOL_WIN_ACCEPT_NOWAIT)
+            return POOL_WIN_ERR_AGAIN;
+        if (InterlockedCompareExchange(&g_pool.unloading, 0, 0) != 0)
+            return POOL_WIN_ERR_TIMEDOUT;
+        now = pool_km_mono_ns();
+        if (now >= deadline)
+            return POOL_WIN_ERR_TIMEDOUT;
+        /* woken by an install; polled too, as several callers may wait */
+        left = deadline - now;
+        if (left > 100ULL * 1000000ULL)
+            left = 100ULL * 1000000ULL;
+        to.QuadPart = -(LONGLONG)(left / 100ULL + 1);
+        (void)KeWaitForSingleObject(&g_pool.accept_event, Executive,
+                                    KernelMode, FALSE, &to);
+    }
+}
+
+/* POOL_IOC_PEERS (pool_admit_peers): the node's one admission list */
+int32_t pool_km_ioc_peers(const struct pool_win_peers_req *req)
+{
+    uint32_t i;
+    int32_t rc = 0;
+
+    if (!req || !pool_is_zero(req->reserved, sizeof(req->reserved)))
+        return POOL_WIN_ERR_INVAL;
+    if (req->op != POOL_PEERS_CLEAR && pool_addr_check(req->addr) != 0)
+        return POOL_WIN_ERR_INVAL;
+    pool_km_mutex_lock(&g_pool.admit_lock);
+    switch (req->op) {
+    case POOL_PEERS_ADD:
+        for (i = 0; i < g_pool.admit_count; i++)
+            if (memcmp(g_pool.admit[i], req->addr, POOL_ADDR_SIZE) == 0)
+                goto out;          /* already there */
+        if (g_pool.admit_count >= POOL_PEERS_MAX) {
+            rc = POOL_WIN_ERR_NOSPC;
+            goto out;
+        }
+        memcpy(g_pool.admit[g_pool.admit_count++], req->addr, POOL_ADDR_SIZE);
+        break;
+    case POOL_PEERS_REMOVE:
+        rc = POOL_WIN_ERR_NOENT;
+        for (i = 0; i < g_pool.admit_count; i++) {
+            if (memcmp(g_pool.admit[i], req->addr, POOL_ADDR_SIZE) != 0)
+                continue;
+            g_pool.admit_count--;
+            memmove(g_pool.admit[i], g_pool.admit[i + 1],
+                    (size_t)(g_pool.admit_count - i) * POOL_ADDR_SIZE);
+            RtlSecureZeroMemory(g_pool.admit[g_pool.admit_count],
+                                POOL_ADDR_SIZE);
+            rc = 0;
+            break;
+        }
+        break;
+    case POOL_PEERS_CLEAR:
+        RtlSecureZeroMemory(g_pool.admit, sizeof(g_pool.admit));
+        g_pool.admit_count = 0;
+        break;
+    default:
+        rc = POOL_WIN_ERR_INVAL;
+    }
+out:
+    pool_km_mutex_unlock(&g_pool.admit_lock);
+    return rc;
+}
+
+/*
+ * POOL_IOC_CONNECT (linux/pool_main.c and pool_session_connect). Mutual
+ * authentication has to know whom it authenticates: the caller names the
+ * identity it wants (expect_addr) or says any proven one will do
+ * (POOL_CONNECT_ANY_PEER) and reads the one it got from SESSIONS. This
+ * engine speaks POOL over TCP only: IP protocol 253 on its own is
+ * EOPNOTSUPP; AUTO (both bits) tries IP 253 first on Linux and so falls
+ * back to the TCP here, which is the only transport there is.
+ */
+int32_t pool_km_ioc_connect(POOL_KM_OWNER f,
+                            const struct pool_win_connect_req *req)
+{
+    const int admin = POOL_KM_CALLER_ADMIN;
+    int named, any;
+
+    if (!req)
+        return POOL_WIN_ERR_INVAL;
+    if (req->pool_version != 0 && req->pool_version != POOL_VERSION)
+        return POOL_WIN_ERR_PROTONOSUPPORT;
+    if ((req->flags & ~POOL_CONNECT_FLAGS_ALL) ||
+        !pool_is_zero(req->reserved, sizeof(req->reserved)))
+        return POOL_WIN_ERR_INVAL;
+    if ((req->flags & POOL_CONNECT_PERSIST) && !admin)
+        return POOL_WIN_ERR_PERM;
+    if (!pool_km_ident_loaded())
+        return POOL_WIN_ERR_ENOKEY;
+    any = (req->flags & POOL_CONNECT_ANY_PEER) != 0;
+    named = !pool_is_zero(req->expect_addr, POOL_ADDR_SIZE);
+    if (!named && !any)
+        return POOL_WIN_ERR_DESTADDRREQ;
+    if (named && pool_addr_check(req->expect_addr) != 0)
+        return POOL_WIN_ERR_INVAL;
+    if ((req->flags & (POOL_CONNECT_TCP | POOL_CONNECT_RAW)) ==
+        POOL_CONNECT_RAW)
+        return POOL_WIN_ERR_OPNOTSUPP;     /* IP 253: TCP only here */
+    return pool_km_connect_run(req, NULL, 0, f,
+                               (req->flags & POOL_CONNECT_PERSIST) != 0);
+}
+
+/*
+ * pool_session_use: may f drive session idx. ENOTCONN when it is gone,
+ * EBUSY for a flow's (an intercepted application connection owns it, as
+ * a takeover session on Linux), EACCES when it is someone else's or
+ * nobody's yet and f is no administrator.
+ */
+int32_t pool_km_session_use(uint32_t idx, POOL_KM_OWNER f)
+{
+    const int admin = POOL_KM_CALLER_ADMIN;
+    POOL_KM_SESSION *s;
+    int32_t rc = 0;
+
+    if (idx >= POOL_MAX_SESSIONS)
+        return POOL_WIN_ERR_INVAL;
+    s = &g_pool.sessions[idx];
+    pool_km_mutex_lock(&g_pool.sessions_lock);
+    if (InterlockedCompareExchange(&s->active, 0, 0) == 0)
+        rc = POOL_WIN_ERR_NOTCONN;
+    else if (s->flow_owned)
+        rc = POOL_WIN_ERR_BUSY;
+    else if (!admin && s->owner != f)
+        rc = POOL_WIN_ERR_ACCES;
+    pool_km_mutex_unlock(&g_pool.sessions_lock);
+    return rc;
+}
+
+/* As pool_km_session_use, but also captures the session's id under the
+ * lock (linux/pool_session_use's sid): the callers that close by it must
+ * not close whichever session took the slot in between. */
+static int32_t pool_km_session_use_sid(uint32_t idx, POOL_KM_OWNER f,
+                                       uint8_t sid[POOL_SESSION_ID_SIZE])
+{
+    const int admin = POOL_KM_CALLER_ADMIN;
+    POOL_KM_SESSION *s;
+    int32_t rc = 0;
+
+    if (idx >= POOL_MAX_SESSIONS)
+        return POOL_WIN_ERR_INVAL;
+    s = &g_pool.sessions[idx];
+    pool_km_mutex_lock(&g_pool.sessions_lock);
+    if (InterlockedCompareExchange(&s->active, 0, 0) == 0)
+        rc = POOL_WIN_ERR_NOTCONN;
+    else if (s->flow_owned)
+        rc = POOL_WIN_ERR_BUSY;
+    else if (!admin && s->owner != f)
+        rc = POOL_WIN_ERR_ACCES;
+    else if (sid)
+        memcpy(sid, s->session_id, POOL_SESSION_ID_SIZE);
+    pool_km_mutex_unlock(&g_pool.sessions_lock);
+    return rc;
+}
+
+/* POOL_IOC_CLOSE_SESS: one already gone is success; closed by its id */
+int32_t pool_km_ioc_close(POOL_KM_OWNER f, uint32_t idx)
+{
+    uint8_t sid[POOL_SESSION_ID_SIZE];
+    int32_t rc;
+
+    if (idx >= POOL_MAX_SESSIONS)
+        return POOL_WIN_ERR_INVAL;
+    rc = pool_km_session_use_sid(idx, f, sid);
+    if (rc == POOL_WIN_ERR_NOTCONN)
+        return 0;
+    if (rc != 0)
+        return rc;
+    return pool_km_close_session_sid(idx, sid);
+}
+
+/* POOL_IOC_CHANNEL: as pool_km_channel, for a session f may drive */
+int32_t pool_km_ioc_channel(POOL_KM_OWNER f, uint32_t idx, uint8_t channel,
+                            uint8_t op, uint8_t subs[32])
+{
+    int32_t rc;
+
+    if (idx >= POOL_MAX_SESSIONS)
+        return POOL_WIN_ERR_INVAL;
+    /* channel is a uint8_t and POOL_MAX_CHANNELS is 256, so every
+     * value fits; pool_km_channel's own credit lookup is the bound */
+    rc = pool_km_session_use(idx, f);
+    if (rc == POOL_WIN_ERR_NOTCONN)
+        return POOL_WIN_ERR_NOENT;      /* as before: no such session */
+    if (rc != 0)
+        return rc;
+    return pool_km_channel(idx, channel, op, subs);
+}
+
+/*
+ * f is closed. Its listeners stop first, so nothing more is filed under
+ * them, and the sessions they accepted that nobody took close; then every
+ * session f owned closes too, as a socket's connection does, unless it was
+ * made or taken with POOL_*_PERSIST, which goes on, nobody's (only an
+ * administrator may drive it). Each is closed by its id, so a slot reused
+ * meanwhile is not the one closed.
+ */
+static void pool_km_close_unowned(POOL_KM_OWNER f, const uint64_t *ids,
+                                  int nids)
+{
+    struct pool_km_gone {
+        uint32_t idx;
+        uint8_t  sid[POOL_SESSION_ID_SIZE];
+    } *gone;
+    int n = 0, i, j;
+
+    /* 1.3 KB, from the pool rather than the stack (IRP_MJ_CLEANUP) */
+    gone = (struct pool_km_gone *)pool_km_alloc(POOL_MAX_SESSIONS *
+                                                sizeof(*gone));
+    pool_km_mutex_lock(&g_pool.sessions_lock);
+    for (i = 0; i < POOL_MAX_SESSIONS; i++) {
+        POOL_KM_SESSION *s = &g_pool.sessions[i];
+        BOOLEAN close_it = FALSE;
+
+        if (InterlockedCompareExchange(&s->active, 0, 0) == 0)
+            continue;
+        if (f && s->owner == f) {
+            s->owner = NULL;
+            close_it = !s->owner_persist;
+        } else if (s->acceptable) {
+            for (j = 0; j < nids; j++)
+                if (s->listen_id == ids[j])
+                    close_it = TRUE;
+            if (close_it)
+                s->acceptable = FALSE;
+        }
+        if (close_it && gone) {
+            gone[n].idx = (uint32_t)i;
+            memcpy(gone[n].sid, s->session_id, POOL_SESSION_ID_SIZE);
+            n++;
+        }
+    }
+    pool_km_mutex_unlock(&g_pool.sessions_lock);
+    if (!gone)
+        return;   /* no memory: orphaned rather than closed; STOP ends them */
+    for (i = 0; i < n; i++)
+        (void)pool_km_close_session_sid(gone[i].idx, gone[i].sid);
+    pool_km_free(gone);
+}
+
+void pool_km_release_owner(POOL_KM_OWNER f)
+{
+    uint64_t ids[POOL_MAX_LISTENERS];
+    int i, n = 0;
+
+    if (!f)
+        return;
+    pool_km_mutex_lock(&g_pool.listen_lock);
+    for (i = 0; i < POOL_MAX_LISTENERS; i++) {
+        struct pool_km_listener *l = &g_pool.listeners[i];
+
+        if (!l->id || l->owner != f)
+            continue;
+        ids[n++] = l->id;
+        pool_km_listener_stop_locked(l);
+    }
+    pool_km_mutex_unlock(&g_pool.listen_lock);
+    pool_km_close_unowned(f, ids, n);
+    if (n)
+        KeSetEvent(&g_pool.accept_event, IO_NO_INCREMENT, FALSE);
+}
+
 /* ---- IOCTL Data & Status API ---- */
 
 /*
@@ -3800,7 +4828,7 @@ int32_t pool_km_send(uint32_t idx, uint8_t channel, uint8_t flags,
     POOL_KM_SESSION *s;
     uint8_t *frag;
     uint8_t sid[POOL_SESSION_ID_SIZE];
-    uint32_t off = 0, msg_id;
+    uint32_t off = 0, msg_id, data_mtu, frag_cap;
     int32_t rc = 0;
 
     if (idx >= POOL_MAX_SESSIONS)
@@ -3811,7 +4839,7 @@ int32_t pool_km_send(uint32_t idx, uint8_t channel, uint8_t flags,
         return POOL_WIN_ERR_INVAL;
     s = &g_pool.sessions[idx];
     if (InterlockedCompareExchange(&s->active, 0, 0) == 0 ||
-        s->state != POOL_STATE_ESTABLISHED)
+        !pool_km_usable_state(s->state))
         return POOL_WIN_ERR_NOTCONN;
     memcpy(sid, s->session_id, sizeof(sid));
     rc = pool_km_credit_charge(s, sid, channel, len,
@@ -3819,7 +4847,18 @@ int32_t pool_km_send(uint32_t idx, uint8_t channel, uint8_t flags,
     if (rc != 0)
         return rc;
 
-    if (len <= POOL_KM_DATA_MTU) {
+    /* The session's MTU (POOL_DEFAULT_MTU unless a CONFIG lowered it)
+     * less the header and the tag, as pool_data_mtu on Linux */
+    {
+        uint32_t mtu = *(volatile uint16_t *)&s->mtu_current;
+
+        if (mtu < POOL_MIN_MTU || mtu > POOL_DEFAULT_MTU)
+            mtu = POOL_DEFAULT_MTU;
+        data_mtu = mtu - POOL_HEADER_SIZE - POOL_TAG_SIZE;
+        frag_cap = data_mtu - POOL_KM_FRAG_HDR;
+    }
+
+    if (len <= data_mtu) {
         rc = pool_km_send_packet(s, POOL_PKT_DATA, POOL_FLAG_REQUIRE_ACK,
                                  channel, data, len);
         return (rc == 0) ? (int32_t)len : rc;
@@ -3834,8 +4873,8 @@ int32_t pool_km_send(uint32_t idx, uint8_t channel, uint8_t flags,
         uint32_t chunk = len - off;
         uint16_t fl = POOL_FLAG_FRAGMENT | POOL_FLAG_REQUIRE_ACK;
 
-        if (chunk > POOL_KM_FRAG_CHUNK)
-            chunk = POOL_KM_FRAG_CHUNK;
+        if (chunk > frag_cap)
+            chunk = frag_cap;
         if (off + chunk >= len)
             fl |= POOL_FLAG_LAST_FRAG;
         frag[0] = (uint8_t)(msg_id >> 24);
@@ -3913,7 +4952,7 @@ int32_t pool_km_recv(uint32_t idx, uint8_t channel, uint8_t *out,
         KeReleaseSpinLock(&s->rx_lock, irql);
 
         if (InterlockedCompareExchange(&s->active, 0, 0) == 0 ||
-            s->state != POOL_STATE_ESTABLISHED)
+            !pool_km_usable_state(s->state))
             return POOL_WIN_ERR_NOTCONN;
 
         now = pool_km_mono_ns();
@@ -3968,7 +5007,7 @@ int32_t pool_km_channel(uint32_t idx, uint8_t channel, uint8_t op,
     s = &g_pool.sessions[idx];
     KeAcquireSpinLock(&g_pool.credit_lock, &irql);
     cr = s->credit;
-    if (!cr || s->state != POOL_STATE_ESTABLISHED) {
+    if (!cr || !pool_km_usable_state(s->state)) {
         rc = POOL_WIN_ERR_NOTCONN;
     } else if (op == POOL_WIN_CHAN_SUBSCRIBE) {
         struct pool_credit_rx *c = &cr->rx[channel];
@@ -4019,12 +5058,19 @@ int32_t pool_km_channel(uint32_t idx, uint8_t channel, uint8_t op,
     return rc;
 }
 
+/*
+ * POOL_IOC_SESSIONS. An intercepted flow's session is the application's
+ * (pool_km_flow.c), as a takeover session is on Linux: it is not listed,
+ * so programs that adopt listed sessions never see it. owned: f made or
+ * took it.
+ */
 uint32_t pool_km_list_sessions(struct pool_win_session_info *out,
-                               uint32_t max_count)
+                               uint32_t max_count, POOL_KM_OWNER f)
 {
     uint32_t i, count = 0;
     uint64_t now = pool_km_mono_ns();
 
+    pool_km_mutex_lock(&g_pool.sessions_lock);
     for (i = 0; i < POOL_MAX_SESSIONS && count < max_count; i++) {
         POOL_KM_SESSION *s = &g_pool.sessions[i];
         if (InterlockedCompareExchange(&s->active, 0, 0) == 0 || s->flow_owned)
@@ -4053,8 +5099,15 @@ uint32_t pool_km_list_sessions(struct pool_win_session_info *out,
         out[count].config_version = s->telemetry.config_version;
         out[count].state_digest = s->telemetry.state_digest;
         out[count].journal_head = s->telemetry.journal_head;
+        memcpy(out[count].peer_node_addr, s->peer_node_addr, POOL_ADDR_SIZE);
+        out[count].peer_kel_sn = s->peer_kel_sn;
+        out[count].role = s->role;
+        out[count].transport = s->transport;
+        out[count].service_port = s->service_port;
+        out[count].owned = (f && s->owner == f) ? 1 : 0;
         count++;
     }
+    pool_km_mutex_unlock(&g_pool.sessions_lock);
     return count;
 }
 
@@ -4070,12 +5123,9 @@ void pool_km_test_set_timers(uint32_t heartbeat_ms, uint32_t dead_peer_ms,
     g_pool.dead_peer_ns = dead_peer_ms
         ? (uint64_t)dead_peer_ms * 1000000ULL
         : (uint64_t)POOL_KM_DEAD_PEER_SEC * POOL_KM_HS_NSEC;
-    g_pool.rekey_client_ns = rekey_client_ms
-        ? (uint64_t)rekey_client_ms * 1000000ULL
-        : (uint64_t)POOL_KM_REKEY_CLIENT_SEC * POOL_KM_HS_NSEC;
-    g_pool.rekey_server_ns = rekey_server_ms
-        ? (uint64_t)rekey_server_ms * 1000000ULL
-        : (uint64_t)POOL_KM_REKEY_SERVER_SEC * POOL_KM_HS_NSEC;
+    /* 0: the session's own rekey_sec decides */
+    g_pool.rekey_client_ns = (uint64_t)rekey_client_ms * 1000000ULL;
+    g_pool.rekey_server_ns = (uint64_t)rekey_server_ms * 1000000ULL;
     KeSetEvent(&g_pool.hb_event, IO_NO_INCREMENT, FALSE);
 }
 #endif

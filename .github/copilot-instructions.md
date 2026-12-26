@@ -14,14 +14,18 @@ if it violates a tenet or creates a new path for a documented failure mode.
 
 ### Crypto Suite Policy (Fixed, No Negotiation)
 
-POOL v1 uses a fixed cipher suite with NO algorithm negotiation:
-- **Key Exchange:** X25519 ECDH only
-- **AEAD:** ChaCha20-Poly1305 only
-- **Packet Auth:** HMAC-SHA256 only
-- **Key Derivation:** HKDF-SHA256 only
+POOL speaks one wire version (5) with a fixed cipher suite and NO algorithm
+negotiation:
+- **Key Exchange:** X25519 and ML-KEM-768 together, on every handshake
+- **AEAD:** ChaCha20-Poly1305 only, one key per direction; the 48-byte header
+  is the associated data, so the tag authenticates every packet (there is no
+  separate packet MAC)
+- **Key Derivation:** HKDF-SHA256 only (HMAC-SHA256 also appears inside the
+  handshake's proofs and puzzle seeds)
+- **Identities:** Ed25519 key event logs
 
 **Rules:**
-- Never add cipher fallbacks or negotiation to v1
+- Never add cipher fallbacks, version negotiation or an X25519-only path
 - If a primitive is unavailable, FAIL HARD — do not substitute
 - Cross-version interop is handled by `pool_bridge`, not by endpoint negotiation
 
@@ -43,8 +47,8 @@ overlay attacks. All future design must satisfy them:
    hardware is not yet available.
 
 4. **T4: Replicated Execution with Consensus** — Critical computations must
-   be verified by N independent systems. POOL's mutual HMAC authentication
-   is already a primitive form of this.
+   be verified by N independent systems. The peer opening every packet's
+   AEAD tag is already a primitive form of this.
 
 5. **T5: Cryptographic Execution Proofs** — Computations must prove
    correctness independently of the binary. Journal entries must be

@@ -15,7 +15,8 @@
 #      "component");
 #   2. every linter MAPPING entry appears in the model — explicitly, under a
 #      model directory entry, or as one of the linter's documented extras
-#      (common/pool_win_compat.h, tests/vectors/hs2_vectors.h);
+#      (common/pool_win_compat.h, tests/vectors/hs2_vectors.h,
+#      tests/vectors/v5_vectors.h);
 #   3. every [ports] path in the model is a linter PORTS entry and vice versa;
 #   4. the [layers] ranks in the model match the linter's RANK table.
 #
@@ -108,7 +109,7 @@ done < <(toml_section x mapping | grep -E '^"' || true)
 # and the generated test vectors. Anything NEW here is drift.
 is_linter_extra() {
   case "$1" in
-    common/pool_win_compat.h|tests/vectors/hs2_vectors.h) return 0 ;;
+    common/pool_win_compat.h|tests/vectors/hs2_vectors.h|tests/vectors/v5_vectors.h) return 0 ;;
     *) return 1 ;;
   esac
 }

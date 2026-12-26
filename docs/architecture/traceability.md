@@ -31,7 +31,7 @@ artifact that accompanies the typed architecture model in
 | Failure mode | Scenario | Category |
 |--------------|----------|----------|
 | RT-C01 Module binary mod after insmod | `RT-C01 - Module must support periodic self-test re-execution` | Crypto |
-| RT-C02 HMAC verify always-pass | `RT-C02 - HMAC verification must use constant-time comparison` | Crypto |
+| RT-C02 AEAD-tag / handshake-proof verify always-pass | `RT-C02 - HMAC verification must use constant-time comparison` | Crypto |
 | RT-C03 X25519 private key extraction | `RT-C03 - ECDH keypair must be generated per node` | Crypto |
 | RT-C04 ChaCha20 key/nonce exfiltration | `RT-C04 - Nonce construction must include entropy prefix` | Crypto |
 | RT-C05 HKDF output replacement | `RT-C05 - HKDF output replacement gap is documented` | Crypto |
@@ -55,7 +55,7 @@ artifact that accompanies the typed architecture model in
 | RT-K02 WFP callout bypass | `RT-K02 - WFP callout fails closed when it has no flow context` + `RT-K02 - The interception port list is configurable, not fixed` + `RT-K02 - The port-list parse is run, not merely described` | Windows kernel path |
 | RT-K03 IRQL / non-paged-pool discipline | `RT-K03 - Every allocation is non-paged and memory-bounded` | Windows kernel path |
 | RT-K04 Buffered IOCTL boundary | `RT-K04 - The buffered IOCTL boundary validates every length` | Windows kernel path |
-| RT-K05 Three live replay windows | `RT-K05 - Three live replay windows are selected by HMAC key` | Windows kernel path |
+| RT-K05 Per-key replay windows | `RT-K05 - Per-key replay windows are selected by AEAD key` | Windows kernel path |
 | RT-K06 Handshake replay cache exhaustion | `RT-K06 - The handshake replay cache fails closed when full` | Windows kernel path |
 | RT-K07 Driver integrity attestation | `RT-K07 - The driver attests its own loaded image` | Windows kernel path |
 | RT-K08 Degraded journal on Windows | `RT-K08 - A degraded Windows journal is distinguishable` | Windows kernel path |

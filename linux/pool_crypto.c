@@ -4,8 +4,10 @@
  * Implements:
  *   - X25519 key exchange (via kernel crypto KPP API)
  *   - HKDF-SHA256 key derivation
- *   - ChaCha20-Poly1305 AEAD encryption/decryption
- *   - HMAC-SHA256 packet authentication
+ *   - ChaCha20-Poly1305 AEAD: session packets, header as associated data
+ *   - Per-direction traffic keys and their rekey chain
+ *   - HMAC-SHA256 for HKDF and the handshake (not per packet: the AEAD tag
+ *     authenticates every session packet)
  *   - Cryptographic sequence numbers
  *   - Puzzle generation/verification for stateless handshake
  */
@@ -246,6 +248,47 @@ out_free_tfm:
     return ret;
 }
 
+/*
+ * Self-test: HKDF-SHA256, RFC 5869 Test Case 1 (RT-C05). The module's own
+ * extract-and-expand (pool_crypto_hkdf_salted), which every traffic key
+ * comes out of, so it is tested rather than trusted. TC1 asks for 42
+ * bytes, so both expand blocks run and the second is truncated: the paths
+ * a hand-written expand gets wrong. The same vector is BN §4.3
+ * (spec/BEHAVIORAL_NUMBERS.md).
+ */
+static int pool_crypto_selftest_hkdf(void)
+{
+    static const uint8_t salt[13] = {
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0x09, 0x0a, 0x0b, 0x0c
+    };
+    static const uint8_t info[10] = {
+        0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7,
+        0xf8, 0xf9
+    };
+    static const uint8_t okm_ref[42] = {
+        0x3c, 0xb2, 0x5f, 0x25, 0xfa, 0xac, 0xd5, 0x7a,
+        0x90, 0x43, 0x4f, 0x64, 0xd0, 0x36, 0x2f, 0x2a,
+        0x2d, 0x2d, 0x0a, 0x90, 0xcf, 0x1a, 0x5a, 0x4c,
+        0x5d, 0xb0, 0x2d, 0x56, 0xec, 0xc4, 0xc5, 0xbf,
+        0x34, 0x00, 0x72, 0x08, 0xd5, 0xb8, 0x87, 0x18,
+        0x58, 0x65
+    };
+    uint8_t ikm[22];
+    uint8_t okm[42];
+    int ret;
+
+    memset(ikm, 0x0b, sizeof(ikm));
+    ret = pool_crypto_hkdf_salted(salt, sizeof(salt), ikm, sizeof(ikm),
+                                  info, sizeof(info), okm, sizeof(okm));
+    if (!ret && crypto_memneq(okm, okm_ref, sizeof(okm))) {
+        pr_err("POOL: HKDF-SHA256 self-test FAILED (RFC 5869 TC1)\n");
+        ret = -EACCES;
+    }
+    memzero_explicit(okm, sizeof(okm));
+    return ret;
+}
+
 int pool_crypto_init(void)
 {
     int ret;
@@ -262,6 +305,15 @@ int pool_crypto_init(void)
     ret = pool_crypto_selftest_hmac();
     if (ret) {
         pr_err("POOL: HMAC-SHA256 self-test failed, refusing to load\n");
+        crypto_free_shash(pool_hmac_tfm);
+        pool_hmac_tfm = NULL;
+        return ret;
+    }
+
+    /* HKDF runs on the HMAC transform just tested */
+    ret = pool_crypto_selftest_hkdf();
+    if (ret) {
+        pr_err("POOL: HKDF-SHA256 self-test failed, refusing to load\n");
         crypto_free_shash(pool_hmac_tfm);
         pool_hmac_tfm = NULL;
         return ret;
@@ -310,6 +362,11 @@ int pool_crypto_runtime_selftest(void)
     ret = pool_crypto_selftest_hmac();
     if (ret) {
         pr_crit("POOL: RUNTIME HMAC self-test FAILED — integrity compromised\n");
+        return ret;
+    }
+    ret = pool_crypto_selftest_hkdf();
+    if (ret) {
+        pr_crit("POOL: RUNTIME HKDF self-test FAILED — integrity compromised\n");
         return ret;
     }
     ret = pool_crypto_selftest_aead();
@@ -998,62 +1055,203 @@ int pool_crypto_hkdf(const uint8_t *ikm, int ikm_len,
                                    okm, okm_len);
 }
 
-/* Derive session keys from shared secret */
-int pool_crypto_derive_keys(struct pool_crypto_state *cs)
+/* ---- v5 traffic keys (spec 4.2, 13.1) ----
+ *
+ * One chain secret per key epoch: the handshake's master secret, then one
+ * per rekey. Each epoch expands it into two traffic keys, one per
+ * direction, each with its own nonce prefix:
+ *
+ *   okm = HKDF-SHA256(salt = 0^32, ikm = secret, info = label, L = 36)
+ *   key = okm[0:32], prefix = okm[32:36]
+ *   label "pool v5 i2r": what the initiator seals and the responder opens
+ *   label "pool v5 r2i": the other way
+ *
+ * The prefix is what C01 / P01 ask of nonce[0:3]: session-unique, never
+ * zeros. The direction is in the key rather than in the nonce, so the
+ * sequence numbers of the two directions never have to be kept apart.
+ */
+static const char pool_v5_i2r[] = "pool v5 i2r";
+static const char pool_v5_r2i[] = "pool v5 r2i";
+static const char pool_v5_rekey[] = "pool v5 rekey";
+
+static int pool_crypto_dir_key(const uint8_t secret[POOL_KEY_SIZE],
+                               const char *label,
+                               struct pool_traffic_key *k)
 {
-    static const uint8_t enc_label[] = "pool-session-key";
-    static const uint8_t hmac_label[] = "pool-hmac-key";
+    uint8_t okm[POOL_KEY_SIZE + 4];
     int ret;
 
-    ret = pool_crypto_hkdf(cs->shared_secret, POOL_KEY_SIZE,
-                           enc_label, sizeof(enc_label) - 1,
-                           cs->session_key, POOL_KEY_SIZE);
+    ret = pool_crypto_hkdf(secret, POOL_KEY_SIZE, (const uint8_t *)label,
+                           (int)strlen(label), okm, sizeof(okm));
+    if (!ret) {
+        memcpy(k->key, okm, POOL_KEY_SIZE);
+        memcpy(k->prefix, okm + POOL_KEY_SIZE, 4);
+        k->valid = 1;
+    }
+    memzero_explicit(okm, sizeof(okm));
+    return ret;
+}
+
+static int pool_crypto_epoch_keys(const uint8_t secret[POOL_KEY_SIZE],
+                                  uint8_t role,
+                                  struct pool_traffic_key *tx,
+                                  struct pool_traffic_key *rx)
+{
+    const char *txl, *rxl;
+    int ret;
+
+    if (role == POOL_ROLE_INITIATOR) {
+        txl = pool_v5_i2r;
+        rxl = pool_v5_r2i;
+    } else if (role == POOL_ROLE_RESPONDER) {
+        txl = pool_v5_r2i;
+        rxl = pool_v5_i2r;
+    } else {
+        return -EINVAL;
+    }
+    ret = pool_crypto_dir_key(secret, txl, tx);
+    if (!ret)
+        ret = pool_crypto_dir_key(secret, rxl, rx);
+    if (ret) {
+        memzero_explicit(tx, sizeof(*tx));
+        memzero_explicit(rx, sizeof(*rx));
+    }
+    return ret;
+}
+
+/*
+ * P01: a sequence start from the CSPRNG (RT-C06: health-tested), masked
+ * into the low 62 bits so the counter stays clear of the 2^63 send-path
+ * limit (POOL_SEQ_LIMIT) for the whole key epoch; an unmasked draw could
+ * begin just below 2^63 and reach the limit after a handful of packets.
+ * windows/driver/pool_km_crypto.c applies the same mask
+ * (POOL_KM_SEQ_INIT_MASK).
+ */
+static int pool_crypto_seq_start(uint64_t *seq)
+{
+    int ret = pool_crypto_rng((uint8_t *)seq, sizeof(*seq));
+
+    if (!ret)
+        *seq &= POOL_SEQ_INIT_MASK;
+    return ret;
+}
+
+/* The first epoch's keys, from the handshake's master secret, which the
+ * caller has put in cs->shared_secret, and this end's role in cs->role */
+int pool_crypto_derive_keys(struct pool_crypto_state *cs)
+{
+    int ret;
+
+    /* L3-09: there is no third ("pool-seq-key") expansion: the sequence
+     * number comes from the CSPRNG (PROTOCOL.md 4.5), not from a key. */
+    ret = pool_crypto_epoch_keys(cs->shared_secret, cs->role,
+                                 &cs->tx, &cs->rx_cur.k);
     if (ret)
         return ret;
+    memset(&cs->rx_cur.replay, 0, sizeof(cs->rx_cur.replay));
+    memzero_explicit(&cs->rx_alt, sizeof(cs->rx_alt));
+    memzero_explicit(&cs->tx_next, sizeof(cs->tx_next));
+    cs->rx_alt_state = POOL_RXK_NONE;
 
-    ret = pool_crypto_hkdf(cs->shared_secret, POOL_KEY_SIZE,
-                           hmac_label, sizeof(hmac_label) - 1,
-                           cs->hmac_key, POOL_KEY_SIZE);
+    ret = pool_crypto_seq_start(&cs->local_seq);
     if (ret)
         return ret;
-
-    /* L3-09: the third HKDF expansion ("pool-seq-key") was derived into
-     * cs->seq_key and never read by anything — 32 bytes of live secret
-     * per session protecting nothing, widening the RT-C04 exfiltration
-     * surface. The sequence number comes from the CSPRNG instead
-     * (PROTOCOL.md 4.5), so the expansion and its field are gone.
-     * windows/driver/pool_km_crypto.c still derives it and is being routed
-     * to the same removal.
-     *
-     * L3-02: the AEAD key is NOT split into per-direction halves. A
-     * direction bit in the nonce would leave nonce[0:3] = hmac_key[0:4]
-     * XOR DIR and break spec 13.1 (P01) word for word, which the Windows
-     * engine and pool_bridge are built against; and one shared secret
-     * gives both ends the same key, so "client→server"/"server→client"
-     * halves would need a role negotiation v1 does not have. The
-     * two-time-pad the audit found was already closed by the C01 nonce
-     * construction: the header carries the sequence number the AEAD used
-     * in both directions, so an outbound and an inbound packet at the
-     * same seq can no longer meet at one (key, nonce) pair. */
-
-    /* Initialize CSPRNG sequence number (RT-C06: health-tested). P01: the
-     * start is masked into the low 62 bits so the counter stays clear of the
-     * 2^63 send-path limit (POOL_SEQ_LIMIT) for the whole key epoch; an
-     * unmasked draw could begin just below 2^63 and reach the limit after a
-     * handful of packets. windows/driver/pool_km_crypto.c applies the same
-     * mask (POOL_KM_SEQ_INIT_MASK). */
-    ret = pool_crypto_rng((uint8_t *)&cs->local_seq, sizeof(cs->local_seq));
-    if (ret)
-        return ret;
-    cs->local_seq &= POOL_SEQ_INIT_MASK;
     cs->remote_seq = 0;
     cs->packets_since_rekey = 0;
     cs->last_rekey_jiffies = jiffies;
-
     return 0;
 }
 
-/* Init per-session crypto (allocate AEAD + HMAC) */
+/*
+ * The next epoch's chain secret: HKDF-SHA256(salt = this epoch's secret,
+ * ikm = the rekey's fresh X25519 result, info = "pool v5 rekey"). The new
+ * keys depend on everything the session agreed before as well as on the
+ * new exchange, so a rekey can only ever add secrecy.
+ */
+int pool_crypto_rekey_secret(const uint8_t old_secret[POOL_KEY_SIZE],
+                             const uint8_t dh[POOL_KEY_SIZE],
+                             uint8_t out[POOL_KEY_SIZE])
+{
+    return pool_crypto_hkdf_salted(old_secret, POOL_KEY_SIZE, dh,
+                                   POOL_KEY_SIZE,
+                                   (const uint8_t *)pool_v5_rekey,
+                                   (int)strlen(pool_v5_rekey),
+                                   out, POOL_KEY_SIZE);
+}
+
+/* Caller holds crypto_lock. See pool_internal.h. */
+int pool_crypto_stage_next(struct pool_crypto_state *cs, int switch_tx_now)
+{
+    struct pool_traffic_key tx;
+    uint64_t seq;
+    int ret;
+
+    ret = pool_crypto_epoch_keys(cs->next_secret, cs->role, &tx,
+                                 &cs->rx_alt.k);
+    if (!ret)
+        ret = pool_crypto_seq_start(&seq);
+    if (ret) {
+        memzero_explicit(&tx, sizeof(tx));
+        memzero_explicit(&cs->rx_alt, sizeof(cs->rx_alt));
+        cs->rx_alt_state = POOL_RXK_NONE;
+        return ret;
+    }
+    /* L1-02: the new key's sequence space is new, so is its window */
+    memset(&cs->rx_alt.replay, 0, sizeof(cs->rx_alt.replay));
+    cs->rx_alt_state = POOL_RXK_NEXT;
+    if (switch_tx_now) {
+        cs->tx = tx;
+        cs->local_seq = seq;
+        cs->packets_since_rekey = 0;
+        cs->last_rekey_jiffies = jiffies;
+        memzero_explicit(&cs->tx_next, sizeof(cs->tx_next));
+    } else {
+        cs->tx_next = tx;
+        cs->tx_next_seq = seq;
+    }
+    memzero_explicit(&tx, sizeof(tx));
+    return 0;
+}
+
+/* Caller holds crypto_lock. See pool_internal.h. */
+int pool_crypto_rx_promote(struct pool_crypto_state *cs)
+{
+    struct pool_rx_key old;
+    int tx_changed = 0;
+
+    if (cs->rx_alt_state != POOL_RXK_NEXT)
+        return 0;
+    old = cs->rx_cur;
+    cs->rx_cur = cs->rx_alt;
+    cs->rx_alt = old;
+    memzero_explicit(&old, sizeof(old));
+    cs->rx_alt_state = POOL_RXK_OLD;
+    cs->rx_alt_until = jiffies + msecs_to_jiffies(POOL_REKEY_GRACE_MS);
+    memcpy(cs->shared_secret, cs->next_secret, POOL_KEY_SIZE);
+    memzero_explicit(cs->next_secret, POOL_KEY_SIZE);
+    if (cs->tx_next.valid) {
+        cs->tx = cs->tx_next;
+        cs->local_seq = cs->tx_next_seq;
+        cs->packets_since_rekey = 0;
+        cs->last_rekey_jiffies = jiffies;
+        memzero_explicit(&cs->tx_next, sizeof(cs->tx_next));
+        tx_changed = 1;
+    }
+    return tx_changed;
+}
+
+/* Caller holds crypto_lock */
+void pool_crypto_rx_expire(struct pool_crypto_state *cs)
+{
+    if (cs->rx_alt_state == POOL_RXK_OLD &&
+        time_after(jiffies, cs->rx_alt_until)) {
+        memzero_explicit(&cs->rx_alt, sizeof(cs->rx_alt));
+        cs->rx_alt_state = POOL_RXK_NONE;
+    }
+}
+
+/* Init per-session crypto: one AEAD transform, keyed per operation under
+ * crypto_lock with whichever traffic key the operation needs */
 int pool_crypto_init_session(struct pool_crypto_state *cs)
 {
     int ret;
@@ -1072,15 +1270,6 @@ int pool_crypto_init_session(struct pool_crypto_state *cs)
         cs->aead = NULL;
         return ret;
     }
-
-    cs->hmac = crypto_alloc_shash("hmac(sha256)", 0, 0);
-    if (IS_ERR(cs->hmac)) {
-        crypto_free_aead(cs->aead);
-        cs->aead = NULL;
-        cs->hmac = NULL;
-        return -ENOMEM;
-    }
-
     return 0;
 }
 
@@ -1090,13 +1279,13 @@ void pool_crypto_cleanup_session(struct pool_crypto_state *cs)
         crypto_free_aead(cs->aead);
         cs->aead = NULL;
     }
-    if (cs->hmac) {
-        crypto_free_shash(cs->hmac);
-        cs->hmac = NULL;
-    }
     memzero_explicit(cs->shared_secret, POOL_KEY_SIZE);
-    memzero_explicit(cs->session_key, POOL_KEY_SIZE);
-    memzero_explicit(cs->hmac_key, POOL_KEY_SIZE);
+    memzero_explicit(cs->next_secret, POOL_KEY_SIZE);
+    memzero_explicit(&cs->tx, sizeof(cs->tx));
+    memzero_explicit(&cs->tx_next, sizeof(cs->tx_next));
+    memzero_explicit(&cs->rx_cur, sizeof(cs->rx_cur));
+    memzero_explicit(&cs->rx_alt, sizeof(cs->rx_alt));
+    cs->rx_alt_state = POOL_RXK_NONE;
     memzero_explicit(cs->local_privkey, POOL_KEY_SIZE);
 }
 
@@ -1104,238 +1293,190 @@ void pool_crypto_cleanup_session(struct pool_crypto_state *cs)
  * F1: the ceiling the AEAD entry points accept for one length.
  *
  * 0xFFFF is the wire's own limit: hdr.payload_len is be16, so pool_net.c
- * refuses a payload past POOL_MAX_PAYLOAD before it reaches this file
- * (:129) and refuses the ciphertext again before cpu_to_be16 (:186).
- * POOL_NET_MAX_PAYLOAD is that same 0xFFFF, declared there, so the value is
- * the one the transport already uses rather than a second opinion of it.
- *
- * Naming it here is what lets the length arithmetic below be checked at the
- * site that does the arithmetic. Three callers bound these lengths today and
- * do not bound them identically; this file should not have to know which.
+ * refuses a payload past POOL_MAX_PAYLOAD before it reaches this file and
+ * refuses the ciphertext again before cpu_to_be16. POOL_NET_MAX_PAYLOAD is
+ * that same 0xFFFF, declared there, so the value is the one the transport
+ * already uses rather than a second opinion of it.
  */
 #define POOL_CRYPTO_MAX_LEN  0xFFFF
 
-/* Encrypt data with ChaCha20-Poly1305 */
-int pool_crypto_encrypt(struct pool_crypto_state *cs,
-                        const uint8_t *plaintext, int plain_len,
-                        uint8_t *ciphertext, int *cipher_len,
-                        uint64_t seq)
-{
-    struct aead_request *req;
-    struct scatterlist sg_plain, sg_cipher;
-    uint8_t nonce[POOL_NONCE_SIZE];
-    uint8_t *combined;
-    int ret;
-    size_t total_len;
-    DECLARE_CRYPTO_WAIT(wait);
-
-    /*
-     * F1: the bound that makes total_len = plain_len + POOL_TAG_SIZE safe.
-     *
-     * A negative plain_len used to reach the addition as -1, so total_len
-     * became 15: a 15-byte kmalloc, a memcpy of (size_t)-1 bytes into it,
-     * and a scatterlist 15 bytes long over a buffer the caller had sized
-     * from its own plain_len. Refuse the range rather than guard the
-     * arithmetic, and say it in the same -EINVAL the entry point already
-     * uses for a length it will not take.
-     *
-     * The upper bound is not reachable today -- pool_net.c:129 has already
-     * refused a payload over POOL_MAX_PAYLOAD - POOL_TAG_SIZE -- but this is
-     * the site that does the addition, and pool_net.c's own comment at :181
-     * ("keep the bound here too") is the same rule applied one frame out.
-     *
-     * total_len is size_t, not int, so the + POOL_TAG_SIZE cannot overflow
-     * a signed int and the memcpy/scatter lengths below cannot be read as
-     * huge unsigned values.
-     */
-    if (plain_len < 0 || plain_len > POOL_CRYPTO_MAX_LEN - POOL_TAG_SIZE)
-        return -EINVAL;
-    if (!cs->aead)
-        return -EINVAL;
-
-    /*
-     * C01: Derive 12-byte nonce with full entropy. Use first 4 bytes of
-     * hmac_key (unique per session) for bytes 0-3, then 8 bytes of
-     * big-endian sequence number — canonical byte order so both peers
-     * derive identical nonces regardless of host endianness.
-     *
-     * L3-02: both directions build this identically and that is correct,
-     * because the sequence number in the header is the one the AEAD used
-     * in both directions: a peer's outbound packet and ours carry the
-     * same seq under the same shared secret, and two peers never send at
-     * one seq. See pool_crypto_derive_keys() for why no direction bit and
-     * no per-direction key were added.
-     */
-    memcpy(nonce, cs->hmac_key, 4);
-    {
-        __be64 seq_be = cpu_to_be64(seq);
-        memcpy(nonce + 4, &seq_be, 8);
-    }
-
-    ret = crypto_aead_setkey(cs->aead, cs->session_key, POOL_KEY_SIZE);
-    if (ret)
-        return ret;
-
-    total_len = (size_t)plain_len + POOL_TAG_SIZE;
-    combined = kmalloc(total_len, GFP_KERNEL);
-    if (!combined)
-        return -ENOMEM;
-    memcpy(combined, plaintext, plain_len);
-
-    req = aead_request_alloc(cs->aead, GFP_KERNEL);
-    if (!req) {
-        kfree(combined);
-        return -ENOMEM;
-    }
-
-    sg_init_one(&sg_plain, combined, total_len);
-    sg_init_one(&sg_cipher, combined, total_len);
-
-    aead_request_set_crypt(req, &sg_plain, &sg_cipher,
-                           plain_len, nonce);
-    aead_request_set_ad(req, 0);
-    aead_request_set_callback(req, CRYPTO_TFM_REQ_MAY_BACKLOG,
-                              crypto_req_done, &wait);
-
-    ret = crypto_wait_req(crypto_aead_encrypt(req), &wait);
-    if (ret == 0) {
-        memcpy(ciphertext, combined, total_len);
-        *cipher_len = (int)total_len;
-    }
-
-    aead_request_free(req);
-    kfree(combined);
-    return ret;
-}
-
-/* Decrypt data with ChaCha20-Poly1305 */
-int pool_crypto_decrypt(struct pool_crypto_state *cs,
-                        const uint8_t *ciphertext, int cipher_len,
-                        uint8_t *plaintext, int *plain_len,
-                        uint64_t seq)
+/*
+ * One ChaCha20-Poly1305 operation on a session packet, in a buffer laid out
+ * [ad][data][tag]: the header is the associated data, so the one tag covers
+ * header and payload (spec 4.3). Caller holds crypto_lock: the transform is
+ * keyed here, per call.
+ */
+static int pool_crypto_packet_op(struct pool_crypto_state *cs,
+                                 const struct pool_traffic_key *k,
+                                 uint64_t seq, const void *ad, int ad_len,
+                                 const uint8_t *in, int in_len,
+                                 uint8_t *out, int *out_len, int encrypt)
 {
     struct aead_request *req;
     struct scatterlist sg;
     uint8_t nonce[POOL_NONCE_SIZE];
-    uint8_t *combined;
+    __be64 seq_be = cpu_to_be64(seq);
+    uint8_t *buf;
+    size_t buf_len;
     int ret;
     DECLARE_CRYPTO_WAIT(wait);
 
     /*
-     * F1: the same bound as the encrypt path, at the site that does the
-     * subtraction.
-     *
-     * cipher_len already had its lower bound (`cipher_len <
-     * POOL_TAG_SIZE`), which is what keeps `cipher_len - POOL_TAG_SIZE`
-     * from going negative into *plain_len; what it did not have was an
-     * upper one. The caller that matters here is pool_net_recv_packet(),
-     * whose plen comes straight off hdr.payload_len -- a wire u16 -- and
-     * whose own guard is `plen > POOL_MAX_PAYLOAD + POOL_TAG_SIZE`, one
-     * whole tag wider than anything this function can hand back. A peer
-     * sending a 65535-byte INTEGRITY packet therefore drove the memcpy at
-     * the bottom of the success path with a length the caller's buffer had
-     * no room for.
-     *
-     * POOL_CRYPTO_MAX_LEN - POOL_TAG_SIZE is the widest plaintext this
-     * function can report, and it is the widest plaintext pool_net.c will
-     * accept on the way back in, so the two ends of the round trip now agree
-     * on the ceiling instead of only on the lower one.
+     * F1: refuse the range rather than guard the arithmetic. A negative
+     * length used to reach the addition below as -1; the upper bounds keep
+     * in_len + POOL_TAG_SIZE inside the be16 the result travels in, and
+     * buf_len is size_t so nothing below can be read as a huge value.
      */
-    if (!cs->aead || cipher_len < POOL_TAG_SIZE ||
-        cipher_len > POOL_CRYPTO_MAX_LEN)
+    if (!cs->aead || !k->valid || ad_len < 0 || ad_len > POOL_HEADER_SIZE ||
+        in_len < 0)
+        return -EINVAL;
+    if (encrypt ? in_len > POOL_CRYPTO_MAX_LEN - POOL_TAG_SIZE
+                : (in_len < POOL_TAG_SIZE || in_len > POOL_CRYPTO_MAX_LEN))
         return -EINVAL;
 
-    /* C01: Match nonce construction from encrypt (big-endian sequence) */
-    memcpy(nonce, cs->hmac_key, 4);
-    {
-        __be64 seq_be = cpu_to_be64(seq);
-        memcpy(nonce + 4, &seq_be, 8);
-    }
+    /*
+     * C01 / spec 13.1 (P01): nonce = the traffic key's own 4-byte prefix,
+     * then the 8-byte big-endian sequence number, canonical byte order so
+     * both peers build identical nonces whatever their endianness. The key
+     * belongs to one direction of one epoch, and the sequence number never
+     * repeats under it (the send path stops at 2^63), so no (key, nonce)
+     * pair is ever used twice.
+     */
+    memcpy(nonce, k->prefix, 4);
+    memcpy(nonce + 4, &seq_be, 8);
 
-    ret = crypto_aead_setkey(cs->aead, cs->session_key, POOL_KEY_SIZE);
+    ret = crypto_aead_setkey(cs->aead, k->key, POOL_KEY_SIZE);
     if (ret)
         return ret;
 
-    combined = kmalloc(cipher_len, GFP_KERNEL);
-    if (!combined)
+    buf_len = (size_t)ad_len + (size_t)in_len + (encrypt ? POOL_TAG_SIZE : 0);
+    buf = kmalloc(buf_len, GFP_KERNEL);
+    if (!buf)
         return -ENOMEM;
-    memcpy(combined, ciphertext, cipher_len);
+    memcpy(buf, ad, ad_len);
+    memcpy(buf + ad_len, in, in_len);
 
     req = aead_request_alloc(cs->aead, GFP_KERNEL);
     if (!req) {
-        kfree(combined);
+        memzero_explicit(buf, buf_len);
+        kfree(buf);
         return -ENOMEM;
     }
-
-    sg_init_one(&sg, combined, cipher_len);
-
-    aead_request_set_crypt(req, &sg, &sg,
-                           cipher_len, nonce);
-    aead_request_set_ad(req, 0);
+    sg_init_one(&sg, buf, buf_len);
+    aead_request_set_crypt(req, &sg, &sg, in_len, nonce);
+    aead_request_set_ad(req, ad_len);
     aead_request_set_callback(req, CRYPTO_TFM_REQ_MAY_BACKLOG,
                               crypto_req_done, &wait);
+    ret = crypto_wait_req(encrypt ? crypto_aead_encrypt(req)
+                                  : crypto_aead_decrypt(req), &wait);
+    if (!ret) {
+        int n = encrypt ? in_len + POOL_TAG_SIZE : in_len - POOL_TAG_SIZE;
 
-    ret = crypto_wait_req(crypto_aead_decrypt(req), &wait);
-    if (ret == 0) {
-        *plain_len = cipher_len - POOL_TAG_SIZE;
-        memcpy(plaintext, combined, *plain_len);
+        memcpy(out, buf + ad_len, n);
+        *out_len = n;
     }
-
     aead_request_free(req);
-    kfree(combined);
+    memzero_explicit(buf, buf_len);
+    kfree(buf);
     return ret;
 }
 
-/* Compute HMAC-SHA256 over data */
-int pool_crypto_hmac(struct pool_crypto_state *cs,
-                     const void *data, int data_len,
-                     uint8_t *out)
+/* Seal under cs->tx. Caller holds crypto_lock. */
+int pool_crypto_encrypt(struct pool_crypto_state *cs,
+                        const void *ad, int ad_len,
+                        const uint8_t *plaintext, int plain_len,
+                        uint8_t *ciphertext, int *cipher_len,
+                        uint64_t seq)
 {
-    SHASH_DESC_ON_STACK(desc, cs->hmac);
-    int ret;
-
-    if (!cs->hmac)
-        return -EINVAL;
-
-    desc->tfm = cs->hmac;
-
-    ret = crypto_shash_setkey(cs->hmac, cs->hmac_key, POOL_KEY_SIZE);
-    if (ret)
-        return ret;
-
-    ret = crypto_shash_init(desc);
-    if (ret)
-        return ret;
-    ret = crypto_shash_update(desc, data, data_len);
-    if (ret)
-        return ret;
-    return crypto_shash_final(desc, out);
+    return pool_crypto_packet_op(cs, &cs->tx, seq, ad, ad_len, plaintext,
+                                 plain_len, ciphertext, cipher_len, 1);
 }
 
-/* Verify HMAC-SHA256 */
-int pool_crypto_hmac_verify(struct pool_crypto_state *cs,
-                            const void *data, int data_len,
-                            const uint8_t *expected)
+/* ---- N02: 64-packet anti-replay window (spec 13.12) ---- */
+
+/*
+ * 0 if seq is acceptable (unseen and inside the window), -1 if it is a
+ * duplicate or has fallen out of the window. Mirrors
+ * pool_km_replay_check() of the Windows engine so the two engines stay
+ * comparable (windows/driver/pool_km_session.c).
+ */
+static int pool_replay_check(const struct pool_replay_window *w, uint64_t seq)
 {
-    uint8_t computed[POOL_HMAC_SIZE];
-    int ret;
+    uint64_t d;
 
-    ret = pool_crypto_hmac(cs, data, data_len, computed);
-    if (ret)
-        return ret;
+    if (!w->seen || seq > w->top)
+        return 0;
+    d = w->top - seq;
+    if (d >= POOL_REPLAY_WINDOW)
+        return -1;
+    return (w->bitmap & (1ULL << d)) ? -1 : 0;
+}
 
-    if (crypto_memneq(computed, expected, POOL_HMAC_SIZE))
-        return -EBADMSG;
+/* records seq; only after the packet has been authenticated */
+static void pool_replay_commit(struct pool_replay_window *w, uint64_t seq)
+{
+    if (!w->seen) {
+        w->seen = 1;
+        w->top = seq;
+        w->bitmap = 1;
+    } else if (seq > w->top) {
+        uint64_t shift = seq - w->top;
 
-    return 0;
+        w->bitmap = (shift >= POOL_REPLAY_WINDOW) ? 0 : (w->bitmap << shift);
+        w->bitmap |= 1;
+        w->top = seq;
+    } else {
+        w->bitmap |= 1ULL << (w->top - seq);
+    }
+}
+
+/*
+ * RT-K05's rule on this engine: a packet that arrives during a rekey is
+ * matched against the window of the key whose tag verifies, and only that
+ * window records it. Caller holds crypto_lock.
+ */
+int pool_crypto_open_packet(struct pool_crypto_state *cs,
+                            const struct pool_header *hdr,
+                            const uint8_t *ct, int ct_len,
+                            uint8_t *pt, int *pt_len, int *alt)
+{
+    struct pool_rx_key *keys[2];
+    uint64_t seq = be64_to_cpu(hdr->seq);
+    int i, n = 0, replayed = 0;
+
+    keys[n++] = &cs->rx_cur;
+    if (cs->rx_alt_state != POOL_RXK_NONE)
+        keys[n++] = &cs->rx_alt;
+
+    for (i = 0; i < n; i++) {
+        struct pool_rx_key *rk = keys[i];
+
+        if (!rk->k.valid)
+            continue;
+        /* Duplicates are refused before any work, per key: a sequence
+         * number this key already accepted cannot be accepted again. */
+        if (pool_replay_check(&rk->replay, seq)) {
+            replayed = 1;
+            continue;
+        }
+        if (pool_crypto_packet_op(cs, &rk->k, seq, hdr, sizeof(*hdr), ct,
+                                  ct_len, pt, pt_len, 0) == 0) {
+            pool_replay_commit(&rk->replay, seq);
+            *alt = rk == &cs->rx_alt;
+            return 0;
+        }
+    }
+    return replayed ? -EALREADY : -EBADMSG;
 }
 
 /*
  * Generate the next sequence number.
  * Returns the new sequence number. Sets *needs_rekey when the packet
- * count threshold has been reached (C04); NULL is allowed.
+ * count has reached rekey_packets, the session's threshold
+ * (pool_config_rekey_packets) (C04); NULL is allowed.
  */
-uint64_t pool_crypto_next_seq(struct pool_crypto_state *cs, bool *needs_rekey)
+uint64_t pool_crypto_next_seq(struct pool_crypto_state *cs,
+                              uint32_t rekey_packets, bool *needs_rekey)
 {
     cs->local_seq++;
     cs->packets_since_rekey++;
@@ -1344,7 +1485,7 @@ uint64_t pool_crypto_next_seq(struct pool_crypto_state *cs, bool *needs_rekey)
      * heartbeat. The caller owns the rekey decision, because only it
      * knows whether this end may start one. */
     if (needs_rekey)
-        *needs_rekey = cs->packets_since_rekey >= POOL_REKEY_PACKETS;
+        *needs_rekey = cs->packets_since_rekey >= rekey_packets;
 
     return cs->local_seq;
 }

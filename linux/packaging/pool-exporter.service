@@ -10,7 +10,7 @@ Type=simple
 # serves one unauthenticated GET endpoint, so it needs no privileges at all.
 User=nobody
 Group=nogroup
-ExecStart=/usr/bin/python3 /usr/sbin/pool_exporter --address 127.0.0.1 --port 9254
+ExecStart=/usr/bin/python3 /usr/sbin/pool_exporter --address 127.0.0.1 --port 9258
 Restart=on-failure
 RestartSec=5
 ProtectSystem=strict

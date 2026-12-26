@@ -74,6 +74,7 @@ declare -a MAPPING=(
                                         # but reaches into windows/, so it is
                                         # a framework adapter (see below)
   "tests/vectors/hs2_vectors.h:frame" # generated vectors (tests/vectors/gen-hs2-vectors.mjs)
+  "tests/vectors/v5_vectors.h:frame"  # generated vectors (tests/vectors/gen-v5-vectors.mjs)
   "linux/pool.h:interface"
   "linux/poolctl.c:interface"
   "linux/poold.c:container"

@@ -105,7 +105,12 @@ func (b *bridgeCtx) startTcp2poolBridge(tcpPort int, poolIP string, poolPort int
 			"(run `make -C bridge`, or `make -C bridge OS=Windows_NT` on a "+
 			"mingw toolchain, which needs -lws2_32 to link): %w", bin, err)
 	}
-	args := []string{"tcp2pool", fmt.Sprintf("%d", tcpPort), poolIP, fmt.Sprintf("%d", poolPort)}
+	/* tcp2pool requires --peer: the bridge must check the identity the POOL
+	   destination proves. The tests connect to this node's own listener, whose
+	   address the scenario does not pin, so "any" is the honest value — the
+	   destination still has to prove an identity, it is just not pinned to one. */
+	args := []string{"tcp2pool", fmt.Sprintf("%d", tcpPort), poolIP, fmt.Sprintf("%d", poolPort),
+		"--peer", "any"}
 	if limit > 0 {
 		args = append(args, "--max-bridges", fmt.Sprintf("%d", limit))
 	}

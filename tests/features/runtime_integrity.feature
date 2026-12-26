@@ -32,7 +32,7 @@ Feature: POOL Runtime Integrity Failure Tenets
   Scenario: RT-C04 - Nonce construction must include entropy prefix
     Given the POOL crypto source code
     When the nonce construction is analyzed
-    Then the nonce should include hmac_key bytes not zeros
+    Then the nonce should start with the traffic key's own prefix, not zeros
     And the nonce should include the big-endian sequence number
     And rekeying should be triggered before nonce reuse
 
@@ -377,13 +377,16 @@ Feature: POOL Runtime Integrity Failure Tenets
     And state_digest should be CRC32 of session state
 
   @runtime-integrity @implementation
-  Scenario: P2-1 - Peer crypto challenge is implemented
+  Scenario: P2-1 - The peer checks this node's crypto on every packet
+    # v5 has no INTEGRITY challenge: answering it under the session key
+    # proved what every authenticated packet proves, and the answer reused
+    # the packet's own AEAD nonce. The peer opens every packet instead.
     Given the POOL session source code
     When the packet dispatch is analyzed
-    Then POOL_PKT_INTEGRITY should be defined as 0xC
-    And POOL_PKT_INTEGRITY should be valid in ESTABLISHED state
-    And integrity challenge should encrypt and return nonce
-    And integrity response should verify decrypted challenge
+    Then no packet type should be assigned 0xC, the INTEGRITY challenge v5 removed
+    And every session packet should open under the sender's traffic key before it is dispatched
+    And a TCP packet that does not open should end the session
+    And an IP 253 datagram that does not open should be counted as BAD-AUTH and dropped
 
   # ---- P3: formerly out-of-scope gaps (RT-C06, T3 hardware, T7 external, RT-U01/U02/U03) ----
 

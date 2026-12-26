@@ -3,7 +3,7 @@ obj-m := pool.o
 # common/pool_state.c is the compiled Entity-layer state machine (Clean
 # Architecture). Built from ../common via VPATH so the kernel links one
 # canonical implementation instead of each call site open-coding it.
-pool-y := pool_main.o pool_crypto.o pool_net.o pool_net_raw.o pool_session.o \
+pool-y := pool_main.o pool_crypto.o pool_net.o pool_net_raw.o pool_arq.o pool_session.o \
           pool_data.o pool_telemetry.o pool_sysinfo.o pool_journal.o \
           pool_mtu.o pool_config.o pool_discover.o pool_pqc.o pool_mlkem.o \
           pool_tpm.o pool_takeover.o \
@@ -27,6 +27,27 @@ endif
 POOL_RECV_ADDR_LEN := $(shell grep -A3 'recvmsg..struct sock .sk,' $(POOL_SOCK_H) | grep -c addr_len)
 ifneq ($(POOL_RECV_ADDR_LEN),0)
 ccflags-y += -DPOOL_PROTO_RECVMSG_ADDR_LEN
+endif
+
+# kernel_bind() and kernel_connect() take struct sockaddr_unsized * in newer
+# kernels, but the change did not land in both at once: 6.18.58's
+# kernel_bind() already has it while its kernel_connect() still takes struct
+# sockaddr *. A version number cannot describe that, so each prototype is read
+# from the headers being built against, the same way recvmsg is above.
+POOL_NET_H := $(firstword $(wildcard $(srctree)/include/linux/net.h $(objtree)/include/linux/net.h))
+ifeq ($(POOL_NET_H),)
+$(error Kbuild: no include/linux/net.h under $(srctree) or $(objtree); cannot probe kernel_bind()/kernel_connect().)
+endif
+ccflags-y += -DPOOL_NET_PROBED
+# The patterns use '.' for the parentheses and the comma, which make would
+# otherwise read as its own syntax (the recvmsg probe above does the same).
+POOL_BIND_UNSIZED := $(shell grep -c 'kernel_bind.struct socket .sock. struct sockaddr_unsized' $(POOL_NET_H))
+POOL_CONNECT_UNSIZED := $(shell grep -c 'kernel_connect.struct socket .sock. struct sockaddr_unsized' $(POOL_NET_H))
+ifneq ($(POOL_BIND_UNSIZED),0)
+ccflags-y += -DPOOL_KERNEL_BIND_UNSIZED
+endif
+ifneq ($(POOL_CONNECT_UNSIZED),0)
+ccflags-y += -DPOOL_KERNEL_CONNECT_UNSIZED
 endif
 
 # T6: Security hardening flags

@@ -157,7 +157,11 @@ Behavioral Number:
 ## 5. Reference Tool
 
 `tools/pool_behavioral_number` is a standalone Go CLI that computes BNs for
-all four POOL crypto primitives.
+all four POOL crypto primitives. It computes them with Go's standard library
+and `golang.org/x/crypto`, an implementation independent of POOL's own: it
+never loads, calls or reads `pool.ko`. That independence is its use. It shows
+the §4 values are what the RFC vectors give, which is what makes them fit to
+be the references the module checks itself against (§6).
 
 ### 5.1 Usage
 
@@ -185,10 +189,13 @@ When `--verify <expected_bn>` is supplied:
   (case-insensitive).
 - The tool exits **1** if they differ, printing the discrepancy to stderr.
 
-This enables integration into deployment scripts:
+CI uses this to pin the reference values (`.github/workflows/attestation.yml`):
 ```sh
-pool_behavioral_number --verify "86ea816be859..." hmac || { echo "HMAC tampered"; exit 1; }
+pool_behavioral_number --verify "86ea816be859..." hmac || { echo "HMAC reference value drifted"; exit 1; }
 ```
+
+A pass says that this build of the tool, on this machine, computes the RFC
+answer. It says nothing about that machine's `pool.ko`.
 
 Because a BN is a standard SHA-256 hex digest, it can also be cross-checked
 without the tool:
@@ -202,22 +209,43 @@ pool_behavioral_number hmac | awk '/output:/{print $2}' | xxd -r -p | sha256sum
 
 ### 6.1 T2: Behavioral Verification
 
-The BN is a concrete implementation of T2. Rather than checking the bytes of
-`pool_crypto.c`, an operator:
-1. Compiles and runs `pool_behavioral_number all` on a trusted reference build.
-2. Stores the four BN strings as known-good values.
-3. Runs `pool_behavioral_number --verify <bn> <primitive>` on the deployed system.
-4. A mismatch proves the deployed crypto function behaves differently from the
-   reference — regardless of whether the binary bytes appear unchanged.
+T2 asks that what a primitive *outputs* be checked, rather than what its bytes
+are. Two mechanisms do that with BNs, and they answer different questions:
+
+1. **The module checks itself.** `pool_crypto_bn_digest_check()` runs
+   `pool.ko`'s own HMAC-SHA256 and ChaCha20-Poly1305 on the §4.1 and §4.2
+   vectors, hashes the outputs and compares them with the BNs, which are
+   compiled into the module as bytes; `pool_crypto_selftest_hkdf()` checks its
+   HKDF against the §4.3 output the same way, at load and with every runtime
+   self-test. A primitive that has broken, or been replaced without the check
+   being touched, fails, and `/proc/pool/attestation` says so. An attacker who
+   can change the module can change the constants and the comparison with it
+   (RT-C01), so this is a check against breakage and careless tampering, not
+   against an attacker in the kernel.
+2. **The reference tool checks the references.** `pool_behavioral_number`
+   computes the same BNs with an independent implementation, so the values
+   the module compares against are not the module's own say-so. CI runs it on
+   every change, and `tests/steps/bn_constants_test.go` holds the module's
+   compiled-in copies to the same values. Running the tool on a deployed
+   system tests that system's Go toolchain, not its POOL crypto.
+
+Neither shows that a running module is the module that was built.
 
 ### 6.2 T5: Cryptographic Execution Proofs
 
-The BN of a crypto primitive is itself a cryptographic proof:
-- It is derived from the actual outputs of the function, not from its code.
-- Two independent parties who compute the same BN using the same RFC test
-  vectors have proven they are running the same behavior, without sharing keys
-  or session state.
-- BN strings can be embedded as leaf values in Merkle audit chains.
+A BN is not an execution proof. It is derived from a function's outputs on
+fixed, public vectors, so it is a constant: computing it shows that an
+implementation gets the RFC answers, but anyone can print it without computing
+anything, and a party that presents one has proved nothing about what it ran.
+What a BN is good for:
+- a compact, implementation-independent name for the expected behaviour,
+  which `pool.ko`, the Windows engine and the reference tool can all be
+  compared on;
+- a leaf value an audit chain can cite.
+
+A proof of execution would need a challenge the prover cannot precompute,
+fresh inputs the verifier chooses, and even that is answered correctly by
+whoever controls the prover's code (`spec/RUNTIME_INTEGRITY.md`, T3 and T5).
 
 ### 6.3 Relationship to `pool_crypto_spot_check`
 
@@ -227,24 +255,29 @@ runtime check** — it verifies behavior inline during operation. Its companion
 from §4 as raw byte constants; those constants are the binary form of the BNs
 in this document.
 
-The BN tool is an **out-of-band attestation artifact** — it verifies behavior
-from the outside, before or alongside deployment. They are complementary.
+The BN tool is a **reference implementation**: it computes, independently of
+the kernel, the values the kernel's checks compare against. It never looks at
+the kernel. They are complementary.
 
-| Mechanism | Where | When | Output |
+| Mechanism | Where | When | Checks |
 |-----------|-------|------|--------|
-| `pool_crypto_spot_check` | Kernel (in-process) | Periodic, during heartbeat | pass/fail |
-| `pool_crypto_bn_digest_check` | Kernel (in-process) | Periodic, after spot-check | pass/fail, `/proc/pool/attestation` |
-| `pool_behavioral_number` | Userspace (external) | At deploy time, on demand, and in CI | BN string (attestable) |
+| `pool_crypto_spot_check` | Kernel (in-process) | Periodic, during heartbeat | the module's AEAD on its own vectors, pass/fail |
+| `pool_crypto_bn_digest_check` | Kernel (in-process) | Periodic, after spot-check | the module's HMAC and AEAD against §4.1–4.2, `/proc/pool/attestation` |
+| `pool_crypto_selftest_hkdf` | Kernel (in-process) | At load, and with the runtime self-tests | the module's HKDF against §4.3 |
+| `pool_behavioral_number` | Userspace | In CI, and on demand | the reference values themselves, with Go's crypto |
+
+X25519 (§4.4) has no check in the module: every handshake exercises it
+against the peer's implementation, and a wrong result fails the handshake.
 
 ---
 
 ## 7. Failure Mode Coverage
 
-This mechanism directly mitigates:
+This mechanism helps against:
 
 | Failure mode | How BN helps |
 |---|---|
-| RT-C01 (binary mod after insmod) | BN run post-load detects behavioral change |
-| RT-C02 (HMAC bypass) | HMAC BN would change if HMAC produces wrong output |
-| RT-C05 (HKDF replacement) | HKDF BN detects non-RFC-compliant derivation |
-| RT-A04 (telemetry manipulation) | BN provides an independent behavioral baseline |
+| RT-C01 (binary mod after insmod) | The module's digest check fails on a primitive whose output changed, unless the change rewrote the check too; the tool never looks at the module |
+| RT-C02 (tag/proof verification bypass) | The module's HMAC must reproduce the §4.1 digest; one that returns the wrong output fails |
+| RT-C05 (HKDF replacement) | The module's HKDF must reproduce the §4.3 output, at load and in every runtime self-test |
+| RT-A04 (telemetry manipulation) | The reference values do not come from the node being checked |

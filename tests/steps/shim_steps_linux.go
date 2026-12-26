@@ -130,7 +130,8 @@ func (s *shimCtx) aPoolSessionIsEstablishedViaTheShim() error {
 	s.shimSockFD = fd
 	s.PoolFD = fd
 
-	req, err := newPoolConnectReq("127.0.0.1", 9253)
+	// nil: any identity; the node is reaching itself
+	req, err := newPoolConnectReq("127.0.0.1", 9253, nil)
 	if err != nil {
 		return err
 	}
@@ -357,9 +358,17 @@ sys.stdout.flush()
 sys.stdin.read()
 s.close()
 `, addr, strconv.Itoa(port))
+		/* POOL_SHIM_PEER=any: the shim refuses an intercepted connect with
+		   EDESTADDRREQ when no peer entry names the host, and the
+		   fallback is off by default. "any" accepts whichever identity the
+		   destination proves — the same choice the kernel-module connect
+		   steps make (newPoolConnectReq with a nil expect address). The
+		   node is reaching itself here, so there is no third-party address
+		   to pin. */
 		cmd.Env = append(os.Environ(),
 			"LD_PRELOAD="+shimPath,
-			"POOL_SHIM_PATH="+shimPath)
+			"POOL_SHIM_PATH="+shimPath,
+			"POOL_SHIM_PEER=any")
 		stdin, err := cmd.StdinPipe()
 		if err != nil {
 			s.LastError = err

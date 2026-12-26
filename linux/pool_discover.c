@@ -486,8 +486,7 @@ static int pool_discover_thread_fn(void *data)
                 if (ex_len > (int)sizeof(uint16_t)) {
                     for (i = 0; i < POOL_MAX_SESSIONS; i++) {
                         struct pool_session *s = &pool.sessions[i];
-                        if (!s->active ||
-                            s->state != POOL_STATE_ESTABLISHED)
+                        if (!pool_session_usable(s))
                             continue;
                         pool_net_send_packet(s, POOL_PKT_DISCOVER,
                                              POOL_FLAG_TELEMETRY, 0,
@@ -633,7 +632,7 @@ int pool_discover_start(void)
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
     addr.sin_port = htons(POOL_DISCOVER_PORT);
 
-    ret = kernel_bind(sock, pool_sockaddr(&addr), sizeof(addr));
+    ret = kernel_bind(sock, pool_bind_sockaddr(&addr), sizeof(addr));
     if (ret) {
         pr_warn("POOL: discover bind failed: %d\n", ret);
         goto out_release;

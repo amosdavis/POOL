@@ -105,6 +105,8 @@ frame      = { rank = 4, description = "Foundational primitives: state machine, 
 # v2 identity and handshake: the frame code calls SHA-256 / HMAC / HKDF hooks
 # (pool_ident_sha256, pool_hs2_hmac, pool_hs2_hkdf) that each platform
 # provides from its own crypto (kernel: linux/pool_crypto.c), so there is no
-# second hash or MAC implementation in the module.
+# second hash or MAC implementation in the module. The HMAC hook serves the
+# handshake's proofs and HKDF's PRF only; packets are authenticated by the
+# ChaCha20-Poly1305 tag over the 48-byte header.
 "common/pool_ident.h"         = { provided_by = "framework", consumed_by = "frame" }
 "common/pool_hs2.h"           = { provided_by = "framework", consumed_by = "frame" }

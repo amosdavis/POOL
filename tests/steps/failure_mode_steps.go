@@ -5,7 +5,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/cucumber/godog"
@@ -91,9 +93,43 @@ func (f *failureModeCtx) theNonceIsConstructedForEncryption() error {
 	return nil // verified in source check
 }
 
-func (f *failureModeCtx) bytes03OfNonceShouldContainHmacKeyNotZeros() error {
-	return f.assertContains(f.sourceCode, "memcpy(nonce, cs->hmac_key, 4)",
-		"C01: nonce prefix should use hmac_key")
+// C01 (spec 13.1): each direction of each key epoch has its own traffic key
+// and its own 4-byte nonce prefix, both HKDF output of the epoch secret
+// (pool_crypto_dir_key). The traffic nonce starts with that prefix, so it is
+// session- and direction-unique and never a constant.
+func (f *failureModeCtx) bytes03OfNonceShouldContainKeyPrefixNotZeros() error {
+	if err := nonceUsesKeyPrefix(); err != nil {
+		return fmt.Errorf("C01: %w", err)
+	}
+	return nil
+}
+
+// nonceUsesKeyPrefix is the nonce rule C01 and RT-C04 share, asserted on
+// linux/pool_crypto.c: the traffic nonce starts with its key's own prefix,
+// and the prefix is HKDF output of the epoch secret, never a constant.
+func nonceUsesKeyPrefix() error {
+	b, err := repoReadFile("linux", "pool_crypto.c")
+	if err != nil {
+		return err
+	}
+	src := string(b)
+	op, err := rtKDefBody(src, "pool_crypto_packet_op")
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(op, "memcpy(nonce, k->prefix, 4)") {
+		return fmt.Errorf("the traffic nonce should start with its key's own prefix")
+	}
+	dk, err := rtKDefBody(src, "pool_crypto_dir_key")
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(dk, "pool_crypto_hkdf(") ||
+		!strings.Contains(dk, "memcpy(k->prefix, okm + POOL_KEY_SIZE, 4)") {
+		return fmt.Errorf("the nonce prefix should be HKDF output of the " +
+			"epoch secret, not a constant")
+	}
+	return nil
 }
 
 func (f *failureModeCtx) bytes411ShouldContainBigEndianSequence() error {
@@ -153,19 +189,69 @@ func (f *failureModeCtx) itShouldReturnEINVALForOversized() error {
 }
 
 func (f *failureModeCtx) packetssincerekeyReachesPoolRekeyPackets() error {
-	// C04's When. The threshold is a compile-time constant in pool.h, so the
-	// only thing this can assert is that the comparison exists, uses the
-	// constant rather than a magic number, and that the constant is the one
-	// the telemetry and config paths also read.
-	crypto, err := repoReadFile("linux", "pool_crypto.c")
-	if err != nil {
-		return fmt.Errorf("C04: cannot read pool_crypto.c: %w", err)
+	if err := rekeyThresholdBounded(); err != nil {
+		return fmt.Errorf("C04: %w", err)
 	}
-	s := string(crypto)
-	if !strings.Contains(s, "packets_since_rekey >= POOL_REKEY_PACKETS") {
-		return fmt.Errorf("C04: pool_crypto.c should compare packets_since_rekey " +
-			"against POOL_REKEY_PACKETS; a hand-rolled constant here would drift " +
-			"from the one telemetry and pool_config.c read")
+	return nil
+}
+
+// rekeyThresholdBounded is the rekey rule C04, RT-C04 and RT-S03 share.
+func rekeyThresholdBounded() error {
+	// C04's When. The threshold is the session's own,
+	// pool_config_rekey_packets(): POOL_REKEY_PACKETS unless a CONFIG lowered
+	// it, and pool_config.c never lets one raise it. So a session that
+	// reaches POOL_REKEY_PACKETS has always crossed its threshold. Asserted
+	// as the chain that makes that true: the comparison reads the threshold
+	// it is handed, the sender hands it the session's, and the session's
+	// starts at, falls back to and is bounded by the one constant.
+	read := func(name string) (string, error) {
+		b, err := repoReadFile("linux", name)
+		if err != nil {
+			return "", fmt.Errorf("cannot read %s: %w", name, err)
+		}
+		return strings.ReplaceAll(string(b), "\r\n", "\n"), nil
+	}
+	crypto, err := read("pool_crypto.c")
+	if err != nil {
+		return err
+	}
+	next, err := rtKDefBody(crypto, "pool_crypto_next_seq")
+	if err != nil {
+		return fmt.Errorf("%w", err)
+	}
+	if !strings.Contains(next, "packets_since_rekey >= rekey_packets") {
+		return fmt.Errorf("pool_crypto_next_seq should compare " +
+			"packets_since_rekey against the threshold it is handed")
+	}
+	net, err := read("pool_net.c")
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(net, "pool_crypto_next_seq(&sess->crypto, pool_config_rekey_packets(sess),") {
+		return fmt.Errorf("the sender should hand pool_crypto_next_seq " +
+			"the session's threshold, pool_config_rekey_packets(sess)")
+	}
+	internal, err := read("pool_internal.h")
+	if err != nil {
+		return err
+	}
+	get, err := structlessBody(internal, "pool_config_rekey_packets")
+	if err != nil {
+		return fmt.Errorf("%w", err)
+	}
+	if !strings.Contains(get, "v ? v : POOL_REKEY_PACKETS") {
+		return fmt.Errorf("an unset threshold should read as POOL_REKEY_PACKETS")
+	}
+	cfg, err := read("pool_config.c")
+	if err != nil {
+		return err
+	}
+	if !regexp.MustCompile(`#define\s+POOL_CFG_REKEY_PKTS_MAX\s+POOL_REKEY_PACKETS\b`).MatchString(cfg) ||
+		!strings.Contains(cfg, "POOL_CFG_REKEY_PKTS_MIN, POOL_CFG_REKEY_PKTS_MAX") ||
+		!strings.Contains(cfg, "cur.rekey_packets = POOL_REKEY_PACKETS;") {
+		return fmt.Errorf("a session's threshold should start at " +
+			"POOL_REKEY_PACKETS and a CONFIG should never raise it past that; " +
+			"a hand-rolled constant here would drift from the one pool.h sets")
 	}
 	return nil
 }
@@ -191,10 +277,11 @@ func (f *failureModeCtx) aRateLimitedRekeyInfoShouldBeLogged() error {
 		return fmt.Errorf("C04: cannot read pool_net.c: %w", err)
 	}
 
-	// The threshold is checked on every packet, not only at the heartbeat.
-	if !strings.Contains(string(crypto), "POOL_REKEY_PACKETS") {
-		return fmt.Errorf("C04: rekey threshold should be compared against " +
-			"POOL_REKEY_PACKETS in pool_crypto.c")
+	// The threshold is checked on every packet, not only at the heartbeat
+	// (the When above traces it back to POOL_REKEY_PACKETS).
+	if !strings.Contains(string(crypto), "packets_since_rekey >= rekey_packets") {
+		return fmt.Errorf("C04: rekey threshold should be compared on every " +
+			"packet in pool_crypto.c")
 	}
 	// ...and the comparison is reported to the caller, not logged in place.
 	if !strings.Contains(string(crypto), "*needs_rekey") {
@@ -234,7 +321,9 @@ func (f *failureModeCtx) aPoolPQCContext() error {
 // schedule rather than merely being computed: an encapsulate whose output is
 // dropped would still pass every other scenario. Asserted from source on both
 // sides, which is also the check that the Linux and Windows handshakes stayed
-// in step.
+// in step: every call that derives the master secret (pool_hs2_master, the
+// responder's and the initiator's) must pass the KEM shared secret, and
+// pool_hs2_master itself refuses to run without one.
 func sessionUsesKEMSecret() error {
 	for _, f := range []struct{ dir, name string }{
 		{"linux", "pool_session.c"},
@@ -244,12 +333,42 @@ func sessionUsesKEMSecret() error {
 		if err != nil {
 			return err
 		}
-		src := string(data)
-		for _, want := range []string{"kem_ss", "kem_used ?"} {
-			if !strings.Contains(src, want) {
-				return fmt.Errorf("%s does not use the KEM secret in the key schedule (%q missing)",
-					f.name, want)
+		calls := 0
+		rest := string(data)
+		for {
+			i := strings.Index(rest, "pool_hs2_master(")
+			if i < 0 {
+				break
 			}
+			rest = rest[i+len("pool_hs2_master("):]
+			end, depth := -1, 1
+			for j := 0; j < len(rest) && end < 0; j++ {
+				switch rest[j] {
+				case '(':
+					depth++
+				case ')':
+					depth--
+					if depth == 0 {
+						end = j
+					}
+				}
+			}
+			if end < 0 {
+				return fmt.Errorf("%s: unbalanced pool_hs2_master( call", f.name)
+			}
+			args := rest[:end]
+			if strings.TrimSpace(args) == "" {
+				continue // a mention in a comment: "pool_hs2_master()"
+			}
+			calls++
+			if !strings.Contains(args, "kem_ss") {
+				return fmt.Errorf("%s derives the master secret without the KEM secret: pool_hs2_master(%s)",
+					f.name, strings.Join(strings.Fields(args), " "))
+			}
+		}
+		if calls < 2 {
+			return fmt.Errorf("%s derives the master secret in %d place(s); the responder and the initiator each must",
+				f.name, calls)
 		}
 	}
 	return nil
@@ -627,23 +746,48 @@ func (f *failureModeCtx) packetWithSequenceNumber30Arrives() error {
 // path actually consults it, rather than re-deriving the arithmetic from a
 // source substring.
 func (f *failureModeCtx) packetShouldBeDiscardedAsOutsideReplayWindow() error {
+	//
+	// Each receive key keeps its own window (a rekey leaves two keys open for
+	// a while), so the check lives where the key is chosen:
+	// pool_crypto_open_packet(), which the receive path opens every packet
+	// through.
 	data, err := repoReadFile("linux", "pool_net.c")
 	if err != nil {
 		return fmt.Errorf("cannot read pool_net.c: %v", err)
 	}
-	if err := f.assertContains(string(data), "pool_replay_check(&sess->rx_replay",
-		"N02: receive path should consult the replay window"); err != nil {
+	crypto, err := repoReadFile("linux", "pool_crypto.c")
+	if err != nil {
+		return fmt.Errorf("cannot read pool_crypto.c: %v", err)
+	}
+	internal, err := repoReadFile("linux", "pool_internal.h")
+	if err != nil {
+		return fmt.Errorf("cannot read pool_internal.h: %v", err)
+	}
+	if err := f.assertContains(string(data), "pool_crypto_open_packet(&sess->crypto",
+		"N02: receive path should open packets through the replay window"); err != nil {
 		return err
 	}
-	if err := f.assertContains(string(data), "POOL_REPLAY_WINDOW",
-		"N02: anti-replay window should be 64"); err != nil {
-		return err
+	open, err := rtKDefBody(string(crypto), "pool_crypto_open_packet")
+	if err != nil {
+		return fmt.Errorf("N02: %w", err)
+	}
+	check := strings.Index(open, "pool_replay_check(&rk->replay, seq)")
+	op := strings.Index(open, "pool_crypto_packet_op(")
+	commit := strings.Index(open, "pool_replay_commit(&rk->replay, seq)")
+	if check < 0 || op < check || commit < op {
+		return fmt.Errorf("N02: a packet should be checked against its key's " +
+			"window before it is opened, and recorded only once its tag verifies")
+	}
+	if !regexp.MustCompile(`#define\s+POOL_REPLAY_WINDOW\s+64\b`).Match(internal) {
+		return fmt.Errorf("N02: anti-replay window should be 64")
 	}
 	// The old counter-only test is what this replaced; it must not come back.
-	if strings.Contains(string(data),
-		"sess->expected_remote_seq - remote_seq > 64") {
-		return fmt.Errorf("N02: the bare counter check is back; the window " +
-			"must reject duplicates inside it, not only packets below it")
+	for _, src := range [][]byte{data, crypto} {
+		if strings.Contains(string(src),
+			"sess->expected_remote_seq - remote_seq > 64") {
+			return fmt.Errorf("N02: the bare counter check is back; the window " +
+				"must reject duplicates inside it, not only packets below it")
+		}
 	}
 	return nil
 }
@@ -1233,7 +1377,7 @@ func (f *failureModeCtx) thePoolSecuritySpecification() error {
 	return f.loadSpec("SECURITY.md")
 }
 
-func (f *failureModeCtx) section131MandatesHmacKeyPrefix() error {
+func (f *failureModeCtx) section131MandatesPerKeyPrefix() error {
 	return f.assertContains(f.specContent, "13.1 Nonce Construction",
 		"P01: spec should have nonce construction section")
 }
@@ -1415,9 +1559,9 @@ func (f *failureModeCtx) loadStateMachine() error {
 }
 
 func (f *failureModeCtx) loadProtoDefsSource() error {
-	// linux/pool.h holds the complete implementation definitions (packet
-	// types through POOL_PKT_INTEGRITY, full error-code table, reserved
-	// fields). common/pool_proto.h is the platform-independent subset.
+	// linux/pool.h holds the complete implementation definitions (every
+	// packet type, full error-code table, reserved fields).
+	// common/pool_proto.h is the platform-independent subset.
 	data, err := repoReadFile("linux", "pool.h")
 	if err != nil {
 		return fmt.Errorf("linux/pool.h not found: %w", err)
@@ -1434,11 +1578,21 @@ func (f *failureModeCtx) validPacketReturnsFalseForUnknown() error {
 	if err := f.loadStateMachine(); err != nil {
 		return err
 	}
-	// The state machine uses an allowlist: pool_state_valid_packet returns
+	// The state machine uses an allowlist: pool_state_valid_pkt returns
 	// true only for explicitly listed types per state. Any type not in the
-	// allowlist falls through to the default false return.
-	return f.assertContains(f.sourceCode, "POOL_PKT_INTEGRITY",
-		"ROB-01: state machine must define the allowlist of known packet types")
+	// allowlist, and any state not listed, falls through to the default
+	// false return.
+	body, err := rtKDefBody(f.sourceCode, "pool_state_valid_pkt")
+	if err != nil {
+		return fmt.Errorf("ROB-01: %w", err)
+	}
+	if !strings.Contains(body, "pkt_type == POOL_PKT_DATA") {
+		return fmt.Errorf("ROB-01: pool_state_valid_pkt does not list the packet types it accepts")
+	}
+	if !regexp.MustCompile(`default:\s*return 0;`).MatchString(body) {
+		return fmt.Errorf("ROB-01: pool_state_valid_pkt has no default that refuses")
+	}
+	return nil
 }
 
 func (f *failureModeCtx) sessionStateNotChangeOnUnknown() error {
@@ -1447,22 +1601,67 @@ func (f *failureModeCtx) sessionStateNotChangeOnUnknown() error {
 	return f.validPacketReturnsFalseForUnknown()
 }
 
-func (f *failureModeCtx) maxPacketTypeIsIntegrity0xC() error {
+// packetTypes reads every "#define POOL_PKT_<NAME> 0x<v>" out of a header.
+func packetTypes(src string) map[string]int64 {
+	out := map[string]int64{}
+	re := regexp.MustCompile(`(?m)^#define\s+(POOL_PKT_\w+)\s+0x([0-9A-Fa-f]+)\b`)
+	for _, m := range re.FindAllStringSubmatch(src, -1) {
+		if v, err := strconv.ParseInt(m[2], 16, 64); err == nil {
+			out[m[1]] = v
+		}
+	}
+	return out
+}
+
+func (f *failureModeCtx) maxPacketTypeIs(name, hexval string) error {
 	if err := f.loadProtoDefsSource(); err != nil {
 		return err
 	}
-	return f.assertContains(f.sourceCode, "POOL_PKT_INTEGRITY      0xC",
-		"ROB-02: maximum defined packet type must be POOL_PKT_INTEGRITY 0xC")
+	want, err := strconv.ParseInt(strings.TrimPrefix(strings.ToLower(hexval), "0x"), 16, 64)
+	if err != nil {
+		return fmt.Errorf("ROB-02: %q is not a hex packet type", hexval)
+	}
+	types := packetTypes(f.sourceCode)
+	got, ok := types[name]
+	if !ok || got != want {
+		return fmt.Errorf("ROB-02: linux/pool.h does not define %s as %s", name, hexval)
+	}
+	for n, v := range types {
+		if v > want {
+			return fmt.Errorf("ROB-02: %s is 0x%X, above the documented maximum %s %s", n, v, name, hexval)
+		}
+	}
+	return nil
 }
 
-func (f *failureModeCtx) types0xDto0xFFNotInAllowlist() error {
+func (f *failureModeCtx) typesAboveNotInAllowlist(hexval string) error {
+	from, err := strconv.ParseInt(strings.TrimPrefix(strings.ToLower(hexval), "0x"), 16, 64)
+	if err != nil {
+		return fmt.Errorf("ROB-02: %q is not a hex packet type", hexval)
+	}
+	hdr, err := repoReadFile("linux", "pool.h")
+	if err != nil {
+		return err
+	}
+	types := packetTypes(string(hdr))
 	if err := f.loadStateMachine(); err != nil {
 		return err
 	}
 	// The allowlist enumerates known types; it must not contain a catch-all
-	// that would accept undefined types 0xD-0xFF.
-	return f.assertNotContains(f.sourceCode, "return true;",
-		"ROB-02: state machine must not have a catch-all return true")
+	// that would accept undefined types, nor name a type at or above from.
+	if strings.Contains(f.sourceCode, "return true;") {
+		return fmt.Errorf("ROB-02: state machine must not have a catch-all return true")
+	}
+	for _, m := range regexp.MustCompile(`POOL_PKT_\w+`).FindAllString(f.sourceCode, -1) {
+		v, ok := types[m]
+		if !ok {
+			return fmt.Errorf("ROB-02: the state machine names %s, which linux/pool.h does not define", m)
+		}
+		if v >= from {
+			return fmt.Errorf("ROB-02: the state machine accepts %s (0x%X), at or above 0x%X", m, v, from)
+		}
+	}
+	return nil
 }
 
 func (f *failureModeCtx) flagFieldDocumentsReservedBits() error {
@@ -1510,8 +1709,22 @@ func (f *failureModeCtx) unknownTypeCountedAsProtocolError() error {
 
 func (f *failureModeCtx) noCrashOnUnknownType() error {
 	// The allowlist design (no catch-all, explicit type checks) means unknown
-	// types are ignored rather than dereferencing an unbounded table.
-	return f.types0xDto0xFFNotInAllowlist()
+	// types are ignored rather than dereferencing an unbounded table: none
+	// past the highest type linux/pool.h defines is accepted.
+	hdr, err := repoReadFile("linux", "pool.h")
+	if err != nil {
+		return err
+	}
+	max := int64(-1)
+	for _, v := range packetTypes(string(hdr)) {
+		if v > max {
+			max = v
+		}
+	}
+	if max < 0 {
+		return fmt.Errorf("ROB-04: linux/pool.h defines no packet types")
+	}
+	return f.typesAboveNotInAllowlist(fmt.Sprintf("0x%X", max+1))
 }
 
 func InitializeFailureModeScenario(ctx *godog.ScenarioContext) {
@@ -1520,7 +1733,7 @@ func InitializeFailureModeScenario(ctx *godog.ScenarioContext) {
 	// Crypto (C01-C07)
 	ctx.Step(`^a POOL session with established crypto state$`, f.aPoolSessionWithEstablishedCryptoState)
 	ctx.Step(`^the nonce is constructed for encryption$`, f.theNonceIsConstructedForEncryption)
-	ctx.Step(`^bytes 0-3 of the nonce should contain hmac_key bytes not zeros$`, f.bytes03OfNonceShouldContainHmacKeyNotZeros)
+	ctx.Step(`^bytes 0-3 of the nonce should contain the traffic key's own prefix, not zeros$`, f.bytes03OfNonceShouldContainKeyPrefixNotZeros)
 	ctx.Step(`^bytes 4-11 should contain the big-endian sequence number$`, f.bytes411ShouldContainBigEndianSequence)
 	ctx.Step(`^a POOL crypto context with no hardware ECDH$`, f.aPoolCryptoContextWithNoHardwareECDH)
 	// The C02 scenario (feature line 20) and the W01 scenario (feature line
@@ -1696,7 +1909,7 @@ func InitializeFailureModeScenario(ctx *godog.ScenarioContext) {
 	// Protocol Spec (P01-P13)
 	ctx.Step(`^the POOL protocol specification$`, f.thePoolProtocolSpecification)
 	ctx.Step(`^the POOL security specification$`, f.thePoolSecuritySpecification)
-	ctx.Step(`^section 13\.1 should mandate hmac_key prefix in nonce bytes 0-3$`, f.section131MandatesHmacKeyPrefix)
+	ctx.Step(`^section 13\.1 should mandate a per-key prefix in nonce bytes 0-3$`, f.section131MandatesPerKeyPrefix)
 	ctx.Step(`^rekeying before sequence counter reaches 2\^63$`, f.rekeyingBeforeSeqReaches2To63)
 	ctx.Step(`^a POOL server$`, f.aPoolServer)
 	ctx.Step(`^the challenge secret is 300 seconds old$`, func() error { return nil })
@@ -1731,8 +1944,8 @@ func InitializeFailureModeScenario(ctx *godog.ScenarioContext) {
 	ctx.Step(`^an unknown packet type is received in any state$`, f.unknownPacketTypeEvaluated)
 	ctx.Step(`^pool_state_valid_packet should return false for any type not in the allowlist$`, f.validPacketReturnsFalseForUnknown)
 	ctx.Step(`^the session state should not change on an unknown type$`, f.sessionStateNotChangeOnUnknown)
-	ctx.Step(`^the maximum defined packet type should be POOL_PKT_INTEGRITY 0xC$`, f.maxPacketTypeIsIntegrity0xC)
-	ctx.Step(`^packet type values 0xD through 0xFF should not appear in the valid-packet allowlist$`, f.types0xDto0xFFNotInAllowlist)
+	ctx.Step(`^the maximum defined packet type should be (POOL_PKT_\w+) (0x[0-9A-Fa-f]+)$`, f.maxPacketTypeIs)
+	ctx.Step(`^packet type values (0x[0-9A-Fa-f]+) through 0xFF should not appear in the valid-packet allowlist$`, f.typesAboveNotInAllowlist)
 	ctx.Step(`^the flag field definition should document reserved bits$`, f.flagFieldDocumentsReservedBits)
 	ctx.Step(`^reserved bits should be ignored or rejected per the specification$`, f.reservedBitsIgnuedOrRejected)
 	ctx.Step(`^the maximum defined error code should be POOL_ERR_VERSION_MISMATCH 0x0A$`, f.maxErrorCodeIsVersionMismatch0x0A)
@@ -1769,9 +1982,9 @@ func InitializeFailureModeScenario(ctx *godog.ScenarioContext) {
 	ctx.Step(`^the request fails with EMSGSIZE rather than being truncated$`, f.requestFailsWithEMSGSIZE)
 	ctx.Step(`^every case validates inLen and outLen against its struct$`, f.everyCaseValidatesLengths)
 	ctx.Step(`^a packet arrives during a rekey$`, f.packetArrivesDuringRekey)
-	ctx.Step(`^the packet is matched against the window whose HMAC key verifies$`,
+	ctx.Step(`^the packet is matched against the window of the receiving key that opens it$`,
 		f.packetMatchedAgainstVerifyingWindow)
-	ctx.Step(`^the receive window is wiped when the new keys are installed$`, f.replayWindowWipedOnInstall)
+	ctx.Step(`^the new receiving key's window starts empty when it is staged$`, f.replayWindowWipedOnInstall)
 	ctx.Step(`^the handshake replay cache is full$`, f.handshakeReplayCacheFull)
 	ctx.Step(`^a new handshake is refused with NOSPC rather than evicting a slot$`, f.handshakeRefusedWithNOSPC)
 	ctx.Step(`^a live tag match returns CONNRESET$`, f.liveTagMatchReturnsConnreset)
@@ -2436,28 +2649,69 @@ func (f *failureModeCtx) tkoDeviceAnswersEbusy() error {
 	if err != nil {
 		return err
 	}
-	// Five call sites guard on the slot, in three shapes: the ioctl path
-	// reaches the slot through pool.sessions[] and the list/close paths
-	// through a local `s`. All of them have to answer rather than fall
-	// through to a handler that reports success and does nothing.
-	for _, shape := range []string{
-		"pool.sessions[req.session_idx].takeover",
-		"pool.sessions[idx].takeover",
-		"s->takeover",
+	sessSrc, err := f.tkoSrc("pool_session.c")
+	if err != nil {
+		return err
+	}
+	src = strings.ReplaceAll(src, "\r\n", "\n")
+	// One gate answers for every path that drives a session from
+	// /dev/pool: pool_session_use() refuses a takeover session with -EBUSY,
+	// under the session's lock and before it looks at the owner, so an
+	// admin is refused as well.
+	use, err := rtKBody(sessSrc, "pool_session_use")
+	if err != nil {
+		return fmt.Errorf("TKO-10: pool_session_use is not defined: %w", err)
+	}
+	lock := strings.Index(use, "mutex_lock(&sess->lock)")
+	tko := strings.Index(use, "sess->takeover")
+	busy := strings.Index(use, "ret = -EBUSY")
+	owner := strings.Index(use, "sess->owner")
+	if lock < 0 || tko < lock || busy < tko {
+		return fmt.Errorf("TKO-10: pool_session_use should answer -EBUSY for " +
+			"a takeover session, under sess->lock")
+	}
+	if owner >= 0 && owner < tko {
+		return fmt.Errorf("TKO-10: pool_session_use tests the owner before the " +
+			"takeover, so an admin would drive the application's stream")
+	}
+	// Every ioctl that sends, receives, closes or changes channels passes
+	// the gate before it acts, rather than falling through to a handler
+	// that reports success and does nothing.
+	for _, c := range []struct{ cmd, act string }{
+		{"POOL_IOC_SEND", "pool_data_send("},
+		{"POOL_IOC_RECV", "pool_data_recv("},
+		{"POOL_IOC_CLOSE_SESS", "pool_session_close_owned("},
+		{"POOL_IOC_CHANNEL", "pool_credit_channel("},
 	} {
-		if err := f.assertContains(src, shape,
-			"TKO-10: /dev/pool should refuse to drive a takeover session "+
-				"through every path that can reach one"); err != nil {
-			return err
+		body, err := ioctlCaseBody(src, c.cmd)
+		if err != nil {
+			return fmt.Errorf("TKO-10: %w", err)
+		}
+		gate := strings.Index(body, "pool_session_use(")
+		act := strings.Index(body, c.act)
+		if gate < 0 || act < 0 || act < gate {
+			return fmt.Errorf("TKO-10: %s should pass pool_session_use before %s", c.cmd, c.act)
 		}
 	}
-	guards := strings.Count(src, ".takeover)") + strings.Count(src, "->takeover)")
-	if guards < 5 {
-		return fmt.Errorf("TKO-10: expected the -EBUSY guards on SEND, RECV, "+
-			"LIST, CHANNELS and CLOSE_SESS, found %d takeover tests", guards)
+	// SESSIONS lists none, so a program that adopts listed sessions never
+	// sees one (/proc/pool/sessions still shows it).
+	return f.assertContains(src, "if (!s->active || s->takeover)",
+		"TKO-10: POOL_IOC_SESSIONS should leave takeover sessions out")
+}
+
+// ioctlCaseBody returns one "case <cmd>:" arm of pool_ioctl's switch, up to
+// the next arm at the same indentation.
+func ioctlCaseBody(src, cmd string) (string, error) {
+	i := strings.Index(src, "case "+cmd+":")
+	if i < 0 {
+		return "", fmt.Errorf("pool_ioctl has no %s arm", cmd)
 	}
-	return f.assertContains(src, "ret = -EBUSY",
-		"TKO-10: a takeover session should answer EBUSY, not succeed silently")
+	rest := src[i+len(cmd)+6:]
+	next := regexp.MustCompile(`\n    (case POOL_IOC_\w+:|default:)`).FindStringIndex(rest)
+	if next == nil {
+		return "", fmt.Errorf("%s: no end of the arm found", cmd)
+	}
+	return rest[:next[0]], nil
 }
 
 func (f *failureModeCtx) tkoExitFreesTakeoverSlots() error {
@@ -3467,41 +3721,56 @@ func (f *failureModeCtx) everyCaseValidatesLengths() error {
 	return nil
 }
 
-// RT-K05: three live replay windows.
+// RT-K05: one replay window per receiving key, tried in turn.
 func (f *failureModeCtx) packetArrivesDuringRekey() error {
 	_, err := f.rtK("driver/pool_km_session.c")
 	return err
 }
 
 func (f *failureModeCtx) packetMatchedAgainstVerifyingWindow() error {
-	src, err := f.rtK("driver/pool_km_session.c")
+	src, err := f.rtK("driver/pool_km_crypto.c")
 	if err != nil {
 		return err
 	}
-	// More than one window must exist, and the receive path must consult more
-	// than one of them — otherwise an old-epoch packet is simply dropped.
+	// More than one receiving key must exist, and the open path must try
+	// more than one of them, each with its own window consulted before the
+	// AEAD and committed only after the tag verifies -- otherwise an
+	// old-epoch packet is simply dropped, or a forgery moves a window.
 	internal, err := f.rtK("driver/pool_km_internal.h")
 	if err != nil {
 		return err
 	}
-	for _, win := range []string{"rx_win", "rk_old_win", "rk_alt_win"} {
-		if !strings.Contains(internal, win) {
-			return fmt.Errorf("RT-K05: %s is gone from pool_km_internal.h", win)
+	for _, want := range []string{"rx_cur", "rx_alt", "pool_km_replay"} {
+		if !strings.Contains(internal, want) {
+			return fmt.Errorf("RT-K05: %s is gone from pool_km_internal.h", want)
 		}
 	}
-	if !strings.Contains(src, "pool_km_replay_check") {
-		return fmt.Errorf("RT-K05: pool_km_replay_check is gone")
+	body, err := rtKBody(src, "pool_km_open_packet")
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(body, "pool_km_replay_check") ||
+		!strings.Contains(body, "pool_km_replay_commit") ||
+		!strings.Contains(body, "cs->rx_cur") ||
+		!strings.Contains(body, "cs->rx_alt") {
+		return fmt.Errorf("RT-K05: pool_km_open_packet does not consult both receiving keys' windows")
 	}
 	return nil
 }
 
 func (f *failureModeCtx) replayWindowWipedOnInstall() error {
-	src, err := f.rtK("driver/pool_km_session.c")
+	src, err := f.rtK("driver/pool_km_crypto.c")
 	if err != nil {
 		return err
 	}
-	if !strings.Contains(src, "RtlZeroMemory(&sess->rx_win") {
-		return fmt.Errorf("RT-K05: installing new keys should wipe the receive window")
+	body, err := rtKBody(src, "pool_km_stage_next")
+	if err != nil {
+		return err
+	}
+	// The next epoch's receiving key starts with an empty window: a
+	// sequence the old key saw is not already spent under the new one.
+	if !strings.Contains(body, "RtlZeroMemory(&cs->rx_alt.replay") {
+		return fmt.Errorf("RT-K05: staging the next receiving key should start its window empty")
 	}
 	return nil
 }

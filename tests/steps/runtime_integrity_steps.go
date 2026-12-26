@@ -3,6 +3,7 @@ package steps
 import (
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/cucumber/godog"
@@ -195,8 +196,11 @@ func (r *runtimeIntegrityCtx) ecdhFailsHardWithoutCurve25519() error {
 
 // --- RT-C04: Nonce construction ---
 
-func (r *runtimeIntegrityCtx) nonceIncludesHMACKeyPrefix() error {
-	return r.assertContains(r.sourceCode, "hmac_key", "RT-C04")
+func (r *runtimeIntegrityCtx) nonceIncludesKeyPrefix() error {
+	if err := nonceUsesKeyPrefix(); err != nil {
+		return fmt.Errorf("RT-C04: %w", err)
+	}
+	return nil
 }
 
 func (r *runtimeIntegrityCtx) nonceIncludesSequenceNumber() error {
@@ -206,8 +210,22 @@ func (r *runtimeIntegrityCtx) nonceIncludesSequenceNumber() error {
 	return nil
 }
 
+// A key is retired long before its sequence numbers could repeat: the rekey
+// threshold is at most POOL_REKEY_PACKETS (2^28), and the send path refuses
+// outright at 2^63, the backstop if a rekey never comes.
 func (r *runtimeIntegrityCtx) rekeyTriggeredBeforeNonceReuse() error {
-	return r.assertContains(r.sourceCode, "POOL_REKEY_PACKETS", "RT-C04")
+	if err := rekeyThresholdBounded(); err != nil {
+		return fmt.Errorf("RT-C04: %w", err)
+	}
+	net, err := repoReadFile("linux", "pool_net.c")
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(string(net), "sess->crypto.local_seq > POOL_SEQ_LIMIT") ||
+		!strings.Contains(string(net), "ret = -EOVERFLOW;") {
+		return fmt.Errorf("RT-C04: the send path should refuse a sequence number past 2^63")
+	}
+	return nil
 }
 
 // --- RT-C05: HKDF validation ---
@@ -270,7 +288,10 @@ func (r *runtimeIntegrityCtx) packetsSinceRekeyTracked() error {
 }
 
 func (r *runtimeIntegrityCtx) rekeyTriggerAtThreshold() error {
-	return r.assertContains(r.sourceCode, "POOL_REKEY_PACKETS", "RT-S03")
+	if err := rekeyThresholdBounded(); err != nil {
+		return fmt.Errorf("RT-S03: %w", err)
+	}
+	return nil
 }
 
 // --- RT-S04: Handshake proof ---
@@ -653,34 +674,116 @@ func (r *runtimeIntegrityCtx) stateDigestIsCrc32() error {
 	return nil
 }
 
-// P2-1: Peer challenge
-func (r *runtimeIntegrityCtx) integrityPktDefined() error {
-	headerData, err := repoReadFile("linux", "pool.h")
-	if err != nil {
-		return fmt.Errorf("cannot read pool.h: %v", err)
+// P2-1: the peer checks this node's crypto on every packet. v5 has no
+// INTEGRITY packet: it was a challenge the peer answered under the session
+// key, which every authenticated packet already proves, and the answer
+// reused the packet's own AEAD nonce. Instead every session packet must open
+// under the sender's per-direction traffic key before anything acts on it.
+func (r *runtimeIntegrityCtx) noPacketTypeIs0xC() error {
+	assigned := regexp.MustCompile(`(?m)^\s*#define\s+POOL_PKT_\w+\s+0x[cC]\b`)
+	for _, f := range [][2]string{{"linux", "pool.h"}, {"common", "pool_proto.h"}} {
+		b, err := repoReadFile(f[0], f[1])
+		if err != nil {
+			return fmt.Errorf("P2-1: %v", err)
+		}
+		if assigned.Match(b) || strings.Contains(string(b), "#define POOL_PKT_INTEGRITY") {
+			return fmt.Errorf("P2-1: %s/%s assigns packet type 0xC again", f[0], f[1])
+		}
 	}
-	if !strings.Contains(string(headerData), "POOL_PKT_INTEGRITY") {
-		return fmt.Errorf("P2-1: POOL_PKT_INTEGRITY not defined")
+	for _, f := range [][2]string{{"common", "pool_state.c"}, {"linux", "pool_session.c"}, {"linux", "pool_net.c"}} {
+		b, err := repoReadFile(f[0], f[1])
+		if err != nil {
+			return fmt.Errorf("P2-1: %v", err)
+		}
+		if strings.Contains(string(b), "POOL_PKT_INTEGRITY") {
+			return fmt.Errorf("P2-1: %s/%s still handles POOL_PKT_INTEGRITY", f[0], f[1])
+		}
 	}
 	return nil
 }
-func (r *runtimeIntegrityCtx) integrityPktValidEstablished() error {
-	// Clean Architecture: the allowlist body lives in the compiled Entity
-	// unit common/pool_state.c; the header declares the API.
-	stateData, err := repoReadFile("common", "pool_state.c")
+
+func p21Bodies() (recv, open, rx string, err error) {
+	net, err := repoReadFile("linux", "pool_net.c")
 	if err != nil {
-		return fmt.Errorf("cannot read pool_state.c: %v", err)
+		return "", "", "", err
 	}
-	if !strings.Contains(string(stateData), "POOL_PKT_INTEGRITY") {
-		return fmt.Errorf("P2-1: POOL_PKT_INTEGRITY not in ESTABLISHED valid packets")
+	sess, err := repoReadFile("linux", "pool_session.c")
+	if err != nil {
+		return "", "", "", err
+	}
+	if recv, err = rtKDefBody(string(net), "pool_net_recv_packet"); err != nil {
+		return "", "", "", err
+	}
+	if open, err = rtKDefBody(string(net), "pool_net_open"); err != nil {
+		return "", "", "", err
+	}
+	rx, err = rtKDefBody(string(sess), "pool_rx_thread_fn")
+	return recv, open, rx, err
+}
+
+func (r *runtimeIntegrityCtx) everyPacketOpensBeforeDispatch() error {
+	recv, open, rx, err := p21Bodies()
+	if err != nil {
+		return fmt.Errorf("P2-1: %w", err)
+	}
+	// Both transports open what they received...
+	if strings.Count(recv, "pool_net_open(sess, hdr, payload, &plen)") < 2 {
+		return fmt.Errorf("P2-1: pool_net_recv_packet should open every packet, on TCP and on IP 253")
+	}
+	// ...under the receive keys, which only the peer's sending key matches...
+	if !strings.Contains(open, "pool_crypto_open_packet(&sess->crypto") {
+		return fmt.Errorf("P2-1: pool_net_open should open the packet under the session's receive keys")
+	}
+	// ...and the rx thread acts only on a packet that opened.
+	got := strings.Index(rx, "ret = pool_net_recv_packet(")
+	ok := strings.Index(rx, "if (ret == 0) {")
+	deliver := strings.Index(rx, "pool_session_deliver(")
+	arq := strings.Index(rx, "pool_arq_on_packet(")
+	if got < 0 || ok < got || deliver < ok || arq < ok {
+		return fmt.Errorf("P2-1: the rx thread should dispatch a packet only once pool_net_recv_packet has returned 0")
 	}
 	return nil
 }
-func (r *runtimeIntegrityCtx) challengeEncryptsNonce() error {
-	return r.assertContains(r.sourceCode, "POOL_PKT_INTEGRITY", "P2-1: integrity challenge handler")
+
+func (r *runtimeIntegrityCtx) tcpUnopenedEndsSession() error {
+	recv, _, rx, err := p21Bodies()
+	if err != nil {
+		return fmt.Errorf("P2-1: %w", err)
+	}
+	tcp := strings.LastIndex(recv, "ret = pool_net_open(sess, hdr, payload, &plen);")
+	done := strings.Index(recv, "\ndone:")
+	if tcp < 0 || done < tcp || !strings.Contains(recv[tcp:done], "return -EBADMSG;") {
+		return fmt.Errorf("P2-1: a TCP packet that does not open should come back as -EBADMSG")
+	}
+	if !strings.Contains(rx, "rx_timed_out = (ret == -EAGAIN || ret == -EINTR);") ||
+		!strings.Contains(rx, "if (ret < 0 && !rx_timed_out) {") {
+		return fmt.Errorf("P2-1: the rx thread should end the session on any receive error but a timeout")
+	}
+	return nil
 }
-func (r *runtimeIntegrityCtx) responseVerifiesChallenge() error {
-	return r.assertContains(r.sourceCode, "integrity_challenge", "P2-1: integrity response verification")
+
+func (r *runtimeIntegrityCtx) rawUnopenedCountedAndDropped() error {
+	recv, _, _, err := p21Bodies()
+	if err != nil {
+		return fmt.Errorf("P2-1: %w", err)
+	}
+	raw := strings.Index(recv, "ret = pool_net_open(sess, hdr, payload, &plen);")
+	jump := strings.Index(recv, "goto done;")
+	if raw < 0 || jump < raw {
+		return fmt.Errorf("P2-1: the IP 253 path should open the datagram before it goes on")
+	}
+	arm := recv[raw:jump]
+	if !strings.Contains(arm, "sess->arq.dropped_auth++;") || !strings.Contains(arm, "return -EAGAIN;") {
+		return fmt.Errorf("P2-1: an IP 253 datagram that does not open should be counted and dropped (-EAGAIN), not dispatched")
+	}
+	sys, err := repoReadFile("linux", "pool_sysinfo.c")
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(string(sys), "\"BAD-AUTH\"") || !strings.Contains(string(sys), "s.dropped_auth") {
+		return fmt.Errorf("P2-1: /proc/pool/telemetry should report the count as BAD-AUTH")
+	}
+	return nil
 }
 
 // --- P3 source loaders ---
@@ -1089,7 +1192,7 @@ func InitializeRuntimeIntegrityScenario(ctx *godog.ScenarioContext) {
 	ctx.Step(`^pool_crypto_gen_keypair should fail hard without curve25519 KPP$`, r.ecdhFailsHardWithoutCurve25519)
 
 	// Then steps — RT-C04: Nonce construction
-	ctx.Step(`^the nonce should include hmac_key bytes not zeros$`, r.nonceIncludesHMACKeyPrefix)
+	ctx.Step(`^the nonce should start with the traffic key's own prefix, not zeros$`, r.nonceIncludesKeyPrefix)
 	ctx.Step(`^the nonce should include the big-endian sequence number$`, r.nonceIncludesSequenceNumber)
 	ctx.Step(`^rekeying should be triggered before nonce reuse$`, r.rekeyTriggeredBeforeNonceReuse)
 
@@ -1247,10 +1350,10 @@ func InitializeRuntimeIntegrityScenario(ctx *godog.ScenarioContext) {
 	ctx.Step(`^state_digest should be CRC32 of session state$`, r.stateDigestIsCrc32)
 
 	// Then steps — P2-1 Peer challenge
-	ctx.Step(`^POOL_PKT_INTEGRITY should be defined as 0xC$`, r.integrityPktDefined)
-	ctx.Step(`^POOL_PKT_INTEGRITY should be valid in ESTABLISHED state$`, r.integrityPktValidEstablished)
-	ctx.Step(`^integrity challenge should encrypt and return nonce$`, r.challengeEncryptsNonce)
-	ctx.Step(`^integrity response should verify decrypted challenge$`, r.responseVerifiesChallenge)
+	ctx.Step(`^no packet type should be assigned 0xC, the INTEGRITY challenge v5 removed$`, r.noPacketTypeIs0xC)
+	ctx.Step(`^every session packet should open under the sender's traffic key before it is dispatched$`, r.everyPacketOpensBeforeDispatch)
+	ctx.Step(`^a TCP packet that does not open should end the session$`, r.tcpUnopenedEndsSession)
+	ctx.Step(`^an IP 253 datagram that does not open should be counted as BAD-AUTH and dropped$`, r.rawUnopenedCountedAndDropped)
 
 	// ---- P3: formerly out-of-scope gaps ----
 

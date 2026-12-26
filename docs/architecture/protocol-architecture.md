@@ -28,18 +28,20 @@ non-negotiables:
 | Fixed cipher suite | No negotiation, no fallback — a missing primitive fails the load | C34 |
 | Self-describing addresses | 32-byte addresses carry node identity, so addressing cannot exhaust | C20 |
 
-**Version.** The wire version is `POOL_VERSION 4` (`linux/pool.h:26`,
-`common/pool_proto.h`). v4 is the v2 identity/handshake described in
-`common/pool_hs2.h` *plus* mandatory receive credit (spec §14). `POOL_VERSION_PQC 3`
-is that same handshake with an ML-KEM-768 key in the CHALLENGE and its
-ciphertext in the RESPONSE (spec §3.1): C32 now has call sites on both sides
-of the handshake, and a peer running any other version is refused with
-CLOSE `POOL_ERR_VERSION_MISMATCH` (0x0A) at its first INIT, before any puzzle
-work is spent.
+**Version.** The wire version is `POOL_VERSION 5` (`common/pool_proto.h`).
+The v2 identity/handshake of `common/pool_hs2.h` carries mandatory receive
+credit (spec §14) and a mandatory ML-KEM-768 hybrid: the ML-KEM-768 shared
+secret joins the four X25519 results in the master secret in every handshake
+(C32), and there is no post-quantum version number any more — a peer running
+any other version is refused with CLOSE `POOL_ERR_VERSION_MISMATCH` (0x0A)
+at its first INIT, before any puzzle work is spent. Version 5 also dropped
+the per-packet HMAC-SHA256 and the 80-byte header of v4: the 48-byte header
+is the AEAD's associated data, so the ChaCha20-Poly1305 tag covers header
+and payload, and each direction has its own key and nonce prefix (§8.4).
 
-**Transport.** POOL runs over a TCP overlay (default; the handshake is
-TCP-only) or over raw IP protocol 253 (IPv4 only, `POOL_IP_PROTO 253`), selected
-by `POOL_TRANSPORT_TCP` / `POOL_TRANSPORT_RAW` / `POOL_TRANSPORT_AUTO`.
+**Transport.** POOL runs over a TCP overlay or over raw IP protocol 253
+(IPv4 and IPv6, `POOL_IP_PROTO 253`), selected by `POOL_TRANSPORT_TCP` /
+`POOL_TRANSPORT_RAW` / `POOL_TRANSPORT_AUTO`.
 
 ---
 
@@ -51,7 +53,7 @@ Each diagram owns one numbering prefix, so a number is unambiguous:
 |--------|---------|------------|
 | `C#`  | A component of the system (box in the master diagram) | §3 legend |
 | `L#`  | A Clean Architecture layer | §4 |
-| `F#`  | A field of the 80-byte packet header | §5.1 |
+| `F#`  | A field of the 48-byte packet header | §5.1 |
 | `H#`  | A step of the handshake | §7.2 |
 | `D#`  | A step of the send or receive data path | §8 |
 | `T#`  | A runtime-integrity tenet (T1–T8) | §11.1 |
@@ -103,7 +105,7 @@ dependency points inward toward the frame primitives, which is the rule
 │  C23 fragmentation         C24 credit / flow ctl   C25 MTU discovery              │
 │  C26 telemetry & heartbeat C27 audit journal       C28 config & rollback          │
 │  C29 peer discovery        C30 any-port takeover   C31 TPM / PCR hook             │
-│  C32 PQC handshake (v3) — ML-KEM-768 in CHALLENGE/RESPONSE                          │
+│  C32 ML-KEM-768 hybrid (v5) — mandatory in every handshake                          │
 │                                                                                   │
 └──────────────────────────────────────┬────────────────────────────────────────────┘
                                        ▼
@@ -141,17 +143,17 @@ without rewriting it.
 | C2 | `poold` | container | `linux/poold.c` | Listener daemon: opens `/dev/pool`, issues `POOL_IOC_LISTEN`, keeps the module active. |
 | C3 | `pool_test` | component | `linux/pool_test.c` | Traffic generator and benchmark client (the 500 MB run in the README). |
 | C4 | `libpool_shim.so` | framework | `shim/pool_shim.c` | `LD_PRELOAD` interception of `socket()`/`connect()`. Env: `POOL_SHIM_ENABLE`, `POOL_SHIM_PORTS`, `POOL_SHIM_LOG`, `POOL_SHIM_FALLBACK`. Caps: 65536 fds, 64 ports. |
-| C5 | `pool_bridge` | framework | `bridge/pool_bridge.c` | TCP↔POOL gateway: `tcp2pool` and `pool2tcp`, `--pool-version N` (default 4). Lets a plain TCP client reach a POOL peer. |
+| C5 | `pool_bridge` | framework | `bridge/pool_bridge.c` | TCP↔POOL gateway: `tcp2pool` and `pool2tcp`, `--pool-version N` (only 5 is accepted). Lets a plain TCP client reach a POOL peer. |
 | C6 | `pool_migrate` | framework | `bridge/pool_migrate.c` | Drives a fleet from TCP to POOL incrementally. |
-| C7 | `pool_vault` | framework | `vault/pool_vault.c` | Credential/file store over POOL. Dispatch implements `serve`, `push`, `pull`, `status`; the usage banner also advertises `sync` and `peers`, which have no command function. The "killer application" that makes POOL worth turning on. |
-| C8 | `pool_relay` | framework | `relay/pool_relay.c` | Multi-hop relay with a generosity score = bytes contributed / bytes consumed. Score ≥ 1.0 earns priority routing; < 0.5 is deprioritised but never blocked. |
-| C9 | `pool_exporter.py` | framework | `tools/pool_exporter.py` | Prometheus exporter: reads C12 and serves metrics on `:9254/metrics`. |
+| C7 | `pool_vault` | framework | `vault/pool_vault.c` | File transfer over POOL: `serve`, `push`, `pull`, `status`. Deny by default: a server admits only the POOL addresses its `--allow` rules name, checked against `peer_node_addr`, and a client names the address the server must prove (`--peer`). Its own listener on port 9256 (`POOL_IOC_LISTEN_EX` + `POOL_IOC_ACCEPT`). Encryption is in transit only: files are stored as ordinary files. |
+| C8 | `pool_relay` | framework | `relay/pool_relay.c` | Hop-by-hop relay between enrolled relays (FORWARD from a client, DELIVER to the destination's inbox), keyed by proven address + relay port (9254). Each pass serves sessions by the ratio this relay observed (delivered here / forwarded for): 8 messages at ≥ 1.0, 2 from 0.5, 1 below; never 0. A peer's SCORE report decides nothing. |
+| C9 | `pool_exporter.py` | framework | `tools/pool_exporter.py` | Prometheus exporter: reads C12 and serves metrics on `:9258/metrics`. |
 
 **Band B — control plane.** The only ways into the module.
 
 | # | Component | Layer | Source | Responsibility |
 |---|-----------|-------|--------|----------------|
-| C11 | `/dev/pool` | container | `linux/pool_main.c` | Character device (`POOL_DEV_NAME "pool"`, `register_chrdev`) carrying the ten ioctls of §12.1. Every ioctl needs `CAP_NET_ADMIN` except `HSKEY`, `SESSIONS` and `CLOSE_SESS` (`pool_main.c:50`); `LISTEN` and `CONNECT` additionally refuse with `-ENOKEY` until an identity is loaded. The device is `0640 root:pool`. |
+| C11 | `/dev/pool` | container | `linux/pool_main.c` | Character device (`POOL_DEV_NAME "pool"`, `register_chrdev`) carrying the ioctls of §12.1. Only `STOP`, `SET_IDENTITY` and `PEERS` need `CAP_NET_ADMIN` (`pool_ioc_admin_only`); `LISTEN` and `CONNECT` additionally refuse with `-ENOKEY` until an identity is loaded. The device is `0660 root:pool`. |
 | C12 | `/proc/pool/*` | component | `linux/pool_sysinfo.c` | `status`, `sessions`, `telemetry`, `journal`, `integrity`, `attestation`, `tpm_pcr` — all mode 0444. |
 | C13 | control pipe | framework | `windows/pool_win_ipc.h` | `\\.\pipe\pool_control` (test build: `pool_control_test`). Command codes mirror the Linux ioctls; `POOL_PIPE_MAX_DATA` is 65536 + 64 so a SEND never truncates. |
 | C14 | control socket | framework | `macos/pool_darwin_daemon.c` | `/var/run/pool.sock`, pid file `/var/run/poold.pid`. |
@@ -173,7 +175,7 @@ satisfies a frame-layer rule.
 | C19 | handshake | component | `common/pool_hs2.c` + C17 | Stateless v2 handshake: INIT → CHALLENGE → RESPONSE → ACK, sealed puzzle, epoch rotation (§7). |
 | C20 | identity & KEL | frame | `common/pool_ident.c`, `common/pool_ed25519.c` | 32-byte addresses, the 212-byte key-event log, AID, handshake-key certificate. The Ed25519 signing key never enters the kernel (§6.4). |
 | C21 | TCP overlay | component | `linux/pool_net.c` | Framing over TCP, `TCP_NODELAY` + `MSG_MORE`, send/recv, anti-replay window. |
-| C22 | raw IP transport | component | `linux/pool_net_raw.c` | IP protocol 253 path (IPv4); the handshake is dropped there. |
+| C22 | raw IP transport | component | `linux/pool_net_raw.c` | IP protocol 253 path (IPv4 and IPv6; the handshake runs on it too). |
 | C23 | fragmentation | component | `linux/pool_data.c` | Split/reassemble messages above the path MTU; 16 concurrent reassembly slots per session (`pool_internal.h:175`), `POOL_FRAG_TIMEOUT_MS` 5000. |
 | C24 | credit / flow control | frame | `common/pool_credit.c` | Per-channel, per-direction message and byte credit (§9). Bookkeeping only — no locks, no allocation — so Linux and the Windows engine apply one rule set. |
 | C25 | MTU discovery | component | `linux/pool_mtu.c` | Binary search between 512 and 1400 using DISCOVER probes; 2 s probe timeout, 60 s re-probe, converges within 16 bytes. |
@@ -182,8 +184,8 @@ satisfies a frame-layer rule.
 | C28 | config & rollback | component | `linux/pool_config.c` | CONFIG / ROLLBACK packets: atomic configuration change with a deadline-based automatic rollback. |
 | C29 | peer discovery | component | `linux/pool_discover.c` | Three sources: multicast `239.253.0.1:9253`, peer exchange, static `/etc/pool/peers.conf`. |
 | C30 | any-port takeover | component | `linux/pool_takeover.c` | Answers the POOL handshake on any TCP port a userspace listener already owns, so nginx on 80 is a POOL service. Requires an identity; one protocol implementation, not two. |
-| C31 | TPM / PCR hook | component | `linux/pool_tpm.c` | Hardware root of trust placeholder; surfaced at `/proc/pool/tpm_pcr` and `/proc/pool/attestation`. |
-| C32 | PQC handshake | component | `linux/pool_pqc.c`, `linux/pool_mlkem.c` | ML-KEM-768 (FIPS 203) beside X25519 for version 3: a static node keypair, encapsulated by the initiator into the RESPONSE. The arithmetic is `linux/pool_mlkem.c`; `pool_pqc.c` draws the randomness and owns the workspace. |
+| C31 | TPM / PCR hook | component | `linux/pool_tpm.c` | A software chain of module events, mirrored to TPM PCR 16 when a TPM is present; a hook, not a root of trust, since the module writes it; surfaced at `/proc/pool/tpm_pcr` and `/proc/pool/attestation`. |
+| C32 | ML-KEM-768 hybrid | component | `linux/pool_pqc.c`, `linux/pool_mlkem.c` | ML-KEM-768 (FIPS 203) beside X25519 in every version-5 handshake: the responder's static node keypair, encapsulated by the initiator into the RESPONSE (`pool_pqc_encaps`, `pool_pqc_decaps`, `pool_pqc_keygen` — the three entry points; the version accessors are gone). The arithmetic is `linux/pool_mlkem.c`; `pool_pqc.c` draws the randomness and owns the workspace. |
 
 **Band E — frame primitives.** The innermost layer: rules with no framework
 knowledge. Everything here is unit-testable without a kernel.
@@ -269,17 +271,20 @@ carries the intent instead, so the directory names stay buildable.
 
 ## 5. The wire protocol
 
-### 5.1 Packet anatomy (F1–F11)
+### 5.1 Packet anatomy (F1–F10)
 
-Every POOL packet is an 80-byte header followed by a payload. All multi-byte
-fields are big-endian.
+Every POOL packet is a 48-byte header followed by a payload. All multi-byte
+fields are big-endian. On an established session the whole header is the
+AEAD's associated data and the payload is ChaCha20-Poly1305 ciphertext plus
+its 16-byte tag, so one tag covers header and payload; v4's separate
+HMAC-SHA256 field is gone. Handshake packets travel before any key exists
+and are bound by the handshake transcript instead.
 
 ```
  byte 0        1        2                4                                   12
       ┌────────┬────────┬────────────────┬───────────────────────────────────┐
  F1   │ver(4)  │type(4) │ F2 flags (16)  │ F3 sequence number (64)           │
       ├────────┴────────┴────────────────┤                                   │
- F1..F3                                     │                                │
       ├────────────────────────────────────┼─────────────────────────────────┤
  F4  │        acknowledgment (64)          │                                   │
       ├────────────────────────────────────┼───────────────────────────────────┤
@@ -287,29 +292,26 @@ fields are big-endian.
       ├────────────────────────────────────┴───────────────────────────────────┤
  F6  │              timestamp (64)           │                                 │
       ├──────────────────────────────────────┬──────────┬──────────┬───────────┤
- F7  │  payload length (16) │ F9 ch (8)│F10 rsv│        HMAC (256) │           │
-      └─────────────────────┴──────────┴────────┴─────────────────┴───────────┘
- F11 payload (variable, encrypted; up to POOL_MAX_PAYLOAD = 65535)
+ F7  │  payload length (16) │ F9 ch (8)│F10 rsv│                                         │
+      └─────────────────────┴──────────┴────────┴─────────────────────────────────┘
+ payload (variable, encrypted; up to POOL_MAX_PAYLOAD = 65535, tag included)
 ```
 
 | # | Field | Offset | Size | Meaning |
 |---|-------|--------|------|---------|
-| F1 | Version / Type | 0 | 4 + 4 bits | Upper nibble = version (4), lower nibble = packet type. Split by `pool_pkt_version()` / `pool_pkt_type()` in C33. |
+| F1 | Version / Type | 0 | 4 + 4 bits | Upper nibble = version (5), lower nibble = packet type. Split by `pool_pkt_version()` / `pool_pkt_type()` in C33. |
 | F2 | Flags | 1 | 16 bits | Bitfield, §5.3. |
-| F3 | Sequence | 4 | 64 bits | CSPRNG-derived, incremented per packet; the AEAD nonce is derived from it (§8.4). |
+| F3 | Sequence | 4 | 64 bits | Per-direction counter; the AEAD nonce is the direction's 4-byte prefix plus `be64(seq)` (§8.4). |
 | F4 | Ack | 12 | 64 bits | Acknowledges the peer's last received sequence. |
 | F5 | Session ID | 20 | 16 bytes | Generated during INIT; identifies the session on the wire. |
 | F6 | Timestamp | 36 | 64 bits | Monotonic clock for RTT and jitter. |
-| F7 | Payload length | 44 | 16 bits | Encrypted payload size in bytes. |
-| F8 | *(spare)* | — | — | Covered by F7/F9 pairing; see C33. |
+| F7 | Payload length | 44 | 16 bits | Encrypted payload size in bytes, tag included. |
 | F9 | Channel | 46 | 8 bits | Multiplexed channel within the session, 0–255. Credit is per channel (§9). |
 | F10 | Reserved | 47 | 8 bits | Must be zero. |
-| F11 | HMAC | 48 | 32 bytes | HMAC-SHA256 over the header and payload; compared in constant time. |
 
-> Note on F8: `struct pool_header` in C33 has no separate field between
-> `payload_len` and `channel` — F7 and F9 are adjacent bytes 44–46. The
-> numbering above follows the *spec's* field table, which lists "Reserved (8)"
-> separately; in the C struct that reserved byte is F10.
+The reserved byte at offset 1 (between F1 and F2) is part of F1's two-byte
+pair in the packed `struct pool_header` and carries no field number of its
+own; there is no F8.
 
 ### 5.2 Packet types
 
@@ -327,7 +329,7 @@ fields are big-endian.
 | 0x9 | ROLLBACK | Atomic rollback to the previous configuration. |
 | 0xA | DISCOVER | MTU probing and peer discovery. |
 | 0xB | JOURNAL | Change-journal synchronisation. |
-| 0xC | INTEGRITY | T2/T4 peer crypto challenge-response. Defined in both C33 headers; the spec's §2.1 table still lists 0xF as RESERVED. |
+| 0xC | — | Unassigned. Version 4's INTEGRITY challenge; version 5 removed it, since every authenticated packet proves what its answer did. |
 
 ### 5.3 Flags (F2)
 
@@ -343,15 +345,20 @@ fields are big-endian.
 | 7 | ROLLBACK_READY | Node supports atomic rollback. |
 | 8 | CONFIG_LOCKED | Configuration changes are frozen. |
 | 9 | JOURNAL_SYNC | Journal synchronisation in progress. |
-| 10–15 | reserved | Must be zero. |
+| 10 | PARTIAL | Partial delivery (raw-transport ARQ). |
+| 11 | CONFIG_CONFIRM_REQ | Configuration change requires confirmation. |
+| 12 | RESPONDER | Set on every session packet the responder sends; clear on the initiator's. The header is authenticated, so a packet reflected back at its sender is refused. |
+| 13–15 | reserved | Must be zero; a session packet with any of them set is refused. |
 
 ### 5.4 Error codes
 
-CLOSE carries one of these (`linux/pool.h:170–179`):
+CLOSE carries one of these (`common/pool_proto.h`, which `linux/pool.h`'s
+list must equal):
 
 | Code | Name | Cause |
 |------|------|-------|
-| 0x01 | AUTH_FAIL | Authentication or HMAC verification failed. |
+| 0x00 | NONE | Graceful close, no error. |
+| 0x01 | AUTH_FAIL | AEAD tag check or handshake-proof verification failed. |
 | 0x02 | DECRYPT_FAIL | AEAD decryption failed. |
 | 0x03 | SEQ_INVALID | Sequence outside the replay window. |
 | 0x04 | FRAG_TIMEOUT | Reassembly timed out (5 s). |
@@ -361,12 +368,10 @@ CLOSE carries one of these (`linux/pool.h:170–179`):
 | 0x08 | JOURNAL_FULL | Journal storage exhausted. |
 | 0x09 | OVERLOAD | Backpressure, or the peer sent past its credit (§9). |
 | 0x0A | VERSION_MISMATCH | Protocol version incompatible — sent at the first INIT. |
+| 0x0B | SESSION_FULL | Session table full. |
+| 0x0C | NO_SERVICE | Nothing listens on the service asked for. |
 
-> **Two error tables exist.** `common/pool_proto.h:94–100` defines a *second*,
-> shorter `POOL_ERR_*` set (`SESSION_FULL`, `PROTOCOL`, `TIMEOUT`, `VERSION`)
-> used by the userspace tools, while `linux/pool.h` defines the ten wire codes
-> above. They are not the same enumeration; read the header your code includes.
-> Spec §13.9 also names `VERSION_DOWNGRADE` where the code sends
+> Spec §13.9 names `VERSION_DOWNGRADE` where the code sends
 > `VERSION_MISMATCH` — a known documentation inconsistency.
 
 ---
@@ -501,7 +506,7 @@ receive replies *and* solved a puzzle. Two further constraints:
                      C26 telemetry ◀── C21/C22 transport ◀───┘
                             │
                             ▼
-                   C18 crypto: AEAD + HMAC, nonce from seq
+                   C18 crypto: AEAD, nonce = prefix || be64(seq)
                             │
                             ▼
                         the wire
@@ -513,7 +518,7 @@ receive replies *and* solved a puzzle. Two further constraints:
 | D2 | Check credit | C24 answers `pool_credit_tx_fits()` for the target channel and message length. No credit → the sender waits on the session's credit condition (`pool_data.c:623`). |
 | D3 | Fragment | If the message exceeds the path MTU from C25, C23 splits it and sets FRAGMENT / LAST_FRAG. A fragmented message consumes its full byte cost when its **first** fragment arrives. |
 | D4 | Sequence | Increment the session's sequence number. |
-| D5 | Seal | C18 encrypts with ChaCha20-Poly1305 and appends the 16-byte Poly1305 tag, then computes the 32-byte HMAC over header and payload. |
+| D5 | Seal | C18 encrypts with ChaCha20-Poly1305, appends the 16-byte Poly1305 tag, and sends the 48-byte header as the AEAD's associated data. There is no per-packet HMAC. |
 | D6 | Charge credit | `pool_credit_tx_charge()`; the receiver's granted limits only ever rise (`pool_credit_tx_raise`). |
 | D7 | Frame and send | C21 writes header + payload to the TCP socket (`MSG_MORE` to coalesce, `TCP_NODELAY` to avoid delay), or C22 to raw IP 253. |
 | D8 | Record | Update `packets_since_rekey`; C26 decides whether a REKEY is due (§8.5). |
@@ -522,8 +527,8 @@ receive replies *and* solved a puzzle. Two further constraints:
 
 | # | Step | What happens |
 |---|------|--------------|
-| R1 | Read header | C21/C22 read 80 bytes and validate version, type and lengths. |
-| R2 | Verify HMAC | Constant-time compare (`crypto_memneq`); a mismatch is AUTH_FAIL 0x01. |
+| R1 | Read header | C21/C22 read 48 bytes and validate version, type and lengths. |
+| R2 | Open | AEAD decrypt with the nonce for this direction's key (§8.4); the tag check covers the header and payload. A failure is AUTH_FAIL 0x01. |
 | R3 | Replay check | A 64-entry bitmap window (`POOL_REPLAY_WINDOW`, `pool_internal.h:114`) rejects a sequence outside the window — SEQ_INVALID 0x03. The window resets on every key install. |
 | R4 | Open | AEAD decrypt with the nonce derived from this packet's sequence (§8.4). |
 | R5 | State legality | C35's matrix decides whether the packet type is legal in the session's current state. |
@@ -541,17 +546,18 @@ but no code path uses it — the real bound is the 16 slots.
 
 ### 8.4 Nonce construction (amendment P01)
 
-The 96-bit ChaCha20-Poly1305 nonce is **`hmac_key[0:4] || be64(seq)`**
-(`linux/pool_crypto.c:1106–1109`). Three consequences worth knowing:
+The 96-bit ChaCha20-Poly1305 nonce is **`prefix || be64(seq)`**: a 4-byte
+prefix that comes out of the same key derivation as the key, plus the
+header's 64-bit sequence number. One key and one prefix belong to one
+direction of one session epoch, and the counter grows by one per packet
+under that key, so a (key, nonce) pair never repeats. The RESPONDER flag
+(bit 12) tells the two directions apart on the wire, and a packet reflected
+back at its sender opens under neither of its receiving keys.
 
-- The 4-byte prefix is drawn from the HMAC key rather than randomised
-  independently, so uniqueness rests entirely on the sequence number.
-- There is **no direction bit**. XORing one into `nonce[0:4]` would break P01
-  word for word, and v1 has no role negotiation to split the AEAD key by.
-- The two-time-pad risk is closed by the sequence construction instead: the
-  header carries the sequence the AEAD used in both directions, so an outbound
-  and an inbound packet at the same sequence cannot meet at one (key, nonce)
-  pair.
+Version 4 shared one key and one HMAC-derived prefix between the
+directions, so an outbound and an inbound packet at the same sequence could
+meet at one (key, nonce) pair. Per-direction keys are what version 5
+replaced that with; spec §13.1 is normative.
 
 ### 8.5 Rekey
 
@@ -574,7 +580,7 @@ asymmetry exists so the accepting side never runs out of head-room mid-rotation.
 
 ## 9. Flow control (receive credit)
 
-Mandatory in v4. Every session keeps, **per channel and per direction**, running
+Mandatory in version 5. Every session keeps, **per channel and per direction**, running
 totals of DATA messages and payload bytes sent, against limits the receiver has
 granted (C24, `common/pool_credit.h`).
 
@@ -658,9 +664,9 @@ design for detection. `spec/RUNTIME_INTEGRITY.md` states this as eight tenets.
 | # | Tenet | Primary components | Mechanism |
 |---|-------|--------------------|-----------|
 | T1 | Continuous runtime attestation | C26, C18 | Self-tests re-execute on a schedule, not once at load. |
-| T2 | Behavioural verification over binary verification | C18, C48, INTEGRITY packets | Verify what crypto *outputs*; cross-peer challenges. |
-| T3 | Hardware root of trust | C31 | TPM/PCR hooks; software PCR until hardware exists. |
-| T4 | Replicated execution with consensus | C17, C26 | `state_digest` in telemetry is compared across peers; mutual HMAC is the primitive. |
+| T2 | Behavioural verification over binary verification | C18, C48 | Verify what crypto *outputs*; the peer opens every packet. |
+| T3 | Hardware root of trust | C31 | TPM/PCR hooks only: a software PCR the module keeps itself, mirrored to resettable PCR 16; measuring the module is the kernel's (IMA). |
+| T4 | Replicated execution with consensus | C17, C26 | `state_digest` in telemetry is compared across peers; every packet's AEAD tag is checked by the peer. |
 | T5 | Cryptographic execution proofs | C27, C20 | Merkle-chained journal; cross-verifiable key derivation. |
 | T6 | Self-verifying code | C18, C38 | Embedded checksums, stack protectors, control-flow integrity support. |
 | T7 | Append-only external audit logs | C27, C12 | Journal replicated to peers; telemetry cross-checked; evidence leaves the module through procfs and syslog. |
@@ -670,16 +676,19 @@ design for detection. `spec/RUNTIME_INTEGRITY.md` states this as eight tenets.
 
 **In the module** (C26, every 12 heartbeats ≈ 60 s — `pool_telemetry.c:99–126`):
 
-1. `pool_crypto_runtime_selftest()` — re-run the crypto self-tests.
+1. `pool_crypto_runtime_selftest()` — re-run the crypto self-tests (AEAD,
+   HKDF, Ed25519, and the handshake HMAC); a failure marks the module
+   `integrity_compromised`.
 2. `pool_crypto_spot_check()` — spot-check outputs against known-good values.
-3. Re-verify the `.text` section CRC-32 against `pool.text_crc32`; a mismatch
-   marks the module `integrity_compromised`.
-4. Send an INTEGRITY challenge to the peer (T2/T4).
-5. Publish the journal head to syslog.
+3. Re-read the `.text` section CRC-32 and report a change from
+   `pool.text_crc32`; it refuses nothing, because the kernel patches module
+   text itself (ftrace, kprobes, jump labels, live patching).
+4. Publish the journal head to syslog.
 
 `/proc/pool/integrity` and `/proc/pool/attestation` expose the result: module
 name, protocol version, `Integrity status: OK|COMPROMISED`, `BN digest status:
-PASS|PENDING`, and the text CRC-32.
+PASS|PENDING`, and the text CRC-32 (`/proc/pool/integrity` adds whether it
+has changed since load).
 
 **In userspace** (C38, at every tool's start-up):
 
@@ -703,12 +712,12 @@ start-up — that is the kernel module's T1/T2 territory.
 
 | Family | Count | Subject |
 |--------|-------|---------|
-| RT-C01…C06 | 6 | Crypto path tampering: binary modified after insmod, HMAC bypass, key extraction, nonce leak, HKDF replacement, RNG compromise. |
+| RT-C01…C06 | 6 | Crypto path tampering: binary modified after insmod, AEAD-tag or handshake-proof verification overlaid to always pass, key extraction, nonce leak, HKDF replacement, RNG compromise. |
 | RT-S01…S05 | 5 | Session/state tampering: struct modification, sequence overlay, rekey suppression, puzzle bypass, state-machine override. |
 | RT-A01…A04 | 4 | Audit tampering: procfs falsification, journal forgery, self-test falsification, telemetry manipulation. |
 | RT-U01…U05 | 5 | Userspace tampering: binary replacement, bridge plaintext intercept, shim redirect, vault path bypass, relay score manipulation. |
 | RT-X01 | 1 | Architecture drift — caught by C45. |
-| RT-K01…K09 | 9 | Windows-specific modes; see the "Outstanding" note in `traceability.md` (no BDD scenario yet). |
+| RT-K01…K09 | 9 | Windows-specific modes; each has a BDD scenario in `failure_modes.feature` Category 8 (see `traceability.md`). RT-K05 pins `windows/driver/pool_km_crypto.c` `pool_km_open_packet`: the replay window is checked before the AEAD and committed only after the tag verifies, against both receiving keys; `pool_km_stage_next` empties the new window. |
 
 ---
 
@@ -778,21 +787,14 @@ If you want to answer a question, start here:
 Recorded here rather than silently fixed, because each is a fact a reader will
 otherwise trip over:
 
-1. `linux/pool.h`'s top comment still says "protocol version 2" while
-   `POOL_VERSION` is 4.
-2. Two different `POOL_ERR_*` enumerations exist (C33, §5.4).
-3. Spec §2.1 lists `0xF RESERVED` and omits `0xC INTEGRITY`, which both headers
-   define.
-4. Spec §13.9 names `VERSION_DOWNGRADE`; the code sends `VERSION_MISMATCH`.
-5. `POOL_MAX_FRAGS 256` is defined but unused; the real bound is 16 slots.
-6. `windows/README.md` says 3720 s; `pool_km_internal.h` says 3540.
-7. `common/README.md`'s platform table still marks Windows and macOS
+1. Spec §13.9 names `VERSION_DOWNGRADE`; the code sends `VERSION_MISMATCH`.
+2. `POOL_MAX_FRAGS 256` is defined but unused; the real bound is 16 slots.
+3. `windows/README.md` says 3720 s; `pool_km_internal.h` says 3540.
+4. `common/README.md`'s platform table still marks Windows and macOS
    "Not started".
-8. `linux/pool_pqc.c` compiles but has no call site.
-9. `pool_vault` advertises `sync` and `peers` in its usage banner, but only
-   `serve`, `push`, `pull` and `status` are dispatched.
-10. `traceability.md` records that the nine RT-K Windows failure modes have no
-    BDD scenario yet.
+5. `traceability.md` formerly recorded that the nine RT-K Windows failure modes had no BDD scenario yet; resolved — each RT-K mode now has a scenario in `failure_modes.feature` Category 8 (see traceability.md).
+6. `spec/SECURITY.md` §8 gives version 5 the documentation ID 0x03, a
+   version's fixed suite, not a runtime-selectable cipher ID.
 
 An HTML rendering of this document, with the components as filterable cards,
 lives at [`protocol-architecture.html`](protocol-architecture.html).

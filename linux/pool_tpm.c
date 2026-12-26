@@ -7,18 +7,27 @@
  * This is a *software measurement chain*, not a hardware TPM attestation.
  * It satisfies the T3 tenet requirement to "provide TPM/attestation hooks
  * even if hardware is not yet available". The PCR value can be read from
- * /proc/pool/tpm_pcr and compared against externally computed expected
- * values to detect runtime state tampering.
+ * /proc/pool/tpm_pcr and compared against a value recomputed from the
+ * events it records.
  *
  * Extension algorithm (TPM PCR Extend):
  *   pcr_new = SHA-256(pcr_old || measurement_data)
  *
  * This mirrors the TPM 2.0 PCR_Extend operation. If a real TPM is present
  * (CONFIG_TCG_TPM and a registered chip), every extension is additionally
- * forwarded to hardware PCR POOL_TPM_HW_PCR, giving a true hardware root
- * of trust (T3): an external verifier can request a TPM quote over that
- * PCR and detect any divergence from the expected measurement sequence,
- * even if the module itself is overlaid.
+ * forwarded to hardware PCR POOL_TPM_HW_PCR.
+ *
+ * What this is not: a root of trust. The chain is kept by the module it
+ * describes and records events (journal entries, spot-check passes, session
+ * establishments), not code, so whoever controls pool.ko writes it too. The
+ * hardware mirror moves the chain out of module memory but not out of the
+ * module's control: pool.ko still decides what is extended, and PCR 16 is
+ * the debug PCR, which software at locality 0 can reset, so a quote over it
+ * shows what was extended since the last reset. A reader can check the
+ * events it is shown against the chain; it cannot learn from it that
+ * pool.ko is unmodified. That measurement belongs to the kernel: IMA
+ * (measure func=MODULE_CHECK, PCR 10) hashes the module file before it
+ * runs, and module signature enforcement refuses a modified one.
  */
 
 #include <linux/kernel.h>

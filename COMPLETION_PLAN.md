@@ -33,7 +33,9 @@ call sites are `pool_pqc_responder_ready()` (`linux/pool_main.c:103`),
 `pool_pqc_keygen()` (`linux/pool_main.c:708`), `pool_pqc_decaps()`
 (`linux/pool_session.c:1582`) and `pool_pqc_encaps()`
 (`linux/pool_session.c:2109`). §5.1 reads ✅ DONE again, and Priority Order
-row 19 has been put back to match.
+row 19 has been put back to match. Since wire version 5 there are three:
+`pool_pqc_responder_ready()` lost its caller when the connect ioctl stopped
+taking a post-quantum version, and was removed (§5.1).
 
 Two cells in the table above are also stale on their own terms, recorded
 here rather than by editing the row:
@@ -45,6 +47,27 @@ here rather than by editing the row:
   `behavioral_number.feature`, `extension.feature` and `windows.feature`.
   `extension.feature` has since gone with the browser extension, leaving
   fourteen.
+
+Four more rows overclaimed when they were written, recorded here for the same
+reason:
+
+- **"100% code, 100% test coverage"** (shim, bridge, vault, relay): nothing
+  measures coverage, and the code was not complete. The vault had no
+  authorization (it served every node session) and is not storage
+  encryption; the vault and relay daemons drove the session ioctls wrongly;
+  the relay had no FORWARD builder; the shim needed CAP_NET_ADMIN (it now
+  needs only access to `/dev/pool`, group `pool` — the ioctls it issues are
+  not in the admin-only set; a listener below port 1024 still needs
+  `CAP_NET_BIND_SERVICE`, as `bind()` does). The vault
+  is now a deny-by-default file transfer between named peers, and the relay a
+  hop-by-hop relay with a reciprocity ledger (`spec/OPERATORS.md`).
+- **"Kernel module — all protocol features implemented"**: IP protocol 253
+  could not set up a session (the handshake ran over TCP only), and nothing
+  read which peer a session had authenticated. Wire version 5 runs the whole
+  protocol on IP 253 with its own reliable delivery, and TCP is the migration
+  path (`spec/PROTOCOL.md` §1).
+- **"macOS/BSD daemon — Implemented"**: the macOS tree has a platform layer
+  and a daemon but no POOL engine; it does not speak POOL.
 
 ## Completion Plan
 
@@ -133,7 +156,7 @@ These are features the spec promises but the code doesn't implement yet.
 
 #### 4.3 Monitoring & Alerting Integration — ✅ DONE
 - Created `pool_exporter.py`: Prometheus exporter reading /proc/pool/sessions and /proc/pool/telemetry
-- Exposes per-session and aggregate metrics on :9254/metrics
+- Exposes per-session and aggregate metrics on :9258/metrics
 - Health check endpoint on /health
 - **Note (S10):** the exporter parses `/proc/pool/sessions` *positionally* —
   `SESSION_COLUMNS` is the single table of column names, zipped against the
@@ -181,9 +204,11 @@ These are features the spec promises but the code doesn't implement yet.
   `th2` salt, so the KEM secret would have entered key material bound to
   nothing, and it derived the master secret a second time
 - ~~Version negotiation: v1 = X25519-only, v2 = hybrid X25519 + ML-KEM-768~~
-  — superseded by §7.3: there is no negotiation. `POOL_VERSION` is 4 and
-  `POOL_VERSION_PQC` is **3**, not 2 ("v2 handshake plus an ML-KEM-768 hybrid
-  key exchange"; `common/pool_proto.h:26-27`, `linux/pool.h:26-27`)
+  — superseded by §7.3: there is no negotiation. At the time this was
+  written `POOL_VERSION` was 4 and `POOL_VERSION_PQC` was **3**, not 2
+  ("v2 handshake plus an ML-KEM-768 hybrid key exchange";
+  `common/pool_proto.h:26-27`, `linux/pool.h:26-27`). Both numbers are
+  history: wire version 5 has one `POOL_VERSION` (5) and no `POOL_VERSION_PQC`.
 - `POOL_VERSION_PQC=2` constant added to pool.h and pool_proto.h — the
   constant's value has since changed to 3
 - **Correction (audit L3-03/L3-04):** none of the seven `pool_pqc_*`
@@ -191,7 +216,9 @@ These are features the spec promises but the code doesn't implement yet.
   `linux/Kbuild:8` compiles `pool_pqc.o` in, so the code ships as dead code.
   The "PQC is enabled" test passes vacuously: `postQuantumCryptoIsEnabled()`
   greps dmesg for "hybrid" and then reads a `/proc/pool/crypto` that the
-  module never creates, returning nil when the read fails
+  module never creates, returning nil when the read fails. Since resolved
+  for wire version 5 (see the two bullets below): the three entry points
+  have call sites, and the version accessors are gone.
   (`tests/steps/kernel_module_steps_linux.go:645-659`).
   `mlkem_gen_poly_uniform()` was fail-soft (`& 0x0FFF`, ~19% biased against
   q=3329) in a fail-hard module; it now returns `int`
@@ -240,6 +267,12 @@ These are features the spec promises but the code doesn't implement yet.
   version, and `/proc/pool/status` reports whether a KEM key is loaded. The
   Windows engine mirrors all of it over the same `common/pool_hs2.c` codec and
   the same `linux/pool_mlkem.c` core.
+- **Wire version 5:** there is no separate post-quantum version any more.
+  `POOL_VERSION` is 5, `POOL_VERSION_PQC` is gone, and ML-KEM-768 runs in
+  every handshake; `pool_bridge --pool-version` accepts only 5. The four
+  accessors (`pool_pqc_responder_ready`, `pool_pqc_enabled`,
+  `pool_pqc_get_version`, `pool_pqc_check_version`) had no caller left and
+  were removed; the three entry points remain.
 #### 5.2 Multi-Channel Multiplexing API — ✅ DONE
 - Added POOL_IOC_CHANNEL ioctl (command 8)
 - Subscribe/Unsubscribe/List operations
@@ -391,18 +424,32 @@ runtime-integrity modes across 7 families.)
   `pool_bridge` per §6.2 of SECURITY.md.
 - **Since resolved:** `pool_pqc_responder_ready()` is what `POOL_IOC_CONNECT`
   calls to decide whether a v3 connect is servable, so the check is reached.
+  Since wire version 5 that accessor and its v3 decision are gone: the
+  connect ioctl refuses any version but 5, and the handshake refuses a peer
+  that does not run it (§5.1).
 - **Note (security report):** the three failure-mode scenarios that cover it
   (C05/C06/C07 in `tests/features/failure_modes.feature:36-58`) were
   source-text greps over `pool_pqc.c` over a file whose arithmetic was wrong.
   They are still greps — the wrapper is the layer that owns allocation and
   RNG error handling — but they now also read `linux/pool_mlkem.c` for C05,
   and the arithmetic itself has `tests/unit/test_pqc.c` behind it (§5.1).
+- **Wire version 5:** `pool_pqc_check_version()` and
+  `pool_pqc_responder_ready()` are gone (§5.1). The version gates are
+  `POOL_IOC_CONNECT`'s, which refuses any version but 5 with
+  `-EPROTONOSUPPORT`, and the handshake's, which refuses one with
+  VERSION_MISMATCH.
 
 ### 7.4 SECURITY.md §8 Cipher Agility Rewrite — ✅ DONE
 - Rewrote §8 to eliminate cipher negotiation language that contradicted §6.1
 - Removed AES-256-GCM cipher suite IDs (0x03, 0x04) that implied runtime cipher selection
 - Replaced "Negotiation Rules" (§8.2) with "Version Compatibility" — nodes refuse mismatched versions
 - Replaced "Emergency Cipher Rotation" (§8.3) with version-based migration per §6.2
+- **Wire version 5:** SECURITY.md was rewritten for the version 5 suite. §8
+  now follows §7 (Reserved Resources, formerly §6.5) instead of interrupting
+  §5, and its suite table gives version 5 the documentation ID 0x03. That
+  number is not the AES-256-GCM 0x03 removed above: like the rest of the
+  table, it names a whole version's fixed suite, and nothing selects it at
+  runtime.
 
 ## Phase 8: CI/CD Pipeline & Packaging
 
@@ -526,11 +573,11 @@ have since been widened — `windows-build.yml` now also watches `bridge/`,
   `_FORTIFY_SOURCE`-at-`-O0` guard); only `windows/` stops short, at
   `windows/Makefile:9` (`-Werror` behind `POOL_WERROR=1`, `:17-20`).
 - P0-4: Crypto behavioral spot-check with known-answer vectors (`pool_crypto.c`)
-- P1-1: Module `.text` CRC32 checksumming at init + heartbeat re-verify (`pool_main.c`)
+- P1-1: Module `.text` CRC32 at init + heartbeat re-read; reports a change and refuses nothing, since the kernel patches module text itself (`pool_main.c`, `pool_telemetry.c`)
 - P1-2: Shadow sequence counter with divergence detection (`pool_net.c`)
 - P1-3: Integrity alert: `/proc/pool/integrity`, `/proc/pool/attestation`, session refusal (`pool_sysinfo.c`, `pool_session.c`)
 - P1-4: Heartbeat state digest exchange via CRC32 (`pool_telemetry.c`, `pool_proto.h`)
-- P2-1: Peer crypto challenge-response via `POOL_PKT_INTEGRITY` 0xC (`pool_session.c`, `pool.h`, `pool_state.c`)
+- P2-1: The peer checks this node's crypto on every packet; version 4's `POOL_PKT_INTEGRITY` 0xC challenge proved nothing more and was removed in version 5 (`pool_net.c`)
 - P2-2: Attestation procfs with text CRC32, pubkey, status (`pool_sysinfo.c`)
 - P3-1: Added §9 Implementation Status to `RUNTIME_INTEGRITY.md`
 - P3-2: Added BDD implementation-verification scenarios + step definitions

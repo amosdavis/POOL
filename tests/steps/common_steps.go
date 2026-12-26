@@ -316,7 +316,11 @@ func LoadModule() error {
 	if _, err := os.Stat(ko); err != nil {
 		return fmt.Errorf("%s not found (run `make -C linux`): %w", ko, err)
 	}
-	out, err := RunCommand("insmod", ko)
+	// loopback_test links the two ends of a loopback session, which this
+	// suite's one-process scenarios read their own sends back through
+	// (linux/pool_session.c); without it a session's data reaches only
+	// its peer, as it must for real traffic.
+	out, err := RunCommand("insmod", ko, "loopback_test=1")
 	if err != nil {
 		// insmod says "Unknown symbol in module" but not which one; the
 		// kernel names it in dmesg. Without that the step could not

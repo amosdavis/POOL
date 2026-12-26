@@ -5,7 +5,9 @@
  *
  * The three helpers at the top of linux/pool_telemetry.c are what fills
  * struct pool_session's telemetry: the EWMA RTT and jitter, the
- * bytes/sec estimate and the loss rate, all of which ride every HEARTBEAT
+ * bytes/sec estimate and the loss rate (RTT and loss for IP 253 sessions:
+ * a TCP session reports TCP's own figures, pool_telemetry_sample_tcp, and
+ * test_tcp() pins that the packet-derived helpers leave those alone), all of which ride every HEARTBEAT
  * in the big-endian struct pool_telemetry that test_credit.c's test_telemetry()
  * checks the *wire format* of. This file checks the other half -- the
  * arithmetic that produces the numbers that go in -- which no test did until
@@ -182,6 +184,11 @@ static struct pool_session sess;
 static void sess_at(uint64_t now)
 {
     memset(&sess, 0, sizeof(sess));
+    /* IP 253: the transport whose RTT and loss these helpers measure. On
+     * TCP the stream repairs every loss before a POOL packet is read, and
+     * the figures are TCP's own (pool_telemetry_sample_tcp); test_tcp()
+     * pins that the helpers leave such a session alone. */
+    sess.transport = POOL_TRANSPORT_RAW;
     tko_now_ns = now;
 }
 
@@ -591,6 +598,38 @@ static void test_ewma(void)
     CHECK_U64(sess.bytes_sent, 125000, "bytes_sent survives a recv");
 }
 
+/* TCP: a POOL sequence gap cannot happen under a stream that repairs
+ * every loss, so counting gaps measured nothing, and the RTT POOL could
+ * take from its own acknowledgements is TCP's plus queueing. The session
+ * reports TCP's numbers instead (pool_telemetry_sample_tcp, from
+ * tcp_get_info), and these two helpers must not overwrite them. */
+static void test_tcp(void)
+{
+    puts("TCP sessions -- the packet-derived samples do not apply");
+
+    sess_at(1000000000ULL);
+    sess.transport = POOL_TRANSPORT_TCP;
+    sess.telemetry.rtt_ns = 30000000ULL;      /* as TCP last reported it */
+    pool_telemetry_update_rtt(&sess, 50000000ULL);
+    CHECK_U64(sess.telemetry.rtt_ns, 30000000ULL,
+              "an acknowledgement's RTT does not replace TCP's own on TCP");
+    CHECK_U64(sess.telemetry.jitter_ns, 0,
+              "nor does it move the jitter");
+
+    sess.packets_recv = 999;
+    sess.packets_lost = 1;
+    sess.telemetry.loss_rate_ppm = 250;       /* TCP's retransmit share */
+    pool_telemetry_record_recv(&sess, 100);
+    CHECK_U64(sess.telemetry.loss_rate_ppm, 250,
+              "a sequence gap is not a loss on TCP: the rate stays TCP's");
+
+    /* No socket (a session being torn down): nothing to ask TCP, nothing
+     * changed */
+    pool_telemetry_sample_tcp(&sess);
+    CHECK_U64(sess.telemetry.rtt_ns, 30000000ULL,
+              "sample_tcp without a socket leaves the figures alone");
+}
+
 int main(void)
 {
     printf("pool_telemetry -- the arithmetic behind the HEARTBEAT fields\n");
@@ -603,6 +642,7 @@ int main(void)
     test_throughput();
     test_loss();
     test_ewma();
+    test_tcp();
 
     printf("\n%d case(s), %d failure(s)\n", checks, failures);
     return failures == 0 ? 0 : 1;

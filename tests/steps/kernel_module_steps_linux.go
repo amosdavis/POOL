@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -132,7 +133,9 @@ func (k *kernelCtx) aPoolListenerIsStartedOnPort(port int) error {
 
 func (k *kernelCtx) aPoolSessionIsEstablishedToPort(ip string, port int) error {
 	k.SessionFD = -1
-	req, err := newPoolConnectReq(ip, uint16(port))
+	// nil: any identity. These steps exercise the transport between this
+	// node and itself; which identity answers is not what they test.
+	req, err := newPoolConnectReq(ip, uint16(port), nil)
 	if err != nil {
 		return err
 	}
@@ -285,20 +288,40 @@ func (k *kernelCtx) allSessionResourcesAreFreed() error {
 		return nil
 	}
 
-	var list poolSessionList
-	list.MaxSessions = poolMaxSessions
-	_, _, _, errno := k.poolIoctl(poolIOCSessions,
-		iorw(poolIOCMagic, poolIOCSessions, unsafe.Sizeof(list)),
-		unsafe.Pointer(&list))
+	infos, errno := k.listPoolSessions()
 	if errno != 0 {
 		return fmt.Errorf("POOL_IOC_SESSIONS failed after the sessions were " +
 			"released: " + errno.Error())
 	}
-	if list.Count != 0 {
-		return fmt.Errorf("%d session(s) still active after the module " +
-			"released them", list.Count)
+	if len(infos) != 0 {
+		return fmt.Errorf("%d session(s) still active after the module "+
+			"released them", len(infos))
 	}
 	return nil
+}
+
+/* listPoolSessions asks the module for its session table: one entry per
+ * active session that /dev/pool can drive (takeover sessions are left out by
+ * the module). The errno is the ioctl's own; EINVAL means poolSessionList or
+ * poolSessionInfo no longer matches linux/pool.h. */
+func (k *kernelCtx) listPoolSessions() ([]poolSessionInfo, syscall.Errno) {
+	infos := make([]poolSessionInfo, poolMaxSessions)
+	list := poolSessionList{
+		MaxSessions: poolMaxSessions,
+		InfoPtr:     uint64(uintptr(unsafe.Pointer(&infos[0]))),
+		InfoSize:    uint32(unsafe.Sizeof(infos[0])),
+	}
+	_, _, _, errno := k.poolIoctl(poolIOCSessions,
+		iorw(poolIOCMagic, poolIOCSessions, unsafe.Sizeof(list)),
+		unsafe.Pointer(&list))
+	runtime.KeepAlive(infos)
+	if errno != 0 {
+		return nil, errno
+	}
+	if list.Count > poolMaxSessions {
+		return nil, syscall.EOVERFLOW
+	}
+	return infos[:list.Count], 0
 }
 
 func (k *kernelCtx) iAttemptToSendBytesOnTheSession(numBytes int) error {
@@ -340,7 +363,9 @@ func (k *kernelCtx) theSendReturnsErrorCode(errName string) error {
 	   fit under a tag). EBUSY is the 65th-session case: the server-side
 	   refusal sends POOL_ERR_OVERLOAD on the wire and pool_hs_close_errno
 	   maps that to -EBUSY (pool_session.c:1116, :1583), so the feature file
-	   asks for EBUSY, not ENOSPC. */
+	   asks for EBUSY, not ENOSPC. The session-limit scenario now asks for
+   EDQUOT: the per-uid quota refusal. EBUSY stays registered because it is
+   the errno the wire OVERLOAD close maps to when the global table refuses. */
 	switch errName {
 	case "ENOSPC":
 		expected = syscall.ENOSPC
@@ -364,6 +389,8 @@ func (k *kernelCtx) theSendReturnsErrorCode(errName string) error {
 		expected = syscall.ENOMEM
 	case "EBUSY":
 		expected = syscall.EBUSY
+	case "EDQUOT":
+		expected = syscall.EDQUOT
 	case "EPROTO":
 		expected = syscall.EPROTO
 	default:
@@ -456,26 +483,19 @@ func (k *kernelCtx) theConnectionAttemptFailsWithinSeconds(seconds int) error {
  * the module's own listing (pool_main.c skips s->takeover), which is right —
  * those belong to an application socket, not to /dev/pool. */
 func (k *kernelCtx) theSessionSlotIsFreed() error {
-	infos := make([][256]byte, poolMaxSessions)
-	var list poolSessionList
+	var infos []poolSessionInfo
 	var lastErrno syscall.Errno
 	WaitForCondition(3*time.Second, 100*time.Millisecond, func() bool {
-		list = poolSessionList{
-			MaxSessions: poolMaxSessions,
-			InfoPtr:     uint64(uintptr(unsafe.Pointer(&infos[0]))),
-		}
-		_, _, _, lastErrno = k.poolIoctl(poolIOCSessions,
-			iorw(poolIOCMagic, poolIOCSessions, unsafe.Sizeof(list)),
-			unsafe.Pointer(&list))
-		return lastErrno == 0 && list.Count == 0
+		infos, lastErrno = k.listPoolSessions()
+		return lastErrno == 0 && len(infos) == 0
 	})
 	if lastErrno != 0 {
 		return fmt.Errorf("POOL_IOC_SESSIONS failed after the peer went away: " +
 			lastErrno.Error())
 	}
-	if list.Count != 0 {
+	if len(infos) != 0 {
 		return fmt.Errorf("%d session slot(s) still held after the peer went "+
-			"away", list.Count)
+			"away", len(infos))
 	}
 	return nil
 }
@@ -654,8 +674,12 @@ func (k *kernelCtx) thePeerSendsTheFirstFragmentButNoSubsequentFragments() error
 
 func (k *kernelCtx) theFragmentBufferIsFreedAfterSeconds(seconds int) error {
 	/* Wait for the fragment timeout and verify via dmesg that the
-	   fragment timeout log message appeared. */
-	time.Sleep(time.Duration(seconds+1) * time.Second)
+	   fragment timeout log message appeared. The margin over the timeout
+	   is three seconds, not one: the receiver's rx thread checks its
+	   fragments on a wake of up to a second (the ARQ sleep bound on IP
+	   253, SO_RCVTIMEO on TCP), so the warning can land a full sweep
+	   cycle after the timeout itself expires. */
+	time.Sleep(time.Duration(seconds+3) * time.Second)
 	dm, derr := RunCommand("dmesg")
 	if derr == nil && strings.Contains(dm, "fragment timeout") {
 		return nil
@@ -1024,14 +1048,18 @@ func (k *kernelCtx) theListenerAcceptsConnectionsViaTCP() error {
 
 func (k *kernelCtx) theRawIPProtoListenerIsStartedOrSkippedGracefully() error {
 	/* In auto mode, raw listener may or may not start depending on
-	   CAP_NET_RAW availability. Check dmesg for the expected message. */
-	found, err := CheckDmesg("raw IP protocol 253")
+	   CAP_NET_RAW availability. Check dmesg for either outcome, in the
+	   words the module actually uses: "service %d listening on IP
+	   protocol 253" (pool_net.c) when the raw listener is up, or
+	   "IP 253 listener failed (%d); TCP only" when it is not. The old
+	   "raw IP protocol 253" / "using TCP transport only" phrasings match
+	   nothing the v5 module logs. */
+	found, err := CheckDmesg("listening on IP protocol 253")
 	if err != nil {
 		return nil /* dmesg not available */
 	}
 	if !found {
-		/* Also acceptable if it says "using TCP transport only" */
-		found2, _ := CheckDmesg("using TCP transport only")
+		found2, _ := CheckDmesg("IP 253 listener failed")
 		if !found2 {
 			return fmt.Errorf("no raw transport log message found in dmesg")
 		}

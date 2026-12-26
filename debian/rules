@@ -170,6 +170,8 @@ override_dh_auto_install:
 	install -d $(TOOLS_DST)/usr/sbin
 	install -m 755 tools/pool_exporter.py $(TOOLS_DST)/usr/sbin/pool_exporter
 	# Install systemd units
+	# /dev/pool's group: debian/pool-tools.postinst creates "pool"
+	install -D -m 644 linux/packaging/60-pool.rules $(TOOLS_DST)/lib/udev/rules.d/60-pool.rules
 	install -d $(TOOLS_DST)/lib/systemd/system
 	install -m 644 linux/packaging/pool-module.service $(TOOLS_DST)/lib/systemd/system/
 	install -m 644 linux/packaging/poold.service $(TOOLS_DST)/lib/systemd/system/

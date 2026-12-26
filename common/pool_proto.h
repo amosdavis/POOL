@@ -3,8 +3,9 @@
  *
  * This header provides all protocol constants, packet formats, and
  * state machine definitions needed to implement POOL on any platform.
- * Version: 1.0.0
- * It depends only on <stdint.h> and <stddef.h>.
+ * Wire version: POOL_VERSION (5). It depends only on <stdint.h> and
+ * <stddef.h>; linux/pool.h repeats the same numbers for the kernel module
+ * and its tools, and the two must carry identical values.
  *
  * Platform-specific code (crypto, networking, memory) is abstracted
  * through the pool_platform.h interface.
@@ -23,8 +24,16 @@
 
 /* ---- Protocol Constants ---- */
 
-#define POOL_VERSION            4   /* v2 identity and handshake (pool_hs2.h) + receive credit (spec 14) */
-#define POOL_VERSION_PQC        3   /* v2 handshake plus an ML-KEM-768 hybrid key exchange */
+/*
+ * The one wire version. v5 is the identity handshake of pool_hs2.h with the
+ * ML-KEM-768 hybrid always on, receive credit (spec 14), per-direction
+ * traffic keys, and a 48-byte header that the AEAD authenticates as
+ * associated data. Nothing older is spoken: v3 and v4 shared one traffic key
+ * between both directions (a reflected packet authenticated), and v1/v2 had
+ * no flow control. A peer that opens with any other version gets CLOSE
+ * VERSION_MISMATCH.
+ */
+#define POOL_VERSION            5
 #define POOL_KEY_SIZE           32  /* X25519 / ChaCha20 key */
 
 /* ---- ML-KEM-768 (FIPS 203) sizes ----
@@ -41,10 +50,10 @@
 #define POOL_MLKEM768_SSBYTES    32   /* shared secret */
 #define POOL_NONCE_SIZE         12  /* ChaCha20-Poly1305 */
 #define POOL_TAG_SIZE           16  /* Poly1305 */
-#define POOL_HMAC_SIZE          32  /* HMAC-SHA256 */
+#define POOL_HMAC_SIZE          32  /* HMAC-SHA256 (handshake proofs, config hashes) */
 #define POOL_SESSION_ID_SIZE    16
 #define POOL_ADDR_SIZE          32  /* 256-bit POOL address */
-#define POOL_HEADER_SIZE        80
+#define POOL_HEADER_SIZE        48
 #define POOL_MAX_PAYLOAD        65535
 #define POOL_DEFAULT_MTU        1400
 #define POOL_MIN_MTU            512
@@ -57,12 +66,12 @@
 #define POOL_PUZZLE_DIFFICULTY  16  /* minimum, spec 13.8 (P11) */
 #define POOL_MAX_FRAGS          256
 #define POOL_FRAG_TIMEOUT_MS    5000
-#define POOL_IP_PROTO           253  /* IANA experimental protocol number */
+#define POOL_IP_PROTO           253  /* RFC 3692 experimental protocol number */
 
 /* Transport modes */
-#define POOL_TRANSPORT_TCP      0    /* TCP overlay (default) */
-#define POOL_TRANSPORT_RAW      1    /* Raw IP protocol 253 */
-#define POOL_TRANSPORT_AUTO     2    /* Try raw first, fall back to TCP */
+#define POOL_TRANSPORT_TCP      0    /* POOL over a TCP connection (the migration path) */
+#define POOL_TRANSPORT_RAW      1    /* POOL as IP protocol 253, no TCP underneath */
+#define POOL_TRANSPORT_AUTO     2    /* Try IP 253 first, fall back to TCP */
 
 /* ---- Packet Types (4 bits) ---- */
 
@@ -78,7 +87,9 @@
 #define POOL_PKT_ROLLBACK       0x9
 #define POOL_PKT_DISCOVER       0xA
 #define POOL_PKT_JOURNAL        0xB
-#define POOL_PKT_INTEGRITY      0xC  /* T2/T4: Peer crypto challenge-response */
+/* 0xC was INTEGRITY, a challenge the peer answered with the session key.
+ * Every authenticated packet already proves that, and the answer reused the
+ * packet's own AEAD nonce, so v5 has no such packet; 0xC is unassigned. */
 
 /* ---- Flags (16 bits) ---- */
 
@@ -94,6 +105,12 @@
 #define POOL_FLAG_JOURNAL_SYNC  (1 << 9)
 #define POOL_FLAG_PARTIAL       (1 << 10)
 #define POOL_FLAG_CONFIG_CONFIRM_REQ (1 << 11)
+/* Set on every session packet the responder (the side that accepted the
+ * handshake) sends, clear on the initiator's. The header is authenticated,
+ * so a packet reflected back at its sender is refused, and on IP 253 the
+ * flag tells the two ends of one session apart when both live in one node. */
+#define POOL_FLAG_RESPONDER     (1 << 12)
+#define POOL_FLAG_RESERVED_MASK 0xE000  /* bits 13-15: zero, refused if set */
 
 /* ---- Session States ---- */
 
@@ -106,15 +123,37 @@
 
 /* ---- Error Codes ---- */
 
-#define POOL_ERR_NONE           0x00
-#define POOL_ERR_AUTH_FAIL      0x01
-#define POOL_ERR_SESSION_FULL   0x02
-#define POOL_ERR_PROTOCOL       0x03
-#define POOL_ERR_TIMEOUT        0x04
-#define POOL_ERR_MTU_EXCEEDED   0x05
-#define POOL_ERR_VERSION        0x06
+/* CLOSE codes. These are wire values and must equal linux/pool.h's; the
+ * two lists used to disagree (0x02 was SESSION_FULL here and DECRYPT_FAIL
+ * there), so a CLOSE meant different things to the two engines. */
+#define POOL_ERR_NONE            0x00
+#define POOL_ERR_AUTH_FAIL       0x01
+#define POOL_ERR_DECRYPT_FAIL    0x02
+#define POOL_ERR_SEQ_INVALID     0x03
+#define POOL_ERR_FRAG_TIMEOUT    0x04
+#define POOL_ERR_MTU_EXCEEDED    0x05
+#define POOL_ERR_CONFIG_REJECT   0x06
+#define POOL_ERR_REKEY_FAIL      0x07
+#define POOL_ERR_JOURNAL_FULL    0x08
+#define POOL_ERR_OVERLOAD        0x09
+#define POOL_ERR_VERSION_MISMATCH 0x0A
+#define POOL_ERR_SESSION_FULL    0x0B
+#define POOL_ERR_NO_SERVICE      0x0C  /* nothing listens on the service asked for */
 
-/* ---- On-wire Packet Header (80 bytes, packed) ---- */
+/* ---- On-wire Packet Header (48 bytes, packed) ----
+ *
+ * On an established session the whole header is the AEAD's associated
+ * data and the payload is ChaCha20-Poly1305 ciphertext followed by its
+ * 16-byte tag, so one tag covers header and payload; v4's separate
+ * HMAC-SHA256 field is gone. payload_len counts the tag. Handshake packets
+ * (INIT, CHALLENGE, RESPONSE, ACK and a handshake CLOSE) travel before any
+ * key exists and are bound by the handshake transcript instead.
+ *
+ * seq is the AEAD nonce's counter: nonce = prefix || be64(seq), where the
+ * 4-byte prefix comes out of the same key derivation as the key, and the
+ * key belongs to one direction of one session epoch, so a nonce never
+ * repeats under a key. On IP 253 the handshake carries the initiator's
+ * random handshake id in seq, since there is no connection to name it. */
 
 #pragma pack(push, 1)
 
@@ -129,7 +168,23 @@ struct pool_header {
     uint16_t payload_len;
     uint8_t  channel;
     uint8_t  reserved1;
-    uint8_t  hmac[POOL_HMAC_SIZE];
+};
+
+/* ---- IP 253 transport header (24 bytes, first in every session payload)
+ *
+ * IP gives no delivery guarantee, so on a raw session the first 24 bytes
+ * of every packet's plaintext carry selective-repeat ARQ state (inside the
+ * AEAD, so a forger cannot ack or nack anything). rseq 0 marks a packet
+ * that is never retransmitted (MTU probes, CLOSE, pure acks); every other
+ * packet is delivered to the session exactly once and in rseq order. TCP
+ * sessions do not carry it. */
+
+#define POOL_RAW_TH_SIZE        24
+
+struct pool_raw_th {
+    uint64_t rseq;     /* reliable sequence number, big-endian; 0 = unreliable */
+    uint64_t rack;     /* big-endian: every rseq below this has arrived */
+    uint64_t rsack;    /* big-endian bitmap: bit i = rseq rack + 1 + i arrived */
 };
 
 /* ---- Telemetry (embedded in HEARTBEAT payload) ---- */
@@ -164,6 +219,10 @@ struct pool_frag_header {
 struct pool_discover_payload {
     uint16_t probe_mtu;
 };
+
+/* Compile-time check of the wire sizes above. */
+typedef char pool_header_size_check[(sizeof(struct pool_header) == POOL_HEADER_SIZE) ? 1 : -1];
+typedef char pool_raw_th_size_check[(sizeof(struct pool_raw_th) == POOL_RAW_TH_SIZE) ? 1 : -1];
 
 #pragma pack(pop)
 

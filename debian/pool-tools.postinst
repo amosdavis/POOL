@@ -1,0 +1,22 @@
+#!/bin/sh
+# The group /dev/pool belongs to (lib/udev/rules.d/60-pool.rules). Its
+# members may make and drive their own POOL sessions without root; an
+# operator adds users to it deliberately (adduser <user> pool).
+set -e
+
+case "$1" in
+    configure)
+        if ! getent group pool >/dev/null; then
+            addgroup --system pool
+        fi
+        # A module already loaded keeps root:root until udev looks again
+        if command -v udevadm >/dev/null 2>&1; then
+            udevadm control --reload-rules >/dev/null 2>&1 || true
+            udevadm trigger --subsystem-match=pool >/dev/null 2>&1 || true
+        fi
+        ;;
+esac
+
+#DEBHELPER#
+
+exit 0

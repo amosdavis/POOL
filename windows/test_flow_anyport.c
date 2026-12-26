@@ -553,7 +553,7 @@ static uint32_t wait_for_one_visible_session(DWORD timeout_ms)
     ULONGLONG dl = GetTickCount64() + timeout_ms;
 
     while (GetTickCount64() < dl) {
-        uint32_t n = pool_km_list_sessions(infos, POOL_MAX_SESSIONS);
+        uint32_t n = pool_km_list_sessions(infos, POOL_MAX_SESSIONS, NULL);
         uint32_t i;
         for (i = 0; i < n; i++) {
             if (infos[i].state == POOL_STATE_ESTABLISHED)
@@ -914,7 +914,7 @@ int main(void)
 
         srv_idx = wait_for_one_visible_session(5000);
         CHECK(srv_idx != 0xFFFFFFFFu, "T1 listener session visible");
-        CHECK(pool_km_list_sessions(infos, POOL_MAX_SESSIONS) == 1,
+        CHECK(pool_km_list_sessions(infos, POOL_MAX_SESSIONS, NULL) == 1,
               "T1 flow-owned client session omitted from list_sessions");
         CHECK(pool_km_session_is_flow_owned(srv_idx) == 0,
               "T1 listener session is not flow_owned");
@@ -1115,7 +1115,7 @@ int main(void)
         CHECK(cc.sess_idx >= 0, "T7 client connected over inbound flow");
 
         /* Only client session should be visible; inbound flow session hidden */
-        CHECK(pool_km_list_sessions(infos, POOL_MAX_SESSIONS) == 1 &&
+        CHECK(pool_km_list_sessions(infos, POOL_MAX_SESSIONS, NULL) == 1 &&
               infos[0].index == cli_idx,
               "T7 inbound flow_owned session omitted from list_sessions");
 

@@ -121,6 +121,9 @@ static inline int pool_open_private(const char *path, int flags, int mode)
 #ifndef ENOTCONN
 #define ENOTCONN 126
 #endif
+#ifndef EDQUOT
+#define EDQUOT 122  /* quota exceeded: MinGW's errno.h does not define it */
+#endif
 
 /*
  * Largest POOL_IOC_SET_IDENTITY kel_len either transport will carry.
@@ -475,8 +478,37 @@ static int pool_win_set_errno(int32_t code)
     case POOL_WIN_ERR_BUSY:
         errno = EBUSY;
         break;
+    case POOL_WIN_ERR_DESTADDRREQ:
+        errno = EDESTADDRREQ;
+        break;
+    case POOL_WIN_ERR_ACCES:
+        errno = EACCES;
+        break;
+    case POOL_WIN_ERR_PROTONOSUPPORT:
+        errno = EPROTONOSUPPORT;
+        break;
+    case POOL_WIN_ERR_CONNREFUSED:
+        errno = ECONNREFUSED;
+        break;
+    case POOL_WIN_ERR_PERM:
+        errno = EPERM;
+        break;
+    case POOL_WIN_ERR_NOENT:
+        errno = ENOENT;
+        break;
+    case POOL_WIN_ERR_ADDRINUSE:
+        errno = EADDRINUSE;
+        break;
+    case POOL_WIN_ERR_BADF:
+        errno = EBADF;
+        break;
+    case POOL_WIN_ERR_OPNOTSUPP:
+        errno = EOPNOTSUPP;
+        break;
     case POOL_WIN_ERR_IO:
     case POOL_WIN_ERR_GENERIC:
+        errno = EIO;
+        break;
     default:
         errno = EIO;
         break;
@@ -585,6 +617,15 @@ static void pool_win_sessions_copy(struct pool_session_list *slist,
         out[i].telemetry.config_version = in[i].config_version;
         out[i].telemetry.state_digest = in[i].state_digest;
         out[i].telemetry.journal_head = in[i].journal_head;
+        /* The identity the handshake proved for the peer, and whose
+         * session it is (the fields Linux's pool_session_info carries
+         * after telemetry; the wire form is pool_win_session_info) */
+        memcpy(out[i].peer_node_addr, in[i].peer_node_addr, POOL_ADDR_SIZE);
+        out[i].peer_kel_sn = in[i].peer_kel_sn;
+        out[i].role = in[i].role;
+        out[i].transport = in[i].transport;
+        out[i].service_port = in[i].service_port;
+        out[i].owned = in[i].owned;
     }
     slist->count = n;
 }
@@ -596,6 +637,10 @@ struct pool_win_fd_slot {
     HANDLE h;
     int is_kernel;
     int used;
+    /* Service-pipe descriptors: the anchor token POOL_CMD_OPEN issued,
+     * which is the owner the engine holds for this descriptor. 0 for
+     * kernel handles, where the handle itself is the owner. */
+    uint64_t token;
 };
 
 static INIT_ONCE g_pool_fd_once = INIT_ONCE_STATIC_INIT;
@@ -648,6 +693,62 @@ static int pool_win_fd_lookup(int fd, HANDLE *out_h, int *out_is_kernel)
     return 0;
 }
 
+/* The owner the engine holds for fd: the device handle in the driver,
+ * the anchor token in the service. -1 when fd is not a POOL descriptor. */
+static inline int pool_win_fd_owner(int fd, uint64_t *out_owner)
+{
+    int idx = fd - POOL_WIN_FD_BASE;
+    if (idx < 0 || idx >= POOL_WIN_MAX_FDS)
+        return -1;
+    InitOnceExecuteOnce(&g_pool_fd_once, pool_win_fd_init_cb, NULL, NULL);
+    EnterCriticalSection(&g_pool_fd_cs);
+    if (!g_pool_fds[idx].used) {
+        LeaveCriticalSection(&g_pool_fd_cs);
+        return -1;
+    }
+    *out_owner = g_pool_fds[idx].is_kernel
+                     ? (uint64_t)(uintptr_t)g_pool_fds[idx].h
+                     : g_pool_fds[idx].token;
+    LeaveCriticalSection(&g_pool_fd_cs);
+    return 0;
+}
+
+/*
+ * POOL_IOC_ACCEPT's into_fd, on Windows: the descriptor the session is
+ * owned by (POOL_ACCEPT_INTO), or the caller itself. Resolved through the
+ * fd table to the owner the engine holds -- the device handle in the
+ * driver, the anchor token in the service (see pool_win_fd_lookup's
+ * counterpart in pool_win_service.c). An into_fd that is not a POOL
+ * descriptor is EBADF; one that is, but not of the same kind as the
+ * caller's, is EINVAL, as fget() + the f_op check on Linux.
+ */
+static inline int pool_win_accept_into(int fd, int into_fd,
+                                       uint64_t *out_owner)
+{
+    uint64_t into_token = 0;
+    int idx = into_fd - POOL_WIN_FD_BASE;
+
+    if (pool_win_fd_owner(fd, out_owner) < 0)
+        return EBADF;
+    if (into_fd == fd)
+        return 0;
+    if (idx < 0 || idx >= POOL_WIN_MAX_FDS)
+        return EBADF;
+    InitOnceExecuteOnce(&g_pool_fd_once, pool_win_fd_init_cb, NULL, NULL);
+    EnterCriticalSection(&g_pool_fd_cs);
+    if (!g_pool_fds[idx].used ||
+        g_pool_fds[idx].is_kernel != g_pool_fds[fd - POOL_WIN_FD_BASE].is_kernel) {
+        LeaveCriticalSection(&g_pool_fd_cs);
+        return (g_pool_fds[idx].used) ? EINVAL : EBADF;
+    }
+    into_token = g_pool_fds[idx].is_kernel
+                     ? (uint64_t)(uintptr_t)g_pool_fds[idx].h
+                     : g_pool_fds[idx].token;
+    LeaveCriticalSection(&g_pool_fd_cs);
+    *out_owner = into_token;
+    return 0;
+}
+
 static inline int pool_dev_available(void)
 {
     HANDLE h = CreateFileA(POOL_WIN_DEVICE_PATH_A, GENERIC_READ | GENERIC_WRITE,
@@ -668,6 +769,10 @@ static inline int pool_dev_open(void)
     HANDLE h = CreateFileA(POOL_WIN_DEVICE_PATH_A, GENERIC_READ | GENERIC_WRITE,
                            0, NULL, OPEN_EXISTING, 0, NULL);
     int fd;
+    struct pool_pipe_cmd cmd;
+    struct pool_pipe_resp resp;
+    DWORD written = 0, read_bytes = 0;
+    uint64_t token = 0;
 
     if (h != INVALID_HANDLE_VALUE) {
         fd = pool_win_fd_alloc(h, 1);
@@ -679,13 +784,32 @@ static inline int pool_dev_open(void)
     }
 
     h = pool_win_open_pipe_handle();
+    if (h != INVALID_HANDLE_VALUE) {
+        /* The anchor: the service issues this descriptor's owner token
+         * and holds the connection; every command names it in
+         * pool_pipe_cmd.owner, and closing it releases what it owns. */
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.cmd = POOL_CMD_OPEN;
+        cmd.len = 0;
+        if (WriteFile(h, &cmd, (DWORD)offsetof(struct pool_pipe_cmd, data),
+                      &written, NULL) &&
+            written == (DWORD)offsetof(struct pool_pipe_cmd, data) &&
+            ReadFile(h, &resp, (DWORD)sizeof(resp), &read_bytes, NULL) &&
+            read_bytes >= offsetof(struct pool_pipe_resp, data) &&
+            resp.len >= sizeof(token) &&
+            resp.result >= 0) {
+            memcpy(&token, resp.data, sizeof(token));
+        }
+        CloseHandle(h);
+    }
     if (h == INVALID_HANDLE_VALUE)
         return -1;
-    CloseHandle(h);
 
     fd = pool_win_fd_alloc(INVALID_HANDLE_VALUE, 0);
     if (fd < 0)
         errno = EMFILE;
+    else if (token)
+        g_pool_fds[fd - POOL_WIN_FD_BASE].token = token;
     return fd;
 }
 
@@ -705,6 +829,7 @@ static inline int pool_dev_close(int fd)
         g_pool_fds[idx].used = 0;
         g_pool_fds[idx].h = INVALID_HANDLE_VALUE;
         g_pool_fds[idx].is_kernel = 0;
+        g_pool_fds[idx].token = 0;
     }
     LeaveCriticalSection(&g_pool_fd_cs);
     if (is_kernel && h != INVALID_HANDLE_VALUE)
@@ -739,7 +864,7 @@ static inline int pool_win_get_intercept(int fd, struct pool_win_intercept *out)
     return 0;
 }
 
-static int pool_win_km_ioctl(HANDLE h, unsigned long req, va_list ap)
+static int pool_win_km_ioctl(HANDLE h, int fd, unsigned long req, va_list ap)
 {
     DWORD ret_bytes = 0;
     int32_t res = 0;
@@ -763,6 +888,7 @@ static int pool_win_km_ioctl(HANDLE h, unsigned long req, va_list ap)
         wreq.peer_port = creq->peer_port;
         wreq.addr_family = creq->addr_family;
         wreq.pool_version = creq->pool_version;
+        wreq.flags = creq->flags;
         memcpy(wreq.expect_addr, creq->expect_addr, sizeof(wreq.expect_addr));
         if (!DeviceIoControl(h, IOCTL_POOL_CONNECT, &wreq, sizeof(wreq),
                              &res, sizeof(res), &ret_bytes, NULL) ||
@@ -839,7 +965,7 @@ static int pool_win_km_ioctl(HANDLE h, unsigned long req, va_list ap)
             errno = EIO;
             return -1;
         } else {
-            struct pool_km_recv_out *kout = (struct pool_km_recv_out *)out_buf;
+    struct pool_km_recv_out *kout = (struct pool_km_recv_out *)out_buf;
             if (kout->result < 0) {
                 int32_t err_code = kout->result;
                 /* EMSGSIZE: the message stays queued; report its size */
@@ -864,13 +990,14 @@ static int pool_win_km_ioctl(HANDLE h, unsigned long req, va_list ap)
                  * success, silently truncating the message and overwriting
                  * rreq->len with the truncated length, destroying the
                  * "size needed" value the EMSGSIZE contract exists to
-                 * deliver. Refuse instead: nothing is copied, rreq->len is
-                 * left untouched, and the reply's own length is reported
-                 * back as the error the caller's buffer could not carry.
+                 * deliver. Refuse instead: nothing is copied, and rreq->len
+                 * carries the size the message needs, as in the EMSGSIZE
+                 * branch above. It is read before out_buf (which kout
+                 * points into) is freed.
                  */
                 if (kout->len > want) {
-                    free(out_buf);
                     rreq->len = kout->len;
+                    free(out_buf);
                     return pool_win_set_errno(POOL_WIN_ERR_MSGSIZE);
                 }
                 if (copy_len > 0)
@@ -914,6 +1041,11 @@ static int pool_win_km_ioctl(HANDLE h, unsigned long req, va_list ap)
 
     if (req == (unsigned long)POOL_IOC_SESSIONS) {
         struct pool_session_list *slist = va_arg(ap, struct pool_session_list *);
+        /* A caller built against another layout gets EINVAL, not an
+         * array written at the wrong stride (linux/pool_main.c) */
+        if (slist->info_size != sizeof(struct pool_session_info) ||
+            slist->reserved)
+            return pool_win_set_errno(POOL_WIN_ERR_INVAL);
         uint32_t cap_cnt = slist->max_sessions ? slist->max_sessions : POOL_MAX_SESSIONS;
         size_t out_sz;
         struct pool_win_session_info *infos;
@@ -1013,6 +1145,74 @@ static int pool_win_km_ioctl(HANDLE h, unsigned long req, va_list ap)
         return (res < 0) ? pool_win_set_errno(res) : res;
     }
 
+    if (req == (unsigned long)POOL_IOC_LISTEN_EX) {
+        struct pool_listen_req *lreq = va_arg(ap, struct pool_listen_req *);
+        /* struct pool_win_listen_req is byte-identical to
+         * struct pool_listen_req (port, flags, 5 reserved) */
+        if (!DeviceIoControl(h, IOCTL_POOL_LISTEN_EX, lreq, sizeof(*lreq),
+                             &res, sizeof(res), &ret_bytes, NULL) ||
+            ret_bytes < sizeof(res)) {
+            errno = EIO;
+            return -1;
+        }
+        return (res < 0) ? pool_win_set_errno(res) : res;
+    }
+
+    if (req == (unsigned long)POOL_IOC_UNLISTEN) {
+        uint16_t *pport = va_arg(ap, uint16_t *);
+        if (!DeviceIoControl(h, IOCTL_POOL_UNLISTEN, pport, sizeof(uint16_t),
+                             &res, sizeof(res), &ret_bytes, NULL) ||
+            ret_bytes < sizeof(res)) {
+            errno = EIO;
+            return -1;
+        }
+        return (res < 0) ? pool_win_set_errno(res) : res;
+    }
+
+    if (req == (unsigned long)POOL_IOC_ACCEPT) {
+        struct pool_accept_req *areq = va_arg(ap, struct pool_accept_req *);
+        struct pool_win_accept_req wreq;
+        uint64_t into_owner = 0;
+        int bad;
+        if (areq->flags & ~POOL_ACCEPT_FLAGS_ALL) {
+            errno = EINVAL;
+            return -1;
+        }
+        bad = pool_win_accept_into(fd, (areq->flags & POOL_ACCEPT_INTO)
+                                            ? areq->into_fd : fd,
+                                   &into_owner);
+        if (bad) {
+            errno = bad;
+            return -1;
+        }
+        memset(&wreq, 0, sizeof(wreq));
+        wreq.port = areq->port;
+        wreq.timeout_ms = areq->timeout_ms;
+        wreq.flags = areq->flags;
+        wreq.into = into_owner;
+        if (!DeviceIoControl(h, IOCTL_POOL_ACCEPT, &wreq, sizeof(wreq),
+                             &res, sizeof(res), &ret_bytes, NULL) ||
+            ret_bytes < sizeof(res)) {
+            errno = EIO;
+            return -1;
+        }
+        if (res < 0)
+            return pool_win_set_errno(res);
+        areq->session_idx = (uint32_t)res;
+        return 0;
+    }
+
+    if (req == (unsigned long)POOL_IOC_PEERS) {
+        struct pool_peers_req *preq = va_arg(ap, struct pool_peers_req *);
+        if (!DeviceIoControl(h, IOCTL_POOL_PEERS, preq, sizeof(*preq),
+                             &res, sizeof(res), &ret_bytes, NULL) ||
+            ret_bytes < sizeof(res)) {
+            errno = EIO;
+            return -1;
+        }
+        return (res < 0) ? pool_win_set_errno(res) : res;
+    }
+
     errno = EINVAL;
     return -1;
 }
@@ -1033,7 +1233,7 @@ static inline int pool_dev_ioctl(int fd, unsigned long req, ...)
 
     if (is_kernel) {
         va_start(ap, req);
-        rc = pool_win_km_ioctl(dev_h, req, ap);
+        rc = pool_win_km_ioctl(dev_h, fd, req, ap);
         va_end(ap);
         return rc;
     }
@@ -1046,6 +1246,9 @@ static inline int pool_dev_ioctl(int fd, unsigned long req, ...)
         errno = ENOMEM;
         return -1;
     }
+    /* The service names this descriptor by its anchor token */
+    if (pool_win_fd_owner(fd, &cmd->owner) == 0)
+        cmd->owner = cmd->owner;
 
     va_start(ap, req);
 
@@ -1176,6 +1379,14 @@ static inline int pool_dev_ioctl(int fd, unsigned long req, ...)
         }
     } else if (req == (unsigned long)POOL_IOC_SESSIONS) {
         struct pool_session_list *slist = va_arg(ap, struct pool_session_list *);
+        /* A caller built against another layout gets EINVAL, not an
+         * array written at the wrong stride (linux/pool_main.c) */
+        if (slist->info_size != sizeof(struct pool_session_info) ||
+            slist->reserved) {
+            errno = EINVAL;
+            rc = -1;
+            goto out;
+        }
         cmd->cmd = POOL_CMD_SESSIONS;
         cmd->len = 0;
         if (pool_win_pipe_transact(cmd, resp) < 0) {
@@ -1188,6 +1399,78 @@ static inline int pool_dev_ioctl(int fd, unsigned long req, ...)
                 (const struct pool_win_session_info *)resp->data,
                 resp->len / (uint32_t)sizeof(struct pool_win_session_info));
             rc = 0;
+        }
+    } else if (req == (unsigned long)POOL_IOC_LISTEN_EX) {
+        struct pool_listen_req *lreq = va_arg(ap, struct pool_listen_req *);
+        cmd->cmd = POOL_CMD_LISTEN_EX;
+        cmd->len = sizeof(*lreq);
+        memcpy(cmd->data, lreq, sizeof(*lreq));
+        if (pool_win_pipe_transact(cmd, resp) < 0) {
+            rc = -1;
+        } else if (resp->result < 0) {
+            rc = pool_win_set_errno(resp->result);
+        } else {
+            rc = resp->result;
+        }
+    } else if (req == (unsigned long)POOL_IOC_UNLISTEN) {
+        uint16_t *pport = va_arg(ap, uint16_t *);
+        cmd->cmd = POOL_CMD_UNLISTEN;
+        cmd->len = sizeof(uint16_t);
+        memcpy(cmd->data, pport, sizeof(uint16_t));
+        if (pool_win_pipe_transact(cmd, resp) < 0) {
+            rc = -1;
+        } else if (resp->result < 0) {
+            rc = pool_win_set_errno(resp->result);
+        } else {
+            rc = resp->result;
+        }
+    } else if (req == (unsigned long)POOL_IOC_ACCEPT) {
+        struct pool_accept_req *areq = va_arg(ap, struct pool_accept_req *);
+        struct pool_win_accept_req wreq;
+        uint64_t into_owner = 0;
+        int bad;
+        if (areq->flags & ~POOL_ACCEPT_FLAGS_ALL) {
+            errno = EINVAL;
+            rc = -1;
+            goto out;
+        }
+        /* The pipe path has no device handle: into_fd resolves to the
+         * anchor token (the same owner the service holds for it) */
+        bad = pool_win_accept_into(fd, (areq->flags & POOL_ACCEPT_INTO)
+                                            ? areq->into_fd : fd,
+                                   &into_owner);
+        if (bad) {
+            errno = bad;
+            rc = -1;
+            goto out;
+        }
+        memset(&wreq, 0, sizeof(wreq));
+        wreq.port = areq->port;
+        wreq.timeout_ms = areq->timeout_ms;
+        wreq.flags = areq->flags;
+        wreq.into = into_owner;
+        cmd->cmd = POOL_CMD_ACCEPT;
+        cmd->len = sizeof(wreq);
+        memcpy(cmd->data, &wreq, sizeof(wreq));
+        if (pool_win_pipe_transact(cmd, resp) < 0) {
+            rc = -1;
+        } else if (resp->result < 0) {
+            rc = pool_win_set_errno(resp->result);
+        } else {
+            areq->session_idx = (uint32_t)resp->result;
+            rc = 0;
+        }
+    } else if (req == (unsigned long)POOL_IOC_PEERS) {
+        struct pool_peers_req *preq = va_arg(ap, struct pool_peers_req *);
+        cmd->cmd = POOL_CMD_PEERS;
+        cmd->len = sizeof(*preq);
+        memcpy(cmd->data, preq, sizeof(*preq));
+        if (pool_win_pipe_transact(cmd, resp) < 0) {
+            rc = -1;
+        } else if (resp->result < 0) {
+            rc = pool_win_set_errno(resp->result);
+        } else {
+            rc = resp->result;
         }
     } else if (req == (unsigned long)POOL_IOC_CLOSE_SESS) {
         uint32_t *pidx = va_arg(ap, uint32_t *);

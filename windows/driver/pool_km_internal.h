@@ -73,7 +73,7 @@
  * the v3 RESPONSE, whose identity tail is 1088 bytes further out. See the
  * same constant in linux/pool_internal.h, which is where the arithmetic is
  * written out. */
-#define POOL_HS_BUF_SIZE       (POOL_HS2_RESP_ID_FIXED_V3 + POOL_KEL_MAX_LEN)
+#define POOL_HS_BUF_SIZE       (POOL_HS2_RESP_ID_FIXED_PQ + POOL_KEL_MAX_LEN)
 #define POOL_HS_INIT_LEN       1200
 #define POOL_KEL_FLOORS        128
 #define POOL_RX_QUEUE_MAX      512
@@ -111,34 +111,46 @@
 #define POOL_KM_REPLAY_WINDOW  64
 
 /* P01: sequence numbers start below 2^62 and never pass 2^63 - 1, so the
- * counter cannot wrap within a key epoch. The counter carries on across
- * rekeys (only the keys change), which keeps peers' replay windows valid. */
+ * counter cannot wrap within a key epoch. Every epoch's key starts its own
+ * random sequence (v5), with its own replay window at the peer. */
 #define POOL_KM_SEQ_INIT_MASK  ((1ULL << 62) - 1)
 #define POOL_KM_SEQ_LIMIT      ((1ULL << 63) - 1)
 
-/* Rekey triggers (spec 4.4 and 5.4, RT-S03). No key outlives the spec's
- * 1 hour or POOL_REKEY_PACKETS. The handshake client rotates first, before
- * the points where Linux peers start their own; the server starts one only
- * when its client has not (a browser client never does), still within the
- * hour. Different deadlines keep the two ends from starting at the same
- * moment (P06). */
-#define POOL_KM_REKEY_CLIENT_SEC  3300
-#define POOL_KM_REKEY_SERVER_SEC  3540
-#define POOL_KM_REKEY_CLIENT_PKTS ((uint64_t)POOL_REKEY_PACKETS / 2)
-#define POOL_KM_REKEY_SERVER_PKTS ((uint64_t)POOL_REKEY_PACKETS / 2 + POOL_REKEY_PACKETS / 8)
-#define POOL_KM_REKEY_PAYLOAD     (8 + POOL_KEY_SIZE) /* be64 epoch + new key */
+/* v5 rekey (linux/pool_session.c, spec 13.6, P06). Either end asks when
+ * its session's limits are reached -- config rekey_packets packets under
+ * one key (at most POOL_REKEY_PACKETS) or rekey_sec seconds (at most
+ * POOL_REKEY_SEC); a CONFIG may only lower them. REKEY payloads:
+ *   REQUEST  be64 epoch || 0x01 || pub_a              (41 bytes)
+ *   ANSWER   be64 epoch || 0x02 || pub_b || pub_a     (73 bytes)
+ * Simultaneous requests: the initiator's stands. */
+#define POOL_KM_REKEY_NONE       0
+#define POOL_KM_REKEY_REQUESTED  1   /* our REQUEST is out, no ANSWER yet */
+#define POOL_KM_REKEY_ANSWERED   2   /* we answered; we switch when the peer does */
+#define POOL_KM_REKEY_SWITCHED   3   /* we requested, got the ANSWER, switched */
+#define POOL_KM_REKEY_REQUEST      0x01
+#define POOL_KM_REKEY_ANSWER       0x02
+#define POOL_KM_REKEY_REQUEST_LEN  (8 + 1 + POOL_KEY_SIZE)
+#define POOL_KM_REKEY_ANSWER_LEN   (8 + 1 + 2 * POOL_KEY_SIZE)
+/* a request nobody answered is given up after this */
+#define POOL_KM_REKEY_GIVEUP_MS    30000
 
-/* recv_packet: authenticated but discarded (replay, stale, plaintext) */
+/* recv_packet: authenticated but discarded */
 #define POOL_KM_RX_DROP        1
+/* recv_packet: a packet of another version (CLOSE VERSION_MISMATCH) */
+#define POOL_KM_RX_VERSION     2
+
+/* POOL_IOC_ACCEPT's wait when the caller gives none (linux/pool_internal.h) */
+#define POOL_ACCEPT_TIMEOUT_MS 5000
+
+/* Every caller that can open \\.\POOL (SDDL_DEVOBJ_SYS_ALL_ADM_ALL) or the
+ * service pipe (SYSTEM and Administrators) is an administrator: the
+ * CAP_NET_ADMIN caller of linux/pool_main.c. */
+#define POOL_KM_CALLER_ADMIN   1
 
 /* Peers send a HEARTBEAT every POOL_HEARTBEAT_SEC and answer ours with an
  * ACK; a session that hears nothing for this long is treated as dead
  * (dead peers found within ~90 s, as on Linux). */
 #define POOL_KM_DEAD_PEER_SEC  90
-
-/* After a rekey the previous keys stay usable until the peer sends under
- * the new ones, but never longer than this (spec 5.4: old keys are wiped) */
-#define POOL_KM_REKEY_OLD_SEC  30
 
 /* P05: DISCOVER (MTU probe) answers per session: a burst, then 1 a second */
 #define POOL_KM_DISCOVER_BURST 8
@@ -384,21 +396,93 @@ typedef struct _POOL_KM_SOCKET {
 } POOL_KM_SOCKET;
 #endif
 
-/* ---- Per-session crypto state ---- */
+/* ---- Anti-replay window (N02) ---- */
+
+struct pool_km_replay {
+    int      seen;    /* 0 until the first packet under these keys */
+    uint64_t top;     /* highest sequence accepted */
+    uint64_t bitmap;  /* bit i: sequence (top - i) accepted */
+};
+
+/* ---- Per-session crypto state (v5: linux/pool_internal.h) ----
+ *
+ * One ChaCha20-Poly1305 key per direction and epoch, each with the four
+ * bytes that open its nonces: HKDF-SHA256 (32 zero bytes of salt, the epoch
+ * secret, "pool v5 i2r" or "pool v5 r2i", 36 bytes), key = okm[0:32],
+ * prefix = okm[32:36]. The nonce is prefix || be64(seq). Each receiving key
+ * has its own anti-replay window (RT-K05): rx_cur is the key the peer seals
+ * with now, rx_alt the next epoch's (NEXT) during a rekey or the last
+ * epoch's (OLD) for POOL_KM_REKEY_GRACE_MS after one.
+ */
+struct pool_km_traffic_key {
+    uint8_t  key[POOL_KEY_SIZE];
+    uint8_t  prefix[4];      /* nonce[0:3], session- and direction-unique */
+    uint8_t  valid;
+};
+
+struct pool_km_rx_key {
+    struct pool_km_traffic_key k;
+    struct pool_km_replay replay;
+};
+
+#define POOL_KM_RXK_NONE   0
+#define POOL_KM_RXK_NEXT   1   /* the next epoch's key; the peer has not used it */
+#define POOL_KM_RXK_OLD    2   /* the last epoch's key, for packets in flight */
+
+#define POOL_KM_REKEY_GRACE_MS 3000
+
+/* pool_km_open_packet: -EALREADY and -EBADMSG on Linux */
+#define POOL_KM_OPEN_REPLAYED  (-2)   /* every key that could open it saw it */
+#define POOL_KM_OPEN_BADMSG    (-1)   /* no receiving key opens it */
 
 typedef struct _POOL_KM_CRYPTO {
-    uint8_t  local_privkey[POOL_KEY_SIZE];
+    uint8_t  local_privkey[POOL_KEY_SIZE];   /* handshake ephemeral */
     uint8_t  local_pubkey[POOL_KEY_SIZE];
     uint8_t  remote_pubkey[POOL_KEY_SIZE];
-    uint8_t  shared_secret[POOL_KEY_SIZE];
-    uint8_t  session_key[POOL_KEY_SIZE];
-    uint8_t  hmac_key[POOL_KEY_SIZE];
-    /* L3-09: no seq_key. It was derived and never read; the sequence start
-     * comes from pool_km_random() (see pool_km_derive_keys). */
-    uint64_t local_seq;
-    uint64_t remote_seq;
-    uint32_t packets_since_rekey;
+    uint8_t  shared_secret[POOL_KEY_SIZE];   /* chain secret of this epoch */
+    uint8_t  next_secret[POOL_KEY_SIZE];     /* the next one, during a rekey */
+    uint8_t  role;                           /* POOL_ROLE_INITIATOR / _RESPONDER */
+    struct pool_km_traffic_key tx;           /* this end seals with it */
+    struct pool_km_traffic_key tx_next;      /* answerer: sealed with once settled */
+    uint64_t tx_next_seq;                    /* tx_next's random first sequence */
+    struct pool_km_rx_key rx_cur;
+    struct pool_km_rx_key rx_alt;
+    uint8_t  rx_alt_state;                   /* POOL_KM_RXK_* */
+    uint64_t rx_alt_until_ns;                /* an OLD key is wiped after this */
+    /* L3-09: no seq_key; the sequence start comes from pool_km_random() */
+    uint64_t local_seq;                      /* last sequence sealed under tx */
+    uint64_t remote_seq;                     /* last sequence opened */
+    uint32_t packets_since_rekey;            /* sealed under tx */
+    uint64_t last_rekey_ns;                  /* tx last changed (mono) */
 } POOL_KM_CRYPTO;
+
+/* ---- Runtime configuration (linux/pool_config.c) ---- */
+
+struct pool_km_rtconfig {
+    uint32_t version;
+    uint32_t prev_version;
+    uint8_t  config_hash[POOL_HMAC_SIZE];
+    uint8_t  prev_hash[POOL_HMAC_SIZE];
+    uint64_t timestamp;
+    uint64_t rollback_deadline_ns;   /* mono; 0 once confirmed */
+    uint32_t rekey_packets;          /* never above POOL_REKEY_PACKETS */
+    uint32_t rekey_sec;              /* never above POOL_REKEY_SEC */
+    uint16_t heartbeat_sec;
+    uint16_t mtu_min;
+    uint16_t mtu_max;
+};
+
+struct pool_km_session_config {
+    struct pool_km_rtconfig cur;             /* in force */
+    struct pool_km_rtconfig last_confirmed;  /* what a rollback restores */
+    struct pool_km_rtconfig prev;            /* the one cur replaced */
+    int tentative;                           /* cur is unconfirmed */
+};
+
+/* Who drives a session or a listener (linux/pool_main.c): a \\.\POOL
+ * handle's FILE_OBJECT in the driver, a descriptor's anchor in the service.
+ * NULL is nobody's: the node's own. */
+typedef const void *POOL_KM_OWNER;
 
 /* ---- RX queue entry ---- */
 
@@ -439,14 +523,6 @@ struct pool_km_frag {
     uint32_t  nranges;    /* disjoint covered ranges, sorted by off */
 };
 
-/* ---- Anti-replay window (N02) ---- */
-
-struct pool_km_replay {
-    int      seen;    /* 0 until the first packet under these keys */
-    uint64_t top;     /* highest sequence accepted */
-    uint64_t bitmap;  /* bit i: sequence (top - i) accepted */
-};
-
 /* ---- Spec 14: one session's receive credit (g_pool.credit_lock) ---- */
 
 struct pool_km_credit {
@@ -464,8 +540,11 @@ typedef struct _POOL_KM_SESSION {
     uint8_t  state;
     /* The protocol version this session was established at, and the only
      * one it accepts thereafter: POOL pins a version per endpoint and never
-     * negotiates one.  POOL_VERSION for v4, POOL_VERSION_PQC for v3. */
+     * negotiates one. Always POOL_VERSION (5): one version is spoken. */
     uint8_t  version;
+    uint8_t  role;               /* POOL_ROLE_*: this end's */
+    uint8_t  transport;          /* POOL_TRANSPORT_TCP: IP 253 is not here */
+    uint16_t service_port;       /* the service the handshake was for */
     uint8_t  session_id[POOL_SESSION_ID_SIZE];
     uint8_t  peer_addr[16];
     uint16_t peer_port;
@@ -501,32 +580,33 @@ typedef struct _POOL_KM_SESSION {
     /* last authenticated packet from the peer (dead-peer detection) */
     volatile uint64_t last_recv_ns;
 
-    /* N02: replay window for the current receive keys (crypto_lock) */
-    struct pool_km_replay rx_win;
-
     /* P04: reassembly; touched only by the rx thread, and by
      * close_session after that thread has been joined (S02) */
     struct pool_km_frag frags[POOL_KM_FRAG_SLOTS];
     volatile LONG next_msg_id;
 
-    /* Rekey (crypto_lock). After a key switch the previous receive keys
-     * stay valid until the peer sends under the new ones (rk_old), and a
-     * responder also accepts the keys an initiator that switched at once
-     * uses until it sees the reply (rk_alt). */
-    BOOLEAN  is_client;
     BOOLEAN  flow_owned;         /* owned by an intercepted flow (pool_km_flow.c) */
-    int      rk_pending;
-    int      rk_old_valid;
-    int      rk_alt_valid;
-    POOL_KM_CRYPTO rk_old;
-    POOL_KM_CRYPTO rk_alt;
-    struct pool_km_replay rk_old_win;
-    struct pool_km_replay rk_alt_win;
-    uint64_t last_rekey_ns;
-    uint64_t pkts_since_rekey;   /* sent + received */
-    uint64_t rekey_epoch_tx;
-    uint64_t rekey_epoch_rx;
-    uint64_t rk_since_ns;        /* when rk_old/rk_alt/rk_pending began */
+
+    /* Ownership (linux/pool_main.c, sessions_lock). owner: the descriptor
+     * that made or took it; acceptable: a listener's, not taken yet. */
+    POOL_KM_OWNER owner;
+    BOOLEAN  owner_persist;      /* outlives its owner's descriptor */
+    BOOLEAN  acceptable;
+    uint64_t listen_id;          /* the listener that accepted it */
+
+    /* v5 rekey (linux/pool_session.c): REQUEST/ANSWER, all the rx thread's
+     * but rekey_wanted, which the heartbeat and the send path set */
+    uint8_t  rekey_state;        /* POOL_KM_REKEY_* */
+    volatile LONG rekey_wanted;
+    uint64_t rekey_epoch;        /* epochs completed */
+    uint64_t rekey_started_ns;
+    uint8_t  rekey_priv[POOL_KEY_SIZE];
+    uint8_t  rekey_pub[POOL_KEY_SIZE];
+
+    /* the session's limits, which a peer's CONFIG may only lower */
+    struct pool_km_session_config config;
+    uint16_t mtu_current;        /* POOL_DEFAULT_MTU inside the config window */
+    uint64_t last_beat_ns;
 
     /* T2 (RT-S02): a second copy of crypto.local_seq (send_lock) */
     uint64_t shadow_local_seq;
@@ -558,6 +638,42 @@ typedef struct _POOL_KM_SESSION {
     POOL_KM_MUTEX state_lock;
     POOL_KM_MUTEX close_lock;    /* serializes pool_km_close_session */
 } POOL_KM_SESSION;
+
+/* The limits a session runs with now (linux/pool_internal.h). A slot
+ * whose configuration was never set up reads 0 and gets the node's
+ * default. One aligned field each, read without the rx thread's help. */
+static __inline uint32_t pool_km_cfg_rekey_packets(const POOL_KM_SESSION *s)
+{
+    uint32_t v = *(const volatile uint32_t *)&s->config.cur.rekey_packets;
+
+    return v ? v : POOL_REKEY_PACKETS;
+}
+
+static __inline uint32_t pool_km_cfg_rekey_sec(const POOL_KM_SESSION *s)
+{
+    uint32_t v = *(const volatile uint32_t *)&s->config.cur.rekey_sec;
+
+    return v ? v : POOL_REKEY_SEC;
+}
+
+static __inline uint32_t pool_km_cfg_heartbeat_sec(const POOL_KM_SESSION *s)
+{
+    uint16_t v = *(const volatile uint16_t *)&s->config.cur.heartbeat_sec;
+
+    return v ? v : POOL_HEARTBEAT_SEC;
+}
+
+/* ---- Listeners (linux/pool_net.c) ---- */
+
+struct pool_km_listener {
+    uint64_t id;                 /* 0: the slot is free */
+    uint16_t port;
+    uint8_t  flags;              /* POOL_LISTEN_EPHEMERAL | _ALLOWLIST */
+    POOL_KM_OWNER owner;         /* NULL: the node's, until STOP */
+    POOL_KM_SOCKET *sock;
+    PKTHREAD thread;
+    volatile LONG stop;
+};
 
 /* ---- Handshake responder tables ---- */
 
@@ -599,13 +715,23 @@ typedef struct _POOL_KM_GLOBAL {
     volatile LONG open_count;
     volatile LONG irp_users;
 
-    POOL_KM_SOCKET *listen_sock;
-    PKTHREAD listen_thread;
-    volatile LONG stop_listen;
-    uint16_t listen_port;
-    BOOLEAN listening;
-    volatile LONG listen_port_active; /* 0 when stopped; safe to read at DISPATCH_LEVEL */
+    /* Listeners (linux/pool_net.c): one per service port, up to
+     * POOL_MAX_LISTENERS. listen_lock serializes listen, unlisten and stop;
+     * listeners_lock guards the table for lookups. listen_ports mirrors the
+     * ports for pool_km_is_listen_port, which runs at DISPATCH_LEVEL. */
+    struct pool_km_listener listeners[POOL_MAX_LISTENERS];
+    uint64_t listen_seq;
+    volatile LONG listen_ports[POOL_MAX_LISTENERS];
     POOL_KM_MUTEX listen_lock;
+    KSPIN_LOCK listeners_lock;
+
+    /* POOL_IOC_ACCEPT waits here for a session to become acceptable */
+    KEVENT   accept_event;
+
+    /* POOL_IOC_PEERS: the one admission list of the node (admit_lock) */
+    POOL_KM_MUTEX admit_lock;
+    uint8_t  admit[POOL_PEERS_MAX][POOL_ADDR_SIZE];
+    uint32_t admit_count;
 
     POOL_KM_SESSION sessions[POOL_MAX_SESSIONS];
     POOL_KM_MUTEX sessions_lock;
@@ -636,6 +762,7 @@ typedef struct _POOL_KM_GLOBAL {
 
     POOL_KM_MUTEX hs_socks_lock;
     POOL_KM_SOCKET *hs_socks[POOL_HS_MAX_INFLIGHT];
+    uint16_t hs_ports[POOL_HS_MAX_INFLIGHT];   /* the listener port reached */
     PKTHREAD hs_threads[POOL_HS_MAX_INFLIGHT];
     volatile LONG hs_active[POOL_HS_MAX_INFLIGHT];
 
@@ -654,7 +781,8 @@ typedef struct _POOL_KM_GLOBAL {
     uint64_t hb_interval_ns;
     uint64_t dead_peer_ns;
 
-    /* rekey deadlines (defaults from POOL_KM_REKEY_*; tests shorten them) */
+    /* tests only: rekey after this long instead of the session's
+     * rekey_sec (0: the session's configuration decides) */
     uint64_t rekey_client_ns;
     uint64_t rekey_server_ns;
 
@@ -697,6 +825,9 @@ extern POOL_KM_GLOBAL g_pool;
 NTSTATUS pool_km_crypto_init(void);
 void     pool_km_crypto_cleanup(void);
 int      pool_km_crypto_selftest(void);
+/* RFC 5869 test case 1 through pool_km_hkdf_salted, the HKDF the traffic
+ * keys come from (linux/pool_crypto.c: pool_crypto_selftest_hkdf) */
+int      pool_km_selftest_hkdf(void);
 int      pool_km_crypto_runtime_check(void);
 int      pool_km_random(uint8_t *buf, size_t len);
 int      pool_km_x25519_keypair(uint8_t priv[32], uint8_t pub[32]);
@@ -713,11 +844,43 @@ int      pool_km_mlkem_encaps(const uint8_t pk[POOL_MLKEM768_PKBYTES],
 int      pool_km_mlkem_decaps(const uint8_t sk[POOL_MLKEM768_SKBYTES],
                               const uint8_t ct[POOL_MLKEM768_CTBYTES],
                               uint8_t ss[POOL_MLKEM768_SSBYTES]);
+int      pool_km_hkdf_salted(const uint8_t *salt, size_t salt_len,
+                             const uint8_t *ikm, size_t ikm_len,
+                             const uint8_t *info, size_t info_len,
+                             uint8_t *okm, size_t okm_len);
 int      pool_km_hkdf_zero(const uint8_t *ikm, size_t ikm_len,
                            const uint8_t *info, size_t info_len,
                            uint8_t *okm, size_t okm_len);
+/* v5 session keys (linux/pool_crypto.c, same names without _km) */
+int      pool_km_epoch_keys(const uint8_t secret[POOL_KEY_SIZE], uint8_t role,
+                            struct pool_km_traffic_key *tx,
+                            struct pool_km_traffic_key *rx);
 int      pool_km_derive_keys(POOL_KM_CRYPTO *cs);
-int      pool_km_derive_traffic_keys(POOL_KM_CRYPTO *cs);
+int      pool_km_rekey_secret(const uint8_t old_secret[POOL_KEY_SIZE],
+                              const uint8_t dh[POOL_KEY_SIZE],
+                              uint8_t out[POOL_KEY_SIZE]);
+int      pool_km_stage_next(POOL_KM_CRYPTO *cs, int switch_tx_now);
+int      pool_km_rx_promote(POOL_KM_CRYPTO *cs);
+void     pool_km_rx_expire(POOL_KM_CRYPTO *cs, uint64_t now_ns);
+int      pool_km_replay_check(const struct pool_km_replay *w, uint64_t seq);
+void     pool_km_replay_commit(struct pool_km_replay *w, uint64_t seq);
+uint64_t pool_km_next_seq(POOL_KM_CRYPTO *cs, uint32_t rekey_packets,
+                          int *needs_rekey);
+/* hdr is the 48-byte header, the whole of the AEAD's associated data */
+int      pool_km_seal_packet(POOL_KM_CRYPTO *cs, const struct pool_header *hdr,
+                             const uint8_t *pt, uint32_t pt_len,
+                             uint8_t *ct, uint32_t *ct_len, uint64_t seq);
+int      pool_km_open_packet(POOL_KM_CRYPTO *cs, const struct pool_header *hdr,
+                             const uint8_t *ct, uint32_t ct_len,
+                             uint8_t *pt, uint32_t *pt_len, int *alt);
+/* The receive checks of linux/pool_net.c's pool_net_open, then the open
+ * itself: ENCRYPTED set, reserved bits clear, the sender's role the other
+ * end's, this session's id, room for a tag. pt is not ct (len bytes). */
+int      pool_km_open_session_packet(POOL_KM_CRYPTO *cs,
+                                     const uint8_t sid[POOL_SESSION_ID_SIZE],
+                                     const struct pool_header *hdr,
+                                     const uint8_t *ct, uint32_t len,
+                                     uint8_t *pt, uint32_t *pt_len, int *alt);
 int      pool_km_aead_encrypt(const uint8_t key[POOL_KEY_SIZE],
                               const uint8_t nonce[POOL_NONCE_SIZE],
                               const uint8_t *aad, size_t aad_len,
@@ -736,20 +899,6 @@ int      pool_km_open(const uint8_t key[POOL_KEY_SIZE],
                       const uint8_t *ad, size_t ad_len,
                       const uint8_t *ct, size_t ct_len,
                       uint8_t *out);
-int      pool_km_packet_encrypt(POOL_KM_CRYPTO *cs,
-                                const uint8_t *plain, uint32_t plain_len,
-                                uint8_t *cipher, uint32_t *cipher_len,
-                                uint64_t seq);
-int      pool_km_packet_decrypt(POOL_KM_CRYPTO *cs,
-                                const uint8_t *cipher, uint32_t cipher_len,
-                                uint8_t *plain, uint32_t *plain_len,
-                                uint64_t seq);
-int      pool_km_packet_hmac(const POOL_KM_CRYPTO *cs,
-                             const void *data, size_t data_len,
-                             uint8_t out[POOL_HMAC_SIZE]);
-int      pool_km_packet_hmac_verify(const POOL_KM_CRYPTO *cs,
-                                    const void *data, size_t data_len,
-                                    const uint8_t expected[POOL_HMAC_SIZE]);
 int      pool_km_solve_puzzle(const uint8_t seed[32], unsigned int difficulty,
                               uint64_t *nonce);
 
@@ -791,9 +940,32 @@ void     pool_km_sessions_cleanup(void);
 int32_t  pool_km_get_hskey(uint8_t pub[POOL_KEY_SIZE]);
 int32_t  pool_km_set_identity(const uint8_t cert_sig[64],
                               const uint8_t *kel, uint32_t kel_len);
+/* The node's listener on port, admitting node identities only: the old
+ * POOL_IOC_LISTEN of an administrator (persistent, until STOP) */
 int32_t  pool_km_listen(uint16_t port);
 int32_t  pool_km_stop_listen(void);
 int32_t  pool_km_connect(const struct pool_win_connect_req *req);
+
+/* ---- The ioctl semantics of linux/pool_main.c, for the service pipe and
+ * the driver alike. f is the calling descriptor (POOL_KM_OWNER). ---- */
+int32_t  pool_km_ioc_listen(POOL_KM_OWNER f,
+                            const struct pool_win_listen_req *req,
+                            int old_form);
+int32_t  pool_km_ioc_unlisten(POOL_KM_OWNER f, uint16_t port);
+/* into: the POOL_ACCEPT_INTO descriptor, already resolved (else f) */
+int32_t  pool_km_ioc_accept(POOL_KM_OWNER f, POOL_KM_OWNER into,
+                            const struct pool_win_accept_req *req);
+int32_t  pool_km_ioc_peers(const struct pool_win_peers_req *req);
+int32_t  pool_km_ioc_connect(POOL_KM_OWNER f,
+                             const struct pool_win_connect_req *req);
+/* pool_session_use: may f drive session idx (ENOTCONN, EBUSY, EACCES) */
+int32_t  pool_km_session_use(uint32_t idx, POOL_KM_OWNER f);
+int32_t  pool_km_ioc_close(POOL_KM_OWNER f, uint32_t idx);
+int32_t  pool_km_ioc_channel(POOL_KM_OWNER f, uint32_t idx, uint8_t channel,
+                             uint8_t op, uint8_t subs[32]);
+/* f closed: its listeners stop, its sessions close (POOL_*_PERSIST ones
+ * go on, orphaned), as pool_session_release_file */
+void     pool_km_release_owner(POOL_KM_OWNER f);
 /* pool_km_connect_ex flags */
 #define POOL_KM_CONNECT_EPHEMERAL_OK 0x1u   /* no identity: ephemeral client */
 int32_t  pool_km_connect_ex(const struct pool_win_connect_req *req,
@@ -818,8 +990,9 @@ int32_t  pool_km_recv(uint32_t idx, uint8_t channel, uint8_t *out,
                       uint32_t timeout_ms);
 int32_t  pool_km_channel(uint32_t idx, uint8_t channel, uint8_t op,
                          uint8_t subs[32]);
+/* f: whose sessions are reported as owned (NULL: none) */
 uint32_t pool_km_list_sessions(struct pool_win_session_info *out,
-                               uint32_t max_count);
+                               uint32_t max_count, POOL_KM_OWNER f);
 int32_t  pool_km_close_session(uint32_t idx);
 void     pool_km_alert(const char *msg);
 void     pool_km_integrity_fail(const char *reason);

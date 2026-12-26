@@ -4,11 +4,11 @@
  *
  * A connection accepted by a userspace listener is watched until its
  * application first reads or writes it. If the stream then starts with a
- * POOL version 4 INIT header of the kind the module's own listener
- * answers (ver_type 0x40, an INIT's payload length, the timestamp within
- * +-30 s, P10), the module runs the handshake on that connection with the
- * same code, puzzle (P11), limits and keys as on its own port
- * (pool_session_accept_now), and the application reads and writes
+ * POOL INIT header of the kind the module's own listener answers
+ * (ver_type 0x50: version 5, type INIT; an INIT's payload length; the
+ * timestamp within +-30 s, P10), the module runs the handshake on that
+ * connection with the same code, puzzle (P11), limits and keys as on its
+ * own port (pool_session_accept_now), and the application reads and writes
  * plaintext: channel 0 of the session, as pool_bridge and the shim use.
  *
  * Anything else stays plain TCP and is left alone from then on: other
@@ -65,6 +65,19 @@ module_param_named(takeover, pool_tko_on, bool, 0644);
 MODULE_PARM_DESC(takeover,
                  "Answer POOL on any TCP port a userspace listener owns (default 1)");
 
+/* An application's port has no POOL_IOC_LISTEN_EX of its own, so the
+ * policy its POOL clients meet is the node's, here: the POOL_LISTEN_*
+ * bits, 0 (node identities only) unless the operator says otherwise */
+static unsigned int pool_tko_admit;
+module_param_named(takeover_admit, pool_tko_admit, uint, 0644);
+MODULE_PARM_DESC(takeover_admit,
+                 "Who a POOL client on an application's port may be: 0 a node identity (default), 1 a node or an ephemeral client, 2 only an allowlisted node, 3 only an allowlisted identity");
+
+uint8_t pool_takeover_admit_flags(void)
+{
+    return (uint8_t)(READ_ONCE(pool_tko_admit) & POOL_LISTEN_FLAGS_ALL);
+}
+
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0) && defined(CONFIG_TASKS_RCU)
 
 #define POOL_TKO_MAGIC     0x504f4f4c544b4f31ULL  /* "POOLTKO1" */
@@ -79,7 +92,7 @@ MODULE_PARM_DESC(takeover,
 #define POOL_TKO_RECV_PASS(a)
 #endif
 /* A blocking first read with part of an INIT header waits this long for
- * the rest. POOL clients write the 80-byte header in one write (one
+ * the rest. POOL clients write the 48-byte header in one write (one
  * segment), so this only bounds what a stream starting with '@' waits. */
 #define POOL_TKO_SNIFF_MS  250
 
@@ -684,8 +697,7 @@ static bool pool_tko_ended(struct pool_tko *t)
     if (st != POOL_TKO_POOL)
         return false;
     s = READ_ONCE(t->sess);
-    return !s || !READ_ONCE(s->active) ||
-           READ_ONCE(s->state) != POOL_STATE_ESTABLISHED;
+    return !s || !pool_session_usable(s);
 }
 
 /* The peer ended the session with CLOSE: the stream ends cleanly, even
@@ -951,7 +963,7 @@ static int pool_tko_write(struct sock *sk, struct pool_tko *t,
             err = -EFAULT;
             break;
         }
-        err = pool_data_send(s, 0, buf, (uint32_t)n,
+        err = pool_data_send(s, NULL, 0, buf, (uint32_t)n,
                              nb ? POOL_SEND_NONBLOCK : 0);
         if (err) {
             iov_iter_revert(&msg->msg_iter, n);
@@ -1061,6 +1073,59 @@ static int pool_tko_ioctl(struct sock *sk, int cmd, int *karg)
     return ret;
 }
 
+/* getsockopt(SOL_POOL, POOL_SO_PEER): is this connection POOL, and who
+ * proved what (linux/pool.h). Waits as a first read would for the stream
+ * to say whether it is POOL, then for the handshake. */
+static int pool_tko_peer(struct sock *sk, struct pool_tko *t, int optname,
+                         char __user *optval, int __user *optlen)
+{
+    struct pool_peer_info pi;
+    struct pool_session *s;
+    bool nb;
+    long timeo;
+    int len, st, ret;
+
+    if (optname != POOL_SO_PEER)
+        return -ENOPROTOOPT;
+    if (get_user(len, optlen))
+        return -EFAULT;
+    if (len < (int)sizeof(pi))
+        return -EINVAL;
+    nb = sk->sk_socket && sk->sk_socket->file &&
+         (sk->sk_socket->file->f_flags & O_NONBLOCK);
+    timeo = sock_rcvtimeo(sk, nb);
+    st = pool_tko_settle(sk, t, false, &timeo);
+    if (st < 0)
+        return st;
+    if (st == POOL_TKO_TCP)
+        return -ENOPROTOOPT;
+    ret = pool_tko_wait_hs(sk, t, &timeo);
+    if (ret)
+        return ret;
+
+    memset(&pi, 0, sizeof(pi));
+    /* t->sess is cleared under wlock (TKO-01) */
+    if (mutex_lock_interruptible(&t->wlock))
+        return sock_intr_errno(timeo);
+    s = READ_ONCE(t->sess);
+    if (READ_ONCE(t->state) == POOL_TKO_POOL && s && pool_session_usable(s)) {
+        memcpy(pi.peer_node_addr, s->peer_node_addr, POOL_ADDR_SIZE);
+        pi.peer_kel_sn = s->peer_kel_sn;
+        pi.session_idx = (uint32_t)(s - pool.sessions);
+        pi.service_port = s->service_port;
+        pi.transport = POOL_TRANSPORT_TCP;
+    } else {
+        ret = -ENOTCONN;
+    }
+    mutex_unlock(&t->wlock);
+    if (ret)
+        return ret;
+    len = sizeof(pi);
+    if (put_user(len, optlen) || copy_to_user(optval, &pi, sizeof(pi)))
+        return -EFAULT;
+    return 0;
+}
+
 static int pool_tko_getsockopt(struct sock *sk, int level, int optname,
                                char __user *optval, int __user *optlen)
 {
@@ -1068,6 +1133,15 @@ static int pool_tko_getsockopt(struct sock *sk, int level, int optname,
     struct pool_tko *t = NULL;
     int ret;
 
+    if (level == SOL_POOL) {
+        t = pool_tko_get(sk);
+        ret = t ? pool_tko_peer(sk, t, optname, optval, optlen)
+                : -ENOPROTOOPT;
+        if (t)
+            pool_tko_put(t);
+        pool_tko_leave(held);
+        return ret;
+    }
     if (level == SOL_TCP && optname == TCP_ZEROCOPY_RECEIVE)
         t = pool_tko_get(sk);
     if (t && READ_ONCE(t->state) >= POOL_TKO_HS) {
@@ -1191,8 +1265,7 @@ static int pool_tko_a_shutdown(struct socket *sock, int how)
         mutex_lock(&t->wlock);
         if (READ_ONCE(t->state) == POOL_TKO_POOL && !t->close_sent) {
             struct pool_session *s = READ_ONCE(t->sess);
-            if (s && READ_ONCE(s->active) &&
-                READ_ONCE(s->state) == POOL_STATE_ESTABLISHED) {
+            if (s && pool_session_usable(s)) {
                 (void)pool_net_send_packet(s, POOL_PKT_CLOSE, 0, 0, NULL, 0);
                 t->close_sent = 1;
             }

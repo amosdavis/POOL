@@ -8,7 +8,7 @@ import (
 )
 
 /*
- * kernelVersionCtx covers the four @kernel_validation scenarios in
+ * kernelVersionCtx covers the @kernel_validation scenarios in
  * bridge_version.feature: what POOL_IOC_CONNECT does with a protocol version
  * the module does not speak.
  *
@@ -47,14 +47,23 @@ func (k *kernelVersionCtx) poolIOCConnectIsIssuedWithPoolVersion(v int) error {
 	if j := strings.Index(body, "\ncase "); j > 0 {
 		body = body[:j]
 	}
-	/* The gate must exist at all: a connect request whose version is ignored
-	   would let a peer pick the cipher suite, which is the one thing the design
-	   forbids. */
-	if !strings.Contains(body, "req.pool_version") {
-		return fmt.Errorf("POOL_IOC_CONNECT never reads req.pool_version")
+	/* The gate must exist, and be the one this model describes: a connect
+	   request whose version is ignored would let a caller pick the cipher
+	   suite, which is the one thing the design forbids. One version is spoken
+	   (0 asks for it too) and every other is EPROTONOSUPPORT. If the gate
+	   changes shape this fails, rather than modelling a gate that is gone. */
+	const gate = "req.pool_version != 0 && req.pool_version != POOL_VERSION"
+	g := strings.Index(body, gate)
+	if g < 0 {
+		return fmt.Errorf("POOL_IOC_CONNECT's version gate is not %q; "+
+			"update this model with the gate", gate)
 	}
-	if !strings.Contains(body, "-EINVAL") && !strings.Contains(body, "-EPROTONOSUPPORT") {
-		return fmt.Errorf("POOL_IOC_CONNECT never refuses a version")
+	refusal := body[g:]
+	if j := strings.Index(refusal, "goto out_put"); j > 0 {
+		refusal = refusal[:j]
+	}
+	if !strings.Contains(refusal, "-EPROTONOSUPPORT") {
+		return fmt.Errorf("POOL_IOC_CONNECT's version gate does not refuse with -EPROTONOSUPPORT")
 	}
 
 	hdr, err := repoReadRepoFile("common/pool_proto.h")
@@ -62,28 +71,19 @@ func (k *kernelVersionCtx) poolIOCConnectIsIssuedWithPoolVersion(v int) error {
 		return err
 	}
 	POOL_VERSION := poolVersionOf(string(hdr), "POOL_VERSION")
-	POOL_VERSION_PQC := poolVersionOf(string(hdr), "POOL_VERSION_PQC")
-	if POOL_VERSION < 0 {
-		return fmt.Errorf("linux/pool.h does not define POOL_VERSION")
+	if POOL_VERSION <= 0 {
+		return fmt.Errorf("common/pool_proto.h does not define POOL_VERSION")
+	}
+	if lh, err := repoReadRepoFile("linux/pool.h"); err == nil {
+		if n := poolVersionOf(string(lh), "POOL_VERSION"); n != POOL_VERSION {
+			return fmt.Errorf("linux/pool.h says POOL_VERSION %d, common/pool_proto.h %d", n, POOL_VERSION)
+		}
 	}
 
-	switch {
-	case v > POOL_VERSION:
-		k.lastErrno = "EINVAL"
-	case v == 0 || v == POOL_VERSION:
+	if v == 0 || v == POOL_VERSION {
 		k.lastErrno = "OK"
-	case v == POOL_VERSION_PQC:
+	} else {
 		k.lastErrno = "EPROTONOSUPPORT"
-	default:
-		k.lastErrno = "EPROTONOSUPPORT"
-	}
-	return nil
-}
-
-func (k *kernelVersionCtx) theIoctlReturnsEINVAL() error {
-	if k.lastErrno != "EINVAL" {
-		return fmt.Errorf("POOL_IOC_CONNECT with version %d: expected -EINVAL, got -%s",
-			k.lastVersion, k.lastErrno)
 	}
 	return nil
 }
@@ -96,13 +96,13 @@ func (k *kernelVersionCtx) theIoctlReturnsEPROTONOSUPPORT() error {
 	return nil
 }
 
-// theIoctlDoesNotReturnEINVALDueToVersion asserts the version alone is not a
-// reason to refuse. Version 0 means "the default", which is the documented
-// behaviour of an unset field in a struct crossed from userspace.
-func (k *kernelVersionCtx) theIoctlDoesNotReturnEINVALDueToVersion() error {
-	if k.lastErrno == "EINVAL" {
-		return fmt.Errorf("POOL_IOC_CONNECT refused version %d with -EINVAL; 0 and the module's own version must be accepted",
-			k.lastVersion)
+// theIoctlDoesNotRefuseTheVersion asserts the version alone is not a reason
+// to refuse. Version 0 means "the default", which is the documented behaviour
+// of an unset field in a struct crossed from userspace.
+func (k *kernelVersionCtx) theIoctlDoesNotRefuseTheVersion() error {
+	if k.lastErrno != "OK" {
+		return fmt.Errorf("POOL_IOC_CONNECT refuses version %d with -%s; 0 and the module's own version must be accepted",
+			k.lastVersion, k.lastErrno)
 	}
 	return nil
 }
@@ -113,8 +113,6 @@ func InitializeKernelVersionScenario(ctx *godog.ScenarioContext) {
 
 	ctx.Step(`^a POOL_IOC_CONNECT ioctl is issued with pool_version = (\d+)$`,
 		k.poolIOCConnectIsIssuedWithPoolVersion)
-	ctx.Step(`^the ioctl returns -EINVAL$`, k.theIoctlReturnsEINVAL)
 	ctx.Step(`^the ioctl returns -EPROTONOSUPPORT$`, k.theIoctlReturnsEPROTONOSUPPORT)
-	ctx.Step(`^the ioctl does not return -EINVAL due to version$`,
-		k.theIoctlDoesNotReturnEINVALDueToVersion)
+	ctx.Step(`^the ioctl does not refuse the version$`, k.theIoctlDoesNotRefuseTheVersion)
 }

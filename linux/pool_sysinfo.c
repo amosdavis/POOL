@@ -35,6 +35,19 @@ int pool_status_snapshot(struct pool_status_dto *out)
     pool_ident_status(&out->ident_loaded, &out->ident_sn,
                       out->node_addr, out->aid);
     out->kem_ready = pool.kem_present;
+    {
+        struct pool_listener ls[POOL_MAX_LISTENERS];
+        int n = pool_net_listeners_copy(ls, POOL_MAX_LISTENERS);
+
+        for (i = 0; i < n; i++) {
+            out->listeners[i].port = ls[i].port;
+            out->listeners[i].flags = ls[i].flags;
+            out->listeners[i].admin = !ls[i].owner;
+            out->listeners[i].uid = from_kuid_munged(&init_user_ns,
+                                                     ls[i].uid);
+        }
+        out->nlisteners = n;
+    }
 
     /* Active-session count is read under sessions_lock for consistency. */
     mutex_lock(&pool.sessions_lock);
@@ -69,6 +82,22 @@ int pool_session_snapshot(int idx, struct pool_session_dto *out)
     out->bytes_recv = s->bytes_recv;
     out->packets_sent = s->packets_sent;
     out->packets_since_rekey = s->crypto.packets_since_rekey;
+    out->rekey_count = s->telemetry.rekey_count;
+    out->transport = s->transport;
+    out->retransmits = READ_ONCE(s->arq.retransmits);
+    out->dropped_auth = READ_ONCE(s->arq.dropped_auth);
+    out->service_port = s->service_port;
+    if (s->takeover)
+        out->owner_kind = 't';
+    else if (s->acceptable)
+        out->owner_kind = 'w';
+    else if (s->owner)
+        out->owner_kind = s->owner_persist ? 'a' : 'u';
+    else if (s->owner_persist)
+        out->owner_kind = 'o';
+    else
+        out->owner_kind = '-';
+    out->owner_uid = from_kuid_munged(&init_user_ns, s->owner_uid);
     out->rtt_ns = s->telemetry.rtt_ns;
     out->jitter_ns = s->telemetry.jitter_ns;
     out->loss_rate_ppm = s->telemetry.loss_rate_ppm;
@@ -125,7 +154,7 @@ int pool_journal_snapshot(int idx, struct pool_journal_dto *out)
  * atomic_inc_unless_negative(&pde->in_use), and unuse_pde() completes
  * pde->pde_unload_completion when a removal is waiting. Note what that buys
  * and what it does not. Nothing on the proc path calls try_module_get, so an
- * open /proc/pool/* does not pin the module -- the kernel says so outright in
+ * open file under /proc/pool/ does not pin the module -- the kernel says so outright in
  * proc_reg_open's comment ("rmmod isn't blocked by opening file in /proc and
  * sitting on the descriptor"). What it buys is that proc_remove() waits for
  * in-flight readers and then force-calls ->proc_release on the rest, and after
@@ -153,10 +182,25 @@ static int pool_proc_status_show(struct seq_file *m, void *v)
     pool_status_snapshot(&st);
 
     seq_printf(m, "POOL Protocol v%d\n", st.version);
+    /* Always "ready" in a running module: a failed KeyGen stops the load */
     seq_printf(m, "PQC (ML-KEM-768): %s\n",
-               st.kem_ready ? "ready (v3 sessions accepted)" : "absent (v3 refused)");
+               st.kem_ready ? "ready (every handshake)" : "absent (handshakes refused)");
     seq_printf(m, "Status: %s\n", st.listening ? "listening" : "idle");
+    /* the node's announced port (pool_discover.c), then every service */
     seq_printf(m, "Listen port: %d\n", st.listen_port);
+    seq_printf(m, "Listeners:");
+    for (i = 0; i < st.nlisteners; i++) {
+        seq_printf(m, " %u(%s%s,", st.listeners[i].port,
+                   (st.listeners[i].flags & POOL_LISTEN_ALLOWLIST) ?
+                   "allowlist " : "",
+                   (st.listeners[i].flags & POOL_LISTEN_EPHEMERAL) ?
+                   "nodes+ephemeral" : "nodes");
+        if (st.listeners[i].admin)
+            seq_printf(m, "node)");
+        else
+            seq_printf(m, "uid %u)", st.listeners[i].uid);
+    }
+    seq_printf(m, "%s\n", st.nlisteners ? "" : " none");
     seq_printf(m, "Active sessions: %d / %d\n", st.active_sessions, st.max_sessions);
     seq_printf(m, "Node pubkey: ");
     for (i = 0; i < 8; i++)
@@ -195,24 +239,37 @@ static int pool_proc_sessions_show(struct seq_file *m, void *v)
 {
     int i;
     struct pool_session_dto s;
+    char owner[16];
     static const char *state_names[] = {
         "IDLE", "INIT_SENT", "CHALLENGED", "ESTABLISHED", "REKEYING", "CLOSING"
     };
 
-    seq_printf(m, "%-4s %-16s %-6s %-12s %-12s %-12s %-12s %-8s\n",
+    seq_printf(m, "%-4s %-16s %-6s %-12s %-12s %-12s %-12s %-8s %-6s %-6s %-10s\n",
                "IDX", "PEER", "PORT", "STATE", "SENT", "RECV",
-               "PKTS_SENT", "REKEYS");
+               "PKTS_SENT", "REKEYS", "VIA", "SVC", "OWNER");
 
     for (i = 0; i < POOL_MAX_SESSIONS; i++) {
         if (pool_session_snapshot(i, &s) != 0 || !s.active)
             continue;
 
-        seq_printf(m, "%-4d %pI6c     %-6d %-12s %-12llu %-12llu %-12llu %-8u\n",
+        /* REKEYS is rekeys completed; it showed packets since the last
+         * one, a count that rose with every packet */
+        if (s.owner_kind == 'u')
+            snprintf(owner, sizeof(owner), "uid=%u", s.owner_uid);
+        else
+            strscpy(owner, s.owner_kind == 'a' ? "admin" :
+                           s.owner_kind == 'o' ? "node" :
+                           s.owner_kind == 'w' ? "accept" :
+                           s.owner_kind == 't' ? "socket" : "-",
+                    sizeof(owner));
+        seq_printf(m, "%-4d %pI6c     %-6d %-12s %-12llu %-12llu %-12llu %-8u %-6s %-6u %-10s\n",
                    s.idx, s.peer_addr, s.peer_port,
                    (s.state < 6) ? state_names[s.state] : "UNKNOWN",
                    s.bytes_sent, s.bytes_recv,
                    s.packets_sent,
-                   s.packets_since_rekey);
+                   s.rekey_count,
+                   s.transport == POOL_TRANSPORT_RAW ? "ip253" : "tcp",
+                   s.service_port, owner);
     }
     return 0;
 }
@@ -236,24 +293,28 @@ static int pool_proc_telemetry_show(struct seq_file *m, void *v)
     int i;
     struct pool_session_dto s;
 
-    seq_printf(m, "%-4s %-12s %-12s %-12s %-12s %-6s %-12s\n",
+    seq_printf(m, "%-4s %-12s %-12s %-12s %-12s %-6s %-12s %-6s %-10s %-10s\n",
                "IDX", "RTT(us)", "JITTER(us)", "LOSS(ppm)",
-               "THRU(Mbps)", "MTU", "UPTIME(s)");
+               "THRU(Mbps)", "MTU", "UPTIME(s)", "VIA", "RETX", "BAD-AUTH");
 
     for (i = 0; i < POOL_MAX_SESSIONS; i++) {
         if (pool_session_snapshot(i, &s) != 0 || !s.active)
             continue;
-        if (s.state != POOL_STATE_ESTABLISHED)
+        if (s.state != POOL_STATE_ESTABLISHED &&
+            s.state != POOL_STATE_REKEYING)
             continue;
 
-        seq_printf(m, "%-4d %-12llu %-12llu %-12u %-12u %-6u %-12llu\n",
+        seq_printf(m, "%-4d %-12llu %-12llu %-12u %-12u %-6u %-12llu %-6s %-10llu %-10llu\n",
                    s.idx,
                    s.rtt_ns / 1000,
                    s.jitter_ns / 1000,
                    s.loss_rate_ppm,
                    s.throughput_bps / 1000000,
                    s.mtu_current,
-                   s.uptime_ns / 1000000000ULL);
+                   s.uptime_ns / 1000000000ULL,
+                   s.transport == POOL_TRANSPORT_RAW ? "ip253" : "tcp",
+                   (unsigned long long)s.retransmits,
+                   (unsigned long long)s.dropped_auth);
     }
     return 0;
 }
@@ -389,6 +450,17 @@ static int pool_proc_integrity_show(struct seq_file *m, void *v)
     seq_printf(m, "Heartbeat count: %u\n", pool.heartbeat_count);
     seq_printf(m, "Checks performed: %u\n",
                pool.heartbeat_count > 0 ? pool.heartbeat_count / 12 : 0);
+    /* Report only: the kernel's own tracing and patching rewrite module
+     * text, so a change is a fact to look into, not a verdict
+     * (pool_telemetry.c) */
+    if (pool.text_changes)
+        seq_printf(m, "Module text: changed %u time(s) since load "
+                   "(CRC32 0x%08x at load, 0x%08x now; reported only)\n",
+                   pool.text_changes, pool.text_crc32,
+                   pool.text_crc32_last);
+    else
+        seq_printf(m, "Module text: unchanged since load (CRC32 0x%08x)\n",
+                   pool.text_crc32);
     /* T6 / S5: the level actually compiled in, not the level requested.
      * linux/Kbuild:51-59 gates -fstack-protector-strong on the kernel's own
      * CONFIG_STACKPROTECTOR[_STRONG], so the module silently builds at a
@@ -469,7 +541,7 @@ static int pool_proc_attestation_show(struct seq_file *m, void *v)
         for (i = 0; i < POOL_MAX_SESSIONS; i++) {
             struct pool_session *s = &pool.sessions[i];
             heads[i] = s->peer_journal_head;
-            live[i] = s->active && s->state == POOL_STATE_ESTABLISHED;
+            live[i] = pool_session_usable(s);
         }
         mutex_unlock(&pool.sessions_lock);
         for (i = 0; i < POOL_MAX_SESSIONS; i++) {
@@ -517,9 +589,11 @@ static int pool_proc_tpm_pcr_show(struct seq_file *m, void *v)
         seq_printf(m, "%02x", pcr[i]);
     seq_printf(m, "\n");
     if (pool_tpm_hw_present())
-        seq_printf(m, "Hardware TPM: measurements forwarded to PCR 16\n");
+        seq_printf(m, "Hardware TPM: measurements forwarded to PCR 16 (the resettable debug PCR)\n");
     else
         seq_printf(m, "Note: software measurement chain, no hardware TPM found\n");
+    /* T3: say what the chain is, so nobody reads it as more */
+    seq_printf(m, "Kept by pool.ko: a log of the events it records, not evidence that pool.ko is unmodified\n");
     seq_printf(m, "See spec/RUNTIME_INTEGRITY.md tenet T3\n");
     return 0;
 }

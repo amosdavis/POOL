@@ -30,8 +30,8 @@ Description: POOL userspace tools and daemons
   * poold — userspace daemon
   * pool_bridge — TCP-to-POOL bridge proxy
   * pool_migrate — gradual TCP→POOL migration tool
-  * pool_vault — encrypted distributed file vault
-  * pool_relay — relay daemon with operator incentives
+  * pool_vault — file transfer between POOL nodes, deny-by-default
+  * pool_relay — hop-by-hop relay with a reciprocity ledger
   * pool_test — protocol test harness
   * libpool_shim.so — transparent POSIX socket shim (LD_PRELOAD)
   * pool_exporter.py — Prometheus metrics exporter

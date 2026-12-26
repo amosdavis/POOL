@@ -65,6 +65,7 @@ static NTSTATUS PoolCreateClose(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         }
     } else if (irpSp->MajorFunction == IRP_MJ_CLOSE) {
         InterlockedDecrement(&g_pool.open_count);
+        pool_km_release_owner(irpSp->FileObject);
     }
 
     Irp->IoStatus.Status = STATUS_SUCCESS;
@@ -100,14 +101,15 @@ static NTSTATUS PoolDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 
     switch (code) {
     case IOCTL_POOL_LISTEN: {
-        uint16_t port;
+        struct pool_win_listen_req req;
         int32_t res;
         if (inLen < sizeof(uint16_t) || outLen < sizeof(int32_t) || !buf) {
             status = STATUS_BUFFER_TOO_SMALL;
             break;
         }
-        memcpy(&port, buf, sizeof(port));
-        res = pool_km_listen(port);
+        RtlZeroMemory(&req, sizeof(req));
+        memcpy(&req.port, buf, sizeof(req.port));
+        res = pool_km_ioc_listen(irpSp->FileObject, &req, 1);
         memcpy(buf, &res, sizeof(res));
         info = sizeof(res);
         break;
@@ -121,7 +123,68 @@ static NTSTATUS PoolDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             break;
         }
         memcpy(&req, buf, sizeof(req));
-        res = pool_km_connect(&req);
+        res = pool_km_ioc_connect(irpSp->FileObject, &req);
+        memcpy(buf, &res, sizeof(res));
+        info = sizeof(res);
+        break;
+    }
+
+    case IOCTL_POOL_LISTEN_EX: {
+        struct pool_win_listen_req req;
+        int32_t res;
+        if (inLen < sizeof(req) || outLen < sizeof(int32_t) || !buf) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        memcpy(&req, buf, sizeof(req));
+        res = pool_km_ioc_listen(irpSp->FileObject, &req, 0);
+        memcpy(buf, &res, sizeof(res));
+        info = sizeof(res);
+        break;
+    }
+
+    case IOCTL_POOL_UNLISTEN: {
+        uint16_t port;
+        int32_t res;
+        if (inLen < sizeof(uint16_t) || outLen < sizeof(int32_t) || !buf) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        memcpy(&port, buf, sizeof(port));
+        res = pool_km_ioc_unlisten(irpSp->FileObject, port);
+        memcpy(buf, &res, sizeof(res));
+        info = sizeof(res);
+        break;
+    }
+
+    case IOCTL_POOL_ACCEPT: {
+        struct pool_win_accept_req req;
+        int32_t res;
+        POOL_KM_OWNER into;
+        if (inLen < sizeof(req) || outLen < sizeof(int32_t) || !buf) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        memcpy(&req, buf, sizeof(req));
+        /* POOL_ACCEPT_INTO names a /dev/pool descriptor by its device
+         * handle; the engine keeps the handle, as it keeps the caller's */
+        into = (req.flags & POOL_ACCEPT_INTO) ? (POOL_KM_OWNER)(void *)(uintptr_t)req.into
+                                              : NULL;
+        res = pool_km_ioc_accept(irpSp->FileObject, into, &req);
+        memcpy(buf, &res, sizeof(res));
+        info = sizeof(res);
+        break;
+    }
+
+    case IOCTL_POOL_PEERS: {
+        struct pool_win_peers_req req;
+        int32_t res;
+        if (inLen < sizeof(req) || outLen < sizeof(int32_t) || !buf) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        memcpy(&req, buf, sizeof(req));
+        res = pool_km_ioc_peers(&req);
         memcpy(buf, &res, sizeof(res));
         info = sizeof(res);
         break;
@@ -146,8 +209,8 @@ static NTSTATUS PoolDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             status = STATUS_INVALID_PARAMETER;
             break;
         }
-        if (pool_km_session_is_flow_owned(hdr.session_idx)) {
-            res = POOL_WIN_ERR_BUSY;
+        res = pool_km_session_use(hdr.session_idx, irpSp->FileObject);
+        if (res != 0) {
             memcpy(buf, &res, sizeof(res));
             info = sizeof(res);
             break;
@@ -169,8 +232,9 @@ static NTSTATUS PoolDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             break;
         }
         memcpy(&hdr, buf, sizeof(hdr));
-        if (pool_km_session_is_flow_owned(hdr.session_idx)) {
-            out.result = POOL_WIN_ERR_BUSY;
+        res = pool_km_session_use(hdr.session_idx, irpSp->FileObject);
+        if (res != 0) {
+            out.result = res;
             out.len = 0;
             info = sizeof(out);
             memcpy(buf, &out, sizeof(out));
@@ -204,14 +268,9 @@ static NTSTATUS PoolDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         }
         memcpy(&creq, buf, sizeof(creq));
         RtlZeroMemory(&cout, sizeof(cout));
-        if (pool_km_session_is_flow_owned(creq.session_idx)) {
-            cout.result = POOL_WIN_ERR_BUSY;
-            memcpy(buf, &cout, sizeof(cout));
-            info = sizeof(cout);
-            break;
-        }
-        cout.result = pool_km_channel(creq.session_idx, creq.channel,
-                                      creq.operation, cout.subs);
+        cout.result = pool_km_ioc_channel(irpSp->FileObject,
+                                          creq.session_idx, creq.channel,
+                                          creq.operation, cout.subs);
         memcpy(buf, &cout, sizeof(cout));
         info = sizeof(cout);
         break;
@@ -228,7 +287,8 @@ static NTSTATUS PoolDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             break;
         }
         max_cnt = outLen / (uint32_t)sizeof(struct pool_win_session_info);
-        n = pool_km_list_sessions((struct pool_win_session_info *)buf, max_cnt);
+        n = pool_km_list_sessions((struct pool_win_session_info *)buf, max_cnt,
+                                  irpSp->FileObject);
         info = (ULONG_PTR)n * sizeof(struct pool_win_session_info);
         break;
     }
@@ -241,13 +301,7 @@ static NTSTATUS PoolDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             break;
         }
         memcpy(&idx, buf, sizeof(idx));
-        if (pool_km_session_is_flow_owned(idx)) {
-            res = POOL_WIN_ERR_BUSY;
-            memcpy(buf, &res, sizeof(res));
-            info = sizeof(res);
-            break;
-        }
-        res = pool_km_close_session(idx);
+        res = pool_km_ioc_close(irpSp->FileObject, idx);
         memcpy(buf, &res, sizeof(res));
         info = sizeof(res);
         break;

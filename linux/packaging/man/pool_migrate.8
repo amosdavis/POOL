@@ -7,7 +7,10 @@ pool_migrate \- TCP to POOL migration status and connectivity test
 .br
 .B pool_migrate
 .B test
-.I ip port
+.I ip port pool-address
+|
+.B any
+.RB [ \-\-tcp | \-\-raw ]
 .SH DESCRIPTION
 .B pool_migrate
 answers the two questions an operator asks while moving a network from TCP to
@@ -47,11 +50,21 @@ and reports on the module: either
 followed by
 .B Active POOL sessions: %u
 and, when there are any, a table
-.B IDX PEER PORT SENT(MB) RECV(MB) RTT(us)
+.B IDX PEER PORT VIA SVC SENT(MB) RECV(MB) RTT(us) PEER-ID
 — one row per session, addresses printed as IPv4 or IPv6 per
 .IR pool_addr_is_v4mapped (),
-SENT and RECV in megabytes and RTT in microseconds from the session's
-telemetry. When
+VIA the transport
+.RB ( tcp
+or
+.BR ip253 ),
+SVC the service the session was made for, SENT and RECV in megabytes, RTT in
+microseconds from the session's telemetry, and PEER-ID the POOL address the
+peer's handshake proved, with its key event for a node. A table the module
+will not give
+.RI ( POOL_IOC_SESSIONS
+failing) is reported as
+.B "Cannot list sessions:"
+with the reason, and the command exits 1. When
 .I /dev/pool
 cannot be opened it prints
 .B POOL module: NOT LOADED
@@ -59,13 +72,6 @@ and the hint
 .BR "Run: insmod pool.ko" ,
 then returns — a status command that needs the device it is reporting on would
 be useless on the one host that most needs it.
-.IP
-The table's PEER column is a cosmetic wart: the header is printed with
-.IR "%-16s" ,
-the rows with
-.IR "%-40s" ,
-so a populated table's columns do not line up under their headings. The values
-are right; only the alignment is.
 .IP
 The second is
 .B === Migration Configuration ===
@@ -81,67 +87,55 @@ with something other than
 is echoed even when it is nothing but that, so a file of trailing spaces still
 prints its own spaces under the heading. With no file it prints
 .B "No migration config found (%s)"
-naming the path, plus
-.B "Create with: pool_migrate enable <service>"
-— a hint at a command
-.B main()
-does not accept (see below).
+naming the path, and that the file is the operator's record, written by hand.
 .TP
-.BI test " ip port"
+\fBtest\fP \fIip port pool-address\fP|\fBany\fP [\fB\-\-tcp\fP|\fB\-\-raw\fP]
 Prove a path end to end, then forget it.
+.I port
+is checked first (1..65535, digits only:
+.B "FAIL: port ... is not a port in 1..65535"
+otherwise), then the identity:
+.I pool-address
+is the POOL address the server must prove, 64 hex digits, and
+.B any
+accepts whichever identity it proves and prints it. One of the two is
+required: mutual authentication means knowing who the other end must be, and
+the module refuses a connect that names neither.
+.B \-\-tcp
+or
+.B \-\-raw
+(IP protocol 253) chooses the transport; without either the module tries IP
+253 first.
 .I ip
 is resolved with
 .IR getaddrinfo ()
-and may be an IPv4 address, an IPv6 address or a hostname; the port goes
-straight to
-.IR atoi ()
-with no validation, so a non-numeric argument is port 0 and an out-of-range one
-is truncated to 16 bits.
+and may be an IPv4 address, an IPv6 address or a hostname.
 .I /dev/pool
-is opened first, so a module that is not loaded answers
+is opened before the name is resolved, so a module that is not loaded answers
 .B "FAIL: Cannot open /dev/pool (module not loaded?)"
-rather than hanging on a connect.
-.I getaddrinfo
-comes second, so an unresolvable
+and an unresolvable
 .I ip
-answers
-.B "FAIL: Cannot resolve"
-with the name in quotes — after the device has been opened and closed again,
-and before
-.B "Testing POOL connectivity to"
-is printed, so a failed test says which of the two it failed on. Note also that
-.I test
-does
-.I not
-reject the port the way
-.BR poolctl (8)
-and
-.BR pool_test (8)
-do: it reports neither.
+.BR "FAIL: Cannot resolve" .
 Then
 .BR "Testing POOL connectivity to " ip :port ...
 and
 .B POOL_IOC_CONNECT
 either fails
-.RB ( FAIL: " " POOL " " handshake " " failed " (%s)"
-with
-.IR strerror ())
+.RB ( "FAIL: POOL handshake failed (%s)" ,
+with a line saying what the error means: no address given, the server did not
+prove the address, nothing listens on that service, no identity loaded here,
+or an address that is not well formed)
 or succeeds and prints
 .B "OK: POOL session"
 .I n
-established, followed by a fixed summary of the suite —
-.B "Handshake: X25519 ECDH + puzzle proof-of-work"
-(the module's proof-of-work puzzle, not an application one),
-.B "Encryption: ChaCha20-Poly1305"
-and
-.B "Authentication: HMAC-SHA256"
-— printed unconditionally once
-.I POOL_IOC_CONNECT
-succeeds, not read from the negotiated result. It then closes the session it
-just opened
+.BR established ,
+the transport and the server identity read back from the module's session
+table, and the suite every v5 session uses: the hs2 handshake (X25519 and
+ML-KEM-768, with a puzzle proof-of-work) and ChaCha20-Poly1305 on every
+packet, the header authenticated with it. It then closes the session
 .RB ( POOL_IOC_CLOSE_SESS )
 with
-.B "Test session closed."
+.BR "Test session closed." 
 .PP
 The session is closed on purpose:
 .B test
@@ -159,35 +153,46 @@ Load the POOL module on all nodes:
 .BR insmod " " pool.ko .
 .TP
 2
+Give each node its identity:
+.B poolctl identity new
+and
+.BR "poolctl identity load" ;
+its POOL address is what the others will name.
+.TP
+3
 Start POOL listeners:
 .BR poolctl (8) " " listen " " 9253 .
 .TP
-3
+4
 Test connectivity:
 .B pool_migrate test
-.IR ip " " 9253 .
-.TP
-4
-Bridge TCP services:
-.BR pool_bridge (8) " " tcp2pool " " 8080
-.IR ip .
+.IR ip " " 9253 " " address .
 .TP
 5
-Deploy the shim for applications:
-.BR LD_PRELOAD=libpool_shim.so " " app .
+Bridge TCP services:
+.BR pool_bridge (8) " " tcp2pool " " 8080
+.IR ip " " 9253
+.B \-\-peer
+.IR address .
 .TP
 6
+Deploy the shim for applications:
+.BI POOL_SHIM_PEER= address
+.BR LD_PRELOAD=libpool_shim.so " " app .
+.TP
+7
 Verify with
 .BR pool_migrate " " status .
 .TP
-7
+8
 Cut over: remove the bridge and run the applications with the shim
 permanently.
 .PP
-Steps 1 to 3 are what this tool covers; step 4 is
+Steps 1 to 4 are what this tool covers; step 5 is
 .BR pool_bridge (8)
-and step 5 is the shim. A node that reaches step 3 and fails there has a
-transport problem, not an application one, and should not be bridged yet.
+and step 6 is the shim. A node that reaches step 4 and fails there has a
+transport or identity problem, not an application one, and should not be
+bridged yet.
 .SH CONFIGURATION
 .TP
 .I /etc/pool/migrate.conf
@@ -217,53 +222,37 @@ and
 at 0755 — an operator edits it, nothing in it is secret, and no daemon writes
 to it.
 .SH WHAT IS NOT IMPLEMENTED
-The source's own header comment and
-.B status
-both advertise
-.B pool_migrate enable
-.I service
-and
-.B pool_migrate disable
-.IR service ,
-and
-.B main()
-accepts neither: any command other than
+There is no
+.B enable
+or
+.B disable
+command:
+.I /etc/pool/migrate.conf
+is written by hand, and services move with
+.BR pool_bridge (8)
+and the shim. Any command other than
 .B status
 and
 .B test
-falls through to
-.BR usage ().
-So
-.B "Create with: pool_migrate enable <service>"
-is a hint at a command that prints the usage text, and
-.I /etc/pool/migrate.conf
-is written by hand. Worth knowing before the hint sends you looking for
-.BR enable .
+prints the usage text.
 .SH EXIT STATUS
 .TP
 .B 0
 .B status
-or
+read the module's table, or
 .B test
-ran. Note that
-.B test
-reports a failed handshake or an unresolvable host on stdout and still exits
-zero, so a script that needs the verdict has to read the output rather than the
-status.
+completed a handshake with the server that proved the identity asked for.
 .TP
 .B 1
-No command, an unknown command, or
 .B test
-with fewer than four arguments
-.RI ( "pool_migrate test "
-.IR ip ,
-which
-.B main()
-rejects before
-.IR cmd_test ()
-is reached).
-All of those print
-.BR usage ().
+failed (a bad port or address, no module, a name that does not resolve, a
+handshake that did not complete), or
+.B status
+could not open
+.I /dev/pool
+or read its table; or no command, an unknown command, or
+.B test
+without its identity argument, which print the usage text.
 .SH SELF\-CHECK
 .B pool_migrate
 does

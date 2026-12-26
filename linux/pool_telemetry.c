@@ -21,6 +21,7 @@
 #include <linux/module.h>
 #include <linux/sched.h>
 #include <linux/version.h>
+#include <net/tcp.h>    /* tcp_get_info: what TCP measured */
 
 #include "pool_internal.h"
 
@@ -29,6 +30,10 @@
 void pool_telemetry_update_rtt(struct pool_session *sess, uint64_t rtt_ns)
 {
     uint64_t prev_rtt = sess->telemetry.rtt_ns;
+
+    /* TCP: TCP's own estimate is used (pool_telemetry_sample_tcp) */
+    if (sess->transport != POOL_TRANSPORT_RAW)
+        return;
 
     /* EWMA: rtt = 7/8 * old + 1/8 * new */
     if (prev_rtt == 0)
@@ -123,17 +128,61 @@ void pool_telemetry_record_send(struct pool_session *sess, uint32_t bytes)
     sess->tput_bytes = sess->bytes_sent;
 }
 
+/*
+ * On TCP a POOL sequence gap never happens: the stream below repairs every
+ * loss before a POOL packet is read, so counting gaps measured nothing and
+ * always said 0. What exists is TCP's own view: its smoothed RTT and its
+ * variance, the share of its segments it had to send again, and the path
+ * MTU it uses. Read from the session's rx thread, which owns the socket
+ * (pool_session_free stops the thread before it releases the socket), at
+ * most once a second; tcp_get_info takes the socket lock itself.
+ *
+ * On IP 253 the session measures for itself: sequence gaps
+ * (pool_telemetry_record_recv), RTT from acknowledgements, and the path
+ * MTU by probing (pool_mtu.c).
+ */
+void pool_telemetry_sample_tcp(struct pool_session *sess)
+{
+    struct tcp_info ti;
+    uint64_t now = ktime_get_ns(), ppm = 0;
+
+    if (sess->transport == POOL_TRANSPORT_RAW || !sess->sock ||
+        !sess->sock->sk || sess->sock->sk->sk_protocol != IPPROTO_TCP)
+        return;
+    if (sess->tcp_sample_ns && now - sess->tcp_sample_ns < NSEC_PER_SEC)
+        return;
+    sess->tcp_sample_ns = now;
+
+    memset(&ti, 0, sizeof(ti));
+    tcp_get_info(sess->sock->sk, &ti);
+    sess->telemetry.rtt_ns = (uint64_t)ti.tcpi_rtt * NSEC_PER_USEC;
+    sess->telemetry.jitter_ns = (uint64_t)ti.tcpi_rttvar * NSEC_PER_USEC;
+    if (ti.tcpi_segs_out)
+        ppm = min_t(uint64_t, 1000000ULL,
+                    (uint64_t)ti.tcpi_total_retrans * 1000000ULL /
+                    ti.tcpi_segs_out);
+    sess->telemetry.loss_rate_ppm = (uint32_t)ppm;
+    if (ti.tcpi_pmtu)
+        sess->telemetry.mtu_current = ti.tcpi_pmtu;
+}
+
 void pool_telemetry_record_recv(struct pool_session *sess, uint32_t bytes)
 {
+    uint64_t total;
+
+    /* TCP: see pool_telemetry_sample_tcp */
+    if (sess->transport != POOL_TRANSPORT_RAW)
+        return;
+
     /* Update loss rate (parts per million).
      * Total expected = packets_recv + packets_lost.
      * Loss = packets_lost / (packets_recv + packets_lost) * 1,000,000 */
     /* Saturating add: the two counters wrap near 2^64 together (theoretical
      * at 10^9 packets/s -- ~58,000 years -- but the guard below divides by
      * this sum, and a wrapped sum is a wrong number, not a big one). */
-    uint64_t total = (~0ULL - sess->packets_recv < sess->packets_lost)
-                     ? ~0ULL
-                     : sess->packets_recv + sess->packets_lost;
+    total = (~0ULL - sess->packets_recv < sess->packets_lost)
+            ? ~0ULL
+            : sess->packets_recv + sess->packets_lost;
 
     if (total > 0) {
         /*
@@ -198,21 +247,41 @@ static int pool_heartbeat_fn(void *data)
                 pool.integrity_compromised = 1;
                 pr_crit("POOL: crypto spot-check failed, module integrity compromised\n");
             }
-            /* T1: Re-verify module .text section CRC32 (RT-C01) */
+            /*
+             * T1: re-read the module .text CRC32 (RT-C01) and REPORT a
+             * change; never refuse sessions over it. The kernel itself
+             * rewrites module text: ftrace and kprobes patch function
+             * entries, jump labels and static calls flip branches, live
+             * patching redirects functions. Latching
+             * integrity_compromised here turned every one of those into a
+             * node that refused all new sessions until the module was
+             * reloaded. And a CRC computed by the code it covers is no
+             * tamper defence: whoever can rewrite this text can rewrite
+             * this check. So a change is logged once per new value,
+             * counted in /proc/pool/integrity and journalled; the crypto
+             * self-tests above, which test what the code computes, are
+             * what refuse sessions.
+             */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0)
             if (pool.text_crc32 != 0) {
                 struct module *mod = THIS_MODULE;
                 const void *text_base = NULL;
                 unsigned int text_size = 0;
                 uint32_t current_crc;
+                uint32_t last = pool.text_crc32_last ?
+                                pool.text_crc32_last : pool.text_crc32;
 
                 pool_module_text(mod, &text_base, &text_size);
                 current_crc = crc32(0, text_base, text_size);
-                if (current_crc != pool.text_crc32) {
-                    pool.integrity_compromised = 1;
-                    pr_crit("POOL: .text CRC32 mismatch (expected=0x%08x, "
-                            "current=0x%08x) — module code modified!\n",
+                if (current_crc != last) {
+                    pool.text_crc32_last = current_crc;
+                    pool.text_changes++;
+                    pr_warn("POOL: module .text CRC32 changed: 0x%08x at load, "
+                            "0x%08x now (reported only: tracing, jump labels and "
+                            "live patching change module text too)\n",
                             pool.text_crc32, current_crc);
+                    pool_journal_add(POOL_JOURNAL_ERROR, 0, 0,
+                                     "text-changed", 12);
                 }
             }
 #endif
@@ -254,8 +323,7 @@ static int pool_heartbeat_fn(void *data)
         for (i = 0; i < POOL_MAX_SESSIONS; i++) {
             struct pool_session *s = &pool.sessions[i];
 
-            if (s->active && s->state == POOL_STATE_ESTABLISHED &&
-                !s->freeing)
+            if (pool_session_usable(s) && !s->freeing)
                 snap[n_snap++] = s;
         }
         mutex_unlock(&pool.sessions_lock);
@@ -267,8 +335,7 @@ static int pool_heartbeat_fn(void *data)
              * without sessions_lock, and pool_session_alloc() can hand a
              * freed slot to a new session while we work unlocked. Skip
              * anything that is no longer the session we snapshotted. */
-            if (!s->active || s->freeing ||
-                s->state != POOL_STATE_ESTABLISHED)
+            if (!pool_session_usable(s) || s->freeing)
                 continue;
 
             /* Send heartbeat with our telemetry */
@@ -302,33 +369,34 @@ static int pool_heartbeat_fn(void *data)
                 s->telemetry.journal_head = head64;
             }
 
-            /* T2/T4: Send periodic integrity challenge to peer (every 12 beats) */
-            if (pool.heartbeat_count % 12 == 0 &&
-                !s->integrity_challenge_pending) {
-                /* RT-C06: the health test fails closed — a rejected draw
-                 * leaves no pending challenge and retries next beat */
-                if (pool_crypto_rng(s->integrity_challenge, 16) == 0) {
-                    s->integrity_challenge_pending = 1;
-                    s->last_integrity_challenge = ktime_get_ns();
-                    pool_net_send_packet(s, POOL_PKT_INTEGRITY, 0, 0,
-                                         s->integrity_challenge, 16);
+            /* Telemetry, then every subscribed channel's limits (spec
+             * 14.4 rule 1: repairs any lost credit HEARTBEAT). This
+             * thread wakes every POOL_HEARTBEAT_SEC; a session configured
+             * for a longer interval (pool_config.c) beats on the first
+             * wake that reaches it, within half a period. */
+            {
+                uint64_t now = ktime_get_ns();
+                uint64_t every = (uint64_t)pool_config_heartbeat_sec(s) *
+                                 NSEC_PER_SEC;
+
+                if (!s->last_beat_ns ||
+                    now - s->last_beat_ns +
+                    (uint64_t)POOL_HEARTBEAT_SEC * NSEC_PER_SEC / 2 >= every) {
+                    s->last_beat_ns = now;
+                    pool_credit_heartbeat(s);
                 }
             }
 
-            /* Telemetry, then every subscribed channel's limits (spec
-             * 14.4 rule 1: repairs any lost credit HEARTBEAT) */
-            pool_credit_heartbeat(s);
-
-            /* Check if rekey is needed.
-             *
-             * The trigger is per node, not per session: pool_session_rekey
-             * sends our REKEY and waits for the peer's answer, so one-sided
-             * rekey is the normal case and a session that never hears back
-             * stays REKEYING until SESS-04's pool_session_rekey_settled
-             * clears it on the next packet from the peer. */
-            if (s->crypto.packets_since_rekey >= POOL_REKEY_PACKETS ||
+            /* C04: rekey after the session's packet or time limit under
+             * one key (POOL_REKEY_PACKETS and POOL_REKEY_SEC unless its
+             * configuration lowered them). pool_session_rekey only
+             * asks: the session's rx thread sends the request, and the
+             * session is REKEYING until the peer is heard under the new
+             * keys (pool_session_rekey_settled) or the request is given
+             * up. Either end may ask; spec 13.6 settles a collision. */
+            if (s->crypto.packets_since_rekey >= pool_config_rekey_packets(s) ||
                 time_after(jiffies, s->crypto.last_rekey_jiffies +
-                           POOL_REKEY_SEC * HZ)) {
+                           (unsigned long)pool_config_rekey_sec(s) * HZ)) {
                 pool_session_rekey(s);
             }
         }

@@ -100,19 +100,24 @@ Feature: POOL Kernel Module Robustness
 
   # 1.8 MEDIUM — Session limit with no feedback
   #
-  # EBUSY, not ENOSPC. A full table is refused with -ENOSPC only by the
-  # client-side path (pool_session.c:2057, when the *outbound* alloc fails);
-  # the server-side refusal always sends POOL_ERR_OVERLOAD on the wire
-  # (pool_session.c:1583) and pool_hs_close_errno maps that to -EBUSY
-  # (pool_session.c:1116), which is what a connect reports. POOL_ERR_SESSION_FULL
-  # (0x0B) is defined in pool.h:188 and mapped at pool_session.c:1117, but
+  # Two limits, two codes. A uid's non-persistent sessions are held to
+  # POOL_USER_SESSIONS_MAX (half the table) so one user cannot exhaust the
+  # global slots: the connect is refused with -EDQUOT and a "session limit
+  # reached" warning. The global table refuses at the server's slot
+  # allocation with POOL_ERR_OVERLOAD on the wire, which pool_hs_close_errno
+  # reads as -EBUSY (a module that refuses because it is compromised also
+  # answers -EBUSY rather than inviting a retry that cannot succeed).
+  # POOL_ERR_SESSION_FULL (0x0B) is defined in pool.h and mapped, but
   # nothing ever sends it — the on-wire set has one capacity code, and
-  # adding one would be a wire change (pool_session.c:1574-1577).
+  # adding one would be a wire change the fixed suite does not permit.
+  # The scenario exercises the limit a single uid meets first; the sessions
+  # the quota does not count (persist, held by an admin) are what fill the
+  # global table.
   @medium
-  Scenario: Exceeding session limit returns EBUSY
-    Given 64 POOL sessions are established
-    When I attempt to establish a 65th session
-    Then the connection returns error code EBUSY
+  Scenario: Exceeding the per-user session quota returns EDQUOT
+    Given 32 POOL sessions are established
+    When I attempt to establish a 33rd session
+    Then the connection returns error code EDQUOT
     And a warning is logged indicating the session limit
 
   # 1.9 MEDIUM — Loss rate telemetry

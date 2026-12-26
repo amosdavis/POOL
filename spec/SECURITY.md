@@ -6,12 +6,16 @@ This document defines the procedures for triaging, disclosing, patching, and
 communicating security vulnerabilities in the POOL protocol and its implementations.
 It also provides crypto-specific incident playbooks and version transition guidance.
 
-**Scope:** POOL kernel module (`pool.ko`), userspace tools (`poolctl`, `poold`,
+**Scope:** POOL kernel module (`pool.ko`), the Windows engine (`pool.sys` and
+its user-mode build `pool_service.exe`), userspace tools (`poolctl`, `poold`,
 `pool_test`), bridge (`pool_bridge`, `pool_migrate`), shim (`libpool_shim.so`),
 vault (`pool_vault`), and relay (`pool_relay`).
 
-**Crypto suite (v1):** X25519 key exchange, ChaCha20-Poly1305 AEAD,
-HMAC-SHA256 packet authentication, HKDF-SHA256 key derivation.
+**Crypto suite (wire version 5):** X25519 and ML-KEM-768 together in every
+handshake; ChaCha20-Poly1305 AEAD with one key per direction, whose tag
+authenticates the whole 48-byte header as well as the payload (there is no
+separate packet MAC); HKDF-SHA256 key derivation; HMAC-SHA256 in the
+handshake's proofs and puzzle seed; Ed25519 identity signatures.
 
 ---
 
@@ -25,7 +29,7 @@ availability of POOL-protected communications.
 
 | Severity | Criteria | Examples |
 |----------|----------|----------|
-| **Critical** | Active exploitation possible. Confidentiality or integrity of encrypted sessions is broken without physical or privileged access. Affects all POOL nodes. | ChaCha20-Poly1305 plaintext recovery; X25519 private key extraction from public key; HMAC-SHA256 forgery enabling packet injection; remote code execution in `pool.ko` |
+| **Critical** | Active exploitation possible. Confidentiality or integrity of encrypted sessions is broken without physical or privileged access. Affects all POOL nodes. | ChaCha20-Poly1305 plaintext recovery; X25519 private key extraction from public key; Poly1305 tag forgery enabling packet injection; remote code execution in `pool.ko` |
 | **High** | Exploitable with non-trivial prerequisites (e.g., local access, MITM position, specific timing). Compromises session security for targeted connections. | Nonce reuse under specific rekey race conditions; session ID prediction enabling session hijack; puzzle bypass enabling denial-of-service; privilege escalation via ioctl interface |
 | **Medium** | Degrades security guarantees without fully breaking them. Requires significant resources or unlikely conditions to exploit. | Timing side-channel leaking partial key material; telemetry data disclosure to unauthenticated peers; journal entry forgery; sequence number bias reducing unpredictability |
 | **Low** | Minimal security impact. Information disclosure of non-sensitive data, or theoretical weaknesses with no practical exploit. | Version fingerprinting via timing; denial-of-service against a single session (not amplified); cosmetic issues in `/proc/pool/*` output; documentation errors |
@@ -43,9 +47,12 @@ availability of POOL-protected communications.
 
 When classifying a vulnerability, evaluate these POOL-specific factors:
 
-1. **Crypto primitive affected:** Vulnerabilities in X25519, ChaCha20-Poly1305, or
-   HMAC-SHA256 are presumed Critical until proven otherwise, because POOL has no
-   algorithm fallback and all sessions use the same fixed crypto suite.
+1. **Crypto primitive affected:** Vulnerabilities in X25519, ML-KEM-768,
+   ChaCha20-Poly1305, HMAC-SHA256, HKDF-SHA256 or Ed25519 are presumed
+   Critical until proven otherwise, because POOL has no algorithm fallback and
+   all sessions use the same fixed crypto suite. The key exchange is the one
+   place where two primitives back each other up: a break of X25519 or of
+   ML-KEM-768 alone does not expose recorded traffic (§5.1, §5.6).
 
 2. **Kernel vs. userspace:** Kernel module (`pool.ko`) vulnerabilities are elevated
    one severity level compared to equivalent userspace-only issues, due to the
@@ -113,63 +120,78 @@ Because POOL is proprietary and deployment is coordinated:
 ### 3.1 Kernel Module Hot-Swap Procedure
 
 The POOL kernel module (`pool.ko`) can be replaced without rebooting, but all
-active sessions will be terminated during the swap. The procedure is:
+active sessions will be terminated during the swap: a session does not survive
+the module that held it. The procedure is:
 
 ```bash
 # 1. Verify the new module before starting
 modinfo pool_patched.ko
 # Confirm: version, vermagic, description match expectations
 
-# 2. Gracefully close all POOL sessions
-poolctl close-all
-# Wait for CLOSE packets to be acknowledged (check /proc/pool/sessions)
+# 2. Stop the daemons that hold /dev/pool (the module cannot unload while they do)
+systemctl stop poold pool-relay pool-bridge
 
-# 3. Stop userspace daemons
-systemctl stop poold pool_relay pool_bridge
+# 3. Stop listening, then close what is left gracefully
+poolctl stop
+poolctl sessions
+# poolctl close <idx> for each session still listed; each peer gets a CLOSE
 
 # 4. Unload the current module
 rmmod pool
 
-# 5. Load the patched module
+# 5. Load the patched module and this node's identity
 insmod pool_patched.ko
-# Verify: dmesg | tail -20 — confirm "POOL: crypto subsystem initialized"
+poolctl identity load
+# Verify: dmesg | tail -20 — confirm "POOL: crypto subsystem initialized (self-tests passed)"
 
 # 6. Verify crypto subsystem health
-cat /proc/pool/status
-# Confirm: module loaded, crypto algorithms available
+cat /proc/pool/status /proc/pool/integrity
+# Confirm: module loaded, integrity status not compromised
 
 # 7. Restart userspace daemons
-systemctl start poold pool_relay pool_bridge
+systemctl start poold pool-relay pool-bridge
 
 # 8. Re-establish sessions
 poolctl listen 9253
-# Sessions will be re-established automatically by peers
+# Clients must open their sessions again; nothing reconnects for them
 ```
+
+Where the module is loaded by `pool-module.service` (`modprobe pool`, then
+`poolctl identity load`), install the patched module in its place and run
+`systemctl restart pool-module` in place of steps 2, 4, 5 and 7: the units
+that require it (`poold`, `pool-relay`, `pool-bridge`) stop before the
+module unloads and start again after it loads. Steps 1, 3, 6 and 8 still
+apply.
 
 ### 3.2 Peer Coordination for Network-Wide Upgrades
 
-Because POOL v1 has no cipher negotiation, all peers in a POOL network must run
-compatible versions. A network-wide patch requires coordinated rollout:
+POOL has no cipher negotiation and each engine speaks one wire version (5), so
+all peers in a POOL network must speak the same wire version. A network-wide
+patch requires coordinated rollout:
 
 **Rolling upgrade strategy:**
 
 1. **Announce maintenance window** to all registered operators via the
    communication channels defined in §4.
 2. **Distribute the patched module** to all operators during the embargo period.
-3. **Coordinate simultaneous upgrade** using one of two approaches:
+3. **Coordinate the upgrade** using one of two approaches:
 
-   **Approach A — Simultaneous swap (small networks, < 50 nodes):**
+   **Approach A — Simultaneous swap (small networks, < 50 nodes, or any
+   patch that changes the wire):**
    - All operators swap at the agreed time.
-   - Sessions are down for the duration of the swap (typically < 60 seconds).
-   - Bridge endpoints provide TCP fallback during the outage.
+   - Sessions are down for the duration of the swap (typically < 60 seconds),
+     and so is everything carried over them: bridges, the shim, vault and
+     relay traffic.
 
-   **Approach B — Bridge-assisted rolling upgrade (large networks):**
-   - Deploy `pool_bridge` instances between upgraded and non-upgraded segments.
-   - Upgrade nodes in batches. Upgraded nodes reconnect via POOL; non-upgraded
-     nodes communicate through the bridge's TCP side.
-   - After all nodes are upgraded, remove the temporary bridges.
-   - This approach only works for patches that do not change the wire protocol.
-     If the patch changes the protocol version (e.g., v1 → v2), see §7.
+   **Approach B — Rolling upgrade (large networks, patches that do not change
+   the wire):**
+   - Upgrade nodes in batches. A patched node and an unpatched node of the
+     same wire version still talk to each other directly, so only the
+     sessions of the nodes being swapped drop, and their clients reconnect
+     afterwards.
+   - A patch that changes the wire version cannot roll this way: the two
+     sides would refuse each other's handshakes (VERSION_MISMATCH). Use
+     Approach A, or the bridge-assisted transition of §6.2.
 
 4. **Verify** by checking `/proc/pool/sessions` on each node and confirming
    active sessions with correct peer counts.
@@ -180,22 +202,24 @@ If the patched module causes regressions:
 
 ```bash
 # 1. Stop daemons
-systemctl stop poold pool_relay pool_bridge
+systemctl stop poold pool-relay pool-bridge
 
 # 2. Unload patched module
 rmmod pool
 
-# 3. Reload previous module
+# 3. Reload previous module and this node's identity
 insmod pool_previous.ko
+poolctl identity load
 
 # 4. Restart daemons and verify
-systemctl start poold pool_relay pool_bridge
+systemctl start poold pool-relay pool-bridge
 cat /proc/pool/status
 ```
 
 Retain the previous module binary (`pool_previous.ko`) alongside every patch
-deployment. The POOL change journal (`/proc/pool/journal`) records all module
-load/unload events for audit purposes.
+deployment. The module's change journal (`/proc/pool/journal`) lives in the
+module and starts empty at every load, so it does not record a swap; the
+kernel log's load message and the host's own logs are the record of one.
 
 ### 3.4 Testing Requirements Before Deployment
 
@@ -203,17 +227,23 @@ Every security patch must pass the following before release:
 
 1. **Unit verification:** The specific vulnerability is confirmed fixed
    (regression test for the reported issue).
-2. **Crypto self-test:** Encrypt/decrypt round-trip with known test vectors
-   for ChaCha20-Poly1305, HMAC-SHA256, and HKDF-SHA256.
+2. **Crypto self-test:** The module's known-answer tests pass at load
+   (HMAC-SHA256, HKDF-SHA256, ChaCha20-Poly1305, Ed25519), and
+   `tests/unit/test_pqc.c` matches the ML-KEM-768 reference byte for byte.
 3. **Handshake test:** Full INIT → CHALLENGE → RESPONSE → ACK handshake
-   between two instances of the patched module.
+   between two instances of the patched module, over TCP and over IP
+   protocol 253 (`poolctl connect ... --tcp` and `--raw`).
 4. **Data transfer test:** 500 MB encrypted transfer (using `pool_test bench`)
    with integrity verification.
-5. **Rekey test:** Trigger manual rekey and verify session continuity.
-6. **Interoperability test (same-version):** Patched module communicates with
-   another patched module.
-7. **Bridge/shim/vault smoke test:** Verify `pool_bridge`, `libpool_shim.so`,
-   and `pool_vault` function correctly with the patched module.
+5. **Rekey test:** Run a session through a rekey and verify session
+   continuity. Nothing triggers a rekey on demand, so build the test module
+   with a low `POOL_REKEY_PACKETS` (e.g. 2^16) and send past it.
+6. **Interoperability test (same wire version):** The patched module
+   communicates with another patched module, with an unpatched module of the
+   same wire version, and with the Windows engine.
+7. **Bridge/shim/vault/relay smoke test:** Verify `pool_bridge`,
+   `libpool_shim.so`, `pool_vault` and `pool_relay` function correctly with the
+   patched module.
 
 ---
 
@@ -274,84 +304,106 @@ Credit:         [Reporter attribution, if agreed]
 
 ## 5. Crypto-Specific Incident Playbooks
 
-POOL v1 uses a fixed crypto suite with no algorithm negotiation. If any primitive
-is broken, the response depends on which primitive is affected and the severity
-of the break.
+POOL uses one fixed crypto suite per wire version, with no algorithm
+negotiation. If any primitive is broken, the response depends on which
+primitive is affected and the severity of the break. Two steps recur below:
+
+- **Stopping POOL on a node:** `poolctl stop` ends its listeners;
+  `echo 0 > /sys/module/pool/parameters/takeover` stops any-port listeners
+  from answering POOL on new connections; `poolctl close <idx>` ends each
+  session `poolctl sessions` lists, and unloading the module (§3.1) ends
+  them all.
+- **Falling back to TCP:** the applications connect to each other over their
+  own TCP, with TLS where the data needs it. `pool_bridge` and the shim are
+  not a fallback: both carry their traffic over POOL (the shim's
+  `POOL_SHIM_FALLBACK=1` uses plain TCP only where POOL cannot be had at all,
+  not where POOL is up but broken).
 
 ### 5.1 X25519 (Curve25519 Key Exchange) Broken
 
-**Impact:** An attacker who can solve the Elliptic Curve Discrete Logarithm Problem
-(ECDLP) on Curve25519 can derive session keys from the public keys exchanged during
-the INIT/CHALLENGE handshake. All sessions — past (if recorded), present, and
-future — are compromised.
+**Impact:** The answer differs for recorded traffic and for live attacks.
+
+- **Recorded traffic stays confidential while ML-KEM-768 holds.** Every
+  version 5 handshake mixes ML-KEM-768's shared secret into the master secret
+  with the four X25519 results (§3.1 of `spec/PROTOCOL.md`), and a rekey
+  chains from the old secret, so solving X25519 alone does not give an
+  attacker the session keys.
+- **Authentication is gone.** A node's handshake key is an X25519 key its
+  Ed25519 identity certifies, and Ed25519 uses the same curve in another
+  form: an attacker who
+  can compute private keys from public ones can forge a node's signatures and
+  certificates and answer handshakes as that node, bringing a KEM key of
+  their own. Every new session is open to impersonation and active
+  interception.
 
 **Immediate actions (within 24 hours):**
 
-1. **Terminate all POOL sessions** network-wide. Issue `poolctl close-all` on
-   every node.
-2. **Disable POOL listener** (`poolctl stop`) on all nodes. No new sessions.
-3. **Activate TCP fallback** via `pool_bridge` for essential traffic. Bridge
-   endpoints provide unencrypted (or TLS-wrapped) TCP transport.
-4. **Assess scope:** Determine if the break is theoretical, requires quantum
+1. **Stop POOL** on every node: no new sessions, then close the existing
+   ones.
+2. **Fall back to TCP** with TLS for essential traffic.
+3. **Assess scope:** Determine if the break is theoretical, requires quantum
    computing, or is practically exploitable today.
 
 **Interim mitigations (if partial break, not full ECDLP solve):**
 
-- **Reduce session lifetime** by lowering `POOL_REKEY_SEC` (e.g., from 3600 to 60
-  seconds) to limit the window of exposure per key.
-- **Increase puzzle difficulty** (`POOL_PUZZLE_DIFFICULTY`) to raise the cost of
-  initiating new sessions.
-- **Layer with TLS:** Run POOL sessions inside a TLS tunnel (`pool_bridge tcp2pool`
-  with TLS on the TCP side) to add a second layer of key exchange (ECDHE on a
-  different curve or RSA).
+- **Reduce session lifetime** to limit the window of exposure per key:
+  rebuild with lower `POOL_REKEY_SEC` and `POOL_REKEY_PACKETS`
+  (`common/pool_proto.h` and `linux/pool.h`; e.g. 60 seconds and 2^16
+  packets, the lowest a CONFIG may set — §8 of `spec/PROTOCOL.md`).
+- **Layer TLS inside the session:** applications that run TLS end to end over
+  their POOL session keep a second key exchange that does not use Curve25519
+  (ECDHE on a different curve, RSA, or a post-quantum hybrid).
 
 **Long-term resolution:**
 
-- A post-quantum handshake now exists (`POOL_VERSION_PQC` 3, ML-KEM-768 in
-  version 2's CHALLENGE and RESPONSE). See §7 for what it does and does not
-  buy, and §7 for version transition guidance.
+- A new wire version (§6) whose identities and handshake keys are off
+  Curve25519 — for example ML-DSA (FIPS 204) signatures, with the handshake
+  authenticated by them rather than by static X25519 keys.
 
 ### 5.2 ChaCha20-Poly1305 (Symmetric Encryption) Broken
 
 **Impact:** An attacker who can break ChaCha20-Poly1305 can decrypt all POOL
-payload data in transit. If Poly1305 authentication is also broken, the attacker
-can inject or modify payloads without detection (though HMAC-SHA256 on the packet
-header still provides header integrity).
+payload data in transit. If Poly1305 authentication is broken, nothing else
+authenticates a session packet: version 5 has no separate header MAC, so the
+attacker can inject or modify headers and payloads alike — sequence numbers,
+types and flags included.
 
 **Immediate actions (within 24 hours):**
 
 1. **Assess whether Poly1305 (authentication) or ChaCha20 (confidentiality)
    is broken**, or both.
-   - **Poly1305 only:** Payload integrity is lost, but HMAC-SHA256 still
-     authenticates headers. Confidentiality is intact.
+   - **Poly1305 only:** Packet integrity is lost, headers included.
+     Confidentiality is intact.
    - **ChaCha20 only:** Confidentiality is lost, but integrity is intact
-     (Poly1305 + HMAC-SHA256 both still hold).
+     while Poly1305 holds.
    - **Both:** Full loss of payload confidentiality and integrity.
 2. **For confidentiality loss:** Immediately classify all POOL-transported data
    as potentially exposed. Cease transmitting sensitive data over POOL sessions.
-3. **For integrity loss:** Terminate sessions. Activate TCP fallback.
+3. **For integrity loss:** Stop POOL and fall back to TCP with TLS.
 
 **Interim mitigations:**
 
-- **Application-layer encryption:** If ChaCha20 is broken but Poly1305 and
-  HMAC-SHA256 are intact, applications can layer their own encryption (e.g.,
-  AES-256-GCM) on top of POOL's transport. POOL still provides authentication
-  and anti-replay.
-- **Reduce `POOL_REKEY_PACKETS`** from 2^28 to a lower value (e.g., 2^16)
-  to limit data encrypted under any single key.
+- **Application-layer encryption:** If ChaCha20 is broken but Poly1305 is
+  intact, applications can layer their own encryption (e.g., AES-256-GCM) on
+  top of POOL's transport. POOL still provides authentication and
+  anti-replay.
+- **Reduce the rekey limit** from 2^28 packets to a lower value (e.g., 2^16)
+  to limit data encrypted under any single key (§5.1).
 
 **Long-term resolution:**
 
-- Develop POOL v2 with an alternative AEAD cipher (e.g., AES-256-GCM, which
+- A new wire version with an alternative AEAD cipher (e.g., AES-256-GCM, which
   uses a different underlying construction and is widely supported by the
   Linux kernel crypto API via `gcm(aes)`).
 
-### 5.3 HMAC-SHA256 (Packet Authentication) Broken
+### 5.3 HMAC-SHA256 (Handshake Proofs and Key Derivation) Broken
 
-**Impact:** An attacker who can forge HMAC-SHA256 can inject, modify, or replay
-POOL packets including headers. This breaks session integrity, enables sequence
-number manipulation, and permits RST injection — the exact attacks POOL was
-designed to prevent.
+**Impact:** Version 5 does not authenticate packets with HMAC-SHA256 — the
+ChaCha20-Poly1305 tag does (§5.2). HMAC-SHA256 is still the PRF inside
+HKDF-SHA256, which derives every key (§5.5), and it computes the handshake's
+client proof, its key confirmation and the puzzle seed. A forgery break
+therefore threatens the handshake — an attacker may complete or tamper with
+handshakes it should not — and, through HKDF, every derived key.
 
 **Immediate actions (within 24 hours):**
 
@@ -361,113 +413,20 @@ designed to prevent.
    - **Collision attack:** Evaluate whether it enables practical exploitation
      given POOL's use of HMAC (which is resistant to length-extension and
      most collision attacks on the underlying hash).
-2. **If full forgery:** Terminate all sessions. Activate TCP fallback.
+2. **If full forgery:** Stop POOL and fall back to TCP with TLS.
 3. **If collision only:** Evaluate practical impact. HMAC construction may
    remain secure even if SHA-256 collision resistance is weakened (as was the
    case with HMAC-MD5 and HMAC-SHA1 after collision attacks on MD5/SHA-1).
 
 **Interim mitigations:**
 
-- **Double HMAC:** If the break is partial, apply a second HMAC pass using a
-  different key derivation label. This requires a coordinated module update.
-- **Reduce session lifetime** to limit the window for forgery attempts.
+- **Double HMAC:** If the break is partial, a second HMAC pass using a
+  different key derivation label can back up the handshake proofs. It changes
+  what goes on the wire, so it is a new wire version (§6), not a patch.
 
 **Long-term resolution:**
 
-- Develop POOL v2 with HMAC-SHA3-256 or KMAC-256 (SHA-3 based), or
-
----
-
-## 8. Cipher Agility Roadmap (P12)
-
-POOL v1 uses a fixed cipher suite (ChaCha20-Poly1305 + X25519 + HMAC-SHA256)
-with **no algorithm negotiation** (see §6.1).  If any primitive is broken, the
-entire protocol version must be replaced — not patched with a fallback cipher.
-
-This section records *possible future directions* for v2+.  Nothing here
-applies to v1 nodes; v1 MUST NOT implement cipher negotiation, cipher suite
-fields, or runtime algorithm selection.
-
-### 8.1 Cipher Suite Identifiers (v2+ only — not implemented in v1)
-
-Each future protocol version would still ship a **single fixed cipher suite**.
-The identifiers below are for documentation and bridge interoperability, not
-for runtime negotiation between endpoints.
-
-| ID | AEAD | Key Exchange | MAC | Protocol Version |
-|----|------|-------------|-----|------------------|
-| 0x01 | ChaCha20-Poly1305 | X25519 | HMAC-SHA256 | v1 (historical; superseded) |
-| 0x02 | ChaCha20-Poly1305 | X25519 + ML-KEM-768 | HMAC-SHA256 | v3 (post-quantum handshake; §3.1 of `spec/PROTOCOL.md`) |
-
-The wire version is a 4-bit field of the packet header
-(`ver_type`, upper nibble, `common/pool_proto.h:107`), not a separate suite
-byte, and the identifiers above are documentation only — no C source reads
-them. The numbering does not track the code's: `POOL_VERSION` is **4** (the
-version in use) and `POOL_VERSION_PQC` is **3**, "v2 handshake plus an
-ML-KEM-768 hybrid key exchange" (`common/pool_proto.h:26-27`,
-`linux/pool.h:26-27`). The post-quantum suite is v3, not v2.
-
-Additional identifiers (e.g., AES-256-GCM variants) would only be assigned
-when a concrete protocol version requires them.
-
-**The policy tension, stated plainly.** A fixed suite with no negotiation
-(`POOL_POLICY_NO_NEGOTIATION`, `common/pool_crypto_policy.h:55`) means a
-future PQ version is **additive, not a fallback**. Adding ML-KEM does not
-give an endpoint a second option to fall back to; it gives the bridge
-something to bridge *to*. That is what §6.2 assumes — the bridge
-terminates one version and initiates another — and the bridge now does:
-`--pool-version 3` selects `POOL_VERSION_PQC` for outbound connections
-(`bridge/pool_bridge.c:630`), and a module asked for v3 without a
-responder keypair refuses the connect rather than falling back.
-From the integrity side, `linux/pool_pqc.c` is compiled in by
-`linux/Kbuild:8` and four of its seven functions are now reached:
-`pool_pqc_keygen` at load (`linux/pool_main.c:708`),
-`pool_pqc_responder_ready` on a v3 connect (`linux/pool_main.c:103`),
-and `pool_pqc_encaps`/`pool_pqc_decaps` on the two sides of the handshake
-(`linux/pool_session.c:2109`, `:1582`). The three that remain uncalled are
-the accessors (`pool_pqc_enabled`, `pool_pqc_get_version`,
-`pool_pqc_check_version`), so v3 is exercised on the wire and does raise
-RT-C0* failure modes — chiefly RT-C02 (HMAC bypass) and RT-C03 (key
-extraction), since the node's ML-KEM secret key now lives in module memory
-for the life of the load. Its header comment claimed
-`pool_pqc_check_version()` "falls back to v1" while the function refuses with
-`-EPROTONOSUPPORT`; the comment is fixed, and `pool_pqc_get_version()` now
-reports `POOL_VERSION_PQC` rather than a private literal equal to 2, so the
-version the module advertises and the version the headers publish are the
-same number.
-
-The arithmetic behind those seven functions was split out to
-`linux/pool_mlkem.c` — a FIPS 203 core with no allocator, no crypto API and
-no RNG, taking its randomness as an argument — and `linux/pool_pqc.c` is
-now the wrapper that draws it and owns the error paths. That split is what
-gave the KEM a behavioural test (`tests/unit/test_pqc.c`, which diffs the
-core against PQClean's reference implementation byte for byte) in place of
-the source-text greps it had before; see §5.1 of `COMPLETION_PLAN.md`.
-
-### 8.2 Version Compatibility (replaces "Negotiation Rules")
-
-POOL nodes do **not** negotiate cipher suites.  Each node advertises its
-protocol version in the INIT packet header (4-bit version field, §2 of
-`spec/PROTOCOL.md`).  Compatibility rules:
-
-1. A node MUST refuse a handshake from a peer whose protocol version differs
-   from its own.
-2. Cross-version communication is handled by `pool_bridge` (§6.2), which
-   terminates one version on each side and re-encrypts between them.
-3. There is no "downgrade" or "upgrade" at the endpoint level.
-
-### 8.3 Emergency Cipher Rotation (Response to a Primitive Break)
-
-If a critical break is discovered in a v1 primitive (e.g., ChaCha20-Poly1305):
-
-1. Issue a new protocol version (v2) that uses the replacement primitive.
-2. Deploy `pool_bridge` instances to mediate v1 ↔ v2 traffic during the
-   transition (§6.2).
-3. Migrate all nodes to v2.
-4. Deprecate and remove v1 per the timeline in §6.3.
-
-This approach preserves the fixed-cipher-suite design while allowing the
-network to survive a primitive break.
+- A new wire version with HMAC-SHA3-256 or KMAC-256 (SHA-3 based), or
   HMAC-BLAKE2b (if performance is a concern). The HKDF derivation function
   would also need to be updated from HKDF-SHA256 to HKDF with the
   replacement hash.
@@ -481,36 +440,33 @@ residual security.
 **Immediate actions:**
 
 1. **Full network shutdown** of all POOL sessions.
-2. **Revert to TCP** via `pool_bridge` for all traffic. Accept the loss of
-   POOL's security guarantees as a temporary measure.
+2. **Fall back to TCP** for all traffic, with whatever protection the
+   applications' own TLS still gives. Accept the loss of POOL's security
+   guarantees as a temporary measure.
 3. **Audit all data** that traversed POOL sessions during the exposure window.
    Assume all recorded ciphertext is decryptable.
 
 **Long-term resolution:**
 
-- A post-quantum key exchange now exists — `POOL_VERSION_PQC` 3 adds ML-KEM-768
-  to version 2's handshake (§3.1 of `spec/PROTOCOL.md`) — but it is *hybrid*:
-  X25519 is still in the key schedule, and X25519 alone does not survive a
-  quantum adversary. A fully post-quantum version would need:
-  - **Key exchange:** ML-KEM alone (FIPS 203), dropping X25519
-  - **AEAD:** AES-256-GCM (quantum-resistant at 256-bit key length under
-    Grover's algorithm, providing 128-bit post-quantum security)
-  - **HMAC:** HMAC-SHA3-256 or KMAC-256
-- The 4-bit version field supports up to 15 protocol versions, providing
-  room for this transition.
-
-Note that the suite above is *fully* post-quantum, while `POOL_VERSION_PQC`
-is hybrid X25519 + ML-KEM-768 — the weaker of the two. §8.1 records which one
-the wire number refers to.
+- Version 5's key exchange is already hybrid: ML-KEM-768 and X25519 both feed
+  the master secret (§3.1 of `spec/PROTOCOL.md`), so traffic recorded today
+  stays confidential against a quantum adversary as long as ML-KEM-768
+  holds. What does not survive one is authentication, which rests on Ed25519
+  and X25519 (§5.1). A fully post-quantum version would need:
+  - **Signatures:** ML-DSA (FIPS 204) in place of Ed25519
+  - **Key exchange:** ML-KEM (FIPS 203), with or without X25519 beside it
+  - **AEAD and MAC:** ChaCha20-Poly1305 and HMAC-SHA256 already use 256-bit
+    keys, which Grover's algorithm reduces to about 128-bit security; they
+    need no change for a quantum adversary alone
+- The 4-bit version field leaves room for this transition (§7).
 
 ### 5.5 HKDF-SHA256 (Key Derivation) Broken
 
 **Impact:** If HKDF-SHA256 is broken (via a break in the underlying HMAC-SHA256
-or the HKDF construction itself), all derived keys are compromised. This includes
-session keys and HMAC keys — even if the raw shared secret from
-X25519 is secure, the derived material is not. Two are derived, not three:
-the third HKDF expansion (`"pool-seq-key"`) was removed once the sequence
-start was seen to come from the CSPRNG instead (spec §4.5).
+or the HKDF construction itself), all derived keys are compromised. This
+includes every epoch's two traffic keys and nonce prefixes, each rekey's
+chain secret, and the handshake's seal and proof keys — even if the X25519 and
+ML-KEM-768 secrets are secure, the derived material is not.
 
 **Immediate actions:**
 
@@ -524,95 +480,229 @@ start was seen to come from the CSPRNG instead (spec §4.5).
 - Replace HKDF-SHA256 with HKDF-SHA3-256 or an alternative KDF such as
   NIST SP 800-108r1 KBKDF with a secure underlying PRF.
 
+### 5.6 ML-KEM-768 (Post-Quantum Key Encapsulation) Broken
+
+**Impact:** Smaller than the others today. The session keys still depend on
+the four X25519 results, so an attacker without an X25519 break learns
+nothing; what is lost is the protection of recorded traffic against a future
+quantum adversary.
+
+**Immediate actions:**
+
+1. **Assess the break:** a flaw in ML-KEM itself, or in the implementation
+   (`linux/pool_mlkem.c`, which both engines compile and
+   `tests/unit/test_pqc.c` diffs against the reference implementation byte
+   for byte).
+2. **For an implementation flaw:** patch it (§3). A KEM bug cannot quietly
+   drop the KEM from a handshake: a decapsulation that disagrees with the
+   encapsulation leaves the two ends with different master secrets, and the
+   key confirmation fails.
+3. **For a break of ML-KEM itself:** treat traffic recorded from now on as
+   protected by X25519 alone, and weigh that against the data's lifetime.
+
+**Long-term resolution:**
+
+- A new wire version with a different KEM (§6). Because no handshake runs
+  without the KEM, the replacement cannot be an option inside version 5.
+
 ---
 
 ## 6. Version Transition Guidance
 
 ### 6.1 Design Philosophy
 
-POOL v1 intentionally uses a fixed crypto suite with no algorithm negotiation.
-This design decision was made after studying 18 failed transport protocols
-(documented in `spec/STALLED_PROTOCOLS.md`), many of which were hindered by
-negotiation complexity, incompatible implementations, and deployment friction.
+POOL intentionally uses one fixed crypto suite per wire version, with no
+algorithm negotiation. This design decision was made after studying 18 failed
+transport protocols (documented in `spec/STALLED_PROTOCOLS.md`), many of which
+were hindered by negotiation complexity, incompatible implementations, and
+deployment friction.
 
-**This playbook does not recommend adding cipher suite negotiation to v1.**
+**This playbook does not recommend adding cipher suite negotiation to any
+version.**
 
 Instead, crypto evolution is handled through protocol versioning: the 4-bit
 version field in the packet header (§2 of `spec/PROTOCOL.md`) allows up to
 15 distinct protocol versions, each with its own fixed crypto suite.
 
-### 6.2 How a Protocol v2 Would Be Rolled Out
+Versions 1–4 were retired without the process below: version 5 replaced them
+in every engine in this repository at once, with no bridge period. A network
+still running an older build has to upgrade every node together (§3.2,
+Approach A).
 
-A new protocol version (e.g., v2 with post-quantum crypto) would be deployed
-using the same three-phase migration strategy documented in `spec/MIGRATION.md`,
-applied to the v1 → v2 transition:
+### 6.2 How a New Wire Version Would Be Rolled Out
+
+A new protocol version (e.g., version 6, with a replacement primitive) would be
+deployed using the same three-phase migration strategy documented in
+`spec/MIGRATION.md`, applied to the version 5 → 6 transition:
 
 **Phase 1 — Bridge coexistence:**
 
 ```
-v1 Node ──POOL v1──> [pool_bridge v1↔v2] ──POOL v2──> v2 Node
+v5 Node ──POOL v5──> [bridge v5↔v6] ──POOL v6──> v6 Node
 ```
 
-- `pool_bridge` is extended to understand both v1 and v2 wire formats.
-- The bridge terminates a v1 session on one side and initiates a v2 session
-  on the other, re-encrypting traffic between them.
-- No changes to v1 nodes. v2 nodes are deployed alongside v1.
+- A bridge terminates a version 5 session on one side and initiates a version
+  6 session on the other, re-encrypting traffic between them. Today's
+  `pool_bridge` bridges TCP and POOL (`tcp2pool`, `pool2tcp`); a version
+  bridge would be new work, or a `pool2tcp` bridge on one version chained to a
+  `tcp2pool` bridge on the other.
+- No changes to version 5 nodes. Version 6 nodes are deployed alongside them.
 - **Security note:** During bridge coexistence, traffic transits the bridge
-  in plaintext momentarily (between decrypt-v1 and encrypt-v2). The bridge
+  in plaintext momentarily (between decrypt-v5 and encrypt-v6). The bridge
   must be a trusted, hardened node.
 
 **Phase 2 — Dual-stack nodes:**
 
-- Updated `pool.ko` supports both v1 and v2 handshakes.
+- An updated `pool.ko` implements both versions' handshakes.
 - The version field in the INIT packet determines which crypto suite is used.
-- Nodes prefer v2 but accept v1 connections from legacy peers.
-- `pool_bridge` is no longer needed between dual-stack nodes.
+- Nodes prefer version 6 but accept version 5 connections from legacy peers,
+  following §13.9 of `spec/PROTOCOL.md`: a node records each known peer's
+  maximum supported version and refuses a lower one from that peer.
+- Bridges are no longer needed between dual-stack nodes.
 
-**Phase 3 — v1 deprecation:**
+**Phase 3 — Version 5 deprecation:**
 
-- After a defined transition period, nodes reject v1 connections.
-- `pool_bridge` instances for v1 are decommissioned.
-- The v1 crypto suite is removed from the module to eliminate attack surface.
+- After a defined transition period, nodes reject version 5 connections.
+- Version 5 bridges are decommissioned.
+- The version 5 crypto suite is removed from the module to eliminate attack
+  surface.
 
-### 6.3 Deprecation Timeline for v1
+### 6.3 Deprecation Timeline for the Previous Version
 
 | Milestone | Action |
 |-----------|--------|
-| v2 release | v2 available. v1 still default. Bridge coexistence begins. |
-| v2 release + 6 months | v2 becomes default for new sessions. v1 accepted but deprecated. Warning logged for v1 connections. |
-| v2 release + 12 months | v1 acceptance disabled by default. Operators can re-enable via module parameter for legacy compatibility. |
-| v2 release + 18 months | v1 support removed from codebase. |
+| v6 release | v6 available. v5 still default. Bridge coexistence begins. |
+| v6 release + 6 months | v6 becomes default for new sessions. v5 accepted but deprecated. Warning logged for v5 connections. |
+| v6 release + 12 months | v5 acceptance disabled by default. Operators can re-enable it via a module parameter for legacy compatibility. |
+| v6 release + 18 months | v5 support removed from codebase. |
 
 ### 6.4 What Stays the Same Across Versions
 
-The following POOL features are version-independent and do not change during
-a crypto transition:
+A crypto-only transition should leave the following unchanged:
 
-- Packet header layout (the version field itself determines interpretation)
+- Where the version lives: the upper four bits of the first header byte, so
+  every version can recognize, and refuse, every other
 - ioctl API for userspace tools
 - `/proc/pool/*` interface
 - Change journal format and SHA256-chained audit trail
 - Telemetry structure and heartbeat semantics
 - Bridge, shim, vault, and relay tool interfaces
 
-### 6.5 Reserved Resources for Future Versions
-
-| Resource | Capacity | Current Use | Available |
-|----------|----------|-------------|-----------|
-| Version field (4 bits) | 16 values (0–15) | v1 (value 1) | 14 values (0, 2–15) |
-| Packet type 0xF | 1 type | RESERVED | 1 type |
-| Flag bits 10–15 | 6 bits | Must be zero | 6 bits |
-| `reserved0` header byte | 8 bits | Must be zero | 8 bits |
-| `reserved1` header byte | 8 bits | Must be zero | 8 bits |
-
-These reserved fields provide extension points for future versions without
-changing the header size (80 bytes).
+Version 5 was more than a crypto transition: it shrank the header from 80 to
+48 bytes, dropped the separate packet MAC, and made the connect ioctl take the
+peer's expected address.
 
 ---
 
-## 7. References
+## 7. Reserved Resources for Future Versions
 
-- `spec/PROTOCOL.md` — Complete POOL v1 protocol specification
+| Resource | Capacity | Current Use | Available |
+|----------|----------|-------------|-----------|
+| Version field (4 bits) | 16 values (0–15) | 5 in use; 1–4 retired; 0 never assigned | 10 values (6–15) |
+| Packet types 0xC–0xF | 4 types | Unassigned (0xC was version 4's INTEGRITY); an unknown type that opens is ignored | 4 types |
+| Flag bits 13–15 | 3 bits | Must be zero; a packet with one set is refused | 3 bits |
+| `reserved0` header byte | 8 bits | Zero when sent; authenticated with the header, not otherwise read | 8 bits |
+| `reserved1` header byte | 8 bits | As `reserved0` | 8 bits |
+
+These reserved fields provide extension points for future versions without
+changing the header size (48 bytes). Because a version 5 receiver does not
+read the reserved bytes, a later version cannot use them to make a version 5
+node refuse something; the reserved flag bits can.
+
+---
+
+## 8. Cipher Agility Roadmap (P12)
+
+Each wire version has one fixed cipher suite; version 5's is X25519 +
+ML-KEM-768, ChaCha20-Poly1305 and HKDF-SHA256, with Ed25519 identities, and
+**no algorithm negotiation** (see §6.1). If any primitive is broken, the
+entire protocol version must be replaced — not patched with a fallback cipher.
+
+This section records *possible future directions* for versions after 5.
+Nothing here applies to version 5 nodes; version 5 MUST NOT implement cipher
+negotiation, cipher suite fields, or runtime algorithm selection.
+
+### 8.1 Cipher Suite Identifiers (documentation only)
+
+Each protocol version ships a **single fixed cipher suite**. The identifiers
+below are for documentation and bridge interoperability, not for runtime
+negotiation between endpoints.
+
+| ID | AEAD | Key Exchange | Packet authentication | Wire version |
+|----|------|-------------|-----|------------------|
+| 0x01 | ChaCha20-Poly1305 | X25519 | HMAC-SHA256 and the AEAD tag | 1, 2 and 4 (historical; no engine speaks them) |
+| 0x02 | ChaCha20-Poly1305 | X25519 + ML-KEM-768 | HMAC-SHA256 and the AEAD tag | 3 (historical; post-quantum was opt-in) |
+| 0x03 | ChaCha20-Poly1305, one key per direction | X25519 + ML-KEM-768, always | The AEAD tag, which covers the header | 5 (current) |
+
+The wire version is the upper four bits of the header's `ver_type` byte
+(`common/pool_proto.h`), not a separate suite byte, and the identifiers above
+are documentation only — no C source reads them. `POOL_VERSION` is **5** in
+`common/pool_proto.h` and `linux/pool.h` alike. There is no longer a separate
+post-quantum version number (`POOL_VERSION_PQC`, 3): version 5 runs
+ML-KEM-768 in every handshake, so there is nothing to opt into.
+
+Additional identifiers (e.g., AES-256-GCM variants) would only be assigned
+when a concrete protocol version requires them.
+
+**The policy tension, stated plainly.** A fixed suite with no negotiation
+(`POOL_POLICY_NO_NEGOTIATION`, `common/pool_crypto_policy.h`) means a
+future version is **additive, not a fallback**. A new suite does not give an
+endpoint a second option to fall back to; it gives a bridge something to
+bridge *to*. That is what §6.2 assumes — the bridge terminates one version and
+initiates another. Today there is one version: `pool_bridge`'s
+`--pool-version` accepts only 5, and the connect ioctl refuses any other
+with `-EPROTONOSUPPORT`.
+
+From the integrity side, `linux/pool_pqc.c` is compiled in by `linux/Kbuild`,
+and all three of its functions run: `pool_pqc_keygen` at load
+(`linux/pool_main.c`), `pool_pqc_encaps` on the initiator's side of every
+handshake and `pool_pqc_decaps` on the responder's (`linux/pool_session.c`).
+The version accessors it used to carry, which nothing called, are gone. The
+node's ML-KEM secret key lives in module memory for the life of the load, so
+the KEM raises the same RT-C0* failure modes as the X25519 keys — chiefly
+RT-C02 (authentication bypass) and RT-C03 (key extraction).
+
+The arithmetic behind those functions was split out to
+`linux/pool_mlkem.c` — a FIPS 203 core with no allocator, no crypto API and
+no RNG, taking its randomness as an argument — and `linux/pool_pqc.c` is
+the wrapper that draws it and owns the error paths. That split is what
+gave the KEM a behavioural test (`tests/unit/test_pqc.c`, which diffs the
+core against PQClean's reference implementation byte for byte) in place of
+the source-text greps it had before; see §5.1 of `COMPLETION_PLAN.md`.
+
+### 8.2 Version Compatibility (replaces "Negotiation Rules")
+
+POOL nodes do **not** negotiate cipher suites. Every packet's header carries
+its protocol version (the `ver_type` byte, §2 of `spec/PROTOCOL.md`).
+Compatibility rules:
+
+1. A node MUST refuse a handshake at a version it does not implement
+   (VERSION_MISMATCH). A node that implements more than one version MUST
+   follow §13.9 of `spec/PROTOCOL.md`.
+2. Cross-version communication is handled by a bridge (§6.2), which
+   terminates one version on each side and re-encrypts between them.
+3. There is no "downgrade" or "upgrade" at the endpoint level.
+
+### 8.3 Emergency Cipher Rotation (Response to a Primitive Break)
+
+If a critical break is discovered in a version 5 primitive (e.g.,
+ChaCha20-Poly1305):
+
+1. Issue a new protocol version (6) that uses the replacement primitive.
+2. Deploy bridges to mediate version 5 ↔ 6 traffic during the transition
+   (§6.2).
+3. Migrate all nodes to version 6.
+4. Deprecate and remove version 5 per the timeline in §6.3.
+
+This approach preserves the fixed-cipher-suite design while allowing the
+network to survive a primitive break.
+
+---
+
+## 9. References
+
+- `spec/PROTOCOL.md` — The protocol specification (wire version 5)
+- `spec/RUNTIME_INTEGRITY.md` — Runtime integrity failure modes and tenets
 - `spec/MIGRATION.md` — Three-phase TCP → POOL migration strategy
 - `spec/OPERATORS.md` — Relay operator incentive structure
 - `spec/STALLED_PROTOCOLS.md` — Analysis of 18 failed transport protocols

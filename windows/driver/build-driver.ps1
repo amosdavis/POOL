@@ -168,7 +168,7 @@ foreach ($reqLib in @('ntoskrnl.lib', 'hal.lib', 'netio.lib', 'fwpkclnt.lib', 'n
 
 $vcInc = Join-Path $env:VCToolsInstallDir 'include'
 
-# 3. Compile driver + shared POOL v2 identity/handshake sources under /kernel
+# 3. Compile driver + shared POOL v5 identity/handshake sources under /kernel
 $objDir = Join-Path $CacheDir 'obj-pool-sys'
 if (Test-Path $objDir) { Remove-Item -Recurse -Force $objDir }
 New-Item -ItemType Directory -Force -Path $objDir | Out-Null

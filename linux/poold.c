@@ -160,7 +160,10 @@ int main(int argc, char **argv)
         close(pool_fd);
         return 1;
     }
-    printf("POOL daemon listening on port %d\n", port);
+    /* The listener answers on both transports: IP protocol 253 natively,
+     * and TCP <port> for peers whose path does not carry protocol 253 yet */
+    printf("POOL daemon listening on IP protocol %d and TCP port %d\n",
+           POOL_IP_PROTO, port);
 
     while (running) {
         sleep(1);
@@ -181,7 +184,8 @@ int main(int argc, char **argv)
     }
 
     printf("POOL daemon shutting down\n");
-    pool_dev_ioctl(pool_fd, POOL_IOC_STOP);
+    /* its own listener: STOP would stop every service on the node */
+    pool_dev_ioctl(pool_fd, POOL_IOC_UNLISTEN, &port);
     close(pool_fd);
     return 0;
 }

@@ -176,13 +176,13 @@ Feature: Full Native IPv6 Support
   @cli @high
   Scenario: pool_relay enroll accepts IPv6 address
     Given the relay daemon is running
-    When "pool_relay enroll ::1" is executed
+    When "pool_relay enroll ::1 --peer any" is executed
     Then the enroll request uses AF_INET6
     And a relay peer entry is created with the IPv6 address
 
   @cli @medium
   Scenario: pool_migrate test accepts IPv6 address
-    When "pool_migrate test ::1 9253" is executed
+    When "pool_migrate test ::1 9253 any" is executed
     Then the test connects using AF_INET6
     And the connectivity result is displayed
 

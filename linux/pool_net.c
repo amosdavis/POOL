@@ -1,11 +1,18 @@
 /*
  * pool_net.c - POOL Protocol network transport layer
  *
- * Dual transport: TCP overlay (default) and raw IP protocol 253.
- * Transport mode is configurable: TCP, RAW, or AUTO. The version 2
- * handshake runs over TCP only, so sessions are TCP sessions; the raw
- * listener drops handshake packets (pool_net_raw.c).
- * Handles listener, raw send/recv, and POOL packet framing.
+ * Two transports carry the same packets. POOL is IP protocol 253: its
+ * own datagrams, no TCP underneath (pool_net_raw.c, pool_arq.c). TCP is
+ * the migration path, for networks that do not pass protocol 253 and
+ * until POOL has a protocol number of its own: the same packets, framed
+ * by payload_len on a TCP stream. The transport mode (TCP, RAW, or AUTO,
+ * which listens on both and connects over IP 253 first) is a module
+ * parameter; a connect can also name one.
+ *
+ * This file has the listener, the TCP stream I/O and the packet layer
+ * both transports share: every session packet is sealed with
+ * ChaCha20-Poly1305 under the sender's direction key, the header as
+ * associated data (spec 4.3).
  */
 
 #include <linux/net.h>
@@ -92,74 +99,108 @@ int pool_net_recv_raw(struct socket *sock, void *buf, int len)
 
 /* ---- POOL packet send/recv ---- */
 
+int pool_net_overhead(const struct pool_session *sess)
+{
+    return POOL_HEADER_SIZE + POOL_TAG_SIZE +
+           (sess->transport == POOL_TRANSPORT_RAW ? POOL_RAW_TH_SIZE : 0);
+}
+
 /*
- * Send a POOL packet on an established session.
- * Encrypts payload if session is established.
- * Computes and embeds HMAC over header+payload.
+ * Seal one session packet and put it on the wire.
  *
- * Caller holds send_lock. Needed by a sender that has to fix the sequence
- * number before the packet is sealed — the INTEGRITY challenge response
- * encrypts its own inner layer under the seq this function will stamp —
- * because releasing the lock in between lets the heartbeat thread take
- * the seq first.
+ * Every session packet is sealed, an empty one too: the header is the
+ * AEAD's associated data and the plaintext is th (the IP 253 transport
+ * header, when there is one) followed by the payload, so one tag
+ * authenticates all of it. payload_len counts ciphertext and tag. The
+ * sender's role is in the header (POOL_FLAG_RESPONDER) and the key is the
+ * sender's direction's, so a packet turned around and sent back to the
+ * end that sealed it opens under neither of that end's receiving keys.
+ *
+ * Caller holds send_lock. The sequence number, the P01 limit, the T2
+ * shadow check and the seal all happen under crypto_lock, so a key switch
+ * (a rekey, pool_session.c) lands between two packets, never inside one;
+ * the write happens after crypto_lock is released.
  */
-int pool_net_send_packet_locked(struct pool_session *sess, uint8_t type,
-                                uint16_t flags, uint8_t channel,
-                                const void *payload, int payload_len)
+static int pool_net_seal_send(struct pool_session *sess, uint8_t type,
+                              uint16_t flags, uint8_t channel,
+                              const struct pool_raw_th *th,
+                              const void *payload, int payload_len)
 {
     struct pool_header hdr;
-    uint8_t *enc_payload = NULL;
-    int enc_len = 0;
+    int th_len = th ? POOL_RAW_TH_SIZE : 0;
+    int pt_len, ct_len = 0, pkt_len;
+    uint8_t *pt = NULL, *pkt;
+    bool rekey_due = false;
     uint64_t seq;
     int ret;
-    void *hmac_buf;
-    int hmac_buf_len;
-    bool rekey_due;
 
-    if (!sess->sock)
+    /* L1-03: payload_len travels in a 16-bit wire field and the tag is
+     * added to it before cpu_to_be16, so refuse what cannot be expressed
+     * before the sequence counter is advanced for a packet that cannot go
+     * out. POOL_SEND_NONBLOCK is an ioctl-level flag and never reaches
+     * here. */
+    if (payload_len < 0 || (payload_len && !payload))
+        return -EINVAL;
+    pt_len = th_len + payload_len;
+    if (pt_len > POOL_MAX_PAYLOAD - POOL_TAG_SIZE)
+        return -EMSGSIZE;
+    if (flags & POOL_FLAG_RESERVED_MASK)
+        return -EINVAL;
+    if (!sess->sock && sess->transport != POOL_TRANSPORT_RAW)
         return -ENOTCONN;
 
-    /* L1-03: payload_len travels in a 16-bit wire field and the
-     * encrypted path adds POOL_TAG_SIZE to it before cpu_to_be16, so
-     * 65535 would truncate to 65551 -> 15 and the peer would then read
-     * a short body under a long header. Refuse what cannot be expressed
-     * before the sequence counter is advanced for a packet that cannot
-     * go out. POOL_SEND_NONBLOCK is an ioctl-level flag and never
-     * reaches here. */
-    if (payload_len > POOL_MAX_PAYLOAD - POOL_TAG_SIZE)
-        return -EMSGSIZE;
+    pkt_len = POOL_HEADER_SIZE + pt_len + POOL_TAG_SIZE;
+    pkt = kmalloc(pkt_len, GFP_KERNEL);
+    if (!pkt)
+        return -ENOMEM;
+    if (th_len) {
+        pt = kmalloc(pt_len, GFP_KERNEL);
+        if (!pt) {
+            kfree(pkt);
+            return -ENOMEM;
+        }
+        memcpy(pt, th, th_len);
+        if (payload_len)
+            memcpy(pt + th_len, payload, payload_len);
+    }
+
+    flags |= POOL_FLAG_ENCRYPTED;
+    if (sess->role == POOL_ROLE_RESPONDER)
+        flags |= POOL_FLAG_RESPONDER;
     memset(&hdr, 0, sizeof(hdr));
     hdr.ver_type = (sess->version << 4) | (type & 0x0F);
     hdr.flags = cpu_to_be16(flags);
     memcpy(hdr.session_id, sess->session_id, POOL_SESSION_ID_SIZE);
     hdr.timestamp = cpu_to_be64(ktime_get_ns());
     hdr.channel = channel;
+    hdr.payload_len = cpu_to_be16(pt_len + POOL_TAG_SIZE);
 
-    /* C04: the threshold is reported here and acted on by the sender that
-     * owns the rekey trigger (pool_telemetry.c's heartbeat). */
-    seq = pool_crypto_next_seq(&sess->crypto, &rekey_due);
+    mutex_lock(&sess->crypto_lock);
+    /* C04: the threshold is reported here and acted on by the rekey
+     * trigger, which only asks the rx thread to start one */
+    seq = pool_crypto_next_seq(&sess->crypto, pool_config_rekey_packets(sess),
+                               &rekey_due);
     /*
      * P01 (spec 13.1): the counter must never reach 2^63. pool_crypto_next_seq
      * has already incremented local_seq by the time it returns, so at this
      * point local_seq is the sequence number this packet WOULD carry. Refuse
      * rather than send a sequence at or past POOL_SEQ_LIMIT: advancing the
      * counter past 2^63 would set the top bit of the AEAD nonce's sequence
-     * field and reuse a (key, nonce) pair under this key epoch. The heartbeat
-     * rekey (POOL_REKEY_PACKETS / POOL_REKEY_SEC) keeps the counter far below
+     * field and reuse a (key, nonce) pair under this key epoch. The rekey
+     * (at most POOL_REKEY_PACKETS / POOL_REKEY_SEC) keeps the counter far below
      * the limit in practice, so this is the fail-closed backstop rather than
      * the normal path; windows/driver/pool_km_session.c refuses the send at
      * the same bound (local_seq >= POOL_KM_SEQ_LIMIT). The shadow counter is
      * NOT touched, so RT-S02 stays exact.
      */
     if (sess->crypto.local_seq > POOL_SEQ_LIMIT) {
+        mutex_unlock(&sess->crypto_lock);
         pr_crit("POOL: session %d sequence reached 2^63 — refusing to send\n",
                 (int)(sess - pool.sessions));
         sess->crypto_compromised = 1;
-        return -EOVERFLOW;
+        ret = -EOVERFLOW;
+        goto out;
     }
-    if (rekey_due)
-        pr_info_ratelimited("POOL: rekey threshold reached (%u packets)\n",
-                            sess->crypto.packets_since_rekey);
     hdr.seq = cpu_to_be64(seq);
     hdr.ack = cpu_to_be64(sess->crypto.remote_seq);
 
@@ -183,109 +224,96 @@ int pool_net_send_packet_locked(struct pool_session *sess, uint8_t type,
         sess->crypto_compromised = 1;
     }
 
-    /* Encrypt payload if session is established */
-    if (payload && payload_len > 0 &&
-        sess->state == POOL_STATE_ESTABLISHED) {
-        enc_payload = kmalloc(payload_len + POOL_TAG_SIZE, GFP_KERNEL);
-        if (!enc_payload) {
-            ret = -ENOMEM;
-            goto out_unlock;
-        }
-        mutex_lock(&sess->crypto_lock);
-        ret = pool_crypto_encrypt(&sess->crypto,
-                                  payload, payload_len,
-                                  enc_payload, &enc_len, seq);
-        mutex_unlock(&sess->crypto_lock);
-        if (ret) {
-            kfree(enc_payload);
-            goto out_unlock;
-        }
-        /*
-         * payload_len travels as be16, and the tag the AEAD appends pushes
-         * the ciphertext past it whenever the payload is already near the
-         * ceiling. Refuse rather than wrap: a wrapped length still sends,
-         * still verifies as far as the header goes, and desynchronises the
-         * stream on the far side, which reads the rest of the packet as the
-         * next one.
-         *
-         * L1-03: enc_len = payload_len + POOL_TAG_SIZE. The entry guard at
-         * the top of this function bounds payload_len, but keep the bound
-         * here too, at the cpu_to_be16 that would silently truncate it
-         * (65559 -> 23).
-         */
-        if (enc_len > POOL_NET_MAX_PAYLOAD) {
-            kfree(enc_payload);
-            ret = -EMSGSIZE;
-            goto out_unlock;
-        }
-        hdr.payload_len = cpu_to_be16(enc_len);
-        flags |= POOL_FLAG_ENCRYPTED;
-        hdr.flags = cpu_to_be16(flags);
-    } else if (payload && payload_len > 0) {
-        /* Pre-establishment: send plaintext */
-        if (payload_len > 0xFFFF) {
-            ret = -EMSGSIZE;
-            goto out_unlock;
-        }
-        hdr.payload_len = cpu_to_be16(payload_len);
-        enc_len = payload_len;
-    } else {
-        hdr.payload_len = 0;
-        enc_len = 0;
+    ret = pool_crypto_encrypt(&sess->crypto, &hdr, sizeof(hdr),
+                              th_len ? pt : payload, pt_len,
+                              pkt + POOL_HEADER_SIZE, &ct_len, seq);
+    mutex_unlock(&sess->crypto_lock);
+    if (ret)
+        goto out;
+    /* L1-03: the bound again at the length that would truncate */
+    if (ct_len != pt_len + POOL_TAG_SIZE || ct_len > POOL_NET_MAX_PAYLOAD) {
+        ret = -EMSGSIZE;
+        goto out;
     }
+    if (rekey_due) {
+        /* C04: asked for on every packet past the threshold until the
+         * rekey starts (pool_session_rekey only asks once a rekey is
+         * under way it returns), and said once, at the crossing */
+        if (sess->crypto.packets_since_rekey == pool_config_rekey_packets(sess))
+            pr_info_ratelimited("POOL: rekey threshold reached (%u packets)\n",
+                                sess->crypto.packets_since_rekey);
+        pool_session_rekey(sess);
+    }
+    memcpy(pkt, &hdr, sizeof(hdr));
 
-    /* Compute HMAC over header (with zeroed HMAC field) + payload */
-    memset(hdr.hmac, 0, POOL_HMAC_SIZE);
-    hmac_buf_len = sizeof(hdr) + enc_len;
-    hmac_buf = kmalloc(hmac_buf_len, GFP_KERNEL);
-    if (!hmac_buf) {
-        kfree(enc_payload);
-        ret = -ENOMEM;
-        goto out_unlock;
-    }
-    memcpy(hmac_buf, &hdr, sizeof(hdr));
-    if (enc_len > 0) {
-        if (enc_payload)
-            memcpy((char *)hmac_buf + sizeof(hdr), enc_payload, enc_len);
-        else
-            memcpy((char *)hmac_buf + sizeof(hdr), payload, enc_len);
-    }
-
-    if (sess->state == POOL_STATE_ESTABLISHED) {
-        mutex_lock(&sess->crypto_lock);
-        pool_crypto_hmac(&sess->crypto, hmac_buf, hmac_buf_len, hdr.hmac);
-        mutex_unlock(&sess->crypto_lock);
-    }
-    kfree(hmac_buf);
-
-    /* Send header; when a payload follows, with MSG_MORE so header and
-     * payload leave as one segment (Nagle is off: pool_net_set_nodelay) */
     sess->last_send_ts = ktime_get_ns();
-    ret = pool_net_send_part(sess->sock, &hdr, sizeof(hdr), enc_len > 0);
-    if (ret < 0) {
-        kfree(enc_payload);
-        goto out_unlock;
-    }
-
-    /* Send payload */
-    if (enc_len > 0) {
-        if (enc_payload)
-            ret = pool_net_send_raw(sess->sock, enc_payload, enc_len);
+    if (sess->transport == POOL_TRANSPORT_RAW) {
+        /* An MTU probe has to measure the path, so it goes with DF */
+        if (type == POOL_PKT_DISCOVER && (flags & POOL_FLAG_REQUIRE_ACK))
+            ret = pool_net_raw_sendto_df(sess->peer_addr, pkt, pkt_len);
         else
-            ret = pool_net_send_raw(sess->sock, (void *)payload, enc_len);
-        kfree(enc_payload);
-        if (ret < 0)
-            goto out_unlock;
+            ret = pool_net_raw_sendto(sess->peer_addr, pkt, pkt_len);
+        /* A datagram the send queue had no room for is a lost datagram:
+         * the ARQ resends what needs resending */
+        if (ret == -EAGAIN || ret == -ENOBUFS)
+            ret = 0;
     } else {
-        kfree(enc_payload);
+        /* One write: header, ciphertext and tag leave as one segment
+         * (Nagle is off: pool_net_set_nodelay) */
+        ret = pool_net_send_part(sess->sock, pkt, pkt_len, false);
+        if (ret > 0)
+            ret = 0;
     }
+    if (ret)
+        goto out;
 
     sess->packets_sent++;
-    sess->bytes_sent += sizeof(hdr) + enc_len;
-    ret = 0;
-
-out_unlock:
+    sess->bytes_sent += pkt_len;
+out:
+    if (pt) {
+        memzero_explicit(pt, pt_len);
+        kfree(pt);
+    }
+    kfree(pkt);
     return ret;
+}
+
+/* IP 253: what the ARQ (pool_arq.c) transmits, from the rx thread */
+int pool_net_send_sealed(struct pool_session *sess, uint8_t type,
+                         uint16_t flags, uint8_t channel,
+                         const struct pool_raw_th *th,
+                         const void *payload, int payload_len)
+{
+    int ret;
+
+    mutex_lock(&sess->send_lock);
+    ret = pool_net_seal_send(sess, type, flags, channel, th, payload,
+                             payload_len);
+    mutex_unlock(&sess->send_lock);
+    return ret;
+}
+
+/*
+ * Send a POOL packet on an established session. On TCP it is sealed and
+ * written now. On IP 253 a packet the ARQ delivers reliably is queued for
+ * the session's rx thread, which sends it as the window allows and again
+ * until it is acknowledged; the rest go out now, with the acknowledgement
+ * state the rx thread last left.
+ *
+ * Caller holds send_lock.
+ */
+int pool_net_send_packet_locked(struct pool_session *sess, uint8_t type,
+                                uint16_t flags, uint8_t channel,
+                                const void *payload, int payload_len)
+{
+    struct pool_raw_th th;
+
+    if (sess->transport != POOL_TRANSPORT_RAW)
+        return pool_net_seal_send(sess, type, flags, channel, NULL, payload,
+                                  payload_len);
+    pool_arq_fill_th(sess, 0, &th);
+    return pool_net_seal_send(sess, type, flags, channel, &th, payload,
+                              payload_len);
 }
 
 int pool_net_send_packet(struct pool_session *sess, uint8_t type,
@@ -294,6 +322,10 @@ int pool_net_send_packet(struct pool_session *sess, uint8_t type,
 {
     int ret;
 
+    if (sess->transport == POOL_TRANSPORT_RAW && pool_arq_reliable(type))
+        return pool_arq_queue(sess, type, flags, channel, payload,
+                              payload_len);
+
     mutex_lock(&sess->send_lock);
     ret = pool_net_send_packet_locked(sess, type, flags, channel,
                                       payload, payload_len);
@@ -301,56 +333,135 @@ int pool_net_send_packet(struct pool_session *sess, uint8_t type,
     return ret;
 }
 
-/* ---- N02: 64-packet anti-replay window (spec 13.12) ---- */
-
 /*
- * 0 if seq is acceptable (unseen and inside the window), -1 if it is a
- * duplicate or has fallen out of the window. Mirrors
- * pool_km_replay_check() of the Windows engine so the two engines stay
- * comparable (windows/driver/pool_km_session.c).
+ * Open one sealed session packet in place: hdr is its header, buf its
+ * ciphertext and tag, *len their length, which becomes the plaintext's.
+ *
+ * N02 (spec 13.12): the anti-replay window is consulted per receiving key
+ * inside pool_crypto_open_packet(), before any AEAD work, and records a
+ * sequence number only once its packet has authenticated: a duplicate or
+ * a packet below the window returns -EALREADY, one that does not open
+ * -EBADMSG. Neither has touched the session.
  */
-static int pool_replay_check(const struct pool_replay_window *w, uint64_t seq)
+static int pool_net_open(struct pool_session *sess, struct pool_header *hdr,
+                         uint8_t *buf, int *len)
 {
-    uint64_t d;
+    uint16_t flags = be16_to_cpu(hdr->flags);
+    uint64_t remote_seq = be64_to_cpu(hdr->seq);
+    int pt_len = 0, alt = 0, ret;
+    uint8_t alt_state;
 
-    if (!w->seen || seq > w->top)
-        return 0;
-    d = w->top - seq;
-    if (d >= POOL_REPLAY_WINDOW)
-        return -1;
-    return (w->bitmap & (1ULL << d)) ? -1 : 0;
+    /* Every session packet is sealed, and says by whom: a packet without
+     * the flag, with reserved bits set, or claiming this end's own role,
+     * is not one the peer sealed. */
+    if (!(flags & POOL_FLAG_ENCRYPTED) || (flags & POOL_FLAG_RESERVED_MASK))
+        return -EBADMSG;
+    if (!!(flags & POOL_FLAG_RESPONDER) != (sess->role == POOL_ROLE_INITIATOR))
+        return -EBADMSG;
+    if (memcmp(hdr->session_id, sess->session_id, POOL_SESSION_ID_SIZE))
+        return -EBADMSG;
+    if (*len < POOL_TAG_SIZE)
+        return -EBADMSG;
+
+    mutex_lock(&sess->crypto_lock);
+    ret = pool_crypto_open_packet(&sess->crypto, hdr, buf, *len, buf,
+                                  &pt_len, &alt);
+    alt_state = sess->crypto.rx_alt_state;
+    if (!ret && !alt) {
+        uint64_t gap;
+
+        /* MISC-03: one forward jump must not inflate the loss rate
+         * without bound — a gap counts as the window it exceeds at most,
+         * exactly as the Windows engine bounds it. The first packet under
+         * a key has nothing before it to have lost. */
+        if (sess->expected_remote_seq &&
+            remote_seq > sess->expected_remote_seq) {
+            gap = remote_seq - sess->expected_remote_seq;
+            sess->packets_lost += gap > POOL_REPLAY_WINDOW
+                                ? POOL_REPLAY_WINDOW : gap;
+        }
+        if (remote_seq >= sess->expected_remote_seq)
+            sess->expected_remote_seq = remote_seq + 1;
+    }
+    if (!ret)
+        sess->crypto.remote_seq = remote_seq;
+    mutex_unlock(&sess->crypto_lock);
+    if (ret)
+        return ret;
+
+    /* SESS-04: the first packet under the next epoch's key settles the
+     * rekey (pool_session_rekey_settled), and its sequence space is new */
+    if (alt && alt_state == POOL_RXK_NEXT) {
+        sess->expected_remote_seq = remote_seq + 1;
+        pool_session_rekey_settled(sess);
+    }
+    *len = pt_len;
+    return 0;
 }
 
-/* records seq; only after the packet has been authenticated */
-static void pool_replay_commit(struct pool_replay_window *w, uint64_t seq)
+/* IP 253: the next datagram the receiver filed for this session */
+static int pool_net_recv_dgram(struct pool_session *sess,
+                               struct pool_header *hdr,
+                               uint8_t *payload, int *plen)
 {
-    if (!w->seen) {
-        w->seen = 1;
-        w->top = seq;
-        w->bitmap = 1;
-    } else if (seq > w->top) {
-        uint64_t shift = seq - w->top;
-        w->bitmap = (shift >= POOL_REPLAY_WINDOW) ? 0 : (w->bitmap << shift);
-        w->bitmap |= 1;
-        w->top = seq;
-    } else {
-        w->bitmap |= 1ULL << (w->top - seq);
+    struct sk_buff *skb;
+    int n;
+
+    skb = pool_net_raw_next(sess, pool_arq_sleep_ms(sess));
+    if (!skb)
+        return -EAGAIN;
+    n = (int)skb->len - POOL_HEADER_SIZE;
+    if (n < 0 || n > POOL_MAX_PAYLOAD) {
+        kfree_skb(skb);
+        return -EBADMSG;
     }
+    memcpy(hdr, skb->data, POOL_HEADER_SIZE);
+    if (be16_to_cpu(hdr->payload_len) != n) {
+        kfree_skb(skb);
+        return -EBADMSG;
+    }
+    memcpy(payload, skb->data + POOL_HEADER_SIZE, n);
+    kfree_skb(skb);
+    *plen = n;
+    return 0;
 }
 
 /*
- * Receive a POOL packet from a session.
- * Verifies HMAC, decrypts if needed.
+ * Receive one authenticated session packet: its header, and its
+ * plaintext in payload (*payload_len bytes). On IP 253 the plaintext
+ * still starts with the transport header, which pool_arq.c takes.
+ *
+ * What fails here costs the two transports differently. On TCP a packet
+ * that does not authenticate means the stream itself is not the peer's
+ * any more, and nothing after it can be trusted to be framed right: the
+ * session ends. A datagram on IP 253 is just a datagram anyone can send:
+ * one that does not authenticate, or repeats one that did, is counted and
+ * dropped, and the session goes on. -EAGAIN then means "nothing usable
+ * arrived", as a read timeout does.
  */
 int pool_net_recv_packet(struct pool_session *sess,
                          struct pool_header *hdr,
                          uint8_t *payload, int *payload_len)
 {
+    bool raw = sess->transport == POOL_TRANSPORT_RAW;
     int ret, plen;
-    uint8_t saved_hmac[POOL_HMAC_SIZE];
-    void *hmac_buf;
-    int hmac_buf_len;
-    bool replay_seen = false;
+
+    if (raw) {
+        ret = pool_net_recv_dgram(sess, hdr, payload, &plen);
+        if (ret == -EAGAIN)
+            return ret;
+        if (!ret && ((hdr->ver_type >> 4) & 0x0F) != sess->version)
+            ret = -EBADMSG;
+        if (!ret)
+            ret = pool_net_open(sess, hdr, payload, &plen);
+        if (ret) {
+            sess->arq.dropped_auth++;
+            pr_debug_ratelimited("POOL: session %d: datagram dropped (%d)\n",
+                                 (int)(sess - pool.sessions), ret);
+            return -EAGAIN;
+        }
+        goto done;
+    }
 
     if (!sess->sock)
         return -ENOTCONN;
@@ -369,133 +480,27 @@ int pool_net_recv_packet(struct pool_session *sess,
         return -EPROTOTYPE;
 
     plen = be16_to_cpu(hdr->payload_len);
-    /*
-     * POOL_MAX_PAYLOAD (65535) is also the field's whole range — be16 can
-     * never carry more — so the old bound of POOL_MAX_PAYLOAD +
-     * POOL_TAG_SIZE was dead code and its +POOL_TAG_SIZE was never needed:
-     * the rx thread's buffer holds exactly POOL_MAX_PAYLOAD + POOL_TAG_SIZE,
-     * which covers every value this field can take. Decryption strips the
-     * tag inside this function and hands back a shorter plain_len, so no
-     * caller ever sees the tag. The slack only let a non-encrypted packet
-     * queue a message one tag longer than POOL_MAX_PAYLOAD, past the ceiling
-     * pool_data_send() puts on every message it sends.
-     */
+    /* POOL_MAX_PAYLOAD (65535) is the field's whole range: be16 can never
+     * carry more, and the rx thread's buffer holds POOL_MAX_PAYLOAD +
+     * POOL_TAG_SIZE. */
     if (plen > POOL_MAX_PAYLOAD)
         return -EMSGSIZE;
-
-    /* Read payload */
     if (plen > 0) {
         ret = pool_net_recv_raw(sess->sock, payload, plen);
         if (ret < 0)
             return ret;
     }
 
-    /* Verify HMAC on every packet of an established session. The v2
-     * handshake (INIT/CHALLENGE/RESPONSE/ACK) finishes before a session
-     * exists (pool_net_send_plain/recv_plain), so no packet type here is
-     * exempt. */
-    if (sess->state == POOL_STATE_ESTABLISHED) {
-        memcpy(saved_hmac, hdr->hmac, POOL_HMAC_SIZE);
-        memset(hdr->hmac, 0, POOL_HMAC_SIZE);
-        hmac_buf_len = sizeof(*hdr) + plen;
-        hmac_buf = kmalloc(hmac_buf_len, GFP_KERNEL);
-        if (!hmac_buf)
-            return -ENOMEM;
-        memcpy(hmac_buf, hdr, sizeof(*hdr));
-        if (plen > 0)
-            memcpy((char *)hmac_buf + sizeof(*hdr), payload, plen);
-        mutex_lock(&sess->crypto_lock);
-        ret = pool_crypto_hmac_verify(&sess->crypto, hmac_buf,
-                                       hmac_buf_len, saved_hmac);
-        mutex_unlock(&sess->crypto_lock);
-        kfree(hmac_buf);
-        if (ret) {
-            /* The packet type is the low nibble of ver_type (linux/pool.h:
-             * "upper 4 = version, lower 4 = type"), the same extraction
-             * pool_session.c and pool_net_raw.c make. This function has no
-             * pkt_type local of its own. */
-            pr_warn("POOL: HMAC verification failed (type=%d)\n",
-                    hdr->ver_type & 0x0F);
-            return -EBADMSG;
-        }
-        memcpy(hdr->hmac, saved_hmac, POOL_HMAC_SIZE);
+    ret = pool_net_open(sess, hdr, payload, &plen);
+    if (ret) {
+        /* The packet type is the low nibble of ver_type */
+        pr_warn("POOL: packet does not authenticate (type=%d, %d)\n",
+                hdr->ver_type & 0x0F, ret);
+        return -EBADMSG;
     }
 
-    /* Decrypt if encrypted */
-    if (plen > 0 && (be16_to_cpu(hdr->flags) & POOL_FLAG_ENCRYPTED)) {
-        uint8_t *plain;
-        int plain_len;
-        uint64_t seq = be64_to_cpu(hdr->seq);
-
-        plain = kmalloc(plen, GFP_KERNEL);
-        if (!plain)
-            return -ENOMEM;
-
-        mutex_lock(&sess->crypto_lock);
-        ret = pool_crypto_decrypt(&sess->crypto, payload, plen,
-                                  plain, &plain_len, seq);
-        mutex_unlock(&sess->crypto_lock);
-        if (ret) {
-            kfree(plain);
-            pr_warn("POOL: decryption failed\n");
-            return -EBADMSG;
-        }
-        memcpy(payload, plain, plain_len);
-        plen = plain_len;
-        kfree(plain);
-    }
-
-    /* Update remote sequence and detect loss via gaps */
-    {
-        uint64_t remote_seq = be64_to_cpu(hdr->seq);
-
-        mutex_lock(&sess->crypto_lock);
-
-        /* N02: a sequence already inside the window is a duplicate; one
-         * below it is too old. Both are discarded silently (spec 13.12)
-         * before any credit is charged or entry queued. */
-        replay_seen = pool_replay_check(&sess->rx_replay, remote_seq) != 0;
-
-        if (!replay_seen) {
-            uint64_t gap;
-
-            /* MISC-03: one forward jump must not inflate the loss rate
-             * without bound — a gap counts as the window it exceeds at
-             * most, exactly as the Windows engine bounds it. */
-            if (remote_seq > sess->expected_remote_seq) {
-                gap = remote_seq - sess->expected_remote_seq;
-                sess->packets_lost += gap > POOL_REPLAY_WINDOW
-                                    ? POOL_REPLAY_WINDOW : gap;
-            }
-            if (remote_seq >= sess->expected_remote_seq)
-                sess->expected_remote_seq = remote_seq + 1;
-            sess->crypto.remote_seq = remote_seq;
-
-            /* T2: the shadow counter is only resynced when new keys are
-             * installed (pool_session_install_keys); here it tracks the
-             * live counter so RT-S02 still has something to compare. */
-            pool_replay_commit(&sess->rx_replay, remote_seq);
-        }
-
-        mutex_unlock(&sess->crypto_lock);
-
-        if (replay_seen) {
-            /*
-             * Discard, and say so with an error rather than returning 0:
-             * the rx thread (pool_session.c) pre-sets *payload_len to
-             * POOL_MAX_PAYLOAD + POOL_TAG_SIZE and only overwrites it on
-             * the success path below, so returning 0 here would dispatch
-             * this duplicate with a stale plen of 65551 — charging credit
-             * and kmalloc/memcpy'ing far past the decrypted length. The
-             * duplicate is not committed to the window above; -EBADMSG
-             * ends the session, as every other authenticated-packet
-             * refusal in this function does.
-             */
-            return -EBADMSG;
-        }
-    }
-
-    /* Update RTT from timestamp */
+done:
+    /* Update RTT from the peer's echo of our latest sequence number */
     if (be64_to_cpu(hdr->ack) == sess->crypto.local_seq && sess->last_send_ts) {
         uint64_t now = ktime_get_ns();
         uint64_t rtt = now - sess->last_send_ts;
@@ -515,11 +520,14 @@ int pool_net_recv_packet(struct pool_session *sess,
 
 static int pool_listen_thread_fn(void *data)
 {
+    /* This listener's socket: released only after this thread has exited
+     * (pool_net_stop_one_locked) */
+    struct socket *lsock = data;
     struct socket *new_sock;
     int ret;
 
     while (!kthread_should_stop()) {
-        ret = kernel_accept(pool.listen_sock, &new_sock, 0);
+        ret = kernel_accept(lsock, &new_sock, 0);
         if (ret < 0) {
             if (ret == -EAGAIN)
                 continue;
@@ -565,188 +573,393 @@ static int pool_listen_thread_fn(void *data)
 }
 
 /*
- * Serializes starting and stopping the listener. Two LISTENs at once (a
- * bridge and poold starting together) could otherwise both pass the
- * "already listening" check and both start a listener: the socket and
- * thread of the one overwritten would leak, and that thread would outlive
- * module unload.
+ * Serializes starting and stopping listeners. Two LISTENs at once (a
+ * bridge and poold starting together) could otherwise both take one slot
+ * or both bind one port: the socket and thread of the one overwritten
+ * would leak, and that thread would outlive module unload. Lookups take
+ * only pool.listeners_lock, which is never held across anything that
+ * sleeps.
  */
 static DEFINE_MUTEX(pool_listen_lock);
 
-static void pool_net_stop_listen_locked(void);
+static void pool_net_stop_one_locked(struct pool_listener *l);
 
-int pool_net_listen(uint16_t port)
+/* Which listener discovery announces: POOL_LISTEN_PORT's, else the first
+ * admin listener's. A listener a user opened is that user's service, not
+ * the node's, and is never announced. */
+static int pool_listener_rank(const struct pool_listener *l)
+{
+    if (!l->id || l->owner)
+        return 0;
+    return l->port == POOL_LISTEN_PORT ? 2 : 1;
+}
+
+/* listeners_lock held */
+static void pool_net_listen_port_update(void)
+{
+    const struct pool_listener *best = NULL;
+    int i, n = 0;
+
+    for (i = 0; i < POOL_MAX_LISTENERS; i++) {
+        const struct pool_listener *l = &pool.listeners[i];
+
+        if (!l->id)
+            continue;
+        n++;
+        if (pool_listener_rank(l) > (best ? pool_listener_rank(best) : 0))
+            best = l;
+    }
+    pool.listening = n;
+    pool.listen_port = best ? best->port : 0;
+}
+
+/* A dual-stack TCP listener on port, ready to accept */
+static int pool_net_listen_tcp(uint16_t port, struct socket **out)
 {
     struct sockaddr_in6 addr6;
+    struct socket *sock;
     int ret, opt = 1, v6only = 0;
     sockptr_t optval = KERNEL_SOCKPTR(&opt);
     sockptr_t v6optval = KERNEL_SOCKPTR(&v6only);
 
-    mutex_lock(&pool_listen_lock);
-
-    /* LISTEN is idempotent on the port it already owns, and re-binds
-     * anywhere else. It used to answer 0 for every request once a listener
-     * existed, so a node that had once listened on 9253 would silently
-     * refuse to move: the second LISTEN reported success while connections
-     * kept arriving at the old port. poolctl stop is the only other way
-     * pool.listening clears, and a caller that wanted a different port had
-     * to know to ask for it. */
-    if (pool.listening) {
-        if (pool.listen_port == port) {
-            pr_info("POOL: already listening on port %d\n", port);
-            ret = 0;
-            goto out_unlock;
-        }
-        pr_info("POOL: re-listening on port %d (was %d)\n",
-                port, pool.listen_port);
-        pool_net_stop_listen_locked();
-    }
-
     /* Create AF_INET6 dual-stack listener (accepts both IPv4 and IPv6) */
-    ret = sock_create_kern(&init_net, AF_INET6, SOCK_STREAM,
-                           IPPROTO_TCP, &pool.listen_sock);
+    ret = sock_create_kern(&init_net, AF_INET6, SOCK_STREAM, IPPROTO_TCP,
+                           &sock);
     if (ret) {
         pr_err("POOL: failed to create listen socket: %d\n", ret);
-        goto out_unlock;
+        return ret;
     }
 
-    ret = sock_setsockopt(pool.listen_sock, SOL_SOCKET, SO_REUSEADDR,
-                          optval, sizeof(opt));
+    ret = sock_setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, optval,
+                          sizeof(opt));
     if (ret)
         pr_warn("POOL: SO_REUSEADDR failed: %d\n", ret);
 
     /* IPV6_V6ONLY=0: accept both IPv4 and IPv6 connections */
-    sock_setsockopt(pool.listen_sock, SOL_IPV6, IPV6_V6ONLY,
-                    v6optval, sizeof(v6only));
+    sock_setsockopt(sock, SOL_IPV6, IPV6_V6ONLY, v6optval, sizeof(v6only));
 
-    pool_net_set_keepalive(pool.listen_sock);
+    pool_net_set_keepalive(sock);
 
     /* Bound kernel_accept() with SO_RCVTIMEO, the same 1 s wake the session
      * rx threads and the discover thread use. Accept honours the socket's
      * receive timeout: sock_accept() -> inet_accept() -> inet_csk_accept()
      * waits with sock_rcvtimeo(sock, MSG_DONTWAIT), so an idle listener
      * answers -EAGAIN every second instead of parking in kernel_accept
-     * forever. Without it, kthread_stop() in pool_net_stop_listen_locked()
+     * forever. Without it, kthread_stop() in pool_net_stop_one_locked()
      * waits until the next connection arrives. The -EAGAIN branch in
      * pool_listen_thread_fn() continues (rather than breaking), so the loop
      * re-tests kthread_should_stop() and exits within <=1 s; the shutdown
      * before kthread_stop() there is the belt to this brace. */
-    pool_net_set_sock_rcvtimeo(pool.listen_sock, 1);
+    pool_net_set_sock_rcvtimeo(sock, 1);
 
     memset(&addr6, 0, sizeof(addr6));
     addr6.sin6_family = AF_INET6;
     addr6.sin6_addr = in6addr_any;
     addr6.sin6_port = htons(port);
 
-    ret = kernel_bind(pool.listen_sock, pool_sockaddr(&addr6),
-                      sizeof(addr6));
+    ret = kernel_bind(sock, pool_bind_sockaddr(&addr6), sizeof(addr6));
     if (ret) {
         pr_err("POOL: bind to port %d failed: %d\n", port, ret);
-        sock_release(pool.listen_sock);
-        pool.listen_sock = NULL;
-        goto out_unlock;
+        sock_release(sock);
+        return ret;
     }
 
-    ret = kernel_listen(pool.listen_sock, POOL_LISTEN_BACKLOG);
+    ret = kernel_listen(sock, POOL_LISTEN_BACKLOG);
     if (ret) {
         pr_err("POOL: listen failed: %d\n", ret);
-        sock_release(pool.listen_sock);
-        pool.listen_sock = NULL;
-        goto out_unlock;
+        sock_release(sock);
+        return ret;
     }
+    *out = sock;
+    return 0;
+}
 
-    pool.listen_port = port;
-    pool.listening = 1;
+/*
+ * Listen on a service port (POOL_IOC_LISTEN, _LISTEN_EX): a TCP listener
+ * unless the module is RAW-only, and the IP 253 receiver answering INITs
+ * unless it is TCP-only. Listening again on a port the same owner holds
+ * only changes its policy; a port someone else holds is EADDRINUSE. owner
+ * NULL is a CAP_NET_ADMIN caller (the listener lasts until STOP); any
+ * other owner is held to POOL_USER_LISTENERS_MAX and, with every other
+ * user, to POOL_USERS_LISTENERS_MAX, so admins always have room.
+ */
+int pool_net_listen(uint16_t port, uint8_t flags, struct file *owner,
+                    kuid_t uid)
+{
+    struct pool_listener *l = NULL;
+    struct socket *sock = NULL;
+    struct task_struct *thread;
+    uint8_t mode = READ_ONCE(pool.transport_mode);
+    int i, ret, mine = 0, users = 0;
 
-    /*
-     * Take a reference on the new thread's task, as pool_discover.c:596
-     * does. kthread_run() does not: the task is freed as soon as its last
-     * reference goes, which can be before kthread_stop() reaches it, and
-     * kthread_stop() then dereferences freed memory. The reference is dropped
-     * only after kthread_stop() returns, in pool_net_stop_listen_locked(),
-     * so the pointer stays valid throughout.
-     */
-    pool.listen_thread = kthread_run(pool_listen_thread_fn, NULL,
-                                     "pool_listen");
-    if (IS_ERR(pool.listen_thread)) {
-        ret = PTR_ERR(pool.listen_thread);
-        pool.listen_thread = NULL;
-        pool.listening = 0;
-        sock_release(pool.listen_sock);
-        pool.listen_sock = NULL;
-        goto out_unlock;
-    }
-    get_task_struct(pool.listen_thread);
+    if (flags & ~POOL_LISTEN_FLAGS_ALL)
+        return -EINVAL;
 
-    pr_info("POOL: listening on port %d\n", port);
-    pool_journal_add(POOL_JOURNAL_CONNECT, 0, 0, "listen", 6);
+    mutex_lock(&pool_listen_lock);
 
-    /* Start raw IP proto 253 listener if transport mode allows */
-    if (pool.transport_mode == POOL_TRANSPORT_RAW ||
-        pool.transport_mode == POOL_TRANSPORT_AUTO) {
-        int raw_ret = pool_net_raw_listen();
-        if (raw_ret && pool.transport_mode == POOL_TRANSPORT_RAW) {
-            pr_err("POOL: raw transport required but failed: %d\n", raw_ret);
-            pool_net_stop_listen_locked();
-            ret = raw_ret;
+    for (i = 0; i < POOL_MAX_LISTENERS; i++) {
+        struct pool_listener *x = &pool.listeners[i];
+
+        if (!x->id) {
+            if (!l)
+                l = x;
+            continue;
+        }
+        if (x->owner) {
+            users++;
+            if (uid_eq(x->uid, uid))
+                mine++;
+        }
+        if (x->port != port)
+            continue;
+        if (x->owner != owner) {
+            ret = -EADDRINUSE;
             goto out_unlock;
         }
-        /* AUTO mode: raw failure is non-fatal, TCP still works */
+        spin_lock(&pool.listeners_lock);
+        x->flags = flags;
+        spin_unlock(&pool.listeners_lock);
+        pr_info("POOL: already listening on port %d (admitting 0x%02x)\n",
+                port, flags);
+        ret = 0;
+        goto out_unlock;
+    }
+    if (!l) {
+        ret = -ENOSPC;
+        goto out_unlock;
+    }
+    if (owner && (mine >= POOL_USER_LISTENERS_MAX ||
+                  users >= POOL_USERS_LISTENERS_MAX)) {
+        ret = -EDQUOT;
+        goto out_unlock;
     }
 
+    if (mode != POOL_TRANSPORT_RAW) {
+        ret = pool_net_listen_tcp(port, &sock);
+        if (ret)
+            goto out_unlock;
+    }
+
+    /* In the table before anything can arrive for it: a handshake looks
+     * its service up there (pool_hs_service) */
+    spin_lock(&pool.listeners_lock);
+    l->id = ++pool.listen_seq;
+    l->port = port;
+    l->flags = flags;
+    l->owner = owner;
+    l->uid = uid;
+    l->sock = sock;
+    l->thread = NULL;
+    pool_net_listen_port_update();
+    spin_unlock(&pool.listeners_lock);
+
+    if (sock) {
+        /*
+         * Take a reference on the new thread's task, as pool_discover.c
+         * does. kthread_run() does not: the task is freed as soon as its
+         * last reference goes, which can be before kthread_stop() reaches
+         * it, and kthread_stop() then dereferences freed memory. The
+         * reference is dropped only after kthread_stop() returns, in
+         * pool_net_stop_one_locked(), so the pointer stays valid.
+         */
+        thread = kthread_run(pool_listen_thread_fn, sock, "pool_listen_%u",
+                             port);
+        if (IS_ERR(thread)) {
+            ret = PTR_ERR(thread);
+            goto out_undo;
+        }
+        get_task_struct(thread);
+        l->thread = thread;
+        pr_info("POOL: listening on TCP port %d\n", port);
+    }
+
+    if (mode != POOL_TRANSPORT_TCP) {
+        ret = pool_net_raw_listen();
+        if (ret && mode == POOL_TRANSPORT_RAW) {
+            pr_err("POOL: IP 253 listener failed: %d\n", ret);
+            goto out_undo;
+        }
+        if (ret)
+            pr_warn("POOL: IP 253 listener failed (%d); TCP only\n", ret);
+        else
+            pr_info("POOL: service %d listening on IP protocol %d\n",
+                    port, POOL_IP_PROTO);
+    }
+    pool_journal_add(POOL_JOURNAL_CONNECT, 0, 0, "listen", 6);
     ret = 0;
+    goto out_unlock;
+
+out_undo:
+    pool_net_stop_one_locked(l);
 out_unlock:
     mutex_unlock(&pool_listen_lock);
     return ret;
 }
 
-/* Stop the listener. Caller holds pool_listen_lock. */
-static void pool_net_stop_listen_locked(void)
+/*
+ * Stop one listener. pool_listen_lock held. Its id goes first, under
+ * listeners_lock, so nothing is filed under it from here on
+ * (pool_hs_install looks), then its socket and thread.
+ *
+ * The socket is shut down BEFORE kthread_stop(): a thread parked in
+ * kernel_accept() is not woken by kthread_stop() (the stop flag is only
+ * tested between accepts), and waiting for kthread_stop() to return before
+ * the shutdown is what hung rmmod / poolctl stop / re-LISTEN. The
+ * SO_RCVTIMEO on the listener bounds that wait to <=1 s on its own; the
+ * shutdown makes it immediate. The socket is released only after the
+ * thread has exited, so the thread never touches a released socket.
+ */
+static void pool_net_stop_one_locked(struct pool_listener *l)
 {
-    pool_net_raw_stop_listen();
+    struct socket *sock;
+    struct task_struct *thread;
+    uint16_t port;
 
-    /* Shut the listener down BEFORE kthread_stop(): a thread parked in
-     * kernel_accept() is not woken by kthread_stop() (the stop flag is
-     * only tested between accepts), and waiting for kthread_stop() to
-     * return before the shutdown is what hung rmmod / poolctl stop /
-     * re-LISTEN. The SO_RCVTIMEO on the listener bounds that wait to
-     * <=1 s on its own; the shutdown makes it immediate. Safe here:
-     * pool.listen_sock is module-global, used only by
-     * pool_listen_thread_fn(), and this function holds pool_listen_lock
-     * with no other listener thread running. The socket is released only
-     * after the thread has exited, so the thread never touches a
-     * released socket. */
-    if (pool.listen_sock) {
-        kernel_sock_shutdown(pool.listen_sock, SHUT_RDWR);
-        pool.listening = 0;
-    }
+    spin_lock(&pool.listeners_lock);
+    sock = l->sock;
+    thread = l->thread;
+    port = l->port;
+    memset(l, 0, sizeof(*l));
+    pool_net_listen_port_update();
+    spin_unlock(&pool.listeners_lock);
 
-    if (pool.listen_thread) {
-        kthread_stop(pool.listen_thread);
-        /* Drops the reference taken just after kthread_run() above. After
+    if (sock)
+        kernel_sock_shutdown(sock, SHUT_RDWR);
+    if (thread) {
+        kthread_stop(thread);
+        /* Drops the reference taken just after kthread_run(). After
          * kthread_stop() the thread has exited, so this is the last put. */
-        put_task_struct(pool.listen_thread);
-        pool.listen_thread = NULL;
+        put_task_struct(thread);
     }
-    /* No new handshakes now; unblock the ones still on the workqueue */
-    pool_session_hs_abort_all();
-    if (pool.listen_sock) {
-        sock_release(pool.listen_sock);
-        pool.listen_sock = NULL;
+    if (sock) {
+        /* No new handshakes on it now; unblock its ones still on the
+         * workqueue */
+        pool_session_hs_abort(port);
+        sock_release(sock);
     }
+    /* IP 253 answers INITs while any service listens */
+    if (!pool.listening)
+        pool_net_raw_stop_listen();
+    pr_info("POOL: stopped listening on port %d\n", port);
 }
 
+/* POOL_IOC_STOP and unload: every listener */
 void pool_net_stop_listen(void)
 {
+    int i;
+
     mutex_lock(&pool_listen_lock);
-    pool_net_stop_listen_locked();
+    for (i = 0; i < POOL_MAX_LISTENERS; i++)
+        if (pool.listeners[i].id)
+            pool_net_stop_one_locked(&pool.listeners[i]);
+    pool_net_raw_stop_listen();
+    pool_session_hs_abort(0);
     mutex_unlock(&pool_listen_lock);
+    /* descriptors polling their listeners see them go (POLLERR) */
+    wake_up_interruptible_all(&pool.accept_wait);
 }
 
-/*
- * Open a TCP connection to a peer. The v2 handshake runs over TCP only:
- * the raw IP 253 transport does not carry it (see pool_session_connect).
- */
+int pool_net_unlisten_file(struct file *owner, uint64_t *ids)
+{
+    int i, n = 0;
+
+    if (!owner)
+        return 0;
+    mutex_lock(&pool_listen_lock);
+    for (i = 0; i < POOL_MAX_LISTENERS; i++) {
+        struct pool_listener *l = &pool.listeners[i];
+
+        if (!l->id || l->owner != owner)
+            continue;
+        ids[n++] = l->id;
+        pool_net_stop_one_locked(l);
+    }
+    mutex_unlock(&pool_listen_lock);
+    return n;
+}
+
+int pool_net_unlisten_port(uint16_t port, struct file *owner, bool admin,
+                           uint64_t *id)
+{
+    int i, ret = -ENOENT;
+
+    mutex_lock(&pool_listen_lock);
+    for (i = 0; i < POOL_MAX_LISTENERS; i++) {
+        struct pool_listener *l = &pool.listeners[i];
+
+        if (!l->id || l->port != port)
+            continue;
+        if (!admin && l->owner != owner) {
+            ret = -EACCES;
+            break;
+        }
+        *id = l->id;
+        pool_net_stop_one_locked(l);
+        ret = 0;
+        break;
+    }
+    mutex_unlock(&pool_listen_lock);
+    return ret;
+}
+
+int pool_net_listener_lookup(uint16_t port, uint64_t *id, uint8_t *flags,
+                             struct file **owner)
+{
+    int i, ret = -ENOENT;
+
+    spin_lock(&pool.listeners_lock);
+    for (i = 0; i < POOL_MAX_LISTENERS; i++) {
+        const struct pool_listener *l = &pool.listeners[i];
+
+        if (!l->id || l->port != port)
+            continue;
+        if (id)
+            *id = l->id;
+        if (flags)
+            *flags = l->flags;
+        if (owner)
+            *owner = l->owner;
+        ret = 0;
+        break;
+    }
+    spin_unlock(&pool.listeners_lock);
+    return ret;
+}
+
+bool pool_net_listener_live(uint64_t id, struct file **owner)
+{
+    bool live = false;
+    int i;
+
+    if (!id)
+        return false;
+    spin_lock(&pool.listeners_lock);
+    for (i = 0; i < POOL_MAX_LISTENERS; i++) {
+        if (pool.listeners[i].id != id)
+            continue;
+        if (owner)
+            *owner = pool.listeners[i].owner;
+        live = true;
+        break;
+    }
+    spin_unlock(&pool.listeners_lock);
+    return live;
+}
+
+int pool_net_listeners_copy(struct pool_listener *out, int max)
+{
+    int i, n = 0;
+
+    spin_lock(&pool.listeners_lock);
+    for (i = 0; i < POOL_MAX_LISTENERS && n < max; i++)
+        if (pool.listeners[i].id)
+            out[n++] = pool.listeners[i];
+    spin_unlock(&pool.listeners_lock);
+    return n;
+}
+
+/* Open a TCP connection to a peer: the migration transport (see
+ * pool_session_connect for when it is used) */
 int pool_net_tcp_connect(const uint8_t addr[16], uint8_t addr_family,
                          uint16_t port, struct socket **out)
 {
@@ -797,7 +1010,7 @@ int pool_net_tcp_connect(const uint8_t addr[16], uint8_t addr_family,
                         SO_SNDTIMEO_NEW, optval, sizeof(tv));
     }
 
-    ret = kernel_connect(sock, pool_sockaddr(&saddr), slen, 0);
+    ret = kernel_connect(sock, pool_connect_sockaddr(&saddr), slen, 0);
     if (ret) {
         pr_err("POOL: connect to %pI6c:%d failed: %d\n", addr, port, ret);
         sock_release(sock);
@@ -844,39 +1057,33 @@ int pool_net_peer_ip(struct socket *sock, uint8_t ip16[16], uint16_t *port,
 }
 
 /*
- * Handshake packets (v2/v3): sent before a session exists, so no
- * encryption, a zero HMAC field and zero seq/ack. The header timestamp is
- * the sender's wall clock in nanoseconds: the server checks an INIT's
- * against its own (spec 13.8, P10). ts_out returns the value sent.
+ * Handshake packets: sent before a session exists, so not sealed, and the
+ * flags are zero. seq is zero on TCP; on IP 253 it is the handshake id the
+ * client chose, which the answers echo. The header timestamp is the
+ * sender's wall clock in nanoseconds: the server checks an INIT's against
+ * its own (spec 13.8, P10). ts_out returns the value sent. Returns the
+ * packet's length.
  *
- * The version is a parameter rather than a module constant because the same
- * function carries both the handshake, which is always POOL_VERSION on the
- * wire, and the session's own DATA/CLOSE once one exists at v3.
+ * payload_len travels as be16 (pool_proto.h), so 65535 is the ceiling
+ * whether or not POOL_MAX_PAYLOAD is ever widened: refuse above it rather
+ * than wrap.
  */
-int pool_net_send_plain(struct socket *sock, uint8_t type, uint8_t version,
-                        const uint8_t session_id[POOL_SESSION_ID_SIZE],
-                        const void *payload, int payload_len,
-                        uint64_t *ts_out)
+int pool_net_build_plain(uint8_t *buf, int cap, uint8_t type,
+                         uint8_t version, uint64_t seq,
+                         const uint8_t session_id[POOL_SESSION_ID_SIZE],
+                         const void *payload, int payload_len,
+                         uint64_t *ts_out)
 {
-    struct pool_header *hdr;
-    uint8_t *buf;
+    struct pool_header *hdr = (struct pool_header *)buf;
     uint64_t ts;
-    int ret;
 
-    /*
-     * payload_len travels as be16 (pool_proto.h), so 65535 is the ceiling
-     * whether or not POOL_MAX_PAYLOAD is ever widened: refuse above it
-     * rather than wrap.
-     */
-    if (!sock || payload_len < 0 || payload_len > POOL_NET_MAX_PAYLOAD)
+    if (payload_len < 0 || payload_len > POOL_NET_MAX_PAYLOAD ||
+        (payload_len && !payload) ||
+        cap < (int)sizeof(*hdr) + payload_len)
         return -EINVAL;
-
-    /* Header and payload in one write: one segment, no Nagle delay */
-    buf = kzalloc(sizeof(*hdr) + payload_len, GFP_KERNEL);
-    if (!buf)
-        return -ENOMEM;
-    hdr = (struct pool_header *)buf;
+    memset(hdr, 0, sizeof(*hdr));
     hdr->ver_type = (version << 4) | (type & 0x0F);
+    hdr->seq = cpu_to_be64(seq);
     if (session_id)
         memcpy(hdr->session_id, session_id, POOL_SESSION_ID_SIZE);
     ts = ktime_get_real_ns();
@@ -884,14 +1091,32 @@ int pool_net_send_plain(struct socket *sock, uint8_t type, uint8_t version,
     hdr->payload_len = cpu_to_be16(payload_len);
     if (payload_len > 0)
         memcpy(buf + sizeof(*hdr), payload, payload_len);
-
-    ret = pool_net_send_raw(sock, buf, sizeof(*hdr) + payload_len);
-    kfree(buf);
-    if (ret < 0)
-        return ret;
     if (ts_out)
         *ts_out = ts;
-    return 0;
+    return (int)sizeof(*hdr) + payload_len;
+}
+
+int pool_net_send_plain(struct socket *sock, uint8_t type, uint8_t version,
+                        const uint8_t session_id[POOL_SESSION_ID_SIZE],
+                        const void *payload, int payload_len,
+                        uint64_t *ts_out)
+{
+    uint8_t *buf;
+    int len, ret;
+
+    if (!sock || payload_len < 0 || payload_len > POOL_NET_MAX_PAYLOAD)
+        return -EINVAL;
+
+    /* Header and payload in one write: one segment, no Nagle delay */
+    buf = kmalloc(POOL_HEADER_SIZE + payload_len, GFP_KERNEL);
+    if (!buf)
+        return -ENOMEM;
+    len = pool_net_build_plain(buf, POOL_HEADER_SIZE + payload_len, type,
+                               version, 0, session_id, payload,
+                               payload_len, ts_out);
+    ret = len < 0 ? len : pool_net_send_raw(sock, buf, len);
+    kfree(buf);
+    return ret < 0 ? ret : 0;
 }
 
 /* Receive one handshake packet; payloads longer than cap are refused */

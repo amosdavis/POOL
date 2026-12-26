@@ -1,0 +1,6 @@
+# /dev/pool for root and the "pool" group, read and write (pool_main.c,
+# IOC-01). A member drives only the sessions and listeners its own programs
+# make or take, and listens only on ports of 1024 and above; what changes the
+# node (identity, allowlist, stopping every listener) still needs
+# CAP_NET_ADMIN. Without this rule the device stays root:root 0660.
+KERNEL=="pool", SUBSYSTEM=="pool", GROUP="pool", MODE="0660"

@@ -75,7 +75,9 @@ jobs:
           for dep in $(modinfo -F depends linux/pool.ko | tr ',' ' '); do
             sudo modprobe "$dep"
           done
-          sudo insmod linux/pool.ko
+          # loopback_test: the scenarios read their own sends back on one
+          # host (linux/pool_session.c); real traffic never wants it
+          sudo insmod linux/pool.ko loopback_test=1
           lsmod | grep '^pool '
           # The steps reload the module and start the bridge by these names
           # in their working directory, and find the other programs on PATH

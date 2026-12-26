@@ -9,7 +9,7 @@ Feature: POOL Failure Mode Mitigations
   Scenario: C01 - Nonce uses session-unique prefix instead of zeros
     Given a POOL session with established crypto state
     When the nonce is constructed for encryption
-    Then bytes 0-3 of the nonce should contain hmac_key bytes not zeros
+    Then bytes 0-3 of the nonce should contain the traffic key's own prefix, not zeros
     And bytes 4-11 should contain the big-endian sequence number
 
   @crypto
@@ -300,7 +300,7 @@ Feature: POOL Failure Mode Mitigations
   @protocol
   Scenario: P01 - Nonce construction prevents collision
     Given the POOL protocol specification
-    Then section 13.1 should mandate hmac_key prefix in nonce bytes 0-3
+    Then section 13.1 should mandate a per-key prefix in nonce bytes 0-3
     And rekeying before sequence counter reaches 2^63
 
   @protocol
@@ -393,8 +393,8 @@ Feature: POOL Failure Mode Mitigations
   @protocol @robustness
   Scenario: ROB-02 - Packet type range is bounded and documented
     Given the POOL protocol definitions
-    Then the maximum defined packet type should be POOL_PKT_INTEGRITY 0xC
-    And packet type values 0xD through 0xFF should not appear in the valid-packet allowlist
+    Then the maximum defined packet type should be POOL_PKT_JOURNAL 0xB
+    And packet type values 0xC through 0xFF should not appear in the valid-packet allowlist
 
   @protocol @robustness
   Scenario: ROB-03 - Reserved flag bits are documented
@@ -471,11 +471,11 @@ Feature: POOL Failure Mode Mitigations
     And every case validates inLen and outLen against its struct
 
   @platform @windows @kernel @rtk
-  Scenario: RT-K05 - Three live replay windows are selected by HMAC key
+  Scenario: RT-K05 - Per-key replay windows are selected by AEAD key
     Given the POOL Windows kernel driver pool.sys
     When a packet arrives during a rekey
-    Then the packet is matched against the window whose HMAC key verifies
-    And the receive window is wiped when the new keys are installed
+    Then the packet is matched against the window of the receiving key that opens it
+    And the new receiving key's window starts empty when it is staged
 
   @platform @windows @kernel @rtk
   Scenario: RT-K06 - The handshake replay cache fails closed when full

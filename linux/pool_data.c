@@ -17,17 +17,17 @@
 
 #include "pool_internal.h"
 
-/* Maximum payload per DATA packet (after encryption overhead) */
-#define POOL_DATA_MTU  (POOL_DEFAULT_MTU - POOL_HEADER_SIZE - POOL_TAG_SIZE)
-
 /* Dynamic data MTU based on session's discovered path MTU: the payload one
- * DATA packet can carry. pool_data_frag_cap is the fragment-sized form. */
+ * DATA packet can carry once its header, tag and (IP 253) transport header
+ * are paid for. pool_data_frag_cap is the fragment-sized form. */
 static inline uint16_t pool_data_mtu(struct pool_session *sess)
 {
     uint16_t mtu = pool_mtu_effective(sess);
-    if (mtu < POOL_HEADER_SIZE + POOL_TAG_SIZE + 1)
+    int over = pool_net_overhead(sess);
+
+    if (mtu < over + 1)
         return 1;
-    return mtu - POOL_HEADER_SIZE - POOL_TAG_SIZE;
+    return mtu - over;
 }
 
 /* Largest payload one fragment carries: the data MTU less the fragment
@@ -41,8 +41,8 @@ static inline int pool_data_frag_cap(struct pool_session *sess)
     return cap > 0 ? cap : -EINVAL;
 }
 
-static int pool_credit_charge(struct pool_session *sess, uint8_t ch,
-                              uint32_t len, int nonblock);
+static int pool_credit_charge(struct pool_session *sess, const uint8_t *want,
+                              uint8_t ch, uint32_t len, int nonblock);
 
 /*
  * Round-5 H1: fragment COVERAGE tracking.
@@ -227,13 +227,29 @@ static uint32_t pool_frag_ranges_add(struct pool_frag_buf *fb, uint32_t off,
  * credit on the channel first (spec 14.1), or with POOL_SEND_NONBLOCK in
  * flags fails with -EAGAIN when there is none.
  */
-int pool_data_send(struct pool_session *sess, uint8_t channel,
-                   const void *data, uint32_t len, uint16_t flags)
+/*
+ * Is this still the session sid names? A slot is reused once its session
+ * ends, and a caller that checked the session and then waited (for credit,
+ * for the socket, for data) must not carry on into the next session the
+ * slot holds: that one may belong to someone else (pool_session_use).
+ * NULL: the caller holds the session some other way (an application
+ * socket, pool_takeover.c, keeps its slot until it closes).
+ */
+static bool pool_data_same(const struct pool_session *sess, const uint8_t *sid)
+{
+    return !sid || (READ_ONCE(sess->active) &&
+                    !memcmp(sess->session_id, sid, POOL_SESSION_ID_SIZE));
+}
+
+int pool_data_send(struct pool_session *sess, const uint8_t *sid,
+                   uint8_t channel, const void *data, uint32_t len,
+                   uint16_t flags)
 {
     int ret;
     uint32_t msg_id;
 
-    if (!sess->active || sess->state != POOL_STATE_ESTABLISHED)
+    /* REKEYING carries traffic too: the keys move between two packets */
+    if (!pool_session_usable(sess) || !pool_data_same(sess, sid))
         return -ENOTCONN;
     if (len > 0xFFFF)
         return -EMSGSIZE;
@@ -258,12 +274,16 @@ int pool_data_send(struct pool_session *sess, uint8_t channel,
         chunk = len > (uint32_t)cap ? (uint32_t)cap : len;
 
         /* Charge credit for the fragment that actually goes out */
-        ret = pool_credit_charge(sess, channel, chunk,
+        ret = pool_credit_charge(sess, sid, channel, chunk,
                                  (flags & POOL_SEND_NONBLOCK) != 0);
         if (ret)
             return ret;
 
         mutex_lock(&sess->frag_send_lock);
+        if (!pool_data_same(sess, sid)) {
+            mutex_unlock(&sess->frag_send_lock);
+            return -ENOTCONN;
+        }
         msg_id = sess->next_msg_id++;
 
         fhdr.msg_id = cpu_to_be32(msg_id);
@@ -292,7 +312,7 @@ int pool_data_send(struct pool_session *sess, uint8_t channel,
 
     /* Spec 14.1: the whole message is charged before its first packet goes out
      * (single-packet or fragmented), waiting when the peer has no credit. */
-    ret = pool_credit_charge(sess, channel, len,
+    ret = pool_credit_charge(sess, sid, channel, len,
                              (flags & POOL_SEND_NONBLOCK) != 0);
     if (ret)
         return ret;
@@ -308,14 +328,14 @@ int pool_data_send(struct pool_session *sess, uint8_t channel,
     }
 
     /* Fragment */
-    return pool_data_send_fragmented(sess, channel, data, len);
+    return pool_data_send_fragmented(sess, sid, channel, data, len);
 }
 
 /*
  * Send large data as fragmented packets.
  */
-int pool_data_send_fragmented(struct pool_session *sess, uint8_t channel,
-                              const void *data, uint32_t len)
+int pool_data_send_fragmented(struct pool_session *sess, const uint8_t *sid,
+                              uint8_t channel, const void *data, uint32_t len)
 {
     uint32_t offset = 0;
     uint32_t msg_id;
@@ -342,6 +362,12 @@ int pool_data_send_fragmented(struct pool_session *sess, uint8_t channel,
         if (chunk > (uint32_t)cap)
             chunk = (uint32_t)cap;
 
+        /* each fragment can wait for the socket or the ARQ window, and
+         * the session may end meanwhile */
+        if (!pool_data_same(sess, sid)) {
+            ret = -ENOTCONN;
+            break;
+        }
         if (offset + chunk >= len)
             flags |= POOL_FLAG_LAST_FRAG;
 
@@ -582,8 +608,8 @@ static int pool_rx_has_match(struct pool_session *sess, uint8_t channel)
  * Receive data from session RX queue.
  * Blocks up to timeout_ms milliseconds.
  */
-int pool_data_recv(struct pool_session *sess, uint8_t channel,
-                   void *buf, uint32_t *len, int timeout_ms)
+int pool_data_recv(struct pool_session *sess, const uint8_t *sid,
+                   uint8_t channel, void *buf, uint32_t *len, int timeout_ms)
 {
     struct pool_rx_entry *entry;
     unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
@@ -594,8 +620,14 @@ int pool_data_recv(struct pool_session *sess, uint8_t channel,
 
     for (;;) {
         /* Deliver already-queued messages on this channel even if the
-         * peer has already closed (CLOSING). */
+         * peer has already closed (CLOSING). The id is checked under the
+         * queue's lock: a reused slot's new session writes its id before
+         * its receiver can queue anything. */
         spin_lock(&sess->rx_lock);
+        if (!pool_data_same(sess, sid)) {
+            spin_unlock(&sess->rx_lock);
+            return -ENOTCONN;
+        }
         entry = NULL;
         {
             struct pool_rx_entry *e;
@@ -890,8 +922,7 @@ static int pool_credit_try(struct pool_session *sess,
     int rc = 1;
 
     spin_lock(&pool.credit_lock);
-    if (!sess->credit || !sess->active ||
-        sess->state != POOL_STATE_ESTABLISHED ||
+    if (!sess->credit || !pool_session_usable(sess) ||
         memcmp(sess->session_id, sid, POOL_SESSION_ID_SIZE) != 0) {
         rc = -ENOTCONN;
     } else if (pool_credit_tx_fits(&sess->credit->tx[ch], len)) {
@@ -909,14 +940,15 @@ static int pool_credit_try(struct pool_session *sess,
  * on a signal, or -ENOTCONN once the session ends. The message is never
  * dropped: the caller is told.
  */
-static int pool_credit_charge(struct pool_session *sess, uint8_t ch,
-                              uint32_t len, int nonblock)
+static int pool_credit_charge(struct pool_session *sess, const uint8_t *want,
+                              uint8_t ch, uint32_t len, int nonblock)
 {
     uint8_t sid[POOL_SESSION_ID_SIZE];
     long left;
     int rc;
 
-    memcpy(sid, sess->session_id, sizeof(sid));
+    /* the session the caller checked, or the one here now */
+    memcpy(sid, want ? want : sess->session_id, sizeof(sid));
     rc = pool_credit_try(sess, sid, ch, len);
     if (rc != 1)
         return rc;
@@ -984,16 +1016,19 @@ int pool_credit_rx_heartbeat(struct pool_session *sess,
  * cannot; credit already granted stays usable after UNSUBSCRIBE. LIST
  * fills subs (one bit per channel) and returns how many are subscribed.
  */
-int pool_credit_channel(struct pool_session *sess, uint8_t ch, uint8_t op,
-                        uint8_t subs[32])
+int pool_credit_channel(struct pool_session *sess, const uint8_t *sid,
+                        uint8_t ch, uint8_t op, uint8_t subs[32])
 {
     struct pool_credit_state *cr;
     struct pool_credit_entry e;
     int tell = 0, rc = 0;
 
+    /* sid: the session the caller checked (pool_session_use), compared
+     * under the lock, so a slot reused since then is not the one changed */
     spin_lock(&pool.credit_lock);
     cr = sess->credit;
-    if (!cr || sess->state != POOL_STATE_ESTABLISHED) {
+    if (!cr || !pool_session_usable(sess) ||
+        (sid && memcmp(sess->session_id, sid, POOL_SESSION_ID_SIZE))) {
         rc = -ENOTCONN;
     } else if (op == POOL_CHAN_SUBSCRIBE) {
         struct pool_credit_rx *c = &cr->rx[ch];

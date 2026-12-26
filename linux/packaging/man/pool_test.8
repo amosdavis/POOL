@@ -10,10 +10,14 @@ pool_test \- POOL data transfer test and throughput benchmark
 .B client
 .I ip port
 .RI [ mb ]
+.RI [ pool-address|any ]
+.RI [ --tcp|--raw ]
 .br
 .B pool_test
 .B bench
 .IR ip " " port
+.RI [ pool-address|any ]
+.RI [ --tcp|--raw ]
 .SH DESCRIPTION
 .B pool_test
 moves a known byte pattern over one POOL session in one direction and reports
@@ -81,7 +85,7 @@ overwrites the length with the size the message
 .I needed
 when the buffer is too small.
 .TP
-.BI client " ip port [mb]"
+.BI client " ip port [mb] [pool-address|any] [--tcp|--raw]"
 Connect to
 .I ip
 and send
@@ -105,6 +109,21 @@ rejects nothing, so
 is refused as 0 and
 .B pool_test client <ip> <port> 0
 as well.
+After
+.I mb
+come the peer and the transport: a POOL address (64 hex digits) the server
+must prove, or
+.B any
+to take whichever identity it proves; and
+.B --tcp
+or
+.B --raw
+to pick the transport. With neither transport flag the module tries IP 253
+first and falls back to TCP when nothing answers there. Omitting both the
+address and
+.B any
+refuses the connect
+.RB ( EDESTADDRREQ ):
 .I ip
 is resolved with
 .IR getaddrinfo ()
@@ -117,11 +136,16 @@ then fills and sends one
 .I CHUNK_SIZE
 chunk at a time on channel 0. Progress is reported roughly every 10 MB.
 .TP
-.BI bench " ip port"
+.BI bench " ip port [pool-address|any] [--tcp|--raw]"
 The 500 MB benchmark: exactly
 .B client
 .IR ip " " port " " 500 ,
-with no size argument of its own.
+with no size argument of its own. It takes the same trailing
+.I pool-address|any
+and
+.B --tcp|--raw
+arguments as
+.BR client .
 .SH ARGUMENTS
 Port parsing is strict and identical in both places it appears
 .RI ( server ,
@@ -167,7 +191,9 @@ takes an optional one, so
 .B pool_test client <ip> <port> 9000
 is the benchmark at 9000 MB and
 .B pool_test bench <ip> <port>
-is 500 MB every time.
+is 500 MB every time. Both take the trailing peer and transport arguments
+documented under
+.BR client .
 .SH OUTPUT
 The receive side ends with
 .B === Server Results ===
@@ -198,7 +224,7 @@ is an eight-digit hex value,
 .B Encrypted
 names ChaCha20\-Poly1305 and
 .B Authenticated
-names HMAC\-SHA256.
+names the Poly1305 tag on every packet.
 .PP
 The checksum is
 .I compute_checksum

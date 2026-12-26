@@ -1,263 +1,344 @@
-.TH POOL_VAULT 8 "2025" "POOL Protocol" "System Administration"
+.TH POOL_VAULT 8 "2026" "POOL Protocol" "System Administration"
 .SH NAME
-pool_vault \- POOL encrypted file vault
+pool_vault \- file transfer between POOL nodes, deny-by-default
 .SH SYNOPSIS
-.B pool_vault
-.B serve
-.I directory
+.B pool_vault serve
+.I directory rule
+.RI [ rule ...]
+.RB [ \-\-port
+.IR N ]
 .br
-.B pool_vault
-.B push
-.I ip file remote_path
+.B pool_vault push \-\-peer
+.IR address | any
+.I host file remote_path
+.RB [ \-\-port
+.IR N ]
+.RB [ \-\-tcp | \-\-raw ]
 .br
-.B pool_vault
-.B pull
-.I ip remote_path local
+.B pool_vault pull \-\-peer
+.IR address | any
+.I host remote_path local
+.RB [ \-\-port
+.IR N ]
+.RB [ \-\-tcp | \-\-raw ]
 .br
-.B pool_vault
-.B status
+.B pool_vault status
+.RB [ \-\-port
+.IR N ]
+.PP
+where each
+.I rule
+is
+.B \-\-allow
+.IR address | any ,
+.B \-\-allow\-read
+.IR address | any
+or
+.B \-\-allow\-file
+.IR path .
 .SH DESCRIPTION
 .B pool_vault
-provides encrypted file storage and transfer over the POOL protocol.
-Files are chunked, encrypted with the session key, and transferred
-using POOL channel 1.
-.PP
-The four commands are
-.BR serve ,
-.B push ,
-.B pull
-and
-.BR status ,
-and the peer always comes
-.I first
-in
+moves files between a directory one node serves and the nodes it lets in.
 .B push
-and
-.BR pull .
-The source's own header comment also advertises
-.B pool_vault sync
-and
-.B pool_vault peers
-and
-.B main()
-accepts neither; any other command prints the usage text.
+stores a file in the served directory and
+.B pull
+copies one out.
 .PP
-What the guarantees rest on is the transport, not the tool: POOL's mutual
-authentication means every vault peer is verified at the transport level with
-no certificate authority; its always-on encryption means files are never
-transmitted in plaintext and there is no insecure fallback; its change
-journaling gives an audit trail of every transfer at the protocol level rather
-than only in application logs; and its telemetry gives transfer health with no
-extra instrumentation. Over TCP and TLS none of those four would come free.
+The POOL transport supplies the security:
+.IP \(bu 2
+Each side proves a POOL address in the handshake (a node proves the key event
+log its address is derived from).
+.IP \(bu 2
+The session's keys come from X25519 and ML-KEM-768 together.
+.IP \(bu 2
+Every packet is sealed with ChaCha20\-Poly1305 under a key for its direction.
+.IP \(bu 2
+There is no plaintext mode and no fallback to one.
+.PP
+The vault adds who may do what. A server admits only the POOL addresses its
+rules name, as the handshake proved them, never by IP address, and admits no
+one when it has no rule.
+.PP
+It is not storage encryption. A pushed file is written to the serve directory
+as an ordinary file, readable by whatever that directory's permissions allow.
+The POOL journal records sessions, not files.
+.SH ADDRESSES
+A POOL address is 64 hex digits.
+.B poolctl identity show
+prints this node's, and
+.B /proc/pool/status
+shows it as
+.BR "Node address" .
+.B any
+stands for whichever address the peer proves.
+.PP
+The last 4 bytes of an address are a CRC\-32 of the rest. An address whose
+checksum or fixed fields do not match is refused as a mistyped address before
+anything is sent, whether it is given to
+.B \-\-peer
+or in a rule.
+.PP
+A rule may name only a node's address, whose first byte is 01. An ephemeral
+(key-only) client makes a new address for each session, so no rule can name it
+ahead of time; such a client gets in only through an
+.B any
+rule.
 .SH COMMANDS
 .TP
-.BI serve " directory"
-Share a directory with whoever connects.
-.I POOL_IOC_LISTEN
-brings up a listener on
-.IR VAULT_PORT " (9253)."
-The tool then prints what it is serving, the port, and the command peers should
-use
-.RI ( pool_vault " " pull " " this\-ip " " path " " dest ).
-It polls
-.I POOL_IOC_SESSIONS
-every 50 ms and subscribes channel 1 on
-.I every
-established session before reading from any of them, so a new client does not
-wait behind the receives below.
-.PP
-Each command is answered with
-.I VAULT_CMD_ACK
-or
-.IR VAULT_CMD_ERR .
-A request is refused when its path does not fit
-.IR VAULT_MAX_PATH " (4096), when the path is absolute or contains a " ..
-component, when a
-.I GET
-or
-.I PUT
-names no path at all, or when the serve directory is long enough that the
-joined path would truncate — the last of those would otherwise
-.I stat
-and open a different file than the one asked for, and now answers an error
-instead. On Windows a
-.B :
-in the path is refused too, since it names a drive or an alternate data stream.
-.PP
-On
-.IR GET :
-the file is hashed with SHA-256, the
-.I ACK
-carries both its size and that hash, the file is printed as being served, and
-its contents are streamed in
-.IR VAULT_BUF_SIZE " (32768) byte pieces, ending in"
-.B "✓ Sent (encrypted)"
-or a
-.BR "send to session" " " failed " " message .
-.PP
-On
-.IR PUT :
-the destination is opened for writing, creating its parent directories
-.RI ( mkdir " " \-p,
-mode 0755) when they are missing —
-.I O_CREAT
-creates the file and fails when a component of its path is absent, so a push
-into an unmade directory used to answer an error for a path that could have
-been made — then the contents are received while being hashed. The result is
-.B "✓ Received (encrypted, sha256 …)"
-when every byte landed, or
-.B "✗ Received only N of M bytes"
-when the peer stopped short or a write failed, which is the difference between
-a file and a short file.
-.TP
-.BI push " ip file remote_path"
-Send a local file to a peer's serve directory.
-.I ip
-is resolved with
-.IR getaddrinfo ()
-and may be an address or a hostname; the peer's port is always
-.IR VAULT_PORT ,
-never an argument.
-.PP
-The local file is stat'd and opened first, so a missing file is
-.IR perror ()
-before a session is made. The
-.I PUT
-header and the remote path are sent as two messages, because a command with no
-path is answered with an error, then the contents are streamed with a
-carriage-return progress line.
-.PP
-Then — the part that matters — the peer's
-.I verdict
-is read back. A server answers
-.I VAULT_CMD_ERR
-when it cannot open the destination, a read-only serve directory or a path that
-does not resolve, and a push that never read the answer could not tell
-"stored" from "refused": every write completing on this side used to print
-"successfully" over that refusal. No answer at all is treated as a refusal too,
-since the bytes have gone by then either way. Success prints
-.BR "✓ File pushed successfully (encrypted end\-to\-end)" ,
-the transport's authentication, and that the transfer is logged in the POOL
-journal on both nodes.
-.TP
-.BI pull " ip remote_path local"
-Fetch a file from a peer's serve directory into
-.IR local .
-The
-.I GET
-header and path go first; an error answer is
-.B "Remote error: file not found or access denied"
-and the local file is opened 0644 only once the answer is known to be good, so
-a failed pull does not leave an empty file behind.
-.PP
-The contents are written through
-.I vault_write_all
-— which loops over short writes and retries
-.IR EINTR ,
-because a short write used to advance the counters as though the whole buffer
-had landed, so a full disk reported success and the truncated file was the only
-evidence — while a SHA-256 of what arrived is accumulated. When every byte has
-landed, the hash is compared against the one the server put in its
-.IR ACK :
-.B "✓ File pulled successfully"
-with the hash and
-.BR "(matches the server's)",
-or
-.B "✗ Content hash mismatch"
-with both values. A pull returns zero only if all the bytes arrived
-.I and
-the hash matched, so "successfully" means the bytes that landed are the bytes
-that were offered.
-.TP
-.B status
-Report the transport's guarantees and the session count.
-.PP
-It prints the crypto suite POOL enforces — ChaCha20\-Poly1305 on all data,
-HMAC\-SHA256 on every packet, peers verified by X25519, no plaintext fallback,
-every transfer journaled with a SHA256 chain — then either
-.B "Active sessions: N "
-with one line per session, or
-.B "Active sessions: unknown (POOL module not loaded) ."
-The second is deliberate: a count of zero would read as "no sessions" when the
-truth is "not asked".
-.PP
-.B status
-dispatches before the device is opened, so it runs on a host with no module —
-a monitoring cron still deserves the guarantees. There is
-.I no transfer history
-in the output; the tool keeps no record of past transfers, and the per-session
-lines are byte and RTT totals from the module, not vault events.
-.SH PROTOCOL
-Vault uses POOL channel 1 for all file transfers. Files are split into
-chunks matching the session MTU, encrypted end-to-end, and reassembled
-on the receiver using POOL's fragment reassembly mechanism.
-.PP
-Both ends subscribe to channel 1 on the session, because POOL's flow
-control (protocol version 4) lets a peer send only on subscribed
-channels.
+.BI serve " directory rule..."
+Serve
+.I directory
+on the vault port,
+.I VAULT_PORT
+(9256) unless
+.B \-\-port
+names another. At least one rule is required; with none,
 .B serve
-subscribes every session it serves. A send waits for the peer's credit,
-up to six 10-second waits, then fails.
-.PP
-Note the exit status of
-.BR serve :
-it returns zero on a clean shutdown and one only when
-.I POOL_IOC_LISTEN
-itself fails, so an interrupted serve under
-.I systemd
-is not a failure.
-.PP
-The vault opcodes travel in the message header:
-.IR LIST " (1), " GET " (2), " PUT " (3), " DELETE " (4), " STAT " (5), " ACK
-(6) and
-.IR ERR " (7)."
-The header carries the path length, the data length and, on an
-ACK, the 32-byte content hash; the path and the data follow it.
-.SH EXAMPLES
-From the usage text:
+explains the rules and exits 1 instead of serving no one.
 .RS
-.B pool_vault serve /shared
-.br
-.B pool_vault push 10.4.4.101 report.pdf /incoming/report.pdf
-.br
-.B pool_vault pull 10.4.4.101 /data/backup.tar.gz ./backup.tar.gz
+.TP
+.BI \-\-allow " address" | any
+The peer may push and pull.
+.TP
+.BI \-\-allow\-read " address" | any
+The peer may pull only. Its pushes are answered "permission denied".
+.TP
+.BI \-\-allow\-file " path"
+One rule a line:
+.IR address | any ,
+then optionally
+.B rw
+(the default) or
+.BR ro .
+A
+.B #
+starts a comment. A malformed line is an error, not something skipped.
+.RE
+.IP
+Rules add up. A peer may do what any rule naming it, or an
+.B any
+rule, allows. There can be at most 256 rules.
+.IP
+The server opens a listener of its own with
+.I POOL_IOC_LISTEN_EX
+and takes its sessions with
+.IR POOL_IOC_ACCEPT .
+It serves only the sessions it took, which are owned by its own
+.I /dev/pool
+file and close when it exits.
+.IP
+The listener takes ephemeral clients only when an
+.B any
+rule exists. It never runs as the node's listener on 9253, does not persist,
+and needs no
+.I CAP_NET_ADMIN
+on a port at or above 1024.
+.IP
+When a session arrives, the address its peer proved
+.RI ( pool_session_info.peer_node_addr )
+is checked against the rules. A peer that no rule admits is logged and its
+session is closed before it can send anything. Every 50 ms, sessions that ended
+are forgotten.
+.IP
+A request is refused when:
+.RS
+.IP \(bu 2
+its header is not a whole header (the session is then ended, since it is out of
+step);
+.IP \(bu 2
+its path does not fit
+.I VAULT_MAX_PATH
+(4096), is absolute, or contains a
+.B ..
+component;
+.IP \(bu 2
+a
+.I GET
+or
+.I PUT
+names no path;
+.IP \(bu 2
+the joined path would truncate;
+.IP \(bu 2
+it is
+.IR LIST ,
+.I STAT
+or
+.IR DELETE ,
+which are reserved and not served.
+.RE
+.IP
+On Windows a
+.B :
+in the path is refused too.
+.IP
+On
+.IR GET ,
+the file is hashed with SHA\-256, and the
+.I ACK
+carries its size and hash before the contents follow in 32768\-byte messages.
+.IP
+On
+.IR PUT ,
+the server checks, in order:
+.RS
+.IP \(bu 2
+the peer may write;
+.IP \(bu 2
+the file is at most
+.I VAULT_MAX_FILE
+(64 MiB);
+.IP \(bu 2
+the serve directory is writable;
+.IP \(bu 2
+its filesystem would keep at least
+.I VAULT_MIN_FREE
+(64 MiB) free after the file lands.
+.RE
+.IP
+Only then is the destination opened (with
+.IR O_NOFOLLOW ,
+so a symlink in the serve directory is refused, not followed), creating missing
+parent directories at 0755. The payload of a refused
+.I PUT
+is drained, so the sender is not left waiting.
+.IP
+The answer is an
+.I ACK
+carrying the SHA\-256 of what was written, or an
+.I ERR
+whose flag says "permission denied" (1) or "not enough space" (2).
+.TP
+.BI push " host file remote_path"
+Send
+.I file
+to the serve directory at
+.I host
+(an address or a name;
+.IR getaddrinfo ()
+resolves it).
+.B \-\-peer
+is required. It names the POOL address the server must prove, or is
+.B any
+to take the one it proves and print it. A server that proves another address
+fails the handshake.
+.IP
+.B \-\-tcp
+or
+.B \-\-raw
+picks the transport (both: try IP 253, fall back to TCP when nothing answers
+there). With neither, the module's own mode applies, which is AUTO: IP 253
+first, then TCP when nothing answers there.
+.IP
+.I remote_path
+is relative to the serve directory; leading slashes are dropped. The file's
+SHA\-256 is computed as it is sent and compared with the one the server's
+.I ACK
+reports.
+.B "✓ File pushed successfully"
+is printed only when every byte was sent and the hashes match. A refusal, a
+missing answer, or a mismatch is an error.
+.TP
+.BI pull " host remote_path local"
+Copy
+.I remote_path
+from the serve directory at
+.I host
+into
+.IR local .
+.B \-\-peer
+and the transport options work as for
+.BR push .
+.I local
+is opened only after the server's
+.I ACK
+arrives, so a refused pull leaves no file behind. It is opened with
+.IR O_NOFOLLOW .
+.IP
+The bytes are hashed as they land, and the pull succeeds only when every byte
+arrived and the hash matches the server's.
+.TP
+.B status
+Print what the transport enforces and what it does not, then the sessions on the
+vault port (or
+.BR \-\-port ):
+direction, IP address, the POOL address the peer proved, bytes and RTT.
+.IP
+It runs without
+.IR /dev/pool ,
+and then prints
+.B "Vault sessions: unknown (POOL module not loaded)"
+rather than a count of zero. It keeps no history of transfers.
+.SH PROTOCOL
+The vault speaks on POOL channel 1, which both ends subscribe on every session:
+a peer may send only on a channel the other end subscribed (flow control, spec
+section 14).
+.PP
+A send waits for the peer's credit up to six times
+.RI ( POOL_CREDIT_WAIT_MS ,
+10 s each), then fails. Each message is carried in as many sealed POOL packets
+as the path needs.
+.PP
+A command is a 40\-byte header: opcode, flags, path length, data length, and
+the 32\-byte SHA\-256. The path and then the data follow it. The opcodes are
+.IR LIST " (1), " GET " (2), " PUT " (3), " DELETE " (4), " STAT " (5), " ACK " (6) and " ERR " (7);"
+only
+.I GET
+and
+.I PUT
+are served.
+.SH EXAMPLES
+On the server, admit one node read\-write and another read\-only:
+.RS
+.nf
+pool_vault serve /var/lib/pool/vault \\
+    \-\-allow 01ab...  \-\-allow\-read 01cd...
+.fi
 .RE
 .PP
-The peer address in all three is the
-.I first
-argument. The
-.I remote_path
-is relative to the peer's serve directory and must not be absolute or contain
-.IR .. ,
-so the example's
-.I /incoming/report.pdf
-lands under whatever directory the peer served, and the
-.I local
-argument of
-.B pull
-is an ordinary local path.
+On a client, name the server's address (from its
+.BR "poolctl identity show" ):
+.RS
+.nf
+pool_vault push \-\-peer 01ef... 10.4.4.101 report.pdf /incoming/report.pdf
+pool_vault pull \-\-peer 01ef... 10.4.4.101 /incoming/report.pdf ./report.pdf
+.fi
+.RE
+.PP
+The same rules as a file, for
+.BR "\-\-allow\-file" :
+.RS
+.nf
+# address                                                          access
+01ab...                                                            rw
+01cd...                                                            ro
+.fi
+.RE
 .SH EXIT STATUS
 .TP
 .B 0
-The command ran to a good result:
 .B status
 always;
 .B serve
-after a clean shutdown;
+after a clean shutdown (SIGINT or SIGTERM);
 .B push
-only when every byte was sent and the peer answered;
+only when every byte was sent and the server stored the same hash;
 .B pull
 only when every byte arrived and the hash matched.
 .TP
 .B 1
-No command, an unknown command, a missing argument,
+Anything else, including: a usage error; an option given to the wrong command;
+a malformed address or rule;
 .B serve
-that could not listen, an unresolvable peer, a failed handshake, a failed
-subscribe, a local file that could not be opened, or a
+with no rule, or one that could not listen;
 .B push
 or
 .B pull
-that did not complete.
+without
+.BR \-\-peer ;
+an unresolvable host; a failed handshake (the server did not prove the named
+address, or refused this node); a session the server ended; or a transfer that
+did not complete.
 .SH SELF\-CHECK
 .B pool_vault
 calls
@@ -265,58 +346,33 @@ calls
 .RI ( common/pool_integrity.h )
 with its own
 .I argv[0]
-and refuses to run when the SHA-256 of the running executable
-.RI ( /proc/self/exe )
-does not match the
+and refuses to run when the SHA\-256 of the running executable does not match
+the
 .I .sha256
-sidecar
+sidecar that
 .B scripts/stamp-pin.sh
 wrote beside it.
 .I POOL_EXPECTED_SHA256
-overrides the sidecar. The vault carries files across a trust boundary, so it
-attests its own binary before serving or pulling anything. It is one of the
-five of seven installed tools that self-check.
+overrides the sidecar. This catches a binary that changed after it was stamped;
+it is not proof against an attacker who can rewrite both.
 .SH FILES
 .TP
 .I /var/lib/pool/vault/
-The conventional location an operator passes to
-.BR serve .
-Nothing in the package creates it and
+A conventional directory to serve. The package does not create it, and
 .B pool_vault
-never opens it by itself — the tool writes wherever
+uses only the directory
 .B serve
-was pointed — so treat it as a default to adopt rather than a path the package
-owns.
+is given.
 .TP
 .I /dev/pool
-POOL kernel module device. Needed by
+The POOL device.
 .BR serve ,
 .B push
 and
-.BR pull ;
+.B pull
+need it;
 .B status
-runs without it.
-.PP
-The other five
-.I /proc/pool
-entries are the operator-facing view of the same module and are documented in
-.BR poolctl (8);
-all seven are 0444, and none of them pins the module.
-.I pool_vault
-never closes its own
-.RI ( pool_fd ),
-so it holds one for as long as it runs.
-.TP
-.I /etc/pool/
-The directory
-.B pool_migrate
-reads its migration record from and
-.B pool\-bridge.service
-reads its
-.I EnvironmentFile
-from. Created at 0755 by every installer;
-.B pool_vault
-reads nothing from it.
+does not.
 .SH SEE ALSO
 .BR poolctl (8),
 .BR pool_relay (8),
