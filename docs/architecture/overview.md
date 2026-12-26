@@ -11,7 +11,8 @@
 POOL (Protected Orchestrated Overlay Link) is a secure transport protocol
 that replaces TCP/IP's trust-by-default model with:
 
-- **Mandatory mutual authentication** — X25519 ECDH on every session.
+- **Mandatory mutual authentication** — hybrid X25519 + ML-KEM-768 on every
+  handshake; both ends prove who they are before any application byte moves.
 - **Always-on encryption** — ChaCha20-Poly1305 AEAD, no plaintext path.
 - **Cryptographic sequence numbers** — drawn from the CSPRNG per session,
   anti-replay protected by a 64-packet bitmap window.
@@ -92,6 +93,9 @@ alone do not communicate.
 - `docs/architecture/protocol-architecture.md` — detailed protocol and
   architecture explanation, with every component numbered (C1–C48) and
   defined; [HTML edition](protocol-architecture.html)
+- `docs/architecture/system-diagram.html` — interactive system diagram: the
+  components in one picture with the same C-numbers, thirteen numbered
+  interaction flows explained step by step, and per-component detail
 - `docs/architecture/model.toml` — typed layer model (machine-checked)
 - `docs/architecture/traceability.md` — tenet/failure-mode → BDD scenario map
 - `spec/PROTOCOL.md` — complete wire specification (version 5)

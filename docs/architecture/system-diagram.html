@@ -1,0 +1,1079 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>POOL — System Diagram: Components and Flows</title>
+<meta name="description" content="An interactive architecture diagram of POOL wire version 5: every component with its number, every interaction drawn as a numbered flow, the flows explained step by step, and what each component does.">
+<meta name="color-scheme" content="light dark">
+<style>
+/* ───────────────────────── tokens ───────────────────────── */
+:root{
+  --bg:#f5f6f8; --surface:#ffffff; --surface-2:#eef1f5; --text:#151a22;
+  --muted:#5b6572; --border:#dde2e8; --accent:#0f766e; --accent-2:#0b5f59;
+  --accent-soft:#dff1ee; --code-bg:#f2f4f7;
+  --shadow:0 1px 2px rgba(16,24,40,.05),0 10px 30px rgba(16,24,40,.07);
+  --radius:14px;
+  --l-interface:#7c3aed; --l-container:#2563eb; --l-component:#0d9488;
+  --l-framework:#c2760a; --l-frame:#c2410c; --l-verify:#475569;
+  --f-ctl:#2563eb; --f-dat:#0d9488; --f-adp:#c2760a; --f-dsc:#7c3aed; --f-pla:#64748b;
+  --band-a:rgba(37,99,235,.05); --band-b:rgba(13,148,136,.05); --band-k:rgba(15,118,110,.06);
+  --band-e:rgba(194,65,12,.05); --band-f:rgba(100,116,139,.06); --band-g:rgba(71,85,105,.05);
+  --mono:ui-monospace,SFMono-Regular,"Cascadia Mono",Consolas,"Liberation Mono",monospace;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+}
+@media (prefers-color-scheme:dark){
+  :root{
+    --bg:#0d1117; --surface:#161b22; --surface-2:#1c2430; --text:#e6edf3;
+    --muted:#9aa7b4; --border:#283039; --accent:#2dd4bf; --accent-2:#5eead4;
+    --accent-soft:#12302c; --code-bg:#111820;
+    --shadow:0 1px 2px rgba(0,0,0,.4),0 12px 32px rgba(0,0,0,.35);
+    --l-interface:#c4b5fd; --l-container:#93c5fd; --l-component:#5eead4;
+    --l-framework:#fcd34d; --l-frame:#fdba74; --l-verify:#94a3b8;
+    --f-ctl:#7db0fb; --f-dat:#5eead4; --f-adp:#fbbf24; --f-dsc:#c4b5fd; --f-pla:#94a3b8;
+    --band-a:rgba(147,197,253,.05); --band-b:rgba(94,234,212,.05); --band-k:rgba(45,212,191,.06);
+    --band-e:rgba(253,186,116,.05); --band-f:rgba(148,163,184,.06); --band-g:rgba(148,163,184,.05);
+  }
+}
+*,*::before,*::after{box-sizing:border-box}
+html{scroll-behavior:smooth;scroll-padding-top:1rem}
+body{margin:0;background:var(--bg);color:var(--text);font-family:var(--sans);font-size:16px;line-height:1.62;-webkit-font-smoothing:antialiased}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+code{font-family:var(--mono);font-size:.875em;background:var(--code-bg);padding:.12em .38em;border-radius:5px;border:1px solid var(--border)}
+h1,h2,h3,h4{line-height:1.25;letter-spacing:-.01em;margin:0 0 .5em}
+h2{font-size:1.55rem;margin-top:2.8rem;padding-bottom:.4rem;border-bottom:2px solid var(--border)}
+h3{font-size:1.14rem;margin-top:1.8rem}
+p{margin:0 0 1rem}
+ul,ol{margin:0 0 1rem;padding-left:1.3rem}
+li{margin:.3rem 0}
+.wrap{max-width:1560px;margin:0 auto;padding:0 20px}
+.skip{position:absolute;left:-9999px;top:0;background:var(--surface);padding:.6rem 1rem;border-radius:0 0 8px 0;z-index:50}
+.skip:focus{left:0}
+
+/* ───────────────────────── hero ───────────────────────── */
+.hero{background:linear-gradient(135deg,var(--accent) 0%,var(--accent-2) 55%,#1e3a8a 130%);color:#fff;padding:2.8rem 1.5rem 2.2rem}
+.hero-inner{max-width:1560px;margin:0 auto}
+.eyebrow{display:inline-block;font-family:var(--mono);font-size:.72rem;letter-spacing:.18em;text-transform:uppercase;background:rgba(255,255,255,.16);border:1px solid rgba(255,255,255,.3);padding:.3rem .6rem;border-radius:999px;margin-bottom:1rem}
+.hero h1{font-size:2.1rem;margin-bottom:.4rem}
+.hero p{max-width:60rem;color:rgba(255,255,255,.92);margin-bottom:.4rem}
+.hero .links{font-size:.92rem}
+.hero .links a{color:#fff;text-decoration:underline;text-underline-offset:3px}
+
+/* ───────────────────────── diagram shell ───────────────────────── */
+.board{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow);padding:18px;margin-top:1.6rem;overflow-x:auto}
+.board svg{width:100%;min-width:1100px;height:auto;display:block}
+.hint{color:var(--muted);font-size:.88rem;margin:.7rem .2rem 0}
+.hint kbd{font-family:var(--mono);background:var(--code-bg);border:1px solid var(--border);border-bottom-width:2px;border-radius:5px;padding:.05em .4em;font-size:.85em}
+
+/* SVG typography */
+svg text{font-family:var(--sans)}
+.band-label{font-size:13px;font-weight:700;fill:var(--text);letter-spacing:.04em}
+.band-note{font-size:10.5px;fill:var(--muted)}
+.cn{font-size:12.5px;font-weight:650;fill:var(--text)}
+.cs{font-size:9.5px;font-family:var(--mono);fill:var(--muted)}
+.ct{font-size:11px;fill:var(--text)}
+.ct-sm{font-size:10px;fill:var(--muted)}
+.chip-t{font-size:10.5px;fill:var(--text);font-weight:600}
+.cbn{font-size:9.5px;font-weight:700;fill:#fff}
+.wire-t{font-size:10.5px;font-weight:700;fill:var(--text)}
+.wire-s{font-size:9px;fill:var(--muted)}
+.flow-lbl{font-size:10px;font-weight:600;fill:var(--muted)}
+
+/* component boxes */
+.cmp rect.box{fill:var(--surface);stroke:var(--border);stroke-width:1.2;rx:10}
+.cmp{cursor:pointer}
+.cmp:hover rect.box,.cmp.hl rect.box{stroke:var(--accent);stroke-width:2}
+.cmp.hl rect.box{fill:var(--accent-soft)}
+.bandrect{rx:14;stroke:var(--border);stroke-width:1}
+.badge-c{fill:var(--surface-2);stroke:var(--border);stroke-width:1}
+.badge-ct{font-size:9px;font-weight:700;fill:var(--muted)}
+.dashed rect.box{stroke-dasharray:5 4}
+
+/* flows */
+.flow path{fill:none;stroke:currentColor;stroke-width:2.4;stroke-linecap:round;stroke-linejoin:round}
+.flow.dotted path{stroke-dasharray:2 5;stroke-linecap:round}
+.flow.dashedl path{stroke-dasharray:8 5}
+.flow .fb{fill:var(--surface);stroke:currentColor;stroke-width:2}
+.flow .fbt{font-size:11px;font-weight:800;fill:currentColor}
+.f-ctl{color:var(--f-ctl)} .f-dat{color:var(--f-dat)} .f-adp{color:var(--f-adp)}
+.f-dsc{color:var(--f-dsc)} .f-pla{color:var(--f-pla)}
+#a-ctl path{fill:var(--f-ctl)} #a-dat path{fill:var(--f-dat)} #a-adp path{fill:var(--f-adp)}
+#a-dsc path{fill:var(--f-dsc)} #a-pla path{fill:var(--f-pla)}
+.flow{cursor:pointer}
+.flow:hover path{stroke-width:3.4}
+
+/* focus/dim states */
+svg.focusing .flow:not(.hl){opacity:.08}
+svg.focusing .cmp:not(.hl):not(.peer-ctx){opacity:.25}
+svg.focusing .bandrect{opacity:.55}
+svg.focusing .peercol{opacity:1}
+
+/* ───────────────────────── legend ───────────────────────── */
+.legend{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+.legend button{
+  display:inline-flex;align-items:center;gap:8px;font:inherit;font-size:.85rem;color:var(--text);
+  background:var(--surface-2);border:1px solid var(--border);border-radius:999px;padding:.32rem .8rem .32rem .45rem;cursor:pointer
+}
+.legend button:hover{border-color:var(--accent)}
+.legend button.sel{border-color:var(--accent);background:var(--accent-soft);font-weight:600}
+.legend .sw{width:22px;height:0;border-top:3px solid currentColor;border-radius:2px;flex:none}
+.legend .sw.dotted{border-top-style:dotted}
+.legend .sw.dashedl{border-top-style:dashed}
+.legend button.reset{padding:.32rem .9rem;color:var(--muted)}
+.lg-ctl{color:var(--f-ctl)} .lg-dat{color:var(--f-dat)} .lg-adp{color:var(--f-adp)}
+.lg-dsc{color:var(--f-dsc)} .lg-pla{color:var(--f-pla)}
+.lg-ctl span.n,.lg-dat span.n,.lg-adp span.n,.lg-dsc span.n,.lg-pla span.n{color:var(--text);font-weight:700}
+.lg-ctl span.t,.lg-dat span.t,.lg-adp span.t,.lg-dsc span.t,.lg-pla span.t{color:var(--text)}
+
+/* ───────────────────────── sections ───────────────────────── */
+section{margin-top:.4rem}
+.flowcard{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow);padding:1.2rem 1.4rem;margin:1.1rem 0;scroll-margin-top:1rem}
+.flowcard h3{display:flex;align-items:center;gap:.6rem;margin-top:0;font-size:1.08rem}
+.fnum{display:inline-flex;align-items:center;justify-content:center;width:1.9rem;height:1.9rem;border-radius:50%;color:#fff;font-size:.95rem;font-weight:800;flex:none}
+.fn-ctl{background:var(--f-ctl)} .fn-dat{background:var(--f-dat)} .fn-adp{background:var(--f-adp)}
+.fn-dsc{background:var(--f-dsc)} .fn-pla{background:var(--f-pla)}
+.parts{display:flex;flex-wrap:wrap;gap:6px;margin:.2rem 0 .8rem}
+.parts .p{font-family:var(--mono);font-size:.75rem;background:var(--code-bg);border:1px solid var(--border);border-radius:999px;padding:.1rem .55rem;color:var(--muted)}
+.flowcard ol{counter-reset:step;list-style:none;padding-left:0}
+.flowcard ol li{counter-increment:step;position:relative;padding-left:2.1rem;margin:.45rem 0}
+.flowcard ol li::before{content:counter(step);position:absolute;left:0;top:.12rem;width:1.45rem;height:1.45rem;border-radius:50%;background:var(--surface-2);border:1px solid var(--border);color:var(--muted);font-size:.75rem;font-weight:700;display:inline-flex;align-items:center;justify-content:center}
+.note{background:var(--accent-soft);border-left:3px solid var(--accent);border-radius:0 8px 8px 0;padding:.6rem .9rem;font-size:.92rem;margin:.8rem 0 0}
+.note b{color:var(--accent)}
+
+/* component cards */
+.bandhead{margin-top:2.2rem}
+.bandhead .bn{font-family:var(--mono);font-size:.72rem;letter-spacing:.14em;text-transform:uppercase;color:var(--muted)}
+.cgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:12px;margin-top:.9rem}
+.ccard{background:var(--surface);border:1px solid var(--border);border-radius:12px;box-shadow:var(--shadow);padding:.9rem 1rem;scroll-margin-top:1rem}
+.ccard .top{display:flex;align-items:center;gap:.5rem;margin-bottom:.3rem}
+.cid{font-family:var(--mono);font-size:.72rem;font-weight:700;background:var(--surface-2);border:1px solid var(--border);border-radius:6px;padding:.1rem .45rem;color:var(--muted);flex:none}
+.lchip{font-size:.68rem;font-weight:700;letter-spacing:.06em;text-transform:uppercase;border-radius:999px;padding:.12rem .5rem;color:#fff;flex:none}
+.l-interface{background:var(--l-interface)} .l-container{background:var(--l-container)}
+.l-component{background:var(--l-component)} .l-framework{background:var(--l-framework)}
+.l-frame{background:var(--l-frame)} .l-verify{background:var(--l-verify)}
+.ccard h4{margin:0;font-size:1rem}
+.ccard .src{font-family:var(--mono);font-size:.74rem;color:var(--muted);margin:.15rem 0 .5rem;word-break:break-all}
+.ccard p{font-size:.9rem;margin:0 0 .5rem}
+.ccard .fl{font-size:.78rem;color:var(--muted)}
+.ccard .fl b{color:var(--text)}
+.ccard .fl a{font-family:var(--mono)}
+
+footer{margin:3rem 0 2rem;color:var(--muted);font-size:.88rem;border-top:1px solid var(--border);padding-top:1.2rem}
+@media print{
+  .hero{background:#0f766e !important;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+  .legend button.reset,.hint{display:none}
+  .flowcard,.ccard{break-inside:avoid;box-shadow:none}
+  .board{overflow:visible}
+}
+</style>
+</head>
+<body>
+<a class="skip" href="#diagram">Skip to the diagram</a>
+
+<header class="hero">
+  <div class="hero-inner">
+    <span class="eyebrow">POOL · wire version 5 · docs/architecture</span>
+    <h1>System Diagram — Components &amp; Flows</h1>
+    <p>Every component of the system in one picture, numbered with the same <code style="background:rgba(255,255,255,.18);border-color:rgba(255,255,255,.35);color:#fff">C-numbers</code> the
+       <a href="protocol-architecture.html">component walkthrough</a> uses; every interaction drawn as a numbered flow.
+       below the diagram: the thirteen flows explained step by step, then what each component does. Flows are numbered ①–⑬.</p>
+    <p class="links">Companions: <a href="protocol-architecture.html">Protocol &amp; architecture, component by component</a> ·
+       <a href="overview.md">Architecture overview</a> ·
+       <a href="../../spec/PROTOCOL.md">PROTOCOL.md</a></p>
+  </div>
+</header>
+
+<main class="wrap">
+
+<!-- ───────────────────────── how to read ───────────────────────── -->
+<section id="readme">
+<h2>How to read this diagram</h2>
+<ul>
+  <li><b>Numbered boxes are components</b> — the number is the <code>C-id</code> used throughout
+      <a href="protocol-architecture.html">docs/architecture/protocol-architecture.html</a> (§3.1), so the two documents cross-reference.
+      Boxes are grouped in bands that follow the dependency rule: dependencies point inward, from the adoption surface
+      down to the <code>common/</code> frame primitives.</li>
+  <li><b>Numbered arrows are flows</b> — thirteen of them (the legend under the diagram lists all). A flow's number
+      matches its card in <a href="#flows">The flows</a>; each card walks the interaction step by step and names the
+      components it touches. Solid = a request/response or data path, dashed = periodic or secondary, dotted = background.</li>
+  <li><b>Click anything.</b> Click a component (or a legend entry) to highlight everything it participates in;
+      press <kbd>Esc</kbd> or the reset button to clear. Hovering gives a tooltip.</li>
+  <li><b>Colors mark flow families:</b>
+      <span style="color:var(--f-ctl);font-weight:700">blue — control plane</span>,
+      <span style="color:var(--f-dat);font-weight:700">teal — data plane</span>,
+      <span style="color:var(--f-adp);font-weight:700">amber — adoption surface</span>,
+      <span style="color:var(--f-dsc);font-weight:700">purple — discovery &amp; observability</span>,
+      <span style="color:var(--f-pla);font-weight:700">slate — other platforms</span>.</li>
+  <li>The right-hand column is the <b>peer node</b> — the remote end of every wire interaction. What is drawn between
+      this host and the peer is the wire itself: IP protocol 253 (native, with ARQ and MTU probing), TCP (the migration
+      path), and the UDP multicast announce channel. AUTO mode tries IP 253 first and falls back to TCP after 1.5 s of
+      silence; TCP remains as the migration path until a protocol number exists.</li>
+</ul>
+</section>
+
+<!-- ───────────────────────── the diagram ───────────────────────── -->
+<section id="diagram">
+<h2>The system, one picture</h2>
+<div class="board">
+<svg viewBox="0 0 1560 1210" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="POOL system diagram: adoption surface, control plane, kernel module, frame primitives, other platforms, verification, the wire, and the peer node, with thirteen numbered flows" id="sysdiag">
+<defs>
+  <marker id="a-ctl" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker>
+  <marker id="a-dat" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker>
+  <marker id="a-adp" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker>
+  <marker id="a-dsc" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker>
+  <marker id="a-pla" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker>
+</defs>
+
+<!-- ═══════════ BAND A · adoption surface ═══════════ -->
+<rect class="bandrect" x="24" y="40" width="1146" height="200" fill="var(--band-a)"/>
+<text class="band-label" x="40" y="62">BAND A · ADOPTION SURFACE</text>
+<text class="band-note" x="290" y="62">how an operator or an existing application meets POOL without rewriting it</text>
+
+<!-- row 1 -->
+<g class="cmp" data-c="C1" data-flows="1 2 12" tabindex="0"><title>C1 · poolctl — the operator CLI: identity, listen, connect, sessions, stop</title>
+  <rect class="box" x="40" y="76" width="108" height="64" rx="10"/><circle class="badge-c" cx="134" cy="90" r="10"/><text class="badge-ct" x="134" y="93.5" text-anchor="middle">1</text>
+  <text class="cn" x="52" y="102">poolctl</text><text class="cs" x="52" y="120">linux/poolctl.c</text></g>
+<g class="cmp" data-c="C3" data-flows="2 3 4" tabindex="0"><title>C3 · pool_test — traffic generator and benchmark client</title>
+  <rect class="box" x="172" y="76" width="160" height="64" rx="10"/><circle class="badge-c" cx="318" cy="90" r="10"/><text class="badge-ct" x="318" y="93.5" text-anchor="middle">3</text>
+  <text class="cn" x="184" y="102">pool_test</text><text class="cs" x="184" y="120">linux/pool_test.c</text></g>
+<g class="cmp" data-c="C2" data-flows="1" tabindex="0"><title>C2 · poold — listener daemon; keeps the module active</title>
+  <rect class="box" x="340" y="76" width="152" height="64" rx="10"/><circle class="badge-c" cx="478" cy="90" r="10"/><text class="badge-ct" x="478" y="93.5" text-anchor="middle">2</text>
+  <text class="cn" x="352" y="102">poold</text><text class="cs" x="352" y="120">linux/poold.c</text></g>
+<g class="cmp" data-c="C4" data-flows="8" tabindex="0"><title>C4 · libpool_shim.so — LD_PRELOAD interception; POOL_SHIM_PEER required, fallback off</title>
+  <rect class="box" x="516" y="76" width="156" height="64" rx="10"/><circle class="badge-c" cx="658" cy="90" r="10"/><text class="badge-ct" x="658" y="93.5" text-anchor="middle">4</text>
+  <text class="cn" x="528" y="102">libpool_shim.so</text><text class="cs" x="528" y="120">shim/pool_shim.c</text></g>
+<g class="cmp" data-c="C5" data-flows="9 2" tabindex="0"><title>C5 · pool_bridge — tcp2pool / pool2tcp migration gateway; --peer required</title>
+  <rect class="box" x="736" y="76" width="160" height="64" rx="10"/><circle class="badge-c" cx="882" cy="90" r="10"/><text class="badge-ct" x="882" y="93.5" text-anchor="middle">5</text>
+  <text class="cn" x="748" y="102">pool_bridge</text><text class="cs" x="748" y="120">bridge/pool_bridge.c</text></g>
+<g class="cmp" data-flows="9" tabindex="0"><title>Plain TCP clients and servers — the migration counterparts the bridge faces</title>
+  <rect class="box" x="916" y="76" width="244" height="64" rx="10" stroke-dasharray="5 4"/>
+  <text class="cn" x="928" y="102">plain TCP clients / servers</text><text class="cs" x="928" y="120">migration counterparts</text></g>
+
+<!-- row 2 -->
+<g class="cmp" data-c="C6" data-flows="9" tabindex="0"><title>C6 · pool_migrate — drives a fleet from TCP to POOL incrementally</title>
+  <rect class="box" x="40" y="152" width="108" height="64" rx="10"/><circle class="badge-c" cx="134" cy="166" r="10"/><text class="badge-ct" x="134" y="169.5" text-anchor="middle">6</text>
+  <text class="cn" x="52" y="178">pool_migrate</text><text class="cs" x="52" y="196">pool_migrate.c</text></g>
+<g class="cmp" data-c="C7" data-flows="10 2" tabindex="0"><title>C7 · pool_vault — deny-by-default file push/pull between POOL nodes</title>
+  <rect class="box" x="172" y="152" width="100" height="64" rx="10"/><circle class="badge-c" cx="258" cy="166" r="10"/><text class="badge-ct" x="258" y="169.5" text-anchor="middle">7</text>
+  <text class="cn" x="184" y="178">pool_vault</text><text class="cs" x="184" y="196">pool_vault.c</text></g>
+<g class="cmp" data-c="C8" data-flows="10 2" tabindex="0"><title>C8 · pool_relay — hop-by-hop relay with a reciprocity ledger</title>
+  <rect class="box" x="296" y="152" width="196" height="64" rx="10"/><circle class="badge-c" cx="478" cy="166" r="10"/><text class="badge-ct" x="478" y="169.5" text-anchor="middle">8</text>
+  <text class="cn" x="308" y="178">pool_relay</text><text class="cs" x="308" y="196">relay/pool_relay.c</text></g>
+<g class="cmp" data-c="C9" data-flows="12" tabindex="0"><title>C9 · pool_exporter.py — Prometheus exporter reading /proc/pool</title>
+  <rect class="box" x="516" y="152" width="144" height="64" rx="10"/><circle class="badge-c" cx="646" cy="166" r="10"/><text class="badge-ct" x="646" y="169.5" text-anchor="middle">9</text>
+  <text class="cn" x="528" y="178">pool_exporter.py</text><text class="cs" x="528" y="196">tools/pool_exporter.py</text></g>
+<g class="cmp" data-flows="7 8 9" tabindex="0"><title>Unmodified applications — nginx, curl, your server: reached via the shim (8), the bridge (9) or any-port takeover (7)</title>
+  <rect class="box" x="916" y="152" width="244" height="64" rx="10" stroke-dasharray="5 4"/>
+  <text class="cn" x="928" y="178">unmodified applications</text><text class="cs" x="928" y="196">nginx · curl · your server</text></g>
+
+<!-- ═══════════ BAND B · control plane ═══════════ -->
+<rect class="bandrect" x="24" y="260" width="1146" height="100" fill="var(--band-b)"/>
+<text class="band-label" x="40" y="282">BAND B · CONTROL PLANE</text>
+<text class="band-note" x="290" y="282">the only ways into the module — and the ways out for observation</text>
+
+<g class="cmp" data-c="C11" data-flows="1 2 7 8 9 10" tabindex="0"><title>C11 · /dev/pool — the character device carrying every ioctl; 0660 root:pool</title>
+  <rect class="box" x="40" y="292" width="240" height="56" rx="10"/><circle class="badge-c" cx="266" cy="306" r="10"/><text class="badge-ct" x="266" y="309.5" text-anchor="middle">11</text>
+  <text class="cn" x="52" y="314">/dev/pool</text><text class="cs" x="52" y="332">ioctl · 0660 root:pool</text></g>
+<g class="cmp" data-c="C12" data-flows="6 12" tabindex="0"><title>C12 · /proc/pool/* — status, sessions, telemetry, journal, integrity, attestation, tpm_pcr (0444)</title>
+  <rect class="box" x="288" y="292" width="212" height="56" rx="10"/><circle class="badge-c" cx="486" cy="306" r="10"/><text class="badge-ct" x="486" y="309.5" text-anchor="middle">12</text>
+  <text class="cn" x="300" y="314">/proc/pool/*</text><text class="cs" x="300" y="332">linux/pool_sysinfo.c</text></g>
+<g class="cmp" data-flows="7" tabindex="0"><title>getsockopt(POOL_SO_PEER) — the verified peer identity of an any-port connection; ENOPROTOOPT for plain TCP</title>
+  <rect class="box" x="508" y="292" width="212" height="56" rx="10"/>
+  <text class="cn" x="520" y="314">getsockopt POOL_SO_PEER</text><text class="cs" x="520" y="332">identity of a takeover conn</text></g>
+<g class="cmp dashed" data-flows="8" tabindex="0"><title>LD_PRELOAD hooks — the shim's interception points; self-hash pin verified at init (RT-U03)</title>
+  <rect class="box" x="728" y="292" width="172" height="56" rx="10"/>
+  <text class="cn" x="740" y="314">LD_PRELOAD hooks</text><text class="cs" x="740" y="332">pinned at init (RT-U03)</text></g>
+<g class="cmp" data-c="C13" data-flows="13" tabindex="0"><title>C13 · Windows control pipe — \\.\pipe\pool_control; codes mirror the Linux ioctls</title>
+  <rect class="box" x="908" y="292" width="132" height="56" rx="10"/><circle class="badge-c" cx="1026" cy="306" r="10"/><text class="badge-ct" x="1026" y="309.5" text-anchor="middle">13</text>
+  <text class="cn" x="920" y="314">Win pipe</text><text class="cs" x="920" y="332">pool_win_ipc.h</text></g>
+<g class="cmp" data-c="C14" data-flows="" tabindex="0"><title>C14 · macOS/BSD control socket — /var/run/pool.sock</title>
+  <rect class="box" x="1048" y="292" width="112" height="56" rx="10"/><circle class="badge-c" cx="1146" cy="306" r="10"/><text class="badge-ct" x="1146" y="309.5" text-anchor="middle">14</text>
+  <text class="cn" x="1060" y="314">Mac socket</text><text class="cs" x="1060" y="332">pool.sock</text></g>
+
+<!-- ═══════════ BANDS C+D · pool.ko ═══════════ -->
+<rect class="bandrect" x="24" y="380" width="1146" height="384" fill="var(--band-k)"/>
+<text class="band-label" x="40" y="402">pool.ko — THE LINUX KERNEL MODULE</text>
+<text class="band-note" x="330" y="402">one file, one job · C15 pool_main.c (ioctl &amp; device lifecycle) · C16 kernel threads: listen · raw_rx · heartbeat · discover · rx&lt;N&gt; per session</text>
+
+<!-- kernel row 1 -->
+<g class="cmp" data-c="C17" data-flows="1 2 3 4 5 6 7 9 10" tabindex="0"><title>C17 · session engine — the 64-slot table, state machine, per-session RX thread, rekey bookkeeping, quotas</title>
+  <rect class="box" x="40" y="416" width="272" height="72" rx="10"/><circle class="badge-c" cx="296" cy="432" r="10"/><text class="badge-ct" x="296" y="435.5" text-anchor="middle">17</text>
+  <text class="cn" x="52" y="444">Session engine</text><text class="cs" x="52" y="462">linux/pool_session.c</text></g>
+<g class="cmp" data-c="C18" data-flows="2 3 4 5" tabindex="0"><title>C18 · crypto engine — X25519, ChaCha20-Poly1305, HKDF; nonce = prefix‖be64(seq); per-op AEAD keying; self-tests</title>
+  <rect class="box" x="320" y="416" width="272" height="72" rx="10"/><circle class="badge-c" cx="576" cy="432" r="10"/><text class="badge-ct" x="576" y="435.5" text-anchor="middle">18</text>
+  <text class="cn" x="332" y="444">Crypto engine</text><text class="cs" x="332" y="462">linux/pool_crypto.c</text></g>
+<g class="cmp" data-c="C19" data-flows="2" tabindex="0"><title>C19 · sealed-puzzle handshake — INIT → CHALLENGE → RESPONSE → ACK; X25519 + ML-KEM-768 every time</title>
+  <rect class="box" x="600" y="416" width="272" height="72" rx="10"/><circle class="badge-c" cx="856" cy="432" r="10"/><text class="badge-ct" x="856" y="435.5" text-anchor="middle">19</text>
+  <text class="cn" x="612" y="444">Sealed-puzzle handshake</text><text class="cs" x="612" y="462">common/pool_hs2.c</text></g>
+<g class="cmp" data-c="C21" data-flows="2 3 4 9 13" tabindex="0"><title>C21 · TCP transport — framing over TCP (NODELAY, MSG_MORE); the migration path</title>
+  <rect class="box" x="880" y="416" width="272" height="72" rx="10"/><circle class="badge-c" cx="1136" cy="432" r="10"/><text class="badge-ct" x="1136" y="435.5" text-anchor="middle">21</text>
+  <text class="cn" x="892" y="444">TCP transport</text><text class="cs" x="892" y="462">linux/pool_net.c</text></g>
+
+<!-- kernel row 2 -->
+<g class="cmp" data-c="C22" data-flows="2 3 4 11" tabindex="0"><title>C22 · raw IP 253 transport + ARQ — reliable datagrams: window, cwnd, RTO, fast retransmit; IPv4 + IPv6</title>
+  <rect class="box" x="40" y="498" width="272" height="72" rx="10"/><circle class="badge-c" cx="296" cy="514" r="10"/><text class="badge-ct" x="296" y="517.5" text-anchor="middle">22</text>
+  <text class="cn" x="52" y="526">Raw IP 253 + ARQ</text><text class="cs" x="52" y="544">pool_net_raw.c · pool_arq.c</text></g>
+<g class="cmp" data-c="C23" data-flows="3 4" tabindex="0"><title>C23 · data &amp; fragmentation — message framing; 16 reassembly slots per session, 5 s each; PARTIAL is local-only</title>
+  <rect class="box" x="320" y="498" width="272" height="72" rx="10"/><circle class="badge-c" cx="576" cy="514" r="10"/><text class="badge-ct" x="576" y="517.5" text-anchor="middle">23</text>
+  <text class="cn" x="332" y="526">Data &amp; fragmentation</text><text class="cs" x="332" y="544">linux/pool_data.c</text></g>
+<g class="cmp" data-c="C25" data-flows="3 4 11" tabindex="0"><title>C25 · MTU discovery — binary search 512..1400 via DISCOVER probes; 2 s timeout, 60 s re-probe</title>
+  <rect class="box" x="600" y="498" width="272" height="72" rx="10"/><circle class="badge-c" cx="856" cy="514" r="10"/><text class="badge-ct" x="856" y="517.5" text-anchor="middle">25</text>
+  <text class="cn" x="612" y="526">MTU discovery</text><text class="cs" x="612" y="544">linux/pool_mtu.c</text></g>
+<g class="cmp" data-c="C29" data-flows="11" tabindex="0"><title>C29 · peer discovery — multicast announce, sealed in-session exchange, static peers.conf</title>
+  <rect class="box" x="880" y="498" width="272" height="72" rx="10"/><circle class="badge-c" cx="1136" cy="514" r="10"/><text class="badge-ct" x="1136" y="517.5" text-anchor="middle">29</text>
+  <text class="cn" x="892" y="526">Peer discovery</text><text class="cs" x="892" y="544">linux/pool_discover.c</text></g>
+
+<!-- kernel row 3 -->
+<g class="cmp" data-c="C26" data-flows="6 12" tabindex="0"><title>C26 · telemetry &amp; heartbeat — the 5 s sweep: EWMA RTT, loss ppm, credit, rekey trigger, self-tests</title>
+  <rect class="box" x="40" y="580" width="272" height="72" rx="10"/><circle class="badge-c" cx="296" cy="596" r="10"/><text class="badge-ct" x="296" y="599.5" text-anchor="middle">26</text>
+  <text class="cn" x="52" y="608">Telemetry &amp; heartbeat</text><text class="cs" x="52" y="626">linux/pool_telemetry.c</text></g>
+<g class="cmp" data-c="C27" data-flows="6 12" tabindex="0"><title>C27 · audit journal — append-only, hash-chained; 0xA5 sentinel on unhashed entries; head to syslog + attestation</title>
+  <rect class="box" x="320" y="580" width="272" height="72" rx="10"/><circle class="badge-c" cx="576" cy="596" r="10"/><text class="badge-ct" x="576" y="599.5" text-anchor="middle">27</text>
+  <text class="cn" x="332" y="608">Audit journal</text><text class="cs" x="332" y="626">linux/pool_journal.c</text></g>
+<g class="cmp" data-c="C28" data-flows="6" tabindex="0"><title>C28 · config &amp; rollback — CONFIG/ROLLBACK packets; per-session config; deadline rollback</title>
+  <rect class="box" x="600" y="580" width="272" height="72" rx="10"/><circle class="badge-c" cx="856" cy="596" r="10"/><text class="badge-ct" x="856" y="599.5" text-anchor="middle">28</text>
+  <text class="cn" x="612" y="608">Config &amp; rollback</text><text class="cs" x="612" y="626">linux/pool_config.c</text></g>
+<g class="cmp" data-c="C30" data-flows="7" tabindex="0"><title>C30 · any-port takeover — answers the handshake on any TCP port a userspace listener owns</title>
+  <rect class="box" x="880" y="580" width="272" height="72" rx="10"/><circle class="badge-c" cx="1136" cy="596" r="10"/><text class="badge-ct" x="1136" y="599.5" text-anchor="middle">30</text>
+  <text class="cn" x="892" y="608">Any-port takeover</text><text class="cs" x="892" y="626">linux/pool_takeover.c</text></g>
+
+<!-- kernel row 4 -->
+<g class="cmp" data-c="C31" data-flows="12" tabindex="0"><title>C31 · TPM / PCR hook — software event chain mirrored to PCR 16 when present; a hook, not a root</title>
+  <rect class="box" x="40" y="662" width="272" height="72" rx="10"/><circle class="badge-c" cx="296" cy="678" r="10"/><text class="badge-ct" x="296" y="681.5" text-anchor="middle">31</text>
+  <text class="cn" x="52" y="690">TPM / PCR hook</text><text class="cs" x="52" y="708">linux/pool_tpm.c</text></g>
+<g class="cmp" data-c="C32" data-flows="2" tabindex="0"><title>C32 · PQC — ML-KEM-768 (FIPS 203) beside X25519 on every handshake; never opt-in</title>
+  <rect class="box" x="320" y="662" width="272" height="72" rx="10"/><circle class="badge-c" cx="576" cy="678" r="10"/><text class="badge-ct" x="576" y="681.5" text-anchor="middle">32</text>
+  <text class="cn" x="332" y="690">PQC · ML-KEM-768</text><text class="cs" x="332" y="708">pool_pqc.c · pool_mlkem.c</text></g>
+<g class="cmp" data-flows="1 2" tabindex="0"><title>Service table — every TCP listener and IP 253 service, its admission flags, owner and uid quotas</title>
+  <rect class="box" x="600" y="662" width="272" height="72" rx="10"/>
+  <text class="ct" x="612" y="690">Service table</text><text class="cs" x="612" y="708">listeners · admission · quotas</text></g>
+<g class="cmp dashed" data-flows="3 4 5 6" tabindex="0"><title>Per-session state — keys &amp; prefixes, seq counters, replay windows, credit, fragment slots, owner</title>
+  <rect class="box" x="880" y="662" width="272" height="72" rx="10"/>
+  <text class="ct" x="892" y="690">Per-session state</text><text class="cs" x="892" y="708">keys · seq · windows · credit</text></g>
+
+<!-- dependency arrows kernel → common -->
+<g class="flow f-pla" data-flow="" style="opacity:.5">
+  <path d="M200,764 L200,784" marker-end="url(#a-pla)" stroke-width="1.6"/>
+  <path d="M600,764 L600,784" marker-end="url(#a-pla)" stroke-width="1.6"/>
+  <path d="M1000,764 L1000,784" marker-end="url(#a-pla)" stroke-width="1.6"/>
+  <text class="flow-lbl" x="620" y="779">dependencies point inward</text>
+</g>
+
+<!-- ═══════════ BAND E · common/ ═══════════ -->
+<rect class="bandrect" x="24" y="784" width="1146" height="120" fill="var(--band-e)"/>
+<text class="band-label" x="40" y="806">BAND E · COMMON/ — FRAME PRIMITIVES</text>
+<text class="band-note" x="380" y="806">the innermost layer: rules with no framework knowledge, unit-testable without a kernel</text>
+
+<g class="cmp" data-c="C33" data-flows="2 3 4" tabindex="0"><title>C33 · wire-format contract — header layout, types, flags, errors, ioctl numbers</title>
+  <rect class="box" x="40" y="818" width="132" height="64" rx="10"/><circle class="badge-c" cx="158" cy="832" r="10"/><text class="badge-ct" x="158" y="835.5" text-anchor="middle">33</text>
+  <text class="cn" x="52" y="844">wire contract</text><text class="cs" x="52" y="862">pool_proto.h</text></g>
+<g class="cmp" data-c="C34" data-flows="2 3" tabindex="0"><title>C34 · crypto policy — the fixed suite; no negotiation, fail hard, constant time</title>
+  <rect class="box" x="180" y="818" width="132" height="64" rx="10"/><circle class="badge-c" cx="298" cy="832" r="10"/><text class="badge-ct" x="298" y="835.5" text-anchor="middle">34</text>
+  <text class="cn" x="192" y="844">crypto policy</text><text class="cs" x="192" y="862">policy.h</text></g>
+<g class="cmp" data-c="C35" data-flows="3 4 5" tabindex="0"><title>C35 · session state machine — the packet-validity matrix and transitions</title>
+  <rect class="box" x="320" y="818" width="132" height="64" rx="10"/><circle class="badge-c" cx="438" cy="832" r="10"/><text class="badge-ct" x="438" y="835.5" text-anchor="middle">35</text>
+  <text class="cn" x="332" y="844">state machine</text><text class="cs" x="332" y="862">pool_state.c</text></g>
+<g class="cmp" data-c="C36" data-flows="13" tabindex="0"><title>C36 · platform port — the dependency-inversion port each platform implements</title>
+  <rect class="box" x="460" y="818" width="132" height="64" rx="10"/><circle class="badge-c" cx="578" cy="832" r="10"/><text class="badge-ct" x="578" y="835.5" text-anchor="middle">36</text>
+  <text class="cn" x="472" y="844">platform port</text><text class="cs" x="472" y="862">pool_platform.h</text></g>
+<g class="cmp" data-c="C37" data-flows="13" tabindex="0"><title>C37 · Win32 compatibility — portable pool_dev_ioctl() and the errno names MinGW lacks</title>
+  <rect class="box" x="600" y="818" width="132" height="64" rx="10"/><circle class="badge-c" cx="718" cy="832" r="10"/><text class="badge-ct" x="718" y="835.5" text-anchor="middle">37</text>
+  <text class="cn" x="612" y="844">win compat</text><text class="cs" x="612" y="862">pool_win_compat.h</text></g>
+<g class="cmp" data-c="C38" data-flows="8 12" tabindex="0"><title>C38 · userspace integrity — self-hash attestation and LD_PRELOAD detection linked into every tool</title>
+  <rect class="box" x="740" y="818" width="132" height="64" rx="10"/><circle class="badge-c" cx="858" cy="832" r="10"/><text class="badge-ct" x="858" y="835.5" text-anchor="middle">38</text>
+  <text class="cn" x="752" y="844">integrity</text><text class="cs" x="752" y="862">pool_integrity.h</text></g>
+<g class="cmp" data-c="C20" data-flows="2" tabindex="0"><title>C20 · identity &amp; KEL — Ed25519 key event log, 32-byte addresses, handshake-key certificate; the signing key never enters the kernel</title>
+  <rect class="box" x="880" y="818" width="132" height="64" rx="10"/><circle class="badge-c" cx="998" cy="832" r="10"/><text class="badge-ct" x="998" y="835.5" text-anchor="middle">20</text>
+  <text class="cn" x="892" y="844">identity · KEL</text><text class="cs" x="892" y="862">pool_ident.c</text></g>
+<g class="cmp" data-c="C24" data-flows="3 4 6" tabindex="0"><title>C24 · credit / flow control — per-channel, per-direction message and byte credit; one rule set on both engines</title>
+  <rect class="box" x="1020" y="818" width="132" height="64" rx="10"/><circle class="badge-c" cx="1138" cy="832" r="10"/><text class="badge-ct" x="1138" y="835.5" text-anchor="middle">24</text>
+  <text class="cn" x="1032" y="844">credit</text><text class="cs" x="1032" y="862">pool_credit.c</text></g>
+
+<!-- ═══════════ BAND F · other platforms ═══════════ -->
+<rect class="bandrect" x="24" y="924" width="1146" height="140" fill="var(--band-f)"/>
+<text class="band-label" x="40" y="946">BAND F · THE SAME PROTOCOL ON OTHER PLATFORMS</text>
+
+<rect x="40" y="956" width="560" height="96" rx="12" fill="none" stroke="var(--border)" stroke-dasharray="2 3"/>
+<text class="band-note" x="52" y="972">Windows</text>
+<g class="cmp" data-c="C39" data-flows="13" tabindex="0"><title>C39 · pool.sys — the Windows kernel driver: its own crypto, session, flow and WSK paths</title>
+  <rect class="box" x="52" y="980" width="264" height="60" rx="10"/><circle class="badge-c" cx="302" cy="994" r="10"/><text class="badge-ct" x="302" y="997.5" text-anchor="middle">39</text>
+  <text class="cn" x="64" y="1004">pool.sys (driver)</text><text class="cs" x="64" y="1022">windows/driver/</text></g>
+<g class="cmp" data-c="C40" data-flows="13" tabindex="0"><title>C40 · pool_service.exe — the user-mode v5 engine (Winsock for WSK) plus WFP interception; TCP-only</title>
+  <rect class="box" x="324" y="980" width="264" height="60" rx="10"/><circle class="badge-c" cx="574" cy="994" r="10"/><text class="badge-ct" x="574" y="997.5" text-anchor="middle">40</text>
+  <text class="cn" x="336" y="1004">pool_service.exe + WFP</text><text class="cs" x="336" y="1022">user-mode engine · TCP-only</text></g>
+
+<rect x="616" y="956" width="544" height="96" rx="12" fill="none" stroke="var(--border)" stroke-dasharray="2 3"/>
+<text class="band-note" x="628" y="972">macOS / BSD</text>
+<g class="cmp" data-c="C41" data-flows="" tabindex="0"><title>C41 · poold_darwin — userspace daemon plus the OpenSSL-EVP platform layer, launchd unit</title>
+  <rect class="box" x="628" y="980" width="264" height="60" rx="10"/><circle class="badge-c" cx="878" cy="994" r="10"/><text class="badge-ct" x="878" y="997.5" text-anchor="middle">41</text>
+  <text class="cn" x="640" y="1004">poold_darwin</text><text class="cs" x="640" y="1022">daemon + platform layer</text></g>
+<g class="cmp dashed" data-flows="" tabindex="0"><title>Honest state: the v5 wire engine is written but not integrated in-tree — this target does not yet speak POOL on the wire</title>
+  <rect class="box" x="904" y="980" width="248" height="60" rx="10"/>
+  <text class="ct" x="916" y="1004">wire engine not integrated</text><text class="cs" x="916" y="1022">Phase 11 · not in this tree</text></g>
+
+<!-- ═══════════ BAND G · verification ═══════════ -->
+<rect class="bandrect" x="24" y="1084" width="1146" height="100" fill="var(--band-g)"/>
+<text class="band-label" x="40" y="1106">BAND G · VERIFICATION &amp; RELEASE</text>
+<text class="band-note" x="360" y="1106">not on the data path — they keep the data path honest</text>
+
+<g class="cmp" data-c="C42" data-flows="" tabindex="0"><title>C42 · BDD suite (godog) — invariant: zero undefined steps</title>
+  <rect class="box" x="40" y="1116" width="154" height="56" rx="10"/><circle class="badge-c" cx="180" cy="1130" r="10"/><text class="badge-ct" x="180" y="1133.5" text-anchor="middle">42</text>
+  <text class="cn" x="52" y="1140">BDD suite</text><text class="cs" x="52" y="1158">tests/features/</text></g>
+<g class="cmp" data-c="C43" data-flows="" tabindex="0"><title>C43 · unit tests + kstub — kernel-stubbed gates for the frame primitives</title>
+  <rect class="box" x="202" y="1116" width="154" height="56" rx="10"/><circle class="badge-c" cx="342" cy="1130" r="10"/><text class="badge-ct" x="342" y="1133.5" text-anchor="middle">43</text>
+  <text class="cn" x="214" y="1140">unit + kstub</text><text class="cs" x="214" y="1158">tests/unit/</text></g>
+<g class="cmp" data-c="C44" data-flows="2" tabindex="0"><title>C44 · shared vectors — hs2 handshake and v5 traffic-key vectors both engines prove against</title>
+  <rect class="box" x="364" y="1116" width="154" height="56" rx="10"/><circle class="badge-c" cx="504" cy="1130" r="10"/><text class="badge-ct" x="504" y="1133.5" text-anchor="middle">44</text>
+  <text class="cn" x="376" y="1140">vectors</text><text class="cs" x="376" y="1158">tests/vectors/</text></g>
+<g class="cmp" data-c="C45" data-flows="" tabindex="0"><title>C45 · architecture linter — enforces the dependency rule (RT-X01)</title>
+  <rect class="box" x="526" y="1116" width="154" height="56" rx="10"/><circle class="badge-c" cx="666" cy="1130" r="10"/><text class="badge-ct" x="666" y="1133.5" text-anchor="middle">45</text>
+  <text class="cn" x="538" y="1140">arch linter</text><text class="cs" x="538" y="1158">check-architecture.sh</text></g>
+<g class="cmp" data-c="C46" data-flows="" tabindex="0"><title>C46 · CI workflows — kernel, windows, macos, tests, attestation, debian</title>
+  <rect class="box" x="688" y="1116" width="154" height="56" rx="10"/><circle class="badge-c" cx="828" cy="1130" r="10"/><text class="badge-ct" x="828" y="1133.5" text-anchor="middle">46</text>
+  <text class="cn" x="700" y="1140">CI</text><text class="cs" x="700" y="1158">.github/workflows/</text></g>
+<g class="cmp" data-c="C47" data-flows="" tabindex="0"><title>C47 · packaging &amp; SBOM — DKMS, tools, CycloneDX SBOM, sha256 pins</title>
+  <rect class="box" x="850" y="1116" width="154" height="56" rx="10"/><circle class="badge-c" cx="990" cy="1130" r="10"/><text class="badge-ct" x="990" y="1133.5" text-anchor="middle">47</text>
+  <text class="cn" x="862" y="1140">packaging · SBOM</text><text class="cs" x="862" y="1158">debian/ · stamp-pin</text></g>
+<g class="cmp" data-c="C48" data-flows="12" tabindex="0"><title>C48 · behavioural number — what a primitive does, fingerprinted over RFC vectors (T2)</title>
+  <rect class="box" x="1012" y="1116" width="154" height="56" rx="10"/><circle class="badge-c" cx="1152" cy="1130" r="10"/><text class="badge-ct" x="1152" y="1133.5" text-anchor="middle">48</text>
+  <text class="cn" x="1024" y="1140">behav. number</text><text class="cs" x="1024" y="1158">behavioral_number/</text></g>
+
+<!-- ═══════════ THE WIRE (vertical strip) ═══════════ -->
+<rect x="1186" y="40" width="64" height="1024" rx="14" fill="var(--surface-2)" stroke="var(--border)"/>
+<text class="wire-t" x="1218" y="70" text-anchor="middle">THE WIRE</text>
+<text class="wire-s" x="1218" y="86" text-anchor="middle">AUTO: 253 first</text>
+<text class="wire-s" x="1218" y="99" text-anchor="middle">TCP after 1.5 s</text>
+<g>
+  <rect x="1192" y="400" width="52" height="220" rx="8" fill="var(--surface)" stroke="var(--border)"/>
+  <text class="wire-t" x="1218" y="510" text-anchor="middle" transform="rotate(-90 1218 510)">IP PROTOCOL 253 · ARQ · MTU</text>
+</g>
+<g>
+  <rect x="1192" y="640" width="52" height="240" rx="8" fill="var(--surface)" stroke="var(--border)"/>
+  <text class="wire-t" x="1218" y="760" text-anchor="middle" transform="rotate(-90 1218 760)">TCP · THE MIGRATION PATH</text>
+</g>
+<g>
+  <rect x="1192" y="900" width="52" height="140" rx="8" fill="var(--surface)" stroke="var(--border)"/>
+  <text class="wire-t" x="1218" y="970" text-anchor="middle" transform="rotate(-90 1218 970)">UDP MCAST 239.253.0.1:9253</text>
+</g>
+
+<!-- ═══════════ PEER NODE ═══════════ -->
+<g class="peercol">
+<rect x="1262" y="40" width="274" height="1024" rx="14" fill="var(--surface-2)" stroke="var(--border)"/>
+<text class="band-label" x="1278" y="64">PEER POOL NODE</text>
+<text class="band-note" x="1278" y="80">the remote end — same stack, other host</text>
+
+<g class="cmp peer-ctx" data-flows="2" tabindex="0"><title>The peer's identity: an Ed25519 key event log; its 32-byte address is derived from it, never invented</title>
+  <rect class="box" x="1277" y="96" width="242" height="64" rx="10"/>
+  <text class="cn" x="1289" y="122">identity · KEL</text><text class="cs" x="1289" y="140">Ed25519 · 32-byte address</text></g>
+<g class="cmp peer-ctx" data-flows="2" tabindex="0"><title>The peer's listener: applies its own admission policy; refuses any version but 5 at the first INIT</title>
+  <rect class="box" x="1277" y="416" width="242" height="72" rx="10"/>
+  <text class="cn" x="1289" y="444">listener &amp; admission</text><text class="cs" x="1289" y="462">node · ephemeral · allowlist</text></g>
+<g class="cmp peer-ctx" data-flows="3 4 5 6" tabindex="0"><title>The peer's session state: its own keys, sequence space, replay window and credit accounting</title>
+  <rect class="box" x="1277" y="498" width="242" height="72" rx="10"/>
+  <text class="cn" x="1289" y="526">session state</text><text class="cs" x="1289" y="544">keys · seq · window · credit</text></g>
+<g class="cmp peer-ctx" data-flows="2 3 4" tabindex="0"><title>The peer's engine: pool.ko on Linux, pool_service.exe / pool.sys on Windows — the same v5 arithmetic</title>
+  <rect class="box" x="1277" y="580" width="242" height="72" rx="10"/>
+  <text class="cn" x="1289" y="608">engine</text><text class="cs" x="1289" y="626">pool.ko · pool_service.exe</text></g>
+<g class="cmp peer-ctx" data-flows="6 12" tabindex="0"><title>The peer's journal head, exchanged in HEARTBEAT telemetry so each side can cross-check the other (T7)</title>
+  <rect class="box" x="1277" y="662" width="242" height="72" rx="10"/>
+  <text class="cn" x="1289" y="690">journal head</text><text class="cs" x="1289" y="708">cross-checked (T7)</text></g>
+<text class="ct-sm" x="1277" y="770">The peer decides for itself:</text>
+<text class="ct-sm" x="1277" y="790">· applies its own admission policy</text>
+<text class="ct-sm" x="1277" y="808">· refuses any version but 5</text>
+<text class="ct-sm" x="1277" y="826">· refuses with one of four reasons:</text>
+<text class="ct-sm" x="1289" y="844">AUTH_FAIL · OVERLOAD ·</text>
+<text class="ct-sm" x="1289" y="862">VERSION_MISMATCH · NO_SERVICE</text>
+<text class="ct-sm" x="1277" y="886">· never negotiates, never falls back</text>
+</g>
+
+<!-- ═══════════ FLOWS ═══════════ -->
+<!-- FL1 listen & admit -->
+<g class="flow f-ctl" data-flow="1" tabindex="0"><title>Flow 1 · Listen &amp; admit — poolctl/poold open /dev/pool and start a listener with an admission policy</title>
+  <path d="M156,240 L156,288" marker-end="url(#a-ctl)"/>
+  <circle class="fb" cx="156" cy="264" r="11"/><text class="fbt" x="156" y="268" text-anchor="middle">1</text>
+</g>
+<!-- FL2 connect & handshake -->
+<g class="flow f-ctl" data-flow="2" tabindex="0"><title>Flow 2 · Connect &amp; mutual-auth handshake — the sealed-puzzle exchange that ends in per-direction traffic keys</title>
+  <path d="M504,240 L504,376" marker-end="url(#a-ctl)"/>
+  <circle class="fb" cx="504" cy="364" r="11"/><text class="fbt" x="504" y="368" text-anchor="middle">2</text>
+  <path d="M1170,452 L1273,452" marker-end="url(#a-ctl)" marker-start="url(#a-ctl)"/>
+  <text class="flow-lbl" x="1174" y="443">INIT→ACK</text>
+</g>
+<!-- FL3 send -->
+<g class="flow f-dat" data-flow="3" tabindex="0"><title>Flow 3 · Send — credit, fragmentation, per-packet AEAD seal with the header as associated data</title>
+  <path d="M1170,520 L1273,520" marker-end="url(#a-dat)"/>
+  <circle class="fb" cx="1218" cy="520" r="11"/><text class="fbt" x="1218" y="524" text-anchor="middle">3</text>
+</g>
+<!-- FL4 receive -->
+<g class="flow f-dat" data-flow="4" tabindex="0"><title>Flow 4 · Receive — replay check before the AEAD, open, deliver; ACK echoes feed RTT</title>
+  <path d="M1277,556 L1174,556" marker-end="url(#a-dat)"/>
+  <circle class="fb" cx="1218" cy="556" r="11"/><text class="fbt" x="1218" y="560" text-anchor="middle">4</text>
+</g>
+<!-- FL5 rekey -->
+<g class="flow f-dat dashedl" data-flow="5" tabindex="0"><title>Flow 5 · Rekey — epoch-tagged REQUEST/ANSWER over a fresh X25519; 3 s grace for the old rx key</title>
+  <path d="M1170,616 L1273,616" marker-end="url(#a-dat)" marker-start="url(#a-dat)"/>
+  <circle class="fb" cx="1218" cy="616" r="11"/><text class="fbt" x="1218" y="620" text-anchor="middle">5</text>
+</g>
+<!-- FL6 heartbeat/telemetry -->
+<g class="flow f-ctl dotted" data-flow="6" tabindex="0"><title>Flow 6 · Heartbeat, credit &amp; telemetry — the 5 s sweep; RTT, loss ppm and journal heads cross-checked</title>
+  <path d="M1170,698 L1273,698" marker-end="url(#a-ctl)" marker-start="url(#a-ctl)"/>
+  <circle class="fb" cx="1218" cy="698" r="11"/><text class="fbt" x="1218" y="702" text-anchor="middle">6</text>
+</g>
+<!-- FL7 takeover -->
+<g class="flow f-adp" data-flow="7" tabindex="0"><title>Flow 7 · Any-port takeover — the module answers the handshake on a port your app already owns</title>
+  <path d="M960,216 L960,250 L1044,250 L1044,376" marker-end="url(#a-adp)"/>
+  <circle class="fb" cx="1002" cy="250" r="11"/><text class="fbt" x="1002" y="254" text-anchor="middle">7</text>
+  <path d="M614,376 L614,352" marker-end="url(#a-adp)" stroke-width="1.8"/>
+  <text class="flow-lbl" x="622" y="368">getsockopt</text>
+</g>
+<!-- FL8 shim -->
+<g class="flow f-adp" data-flow="8" tabindex="0"><title>Flow 8 · Shim routing — an unmodified app's connect() becomes a POOL session; no CAP_NET_ADMIN needed</title>
+  <path d="M594,140 L594,146 L164,146 L164,288" marker-end="url(#a-adp)"/>
+  <circle class="fb" cx="400" cy="146" r="11"/><text class="fbt" x="400" y="150" text-anchor="middle">8</text>
+  <text class="flow-lbl" x="196" y="254">shim → /dev/pool (no CAP_NET_ADMIN)</text>
+</g>
+<!-- FL9 bridge -->
+<g class="flow f-adp" data-flow="9" tabindex="0"><title>Flow 9 · Bridge migration — plain TCP on one side, POOL on the other; --peer is required</title>
+  <path d="M896,108 L912,108" marker-end="url(#a-adp)" marker-start="url(#a-adp)"/>
+  <path d="M724,240 L724,376" marker-end="url(#a-adp)"/>
+  <circle class="fb" cx="724" cy="300" r="11"/><text class="fbt" x="724" y="304" text-anchor="middle">9</text>
+  <text class="flow-lbl" x="640" y="254">POOL side</text>
+</g>
+<!-- FL10 vault & relay -->
+<g class="flow f-adp" data-flow="10" tabindex="0"><title>Flow 10 · Vault &amp; relay — files and hops between POOL nodes, admitted by proven identity</title>
+  <path d="M1170,752 L1273,752" marker-end="url(#a-adp)" marker-start="url(#a-adp)"/>
+  <circle class="fb" cx="1218" cy="752" r="11"/><text class="fbt" x="1218" y="756" text-anchor="middle">10</text>
+</g>
+<!-- FL11 discovery -->
+<g class="flow f-dsc" data-flow="11" tabindex="0"><title>Flow 11 · Discovery — the UDP announce (not a POOL packet), the sealed in-session exchange, static config</title>
+  <path d="M1100,764 L1100,774 L1177,774 L1177,950 L1190,950" marker-end="url(#a-dsc)"/>
+  <circle class="fb" cx="1128" cy="774" r="11"/><text class="fbt" x="1128" y="778" text-anchor="middle">11</text>
+</g>
+<!-- FL12 observability -->
+<g class="flow f-dsc dotted" data-flow="12" tabindex="0"><title>Flow 12 · Observability &amp; integrity — procfs, the hash-chained journal, self-tests, TPM hooks, the exporter</title>
+  <path d="M400,380 L400,352" marker-end="url(#a-dsc)"/>
+  <circle class="fb" cx="400" cy="366" r="11"/><text class="fbt" x="400" y="370" text-anchor="middle">12</text>
+  <path d="M588,216 L588,248 L394,248 L394,288" marker-end="url(#a-dsc)" stroke-width="1.6"/>
+</g>
+<!-- FL13 windows -->
+<g class="flow f-pla" data-flow="13" tabindex="0"><title>Flow 13 · Windows delivery — the driver or the user-mode engine, WFP verdicts, TCP-only</title>
+  <path d="M300,1052 L300,1074 L1182,1074 L1182,750 L1190,750" marker-end="url(#a-pla)"/>
+  <circle class="fb" cx="700" cy="1074" r="11"/><text class="fbt" x="700" y="1078" text-anchor="middle">13</text>
+  <path d="M974,348 L974,376" marker-end="url(#a-pla)" stroke-width="1.8"/>
+</g>
+
+</svg>
+
+<p class="hint">Click a component or a flow below to isolate it · <kbd>Esc</kbd> resets · hover for tooltips. Numbers match the C-ids of the <a href="protocol-architecture.html">component walkthrough</a>.</p>
+
+<div class="legend" id="legend">
+  <button class="reset" type="button" id="reset">reset</button>
+</div>
+</div>
+</section>
+<!-- ───────────────────────── the flows ───────────────────────── -->
+<section id="flows">
+<h2>The flows, step by step</h2>
+<p>Each card matches a numbered arrow in the diagram. <b>Participants</b> list the component C-ids the flow touches;
+   the steps are the order things happen. Facts here are stated against wire version 5 as implemented on this branch.</p>
+
+<article class="flowcard" id="flow-1">
+<h3><span class="fnum fn-ctl">1</span> Listen &amp; admit — starting a service</h3>
+<div class="parts"><span class="p">C1 poolctl</span><span class="p">C2 poold</span><span class="p">C11 /dev/pool</span><span class="p">C15 pool_main</span><span class="p">service table</span></div>
+<ol>
+<li><b>poolctl</b> (or <b>poold</b>) opens <code>/dev/pool</code> — mode 0660 root:pool via <code>linux/packaging/60-pool.rules</code>, so members of the <code>pool</code> group drive their own sessions and listeners without root.</li>
+<li>It issues <code>POOL_IOC_LISTEN_EX</code> with an admission policy: <b>node identities by default</b>; <code>--ephemeral</code>, <code>--allowlist &lt;addr&gt;</code> or <code>--persist</code> (a CAP_NET_ADMIN caller's sessions outlive the file) widen it deliberately. Ports below 1024 need CAP_NET_BIND_SERVICE.</li>
+<li>The kernel binds the TCP listener and/or registers the IP 253 service in the <b>service table</b>, recording the owning file, uid, and the per-user/per-host listener quotas. LISTEN and CONNECT additionally require a loaded node identity — <code>-ENOKEY</code> without one.</li>
+<li>The change is journaled (flow 12) and appears in <code>/proc/pool/status</code> and <code>sessions</code>. <code>poolctl peers</code> and <code>accept</code> read and take from the same table.</li>
+</ol>
+<div class="note"><b>Why it matters:</b> admission is decided by the <i>listener's</i> policy, never by what the caller claims. The only ways into the module are the ioctls on <code>/dev/pool</code>, the <code>POOL_SO_PEER</code> getsockopt (read-only), and procfs (read-only).</div>
+</article>
+
+<article class="flowcard" id="flow-2">
+<h3><span class="fnum fn-ctl">2</span> Connect &amp; the mutual-authentication handshake</h3>
+<div class="parts"><span class="p">C1 poolctl</span><span class="p">C3 pool_test</span><span class="p">C11 /dev/pool</span><span class="p">C17 session</span><span class="p">C18 crypto</span><span class="p">C19 hs2</span><span class="p">C20 identity</span><span class="p">C32 ML-KEM</span><span class="p">C33 wire contract</span><span class="p">C34 policy</span><span class="p">peer</span></div>
+<ol>
+<li><code>poolctl connect &lt;peer-address|any&gt; &lt;ip&gt; &lt;port&gt; [--tcp|--raw]</code> → <code>POOL_IOC_CONNECT</code>. Cheap refusals come first: a uid at its session quota (<code>POOL_USER_SESSIONS_MAX</code>, half the table) is told <code>EDQUOT</code> before a handshake is spent; a connect that names neither an expected address nor "any" is refused <code>EDESTADDRREQ</code> — strict auth, no silent any-peer.</li>
+<li><b>Transport choice (AUTO):</b> IP protocol 253 first — every handshake packet carries the initiator's random handshake id in the header's sequence field, and unanswered messages are resent (first after ≤1 s, then doubling). TCP is tried only when nothing at all answered on 253 (1.5 s). A peer that answered on 253 and then refused has refused — it is not asked again over TCP.</li>
+<li><b>INIT</b> (client → server): ephemeral X25519 <code>E_c</code>, static key <code>C</code>, the client's address <code>addr_C</code>, an offset into the server's key event log, and the <b>service</b> the client asked for. The header timestamp must be within ±30 s (P10). INIT is padded so a CHALLENGE is never longer than the INIT it answers — the handshake cannot be used for amplification. The server allocates <b>nothing</b>: the puzzle seed is <code>HMAC(epoch secret, client_ip, ts, INIT fields)</code>, sealed with ChaCha20-Poly1305 under a key from X25519(e_c, S), where S is a RAM-only handshake key made at every module load.</li>
+<li><b>CHALLENGE</b> (server → client): S, <code>addr_S</code>, a certificate in which the key event log's current key signs S, difficulty (16–24 bits), epoch (300 s rotation, P02), the sealed seed and transcript hash th0, the <b>ML-KEM-768 public key</b>, and a chunk of the KEL. INIT/CHALLENGE repeat until the whole key event log has arrived.</li>
+<li><b>The client checks before it works:</b> the KEL verifies and its AID derives <code>addr_S</code>; <code>addr_S</code> is the address it expects (or any); the log's current key certifies S; the seed opens with X25519(e_c, S). Only then: solve the puzzle (SHA-256(seed‖nonce) with the required leading zero bits), prove C, and encapsulate to kem_pk.</li>
+<li><b>RESPONSE</b> (client → server): echoed fields, puzzle nonce, the proof of C, kem_ct; node clients also send their own certificate and KEL. The server recomputes seed and th0, checks puzzle, replay and proof, and applies the listener's admission rule to the address the client <i>proved</i>. Only now does it allocate the session slot.</li>
+<li><b>Keys:</b> the master secret comes from all four X25519 results (e_c-S, c-S, e_c-E_s, c-E_s) plus the ML-KEM-768 shared secret; HKDF-SHA256 expands it into <b>one traffic key per direction</b> (labels "pool v5 i2r" / "pool v5 r2i"): a 32-byte key and a 4-byte nonce prefix each. Sequence numbers start below 2^62 (CSPRNG, masked).</li>
+<li><b>ACK</b> (server → client): E_s and a confirmation over the whole transcript; the header carries the new session ID. A refusal at any step is a CLOSE with one of four reasons — <code>AUTH_FAIL</code>, <code>OVERLOAD</code>, <code>VERSION_MISMATCH</code>, <code>NO_SERVICE</code> — a reason, never proof.</li>
+</ol>
+<div class="note"><b>Why it is shaped this way:</b> zero server state until the client proves it can receive replies and spend work (SYN floods); a spoofed source cannot complete because the CHALLENGE goes to the wrong host (IP spoofing); an impostor cannot harvest work because only the holder of the certified handshake key can seal a seed the client can open. Version 5 is the only version — any other is turned away at the first INIT. The signing key never enters the kernel (key custody, walkthrough §6.4).</div>
+</article>
+
+<article class="flowcard" id="flow-3">
+<h3><span class="fnum fn-dat">3</span> Send — credit, fragmentation, per-packet sealing</h3>
+<div class="parts"><span class="p">origins: C1/C3/C4/C5/C7/C8</span><span class="p">C11 /dev/pool</span><span class="p">C17 session</span><span class="p">C18 crypto</span><span class="p">C21 TCP</span><span class="p">C22 raw+ARQ</span><span class="p">C23 data</span><span class="p">C24 credit</span><span class="p">C25 MTU</span></div>
+<ol>
+<li>An origin — <code>poolctl send</code>, pool_test, the shim's pump, a bridge forward, a vault push, a relay hop — calls <code>POOL_IOC_SEND</code>(session, channel, flags, data).</li>
+<li><b>Credit first</b> (C24): per-channel, per-direction message and byte credit is charged before anything is built; a sender over budget blocks, or gets <code>EAGAIN</code> when non-blocking. This is what keeps a fast sender from overrunning a slow receiver (spec §14).</li>
+<li><b>Fragment if needed</b> (C23): a message above the session's data MTU splits into fragments; 16 concurrent reassembly slots per session, 5 s budget each. The PARTIAL flag ("send only the first fragment") is a local test option — it never goes on the wire.</li>
+<li><b>Per packet:</b> the sequence counter advances (the send path refuses to reach 2^63 — the session is marked crypto-compromised and ends); the nonce is the key's own <b>4-byte prefix ‖ big-endian seq</b> (P01), so a (key, nonce) pair never repeats.</li>
+<li><b>Seal:</b> ChaCha20-Poly1305 with the <b>48-byte header as associated data</b> — one 16-byte tag covers header and payload; there is no separate packet MAC. The transform is keyed per operation under <code>crypto_lock</code>, because during a rekey grace two keys are alive at once.</li>
+<li><b>Transport:</b> the TCP stream (C21, NODELAY/MSG_MORE) or an IP 253 datagram through the ARQ layer (C22): a 24-byte transport header (rseq/rack/rsack), a 64-packet window, initial cwnd 4, slow start then congestion avoidance, RTO 1 s/200 ms/8 s per RFC 6298, fast retransmit on 3 dup acks, 20 ms ack delay. The data MTU is C25's: binary search over 512..1400 with DISCOVER probes, 2 s probe timeout, 60 s re-probe.</li>
+</ol>
+<div class="note"><b>Why it matters:</b> every packet is authenticated <i>including its header</i> — sequence numbers, session id and flags are tamper-evident, which is what makes the replay and admission checks downstream trustworthy.</div>
+</article>
+
+<article class="flowcard" id="flow-4">
+<h3><span class="fnum fn-dat">4</span> Receive — replay check, open, deliver</h3>
+<div class="parts"><span class="p">peer</span><span class="p">C21 TCP</span><span class="p">C22 raw+ARQ</span><span class="p">C16 rx threads</span><span class="p">C17 session</span><span class="p">C18 crypto</span><span class="p">C23 data</span><span class="p">C26 telemetry</span><span class="p">C35 state</span></div>
+<ol>
+<li>The per-session <b>rx thread</b> (C16) reads: on TCP with a 1-second receive timeout — so an idle peer can never freeze reassembly — or from the IP 253 datagram queue with an ARQ tick, where the bounded wait is itself the idle tick.</li>
+<li><b>Checks before the AEAD:</b> the ENCRYPTED flag must be set; reserved header bits (13–15) must be zero; the RESPONDER role must not be this side's own; the session id must match; the length must cover the tag; the 64-packet <b>replay bitmap</b> (per key) must not have seen this seq. A packet of another version is refused with CLOSE <code>VERSION_MISMATCH</code> (TCP).</li>
+<li><b>Open:</b> the AEAD verifies and decrypts; the replay window commits only after a successful open.</li>
+<li><b>Failure cost differs by transport.</b> TCP: a packet that does not authenticate ends the session — the stream itself can no longer be trusted, and nothing after it can be framed right (no CLOSE is sent; the kernel logs and drops the session). IP 253: a datagram is just a datagram anyone can send — it is dropped, counted in <code>dropped_auth</code> (the BAD-AUTH column of <code>/proc/pool/telemetry</code>), and the session goes on.</li>
+<li><b>Deliver:</b> a complete message goes to the session queue for the application's <code>recv</code>; fragments reassemble through tracked byte ranges — overlaps and duplicates count only bytes not already held, and a slot asked to track unbounded ranges is dropped with its credit returned rather than grown.</li>
+<li><b>Answer &amp; measure:</b> ACKs echo the last seq received; when an echo equals our local seq, RTT is sampled and EWMA-smoothed (C26). Loss is counted from gaps in <code>expected_remote_seq</code>, bounded by the window so one forward jump cannot inflate it (MISC-03).</li>
+</ol>
+<div class="note"><b>Why it matters:</b> check-before-open means a forged or replayed packet costs the attacker nothing of the receiver's and is counted, not processed; the per-key window is what lets a rekey hand out a fresh sequence space without discarding in-flight packets under the old key.</div>
+</article>
+
+<article class="flowcard" id="flow-5">
+<h3><span class="fnum fn-dat">5</span> Rekey — a new epoch without dropping packets</h3>
+<div class="parts"><span class="p">C26 heartbeat</span><span class="p">C17 session</span><span class="p">C18 crypto</span><span class="p">C24 credit</span><span class="p">C35 state</span><span class="p">peer</span></div>
+<ol>
+<li><b>Trigger:</b> 2^28 packets or 3600 s since the last rekey (configurable within 2^16 packets / 60 s bounds), evaluated by the 5-second sweep. Rekeys start only from ESTABLISHED; simultaneous requests from both sides: the initiator's wins.</li>
+<li><b>Exchange:</b> REQUEST = be64(epoch) ‖ 0x01 ‖ our fresh X25519 pub (41 bytes); ANSWER = be64(epoch) ‖ 0x02 ‖ peer pub ‖ our echo (73 bytes). The epoch must be rekey_epoch+1; anything else is ignored.</li>
+<li><b>New secret:</b> HKDF-SHA256(salt = the current epoch's secret, ikm = the fresh X25519 result, info "pool v5 rekey") — the new keys depend on everything the session agreed before, so a rekey can only ever <i>add</i> secrecy.</li>
+<li><b>Stage:</b> <code>pool_crypto_stage_next</code> expands the secret into the next epoch's two traffic keys, each with its <b>own fresh replay window</b> and a new CSPRNG sequence start below 2^62.</li>
+<li><b>Switch:</b> the requester switches its transmit key at once and ACKs. The answerer keeps sealing under the old key, answers, and switches receive on the <b>first packet that opens under the new key</b> (rx promote), then ACKs — both sides converge without a coordinated cut-over.</li>
+<li><b>Grace &amp; give-up:</b> the old receive key stays valid 3 s for in-flight packets; a request nobody answers is given up after 30 s (requester only) and the session continues under the keys it has.</li>
+<li><b>Settle:</b> state returns to ESTABLISHED, the epoch increments, the journal records it, and credit counters restart for the new epoch.</li>
+</ol>
+<div class="note"><b>Why it matters:</b> the per-key nonce prefix plus per-key windows mean no (key, nonce) pair and no sequence number is ever reused across the transition — the two failure modes that break naive rekey designs.</div>
+</article>
+
+<article class="flowcard" id="flow-6">
+<h3><span class="fnum fn-ctl">6</span> Heartbeat, credit &amp; telemetry — the 5-second sweep</h3>
+<div class="parts"><span class="p">C16 threads</span><span class="p">C24 credit</span><span class="p">C26 telemetry</span><span class="p">C27 journal</span><span class="p">C28 config</span><span class="p">C12 procfs</span><span class="p">peer</span></div>
+<ol>
+<li>Every 5 seconds the heartbeat sweep runs per session: the <b>credit heartbeat</b> (the receiver advertises its available window so the sender can refill), the rekey trigger check, MTU probe pacing, and the periodic self-tests (flow 12).</li>
+<li>The <b>HEARTBEAT</b> packet carries 56 bytes of telemetry: EWMA-smoothed RTT and jitter, loss in ppm, counters, and this node's <b>journal head</b>.</li>
+<li>The peer <b>cross-checks journal heads</b> (T7): each side sees the other's chain head in <code>/proc/pool/attestation</code>, so a doctored journal on one host contradicts the other.</li>
+<li>Telemetry lands in <code>/proc/pool/telemetry</code> (C12) and is scraped by the Prometheus exporter (C9) on :9258.</li>
+<li><b>Config &amp; rollback</b> (C28) ride the same machinery: CONFIG and ROLLBACK packets make an atomic configuration change with a deadline-based automatic rollback; CONFIG_LOCK and CONFIG_CONFIRM flags guard the switch so a remote peer cannot silently reconfigure every session.</li>
+</ol>
+<div class="note"><b>Why it matters:</b> liveness, fairness and integrity all get a periodic, cross-checked pulse — the pieces T7 (append-only external audit) and T2 (behavioral verification) need in order to be more than claims.</div>
+</article>
+
+<article class="flowcard" id="flow-7">
+<h3><span class="fnum fn-adp">7</span> Any-port takeover — POOL on a port your app already owns</h3>
+<div class="parts"><span class="p">unmodified apps</span><span class="p">C30 takeover</span><span class="p">C17 session</span><span class="p">C19 hs2</span><span class="p">getsockopt</span></div>
+<ol>
+<li>Your application (nginx on :80) keeps owning its TCP port. The module's takeover path watches accepted connections on the ports it covers — module parameters <code>takeover</code> (default true) and <code>takeover_admit</code> (the admission policy for those services), both mode 0644.</li>
+<li><b>The verdict</b> (pool_takeover.c, RT-T01/T02): only a well-formed POOL INIT — ver_type 0x50 (version 5, type INIT), a payload length the handshake buffer can hold, a timestamp within ±30 s — earns a handshake. Anything else is left entirely to your app. The decision is made at runtime from bytes the peer chose, which is exactly why the failure modes are catalogued against it.</li>
+<li>The handshake then runs <b>on that connection</b> with the same code, puzzle, limits and keys as on the module's own ports — one protocol implementation, not two.</li>
+<li>The app learns whether, and to whom, it is talking: <code>getsockopt(fd, SOL_POOL, POOL_SO_PEER)</code> returns the <b>verified peer identity</b>; <code>ENOPROTOOPT</code> for a plain TCP connection no handshake was ever run on; <code>ENOTCONN</code> if the handshake failed.</li>
+</ol>
+<div class="note"><b>Why it matters:</b> a POOL-aware client can reach a legacy service on any port, and plain clients are unaffected — but unlike a silent proxy, the service can always tell which of its connections are POOL-protected, and which are not.</div>
+</article>
+
+<article class="flowcard" id="flow-8">
+<h3><span class="fnum fn-adp">8</span> Shim routing — POOL for applications that cannot be recompiled</h3>
+<div class="parts"><span class="p">C4 libpool_shim</span><span class="p">unmodified apps</span><span class="p">C11 /dev/pool</span><span class="p">C17 session</span><span class="p">C38 integrity</span></div>
+<ol>
+<li><code>LD_PRELOAD=libpool_shim.so</code> — no rebuild, no code change. At init the shim hashes <b>itself</b> against its pin (<code>POOL_SHIM_EXPECTED_SHA256</code>, else the <code>.sha256</code> sidecar beside it) and aborts the host process on a mismatch (RT-U03): better no connection than one silently redirected.</li>
+<li>The app calls <code>connect()</code> as usual. On an intercepted port (default: all; <code>POOL_SHIM_PORTS</code> narrows the set) the shim requires a <code>POOL_SHIM_PEER</code> entry for the destination host — a 32-byte POOL address, a <code>host=address</code> pair, or <code>"any"</code>. No entry → <code>EDESTADDRREQ</code>: an intercepted connect is refused, never quietly sent in the clear.</li>
+<li>The shim opens <code>/dev/pool</code> (group <code>pool</code> is enough — no CAP_NET_ADMIN) and issues CONNECT with the expected address (or ANY) and the transport from <code>POOL_SHIM_TRANSPORT</code> (tcp / raw / auto).</li>
+<li>Pump threads move bytes between the app's socket and the POOL session. The app's <code>poll</code>/<code>select</code>/<code>epoll</code>, non-blocking I/O and vectored writes keep working on its own fd — interception covers the connection lifecycle, not the app's event loop.</li>
+<li><b>Fallback exists but is off by default</b> (<code>POOL_SHIM_FALLBACK</code>), and applies only where POOL was not there to be had (ECONNREFUSED, ETIMEDOUT, …). A server that answered and then failed to prove the identity asked for (EACCES, …) is <b>never</b> a fallback reason — that refusal is the point.</li>
+<li>Server side: on an intercepted port a wildcard <code>bind()</code> is held and <code>listen()</code> starts a POOL listener the shim serves, so a server app can accept POOL connections through the same library.</li>
+</ol>
+<div class="note"><b>Why it matters:</b> adoption without rewrite — but the trust decisions (who to expect, whether to fall back) stay explicit environment, not defaults the app never sees.</div>
+</article>
+
+<article class="flowcard" id="flow-9">
+<h3><span class="fnum fn-adp">9</span> Bridge migration — TCP on one side, POOL on the other</h3>
+<div class="parts"><span class="p">C5 pool_bridge</span><span class="p">C6 pool_migrate</span><span class="p">plain TCP peers</span><span class="p">C11 /dev/pool</span><span class="p">C17 session</span><span class="p">C21 TCP</span></div>
+<ol>
+<li><code>pool_bridge tcp2pool &lt;tcp_port&gt; &lt;pool_dest&gt; [pool_port] --peer &lt;addr|any&gt;</code>: the bridge listens on plain TCP for legacy clients and carries each one over a real POOL session to the destination. <b>--peer is required</b> — the bridge must check the identity the destination proves; <code>any</code> accepts whichever identity it proves, a hex address pins one.</li>
+<li><code>pool_bridge pool2tcp &lt;pool_port&gt; &lt;tcp_dest&gt; &lt;tcp_port&gt;</code>: the mirror — accept POOL sessions, forward to a plain TCP server.</li>
+<li>Per-connection threads pump both directions; <code>--max-bridges</code> caps concurrency; <code>--pool-version</code> accepts only 5 — cross-version interop is the bridge's job, never endpoint negotiation.</li>
+<li><b>pool_migrate</b> (C6) drives the fleet around the bridge: <code>status</code> shows what the module carries and the migration record; <code>test &lt;ip&gt; &lt;port&gt; &lt;addr|any&gt; [--raw]</code> proves a path to a named peer completes a handshake, and reads back what the module actually negotiated.</li>
+</ol>
+<div class="note"><b>Why it matters:</b> services move one port at a time. Until a protocol number exists, TCP is the migration path — POOL's guarantees cover the POOL-side hop, and the bridge says so in its docs rather than pretending otherwise.</div>
+</article>
+
+<article class="flowcard" id="flow-10">
+<h3><span class="fnum fn-adp">10</span> Vault &amp; relay — files and hops between POOL nodes</h3>
+<div class="parts"><span class="p">C7 pool_vault</span><span class="p">C8 pool_relay</span><span class="p">C11 /dev/pool</span><span class="p">C17 session</span><span class="p">C18 crypto</span><span class="p">peer</span></div>
+<ol>
+<li><b>Vault, serving:</b> <code>pool_vault serve &lt;dir&gt; --allow &lt;addr|any&gt; [--allow-read &lt;addr&gt;] [--allow-file &lt;path&gt;]</code> — <b>deny by default</b>. The server admits only the POOL addresses its rules name, checked against the identity the peer <i>proved</i> (its node address from the session), not against anything the client claims. The listener is port 9256.</li>
+<li><b>Vault, pushing:</b> the client names the address the server must prove (<code>--peer</code>); files travel over POOL sessions — encrypted in transit, stored as ordinary files on the server (the tool prints exactly that; there is no at-rest encryption, and it does not imply one). Per-file rules can bound which paths a rule may read or write.</li>
+<li><b>Vault, pulling:</b> read-only rules permit retrieval; a node the rules do not name has its push refused and its session ended.</li>
+<li><b>Relay, enrolling:</b> <code>pool_relay enroll &lt;ip&gt; --peer &lt;addr|any&gt;</code> establishes bidirectional peering; relays listen on 9254 and a state file carries magic, version and SHA-256 — it proves itself before it is trusted.</li>
+<li><b>Relay, forwarding:</b> a hop serves sessions in proportion to the ratio it itself observed — messages delivered here ÷ messages forwarded for: ≥ 1.0 → 8 slots, ≥ 0.5 → 2, &lt; 0.5 → 1, <b>never 0</b>. A peer's own SCORE report decides nothing; the ledger is built from what this relay saw.</li>
+</ol>
+<div class="note"><b>Why it matters:</b> both tools are POOL clients first — every byte between two nodes is a sealed v5 packet — and both refuse by default rather than opt into access.</div>
+</article>
+
+<article class="flowcard" id="flow-11">
+<h3><span class="fnum fn-dsc">11</span> Discovery — finding peers without carrying secrets</h3>
+<div class="parts"><span class="p">C29 discovery</span><span class="p">C16 threads</span><span class="p">C25 MTU</span><span class="p">UDP mcast channel</span><span class="p">peer</span></div>
+<ol>
+<li><b>Announce:</b> each node periodically sends a UDP <code>pool_announce</code> struct to multicast <b>239.253.0.1:9253</b>. This is deliberately <i>not</i> a POOL packet — no crypto, no session, nothing to authenticate: it is a hello that lets peers find each other.</li>
+<li><b>Peering:</b> once found, the relationship is a POOL session like any other. Inside it, sealed <b>DISCOVER</b> packets (with the TELEMETRY payload) exchange peer information, and a HEARTBEAT is answered with an ACK for liveness.</li>
+<li><b>Static config:</b> entries in <code>/etc/pool/peers.conf</code> are honored too; every peer records its <b>source</b> (announce, exchange, static), so a stale static entry is distinguishable from a live one.</li>
+<li><b>MTU probes ride DISCOVER</b> on IP 253 (flow 3/4): the peer echoes at most one probe per second, and the binary search converges within 16 bytes.</li>
+</ol>
+<div class="note"><b>Why it matters:</b> discovery never carries key material or identity proofs — those happen inside sessions, where they are sealed. An attacker on the multicast channel can learn that a node exists; they cannot make it trust anything.</div>
+</article>
+
+<article class="flowcard" id="flow-12">
+<h3><span class="fnum fn-dsc">12</span> Observability &amp; runtime integrity — keeping the data path honest</h3>
+<div class="parts"><span class="p">C12 procfs</span><span class="p">C26 telemetry</span><span class="p">C27 journal</span><span class="p">C31 TPM</span><span class="p">C38 integrity</span><span class="p">C48 BN tool</span><span class="p">C9 exporter</span><span class="p">peer</span></div>
+<ol>
+<li><b><code>/proc/pool/*</code></b> (C12, mode 0444): status, sessions, telemetry, journal, integrity, attestation, tpm_pcr. Read-only by construction — procfs is an observation surface, never a configuration path (RT-A01).</li>
+<li><b>Journal</b> (C27): append-only, hash-chained entries; an entry nobody hashed carries the 0xA5 degraded sentinel instead of a silent zero. The head goes to syslog and to peers in HEARTBEAT telemetry, so the other side can cross-check the chain (T7).</li>
+<li><b>Self-tests</b> (T1): behavioral-number digest checks over RFC vectors — a fingerprint of what a primitive <i>does</i>, not of the binary (T2) — plus HKDF known-answer tests. They are <b>re-executable at heartbeat</b>, not one-shot at load.</li>
+<li>The <b>behavioural number tool</b> (C48, Go) computes the same reference digests with an implementation independent of POOL's, so CI and the kernel gate on identical values.</li>
+<li>The <b>CRC-32 .text check is report-only</b> (T6): it detects drift but gates nothing — a self-certified checksum must not become a trust anchor.</li>
+<li><b>TPM hook</b> (C31): a software chain of module events, mirrored to PCR 16 when a TPM is present. A hook, not a root of trust — the module writes it, and the docs say so (T3 acknowledges the hardware gap).</li>
+<li><b>Every userspace tool</b> carries C38: self-hash attestation at startup, pin verification against the <code>.sha256</code> sidecars (C47), LD_PRELOAD detection.</li>
+<li>The <b>exporter</b> (C9) scrapes procfs and serves Prometheus metrics on :9258/metrics.</li>
+</ol>
+<div class="note"><b>Why it matters:</b> tenets T1–T8 and the 36-entry failure-mode catalogue live here. The design assumption is that every component can be modified; detection is redundant verification paths plus out-of-band evidence, not trust.</div>
+</article>
+
+<article class="flowcard" id="flow-13">
+<h3><span class="fnum fn-pla">13</span> Windows delivery — the same protocol, other kernel rules</h3>
+<div class="parts"><span class="p">C39 pool.sys</span><span class="p">C40 pool_service.exe</span><span class="p">C13 control pipe</span><span class="p">C36 platform port</span><span class="p">C37 win compat</span><span class="p">WFP</span><span class="p">TCP channel</span></div>
+<ol>
+<li><b>pool.sys</b> (C39): the kernel driver at <code>\Device\POOL</code> with its own crypto, session, flow and WSK paths — the same v5 arithmetic, shared through <code>common/</code> and <code>linux/pool_mlkem.c</code>.</li>
+<li><b>pool_service.exe</b> (C40): the user-mode engine for when the driver is absent — Winsock in place of WSK, Win32 in place of kernel locks. Tools talk to it over the <b>control pipe</b> (C13, <code>\\.\pipe\pool_control</code>), whose command codes mirror the Linux ioctls (the <code>ioc_*</code> layer: LISTEN_EX / UNLISTEN / ACCEPT / PEERS).</li>
+<li><b>WFP callouts</b> give the any-port verdict on Windows too (pool_wfp_verdict.h); the interception port list's parser is unit-gated (C43).</li>
+<li><b>TCP-only, stated plainly:</b> IP protocol 253 and its ARQ are not implemented on this target — <code>CONNECT --raw</code> fails with <code>EOPNOTSUPP</code>, and the docs say so rather than negotiating.</li>
+<li><b>pool_win_compat.h</b> (C37) provides the portable <code>pool_dev_ioctl()</code> and the errno names MinGW lacks (ENOKEY, EDQUOT, …); the C36 platform port keeps the frame primitives identical.</li>
+<li><b>One vector set gates both engines:</b> the v5 traffic-key vectors (C44) are generated once (Node) and proven byte-for-byte by the Linux and Windows tests alike.</li>
+</ol>
+<div class="note"><b>Why it matters:</b> a signed kernel image is the real constraint on Windows; the user-mode engine is the tested proxy for the driver path, and the split is documented instead of papered over.</div>
+</article>
+
+</section>
+<!-- ───────────────────────── the components ───────────────────────── -->
+<section id="components">
+<h2>What each component does</h2>
+<p>The same C-ids and layer colours as the diagram, grouped by band. <b>Flows:</b> links to the interactions this
+   component participates in. For the exhaustive walkthrough — packet anatomy, handshake constants, the dependency
+   rule, the tenets — see <a href="protocol-architecture.html">protocol-architecture.html</a>.</p>
+
+<div class="bandhead"><span class="bn">Band A · adoption surface</span><h3>How an operator or an existing application meets POOL</h3></div>
+<div class="cgrid">
+<div class="ccard" id="card-C1"><div class="top"><span class="cid">C1</span><span class="lchip l-interface">interface</span></div><h4>poolctl</h4><div class="src">linux/poolctl.c</div>
+<p>The operator CLI: identity load/show, listen (with the admission flags), connect <code>&lt;address|any&gt;</code>, sessions, accept, peers, stop. Every operation is an ioctl on <code>/dev/pool</code> or a read of procfs; it owns the identity-custody sequence, so the signing key is handed to the module only as far as the handshake needs it.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-1">1</a> <a href="#flow-2">2</a> <a href="#flow-12">12</a></div></div>
+<div class="ccard" id="card-C2"><div class="top"><span class="cid">C2</span><span class="lchip l-container">container</span></div><h4>poold</h4><div class="src">linux/poold.c</div>
+<p>The listener daemon: opens <code>/dev/pool</code>, issues the listen ioctls, keeps the module active and the service up across restarts. Same interface as poolctl, different job — persistence.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-1">1</a></div></div>
+<div class="ccard" id="card-C3"><div class="top"><span class="cid">C3</span><span class="lchip l-component">component</span></div><h4>pool_test</h4><div class="src">linux/pool_test.c</div>
+<p>Traffic generator and benchmark client — sends, receives, and measures the sessions the BDD suite and operators drive it through.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-2">2</a> <a href="#flow-3">3</a> <a href="#flow-4">4</a></div></div>
+<div class="ccard" id="card-C4"><div class="top"><span class="cid">C4</span><span class="lchip l-framework">framework</span></div><h4>libpool_shim.so</h4><div class="src">shim/pool_shim.c</div>
+<p>The LD_PRELOAD interception library: connect, bind/listen/accept, the I/O calls and poll/select for applications that cannot be recompiled. Requires an explicit <code>POOL_SHIM_PEER</code> per destination (address, host=address, or "any"); an intercepted connect with no entry is refused, never downgraded. Fallback to plain TCP exists but is off by default and never follows an authentication refusal. Self-hash pin verified at init (RT-U03). Caps: 65536 fds, 64 ports, 64 peers.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-8">8</a></div></div>
+<div class="ccard" id="card-C5"><div class="top"><span class="cid">C5</span><span class="lchip l-framework">framework</span></div><h4>pool_bridge</h4><div class="src">bridge/pool_bridge.c</div>
+<p>The TCP↔POOL migration gateway: <code>tcp2pool</code> and <code>pool2tcp</code>, per-connection threads, <code>--max-bridges</code> cap. <code>--peer</code> is required in tcp2pool — the bridge checks the identity the destination proves. <code>--pool-version</code> accepts only 5.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-9">9</a> <a href="#flow-2">2</a></div></div>
+<div class="ccard" id="card-C6"><div class="top"><span class="cid">C6</span><span class="lchip l-framework">framework</span></div><h4>pool_migrate</h4><div class="src">bridge/pool_migrate.c</div>
+<p>Drives a fleet from TCP to POOL incrementally: <code>status</code> shows what the module carries and the migration record; <code>test</code> proves a path to a named peer completes a handshake and reads back what was negotiated. Changes nothing — the bridge and the shim move the services.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-9">9</a></div></div>
+<div class="ccard" id="card-C7"><div class="top"><span class="cid">C7</span><span class="lchip l-framework">framework</span></div><h4>pool_vault</h4><div class="src">vault/pool_vault.c</div>
+<p>File transfer between POOL nodes: serve / push / pull / status, listener on 9256. Deny by default — the server admits only the POOL addresses its <code>--allow</code> rules name, checked against the identity the peer proved; the client names the address the server must prove (<code>--peer</code>). Encryption is in transit only: files are stored as ordinary files, and the tool says so.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-10">10</a> <a href="#flow-2">2</a></div></div>
+<div class="ccard" id="card-C8"><div class="top"><span class="cid">C8</span><span class="lchip l-framework">framework</span></div><h4>pool_relay</h4><div class="src">relay/pool_relay.c</div>
+<p>Hop-by-hop relay with a reciprocity ledger, port 9254. A hop serves sessions by the ratio it itself observed (delivered here ÷ forwarded for): ≥ 1.0 → 8 slots, ≥ 0.5 → 2, &lt; 0.5 → 1, never 0. A peer's own SCORE report decides nothing. The state file carries magic, version and SHA-256 — it proves itself before it is trusted.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-10">10</a> <a href="#flow-2">2</a></div></div>
+<div class="ccard" id="card-C9"><div class="top"><span class="cid">C9</span><span class="lchip l-framework">framework</span></div><h4>pool_exporter.py</h4><div class="src">tools/pool_exporter.py</div>
+<p>Prometheus exporter: reads <code>/proc/pool/*</code> (C12) and serves metrics on :9258/metrics by default. Observation only — it cannot change anything.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-12">12</a></div></div>
+</div>
+
+<div class="bandhead"><span class="bn">Band B · control plane</span><h3>The only ways into the module — and out for observation</h3></div>
+<div class="cgrid">
+<div class="ccard" id="card-C11"><div class="top"><span class="cid">C11</span><span class="lchip l-container">container</span></div><h4>/dev/pool</h4><div class="src">linux/pool_main.c · linux/packaging/60-pool.rules</div>
+<p>The character device carrying every ioctl: LISTEN_EX / UNLISTEN / ACCEPT / CONNECT / SEND / RECV / CLOSE_SESS / SESSIONS / IDENTITY / STOP. Mode 0660 root:pool — group membership is enough to drive your own sessions; CAP_NET_ADMIN is needed only for what changes the node (identity, allowlist, stopping every listener). LISTEN and CONNECT need a loaded identity (ENOKEY otherwise).</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-1">1</a> <a href="#flow-2">2</a> <a href="#flow-7">7</a> <a href="#flow-8">8</a> <a href="#flow-9">9</a> <a href="#flow-10">10</a></div></div>
+<div class="ccard" id="card-C12"><div class="top"><span class="cid">C12</span><span class="lchip l-component">component</span></div><h4>/proc/pool/*</h4><div class="src">linux/pool_sysinfo.c</div>
+<p>The observation surface: status, sessions, telemetry, journal, integrity, attestation, tpm_pcr — all mode 0444. Read-only by construction: procfs is never a configuration path (RT-A01).</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-6">6</a> <a href="#flow-12">12</a></div></div>
+<div class="ccard" id="card-C13"><div class="top"><span class="cid">C13</span><span class="lchip l-framework">framework</span></div><h4>Windows control pipe</h4><div class="src">windows/pool_win_ipc.h</div>
+<p><code>\\.\pipe\pool_control</code> (test build: pool_control_test). Command codes mirror the Linux ioctls so one toolchain drives both engines; the buffer sizing means a SEND never truncates.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-13">13</a></div></div>
+<div class="ccard" id="card-C14"><div class="top"><span class="cid">C14</span><span class="lchip l-framework">framework</span></div><h4>macOS/BSD control socket</h4><div class="src">macos/pool_darwin_daemon.c</div>
+<p><code>/var/run/pool.sock</code> with pid file <code>/var/run/poold.pid</code>, served by the launchd daemon. The control plane exists; the wire engine does not (see C41).</p>
+<div class="fl"><b>Flows:</b> —</div></div>
+</div>
+
+<div class="bandhead"><span class="bn">Bands C+D · container &amp; components</span><h3>pool.ko — the Linux kernel module</h3></div>
+<div class="cgrid">
+<div class="ccard" id="card-C15"><div class="top"><span class="cid">C15</span><span class="lchip l-container">container</span></div><h4>Module lifecycle</h4><div class="src">linux/pool_main.c</div>
+<p>module_init/exit, chrdev registration, teardown ordering, the ioctl dispatch, and the module's parameters: <code>takeover</code> (default true), <code>takeover_admit</code>, <code>loopback_test</code> (the BDD topology). There is no transport parameter — the mode is AUTO, set at load.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-1">1</a> <a href="#flow-13">13</a></div></div>
+<div class="ccard" id="card-C16"><div class="top"><span class="cid">C16</span><span class="lchip l-container">container</span></div><h4>Kernel threads</h4><div class="src">pool_net.c · pool_net_raw.c · pool_telemetry.c · pool_discover.c · pool_session.c</div>
+<p>pool_listen, pool_raw_rx, pool_heartbeat, pool_discover, and one pool_rx&lt;N&gt; per session. The rx threads run the receive checks, fragment expiry and MTU pacing; their bounded waits (1 s) are what makes the 5-second fragment timeout real on an idle session.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-3">3</a> <a href="#flow-4">4</a> <a href="#flow-6">6</a> <a href="#flow-11">11</a></div></div>
+<div class="ccard" id="card-C17"><div class="top"><span class="cid">C17</span><span class="lchip l-component">component</span></div><h4>Session engine</h4><div class="src">linux/pool_session.c</div>
+<p>The 64-slot session table, state transitions via C35, admission and quotas (per-uid session and listener limits), the loopback pairing the BDD suite runs on, rekey bookkeeping, and the per-session state: keys and prefixes, sequence counters, replay windows, credit, fragment slots, owner. A send that reaches 2^63 marks the session crypto-compromised and ends it.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-1">1</a> <a href="#flow-2">2</a> <a href="#flow-3">3</a> <a href="#flow-4">4</a> <a href="#flow-5">5</a> <a href="#flow-6">6</a> <a href="#flow-7">7</a> <a href="#flow-9">9</a> <a href="#flow-10">10</a></div></div>
+<div class="ccard" id="card-C18"><div class="top"><span class="cid">C18</span><span class="lchip l-component">component</span></div><h4>Crypto engine</h4><div class="src">linux/pool_crypto.c</div>
+<p>The adapter over the kernel crypto API: X25519, ChaCha20-Poly1305, HMAC-SHA256 (handshake proofs and puzzle seeds — not packets), HKDF-SHA256. Nonce = the traffic key's own 4-byte prefix ‖ be64(seq); the AEAD transform is keyed per operation under crypto_lock; the BN digest check and HKDF known-answer test run here (T1/T2).</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-2">2</a> <a href="#flow-3">3</a> <a href="#flow-4">4</a> <a href="#flow-5">5</a></div></div>
+<div class="ccard" id="card-C19"><div class="top"><span class="cid">C19</span><span class="lchip l-component">component</span></div><h4>Sealed-puzzle handshake</h4><div class="src">common/pool_hs2.c (+ C17)</div>
+<p>INIT → CHALLENGE → RESPONSE → ACK with the sealed puzzle, epoch rotation and the admission hook. X25519 + ML-KEM-768 on every handshake. The "hs2" name and the pool-v2-* derivation labels are historical; the wire version is 5. Refusals carry one of four reasons — a reason, never proof.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-2">2</a></div></div>
+<div class="ccard" id="card-C21"><div class="top"><span class="cid">C21</span><span class="lchip l-component">component</span></div><h4>TCP transport</h4><div class="src">linux/pool_net.c</div>
+<p>Framing over TCP with NODELAY and MSG_MORE, the listener table, and the receive checks for stream sessions. The migration path: a packet that does not authenticate ends the session, because the stream itself can no longer be trusted.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-2">2</a> <a href="#flow-3">3</a> <a href="#flow-4">4</a> <a href="#flow-9">9</a> <a href="#flow-13">13</a></div></div>
+<div class="ccard" id="card-C22"><div class="top"><span class="cid">C22</span><span class="lchip l-component">component</span></div><h4>Raw IP 253 transport + ARQ</h4><div class="src">linux/pool_net_raw.c · linux/pool_arq.c</div>
+<p>The native transport: IP protocol 253 over IPv4 and IPv6 (the handshake runs on it too), with reliable datagrams from the ARQ layer — a 24-byte transport header (rseq/rack/rsack), 64-packet window, slow start/congestion avoidance, RFC 6298 RTO, fast retransmit. Unauthenticated datagrams are dropped and counted, never fatal.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-2">2</a> <a href="#flow-3">3</a> <a href="#flow-4">4</a> <a href="#flow-11">11</a></div></div>
+<div class="ccard" id="card-C23"><div class="top"><span class="cid">C23</span><span class="lchip l-component">component</span></div><h4>Data &amp; fragmentation</h4><div class="src">linux/pool_data.c</div>
+<p>Message framing above the data MTU: splitting, and reassembly through tracked byte ranges (16 concurrent slots per session, 5 s each; overlaps count only new bytes; unbounded-range slots are dropped with credit returned). The PARTIAL "first fragment only" option is local to the test suite.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-3">3</a> <a href="#flow-4">4</a></div></div>
+<div class="ccard" id="card-C25"><div class="top"><span class="cid">C25</span><span class="lchip l-component">component</span></div><h4>MTU discovery</h4><div class="src">linux/pool_mtu.c</div>
+<p>Binary search between 512 and 1400 using DISCOVER probes on IP 253: 2 s probe timeout, 60 s re-probe, one answer per second, convergence within 16 bytes. Probes are paced to the peer's echo budget so a dropped probe cannot drag the search down.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-3">3</a> <a href="#flow-4">4</a> <a href="#flow-11">11</a></div></div>
+<div class="ccard" id="card-C29"><div class="top"><span class="cid">C29</span><span class="lchip l-component">component</span></div><h4>Peer discovery</h4><div class="src">linux/pool_discover.c</div>
+<p>Three sources: the UDP multicast announce (239.253.0.1:9253 — a hello, not a POOL packet), the sealed in-session exchange, and static <code>/etc/pool/peers.conf</code>. Each peer records its source, so a stale static entry is distinguishable from a live one.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-11">11</a></div></div>
+<div class="ccard" id="card-C26"><div class="top"><span class="cid">C26</span><span class="lchip l-component">component</span></div><h4>Telemetry &amp; heartbeat</h4><div class="src">linux/pool_telemetry.c</div>
+<p>The 5-second sweep: EWMA RTT/jitter smoothing, loss in ppm (counted from bounded sequence gaps), the credit heartbeat, the rekey trigger, and the periodic self-tests. The 56-byte telemetry struct rides in HEARTBEAT, journal head included.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-6">6</a> <a href="#flow-12">12</a></div></div>
+<div class="ccard" id="card-C27"><div class="top"><span class="cid">C27</span><span class="lchip l-component">component</span></div><h4>Audit journal</h4><div class="src">linux/pool_journal.c</div>
+<p>Append-only, hash-chained change log. An entry nobody hashed carries the 0xA5 degraded sentinel rather than a silent zero; the head is published to syslog and replicated to peers in HEARTBEAT telemetry so each side can cross-check the other's chain (T7).</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-6">6</a> <a href="#flow-12">12</a></div></div>
+<div class="ccard" id="card-C28"><div class="top"><span class="cid">C28</span><span class="lchip l-component">component</span></div><h4>Config &amp; rollback</h4><div class="src">linux/pool_config.c</div>
+<p>CONFIG and ROLLBACK packets: an atomic configuration change with a deadline-based automatic rollback, per-session config, and the CONFIG_LOCK / CONFIG_CONFIRM flags that keep a remote peer from silently reconfiguring every session.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-6">6</a></div></div>
+<div class="ccard" id="card-C30"><div class="top"><span class="cid">C30</span><span class="lchip l-component">component</span></div><h4>Any-port takeover</h4><div class="src">linux/pool_takeover.c</div>
+<p>Answers the POOL handshake on any TCP port a userspace listener already owns, so nginx on :80 is a POOL service. The verdict is made at runtime from bytes the peer chose — only a well-formed v5 INIT (ver_type 0x50, sane length, ±30 s timestamp) earns a handshake — which is why the failure modes are catalogued against it (RT-T01/T02).</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-7">7</a></div></div>
+<div class="ccard" id="card-C31"><div class="top"><span class="cid">C31</span><span class="lchip l-component">component</span></div><h4>TPM / PCR hook</h4><div class="src">linux/pool_tpm.c</div>
+<p>A software chain of module events, mirrored to TPM PCR 16 when a TPM is present. A hook, not a root of trust — the module writes it — surfaced at <code>/proc/pool/tpm_pcr</code> and <code>/proc/pool/attestation</code> (T3 acknowledges the hardware gap).</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-12">12</a></div></div>
+<div class="ccard" id="card-C32"><div class="top"><span class="cid">C32</span><span class="lchip l-component">component</span></div><h4>PQC — ML-KEM-768</h4><div class="src">linux/pool_pqc.c · linux/pool_mlkem.c</div>
+<p>FIPS 203 ML-KEM-768 beside X25519 on every version-5 handshake — never opt-in, never an X25519-only path. The arithmetic is pool_mlkem.c (shared byte-for-byte with the Windows engine and diffed against PQClean in CI); pool_pqc.c draws the randomness and owns the workspace.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-2">2</a></div></div>
+</div>
+
+<div class="bandhead"><span class="bn">Band E · frame primitives (common/)</span><h3>The innermost layer — rules with no framework knowledge</h3></div>
+<div class="cgrid">
+<div class="ccard" id="card-C33"><div class="top"><span class="cid">C33</span><span class="lchip l-interface">interface</span></div><h4>Wire-format contract</h4><div class="src">common/pool_proto.h · linux/pool.h</div>
+<p>The 48-byte header layout, packet types, flags, error codes, the telemetry struct and the ioctl numbers — the one definition every engine and every test compiles against.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-2">2</a> <a href="#flow-3">3</a> <a href="#flow-4">4</a></div></div>
+<div class="ccard" id="card-C34"><div class="top"><span class="cid">C34</span><span class="lchip l-frame">frame</span></div><h4>Crypto policy</h4><div class="src">common/pool_crypto_policy.h</div>
+<p>Names the fixed suite (wire version 5) and the no-negotiation / fail-hard / constant-time contract. Declares no functions — it exists so an adapter cannot quietly re-implement a primitive.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-2">2</a> <a href="#flow-3">3</a></div></div>
+<div class="ccard" id="card-C35"><div class="top"><span class="cid">C35</span><span class="lchip l-frame">frame</span></div><h4>Session state machine</h4><div class="src">common/pool_state.{h,c}</div>
+<p>The packet-validity matrix and transitions, compiled separately so it is testable without kernel code — both engines run the same rules.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-3">3</a> <a href="#flow-4">4</a> <a href="#flow-5">5</a></div></div>
+<div class="ccard" id="card-C36"><div class="top"><span class="cid">C36</span><span class="lchip l-frame">frame</span></div><h4>Platform port</h4><div class="src">common/pool_platform.h</div>
+<p>The dependency-inversion port each platform implements — the declared boundary the architecture linter (C45) checks includes against.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-13">13</a></div></div>
+<div class="ccard" id="card-C37"><div class="top"><span class="cid">C37</span><span class="lchip l-framework">framework</span></div><h4>Win32 compatibility</h4><div class="src">common/pool_win_compat.h</div>
+<p>Portable <code>pool_dev_ioctl()</code> and the errno names MinGW lacks (ENOKEY→ENOENT, EDQUOT, …), so one toolchain builds the shared tools on Windows.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-13">13</a></div></div>
+<div class="ccard" id="card-C38"><div class="top"><span class="cid">C38</span><span class="lchip l-frame">frame</span></div><h4>Userspace integrity</h4><div class="src">common/pool_integrity.h</div>
+<p>Header-only T8 checks linked into every tool: self-hash attestation against the <code>.sha256</code> sidecars (C47), pin comparison, LD_PRELOAD detection. A tool that cannot pin itself says <code>pin=ABSENT</code> rather than lying.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-8">8</a> <a href="#flow-12">12</a></div></div>
+<div class="ccard" id="card-C20"><div class="top"><span class="cid">C20</span><span class="lchip l-frame">frame</span></div><h4>Identity &amp; KEL</h4><div class="src">common/pool_ident.c · common/pool_ed25519.c</div>
+<p>KERI-style key event logs, 32-byte addresses derived from them, the handshake-key certificate. Ed25519 signatures; the signing key never enters the kernel — the HSKEY path hands over only what the handshake needs (§6.4 of the walkthrough).</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-2">2</a></div></div>
+<div class="ccard" id="card-C24"><div class="top"><span class="cid">C24</span><span class="lchip l-frame">frame</span></div><h4>Credit / flow control</h4><div class="src">common/pool_credit.c</div>
+<p>Per-channel, per-direction message and byte credit (spec §14). Bookkeeping only — no locks, no allocation — so Linux and the Windows engine apply one rule set. Dropped messages return their credit.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-3">3</a> <a href="#flow-4">4</a> <a href="#flow-6">6</a></div></div>
+</div>
+
+<div class="bandhead"><span class="bn">Band F · platform adapters</span><h3>The same protocol, delivered on each OS</h3></div>
+<div class="cgrid">
+<div class="ccard" id="card-C39"><div class="top"><span class="cid">C39</span><span class="lchip l-framework">framework</span></div><h4>pool.sys</h4><div class="src">windows/driver/</div>
+<p>The Windows kernel driver at <code>\Device\POOL</code>: its own crypto, session, flow and WSK paths, sharing the frame primitives and the ML-KEM core. Needs a signed kernel image to load — the user-mode engine is the tested proxy.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-13">13</a></div></div>
+<div class="ccard" id="card-C40"><div class="top"><span class="cid">C40</span><span class="lchip l-framework">framework</span></div><h4>pool_service.exe + WFP</h4><div class="src">windows/pool_win_service.c · windows/driver/pool_wfp_verdict.h</div>
+<p>The user-mode v5 engine (Winsock for WSK, Win32 for kernel locks) behind the control pipe, plus Windows Filtering Platform interception for the any-port verdict. TCP-only: <code>CONNECT --raw</code> fails with EOPNOTSUPP, and the docs say so.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-13">13</a></div></div>
+<div class="ccard" id="card-C41"><div class="top"><span class="cid">C41</span><span class="lchip l-framework">framework</span></div><h4>macOS/BSD daemon</h4><div class="src">macos/pool_darwin_daemon.c · pool_darwin_platform.c</div>
+<p>The userspace daemon plus the OpenSSL-EVP platform layer and the launchd unit. Honest state: the v5 wire engine is written but <b>not integrated in this tree</b> — this target does not yet speak POOL on the wire, and the diagram says so instead of implying it does.</p>
+<div class="fl"><b>Flows:</b> —</div></div>
+</div>
+
+<div class="bandhead"><span class="bn">Band G · verification &amp; release</span><h3>Not on the data path — they keep the data path honest</h3></div>
+<div class="cgrid">
+<div class="ccard" id="card-C42"><div class="top"><span class="cid">C42</span><span class="lchip l-verify">verify</span></div><h4>BDD suite (godog)</h4><div class="src">tests/features/*.feature · tests/steps/</div>
+<p>The behaviour suite. Its invariant is zero undefined steps: a scenario that stops matching its definition fails the build rather than passing silently. The failure-mode catalogue (36 RT entries) is asserted here.</p>
+<div class="fl"><b>Flows:</b> —</div></div>
+<div class="ccard" id="card-C43"><div class="top"><span class="cid">C43</span><span class="lchip l-verify">verify</span></div><h4>Unit tests + kstub</h4><div class="src">tests/unit/</div>
+<p>Nine kernel-stubbed gates: credit arithmetic, the replay window, identity/KEL, the WFP port list and verdict, the takeover verdict, telemetry, the journal chain, ML-KEM against PQClean's golden vectors — plus the syntax gate that compiles the module's translation units against the stub kernel API.</p>
+<div class="fl"><b>Flows:</b> —</div></div>
+<div class="ccard" id="card-C44"><div class="top"><span class="cid">C44</span><span class="lchip l-verify">verify</span></div><h4>Shared vectors</h4><div class="src">tests/vectors/hs2-vectors.* · v5-vectors.*</div>
+<p>Handshake and v5 traffic-key vectors generated once (Node) and proven byte-for-byte by the kernel tests, the C unit tests and the Windows engine — one wire, one set of bytes.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-2">2</a></div></div>
+<div class="ccard" id="card-C45"><div class="top"><span class="cid">C45</span><span class="lchip l-verify">verify</span></div><h4>Architecture linter</h4><div class="src">scripts/check-architecture.sh · docs/architecture/model.toml</div>
+<p>Enforces the dependency rule (RT-X01): layer ranks, the mapping table, declared ports — exit 0 clean, 1 drift, 2 misconfiguration. The tie-breaker script keeps model.toml and the linter's tables in agreement.</p>
+<div class="fl"><b>Flows:</b> —</div></div>
+<div class="ccard" id="card-C46"><div class="top"><span class="cid">C46</span><span class="lchip l-verify">verify</span></div><h4>CI workflows</h4><div class="src">.github/workflows/</div>
+<p>kernel-build (pool.ko + the linters), windows-build, macos-build, behavioural-tests, attestation, debian-package, tests (pool.ko loaded, BDD with the real module).</p>
+<div class="fl"><b>Flows:</b> —</div></div>
+<div class="ccard" id="card-C47"><div class="top"><span class="cid">C47</span><span class="lchip l-verify">verify</span></div><h4>Packaging &amp; SBOM</h4><div class="src">debian/ · scripts/generate-sbom.py · scripts/stamp-pin.sh</div>
+<p>DKMS and tool packages, release artifacts, the CycloneDX SBOM, and the <code>&lt;binary&gt;.sha256</code> pins C38 verifies at startup.</p>
+<div class="fl"><b>Flows:</b> —</div></div>
+<div class="ccard" id="card-C48"><div class="top"><span class="cid">C48</span><span class="lchip l-verify">verify</span></div><h4>Behavioural number</h4><div class="src">tools/pool_behavioral_number/ · spec/BEHAVIORAL_NUMBERS.md</div>
+<p>BN(f,V) = hex(SHA-256 of f(v₁)‖…‖f(vₙ)) over fixed RFC vectors — a 64-character fingerprint of what a primitive does, not what it is (T2). Computed with Go's crypto, independent of POOL's code, so CI and the kernel gate on identical values.</p>
+<div class="fl"><b>Flows:</b> <a href="#flow-12">12</a></div></div>
+</div>
+
+<h3>About the peer column</h3>
+<p>The right-hand column is not a different implementation — it is this same stack on another host: its own identity
+   (KEL, Ed25519), its own listener applying its own admission policy, its own engine and session state, and its own
+   journal head, exchanged in HEARTBEAT so each side can cross-check the other. It decides for itself, refuses any
+   version but 5, and never negotiates or falls back. Every wire flow (2–6, 10–11) ends there or begins there.</p>
+</section>
+<footer>
+<p>Drawn against <b>wire version 5</b> — the fixed suite, one wire version, no negotiation. Component numbering (C1–C48,
+   C10 unused) follows <a href="protocol-architecture.html">protocol-architecture.html §3.1</a>; flow numbering (1–13) is
+   specific to this page. Where the diagram and the code disagree, the code wins — fix the diagram.</p>
+<p>Self-contained: no external scripts, fonts or styles; works offline and in print. Companions:
+   <a href="protocol-architecture.html">component walkthrough</a> ·
+   <a href="overview.md">architecture overview</a> ·
+   <a href="traceability.md">traceability</a> ·
+   <a href="../../spec/PROTOCOL.md">PROTOCOL.md</a> ·
+   <a href="../../spec/RUNTIME_INTEGRITY.md">RUNTIME_INTEGRITY.md</a></p>
+</footer>
+</main>
+
+<script>
+(function () {
+  var svg = document.getElementById('sysdiag');
+  var legend = document.getElementById('legend');
+  var resetBtn = document.getElementById('reset');
+  if (!svg || !legend) return;
+
+  var FLOWS = [
+    { n: 1,  name: 'Listen & admit',            cls: 'ctl', style: '' },
+    { n: 2,  name: 'Connect & handshake',       cls: 'ctl', style: '' },
+    { n: 3,  name: 'Send',                      cls: 'dat', style: '' },
+    { n: 4,  name: 'Receive',                   cls: 'dat', style: '' },
+    { n: 5,  name: 'Rekey',                     cls: 'dat', style: 'dashedl' },
+    { n: 6,  name: 'Heartbeat & telemetry',     cls: 'ctl', style: 'dotted' },
+    { n: 7,  name: 'Any-port takeover',         cls: 'adp', style: '' },
+    { n: 8,  name: 'Shim routing',              cls: 'adp', style: '' },
+    { n: 9,  name: 'Bridge migration',          cls: 'adp', style: '' },
+    { n: 10, name: 'Vault & relay',             cls: 'adp', style: '' },
+    { n: 11, name: 'Discovery',                 cls: 'dsc', style: '' },
+    { n: 12, name: 'Observability & integrity', cls: 'dsc', style: 'dotted' },
+    { n: 13, name: 'Windows delivery',          cls: 'pla', style: '' }
+  ];
+
+  FLOWS.forEach(function (f) {
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'lg-' + f.cls;
+    b.setAttribute('data-f', String(f.n));
+    b.title = 'Isolate flow ' + f.n;
+    var sw = document.createElement('span');
+    sw.className = 'sw' + (f.style ? ' ' + f.style : '');
+    var num = document.createElement('span');
+    num.className = 'n';
+    num.textContent = String(f.n);
+    var t = document.createElement('span');
+    t.className = 't';
+    t.textContent = f.name;
+    b.appendChild(sw); b.appendChild(num); b.appendChild(t);
+    b.addEventListener('click', function () { toggleFlow(f.n); });
+    legend.appendChild(b);
+  });
+
+  var sticky = null; /* {kind:'flow'|'comp', id:string} */
+
+  function clearAll() {
+    svg.classList.remove('focusing');
+    var hl = svg.querySelectorAll('.hl');
+    for (var i = 0; i < hl.length; i++) hl[i].classList.remove('hl');
+    var sel = legend.querySelectorAll('button.sel');
+    for (var j = 0; j < sel.length; j++) sel[j].classList.remove('sel');
+    sticky = null;
+  }
+
+  function paint(flowList, compList) {
+    svg.classList.add('focusing');
+    var flows = svg.querySelectorAll('.flow');
+    for (var i = 0; i < flows.length; i++) {
+      var n = flows[i].getAttribute('data-flow') || '';
+      flows[i].classList.toggle('hl', flowList.indexOf(n) >= 0);
+    }
+    var cmps = svg.querySelectorAll('.cmp');
+    for (var k = 0; k < cmps.length; k++) {
+      var fs = (cmps[k].getAttribute('data-flows') || '').split(' ');
+      var byComp = compList.indexOf(cmps[k].getAttribute('data-c')) >= 0;
+      var byFlow = false;
+      for (var m = 0; m < fs.length; m++) {
+        if (flowList.indexOf(fs[m]) >= 0) { byFlow = true; break; }
+      }
+      cmps[k].classList.toggle('hl', byComp || byFlow);
+    }
+  }
+
+  function toggleFlow(n) {
+    var s = String(n);
+    if (sticky && sticky.kind === 'flow' && sticky.id === s) { clearAll(); return; }
+    clearAll();
+    sticky = { kind: 'flow', id: s };
+    paint([s], []);
+    var btn = legend.querySelector('button[data-f="' + s + '"]');
+    if (btn) btn.classList.add('sel');
+  }
+
+  function focusComp(cid) {
+    if (!cid) return;
+    if (sticky && sticky.kind === 'comp' && sticky.id === cid) { clearAll(); return; }
+    clearAll();
+    sticky = { kind: 'comp', id: cid };
+    var c = svg.querySelector('.cmp[data-c="' + cid + '"]');
+    var fl = c ? (c.getAttribute('data-flows') || '').split(' ').filter(Boolean) : [];
+    paint(fl, [cid]);
+  }
+
+  var cmps = svg.querySelectorAll('.cmp');
+  for (var i = 0; i < cmps.length; i++) {
+    (function (c) {
+      c.addEventListener('click', function (ev) { ev.stopPropagation(); focusComp(c.getAttribute('data-c')); });
+      c.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); focusComp(c.getAttribute('data-c')); }
+      });
+      c.addEventListener('mouseenter', function () {
+        if (sticky) return;
+        var fl = (c.getAttribute('data-flows') || '').split(' ').filter(Boolean);
+        if (!fl.length) return;
+        svg.classList.add('focusing');
+        var flows = svg.querySelectorAll('.flow');
+        for (var j = 0; j < flows.length; j++) {
+          flows[j].classList.toggle('hl', fl.indexOf(flows[j].getAttribute('data-flow') || '') >= 0);
+        }
+        c.classList.add('hl');
+      });
+      c.addEventListener('mouseleave', function () { if (!sticky) clearAll(); });
+    })(cmps[i]);
+  }
+
+  var flows = svg.querySelectorAll('.flow');
+  for (var k = 0; k < flows.length; k++) {
+    (function (g) {
+      var n = g.getAttribute('data-flow');
+      if (!n) return;
+      g.addEventListener('click', function (ev) { ev.stopPropagation(); toggleFlow(parseInt(n, 10)); });
+    })(flows[k]);
+  }
+
+  resetBtn.addEventListener('click', clearAll);
+  svg.addEventListener('click', function (ev) { if (ev.target === svg) clearAll(); });
+  document.addEventListener('keydown', function (ev) { if (ev.key === 'Escape') clearAll(); });
+})();
+</script>
+</body>
+</html>
